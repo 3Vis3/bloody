@@ -989,6 +989,149 @@ priv fn batch_quad_range(mut rw: render.RenderWorld, start: u64, end: u64, mode:
 }
 
 /// Full 1:1 visual isometric renderer for Brainrot Inferno.
+/// Emits the static stage terrain pass (exit bridges, isometric paving, beveled rims, cliffs,
+/// corner caps, compass medallion, and wall sconces) into `rw` for either live rendering or
+/// one-time offscreen RenderTarget baking.
+priv fn emit_static_terrain_pass(
+	w: brainrot_sim.InfernoWorld,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	lay: brainrot_sim.TileLayout,
+	realm: u32,
+	pal: brainrot_sim.RealmPalette,
+	cam_u: f32,
+	cam_v: f32,
+	zoom: f32,
+	view_w: f32,
+	view_h: f32,
+) {
+	let terrain_start = rw.quads_2d.len()
+	let (fu0, fv0, fu1, fv1) = brainrot_sim.uv_grid(realm, 0u32, 3u32, 2u32, 0.008f32)
+	let (cu0, cv0, cu1, cv1) = brainrot_sim.uv_grid(realm, 1u32, 3u32, 2u32, 0.008f32)
+	let floor_tex = if atlas.has_art && atlas.cotto > 0u32 { atlas.cotto } else { render.TEX_CHECKER }
+	let cliff_tex = if atlas.has_art && atlas.cotto > 0u32 { atlas.cotto } else { render.TEX_BRICK }
+
+	for db in 0u32..2u32 {
+		let is_right = db == 1u32
+		let bx0 = if is_right { w.run.arch_right_x[0] } else { w.run.arch_left_x[0] - 42.0f32 }
+		let by0 = if is_right { w.run.arch_right_y[0] - 42.0f32 } else { w.run.arch_left_y[0] }
+		let span = 460.0f32
+		let bw = 86.0f32
+		let (p0x, p0y) = if is_right { brainrot_sim.world_to_ndc(bx0 - bw, by0 - span, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0 - span, by0 - bw, cam_u, cam_v, zoom, view_w, view_h) }
+		let (p1x, p1y) = if is_right { brainrot_sim.world_to_ndc(bx0 + bw, by0 - span, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0, by0 - bw, cam_u, cam_v, zoom, view_w, view_h) }
+		let (p2x, p2y) = if is_right { brainrot_sim.world_to_ndc(bx0 + bw, by0, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0, by0 + bw, cam_u, cam_v, zoom, view_w, view_h) }
+		let (p3x, p3y) = if is_right { brainrot_sim.world_to_ndc(bx0 - bw, by0, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0 - span, by0 + bw, cam_u, cam_v, zoom, view_w, view_h) }
+		rw.push_poly_2d(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, floor_tex, fu0, fv0, fu1, fv1, render.Color.rgba(0.68f32, 0.72f32, 0.78f32, 0.74f32), false)
+	}
+
+	let cliff_h = lay.tile * 0.71f32
+	let max_diag = lay.rows + lay.cols
+	let floor_tint_col = match realm {
+		0u32 => render.Color.rgb(0.84f32, 0.76f32, 0.80f32),
+		1u32 => render.Color.rgb(0.72f32, 0.84f32, 0.88f32),
+		_ => render.Color.rgb(0.82f32, 0.74f32, 0.80f32),
+	}
+
+	for diag in 0u32..max_diag {
+		for r in 0u32..lay.rows {
+			let ci_i = diag.to_i32() - r.to_i32()
+			if ci_i >= 0i32 && ci_i < lay.cols.to_i32() {
+				let c = ci_i.to_u32()
+				if brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32()) {
+					let wx0 = lay.x0 + c.to_f32() * lay.tile
+					let wy0 = lay.y0 + r.to_f32() * lay.tile
+					let wx1 = wx0 + lay.tile
+					let wy1 = wy0 + lay.tile
+
+					let (t_top_x, t_top_y) = brainrot_sim.world_to_ndc(wx0, wy0, cam_u, cam_v, zoom, view_w, view_h)
+					let (t_right_x, t_right_y) = brainrot_sim.world_to_ndc(wx1, wy0, cam_u, cam_v, zoom, view_w, view_h)
+					let (t_bot_x, t_bot_y) = brainrot_sim.world_to_ndc(wx1, wy1, cam_u, cam_v, zoom, view_w, view_h)
+					let (t_left_x, t_left_y) = brainrot_sim.world_to_ndc(wx0, wy1, cam_u, cam_v, zoom, view_w, view_h)
+
+					let tf_u0 = if (c & 1u32) == 0u32 { fu0 } else { fu1 }
+					let tf_u1 = if (c & 1u32) == 0u32 { fu1 } else { fu0 }
+					let tf_v0 = if (r & 1u32) == 0u32 { fv0 } else { fv1 }
+					let tf_v1 = if (r & 1u32) == 0u32 { fv1 } else { fv0 }
+
+					let shaft = 1.0f32 - std.f32.abs(((c.to_f32() + r.to_f32()) / (lay.cols.to_f32() + lay.rows.to_f32())) - 0.44f32) * 0.32f32
+					rw.push_poly_2d(
+						t_top_x, t_top_y, t_right_x, t_right_y, t_bot_x, t_bot_y, t_left_x, t_left_y,
+						floor_tex, tf_u0, tf_v0, tf_u1, tf_v1,
+						render.Color.rgb(floor_tint_col.r * shaft, floor_tint_col.g * shaft, floor_tint_col.b * shaft), false,
+					)
+
+					let has_n = brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32() - 1i32)
+					let has_s = brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32() + 1i32)
+					let has_w = brainrot_sim.layout_solid_floor(lay, ci_i - 1i32, r.to_i32())
+					let has_e = brainrot_sim.layout_solid_floor(lay, ci_i + 1i32, r.to_i32())
+
+					if !has_n { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy0, wx1, wy0, 0.0f32, 1.0f32, false, realm, cam_u, cam_v, zoom, view_w, view_h) }
+					if !has_w { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy0, wx0, wy1, 1.0f32, 0.0f32, false, realm, cam_u, cam_v, zoom, view_w, view_h) }
+					if !has_e { brainrot_sim.draw_beveled_rim(mut rw, wx1, wy0, wx1, wy1, -1.0f32, 0.0f32, true, realm, cam_u, cam_v, zoom, view_w, view_h) }
+					if !has_s { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy1, wx1, wy1, 0.0f32, -1.0f32, true, realm, cam_u, cam_v, zoom, view_w, view_h) }
+
+					if !has_s && !has_e {
+						let (ccx, ccy) = brainrot_sim.world_to_ndc(wx1 - 14.0f32, wy1 - 14.0f32, cam_u, cam_v, zoom, view_w, view_h)
+						rw.push_diamond_2d(ccx, ccy, (15.0f32 * zoom) / (view_w * 0.5f32), (15.0f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), pal.edge)
+						rw.push_diamond_2d(ccx, ccy, (10.0f32 * zoom) / (view_w * 0.5f32), (10.0f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), pal.glint)
+					}
+
+					let cliff_ndc_dy = (cliff_h * zoom) / (view_h * 0.5f32)
+					let flip_bay = ((c * 13u32 + r * 19u32) & 1u32) == 1u32
+					let wall_u0 = if flip_bay { cu1 } else { cu0 }
+					let wall_u1 = if flip_bay { cu0 } else { cu1 }
+					if !has_s {
+						rw.push_poly_2d(t_left_x, t_left_y, t_bot_x, t_bot_y, t_bot_x, t_bot_y - cliff_ndc_dy, t_left_x, t_left_y - cliff_ndc_dy, cliff_tex, wall_u0, cv0, wall_u1, cv1, render.Color.rgb(0.84f32, 0.84f32, 0.90f32), false)
+						rw.push_poly_2d(t_left_x, t_left_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 1.18f32, t_left_x, t_left_y - cliff_ndc_dy * 1.18f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.78f32), false)
+					}
+					if !has_e {
+						rw.push_poly_2d(t_right_x, t_right_y, t_bot_x, t_bot_y, t_bot_x, t_bot_y - cliff_ndc_dy, t_right_x, t_right_y - cliff_ndc_dy, cliff_tex, wall_u0, cv0, wall_u1, cv1, render.Color.rgb(0.56f32, 0.58f32, 0.68f32), false)
+						rw.push_poly_2d(t_right_x, t_right_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 1.18f32, t_right_x, t_right_y - cliff_ndc_dy * 1.18f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.78f32), false)
+					}
+
+					let cell_ch = brainrot_sim.layout_cell(lay, ci_i, r.to_i32())
+					if cell_ch == 66u8 || cell_ch == 83u8 {
+						let mcx = wx0 + lay.tile * 0.5f32
+						let mcy = wy0 + lay.tile * 0.5f32
+						let mr = if cell_ch == 66u8 { lay.tile * 1.65f32 } else { lay.tile * 0.61f32 }
+						brainrot_sim.draw_medallion_1to1(mut rw, mcx, mcy, mr, realm, cell_ch == 66u8, cam_u, cam_v, zoom, view_w, view_h)
+					}
+
+					if atlas.has_art && atlas.scorci > 0u32 && ((!has_n && (c % 3u32 == 1u32)) || (!has_w && (r % 3u32 == 0u32))) {
+						let lx = if !has_n { wx0 + lay.tile * 0.5f32 } else { wx0 + 18.0f32 }
+						let ly = if !has_n { wy0 + 18.0f32 } else { wy0 + lay.tile * 0.5f32 }
+						let (su0, sv0, su1, sv1) = brainrot_sim.uv_grid(2u32, realm, 3u32, 3u32, 0.005f32)
+						brainrot_sim.draw_world_billboard(mut rw, lx, ly, lay.tile * 0.78f32, lay.tile * 0.78f32, 10.0f32, !has_w, atlas.scorci, su0, sv0, su1, sv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
+					}
+				}
+			}
+		}
+	}
+	brainrot_sim.batch_quad_range(mut rw, terrain_start, rw.quads_2d.len(), 0u32, atlas, floor_tex, cliff_tex)
+}
+
+/// Bakes the static stage terrain (island tiles, cornices, cliffs, bridges, medallions, sconces)
+/// once per stage into an orthographic `rt_w x rt_h` offscreen RenderTarget centered at `(center_u, center_v)`.
+pub fn brainrot_sim.extract_stage_terrain_baked(
+	w: brainrot_sim.InfernoWorld,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	rt_w: f32,
+	rt_h: f32,
+	half_u: f32,
+) {
+	if w.run.len() == 0u64 { return () }
+	let stage = w.run.stage[0]
+	let lay = brainrot_sim.stage_layout(stage)
+	let realm = lay.realm
+	let pal = brainrot_sim.realm_palette(realm)
+	rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+	let (center_u, center_v) = brainrot_sim.iso_proj(brainrot_sim.BOARD_CX, brainrot_sim.BOARD_CY)
+	let rt_zoom = rt_w / (half_u * 2.0f32)
+	// Align vertical center at 0.53 (same as `world_to_ndc`) so UV mapping is exact.
+	emit_static_terrain_pass(w, mut rw, atlas, lay, realm, pal, center_u, center_v, rt_zoom, rt_w, rt_h)
+}
+
 pub fn brainrot_sim.extract_isometric_with_atlas(
 	w: brainrot_sim.InfernoWorld,
 	mut rw: render.RenderWorld,
@@ -996,6 +1139,21 @@ pub fn brainrot_sim.extract_isometric_with_atlas(
 	view_w: f32,
 	view_h: f32,
 	overview: bool,
+) {
+	brainrot_sim.extract_isometric_with_atlas_cached(w, mut rw, atlas, view_w, view_h, overview, 0u32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+pub fn brainrot_sim.extract_isometric_with_atlas_cached(
+	w: brainrot_sim.InfernoWorld,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	view_w: f32,
+	view_h: f32,
+	overview: bool,
+	cached_terrain_tex: u32,
+	rt_w: f32,
+	rt_h: f32,
+	half_u: f32,
 ) {
 	if w.run.len() == 0u64 { return () }
 
@@ -1043,120 +1201,27 @@ pub fn brainrot_sim.extract_isometric_with_atlas(
 		brainrot_sim.draw_world_billboard(mut rw, lay.x0 + lay.tile * 0.85f32, lay.y0 + lay.rows.to_f32() * lay.tile + lay.tile * 0.78f32, 365.0f32, 365.0f32, 36.0f32, false, atlas.scorci, mu0, mv0, mu1, mv1, dusk, false, cam_u, cam_v, zoom, view_w, view_h)
 	}
 
-	// Pass 2 starts with exit bridges and terrain.
-	let terrain_start = rw.quads_2d.len()
-	// LAYER 2: Exit Bridges (`SPAN = 460`) with `cotto.webp` paving + metallic side rails
-	let (fu0, fv0, fu1, fv1) = brainrot_sim.uv_grid(realm, 0u32, 3u32, 2u32, 0.008f32)
-	let (cu0, cv0, cu1, cv1) = brainrot_sim.uv_grid(realm, 1u32, 3u32, 2u32, 0.008f32)
-	let floor_tex = if atlas.has_art && atlas.cotto > 0u32 { atlas.cotto } else { render.TEX_CHECKER }
-	let cliff_tex = if atlas.has_art && atlas.cotto > 0u32 { atlas.cotto } else { render.TEX_BRICK }
-
-	for db in 0u32..2u32 {
-		let is_right = db == 1u32
-		let bx0 = if is_right { w.run.arch_right_x[0] } else { w.run.arch_left_x[0] - 42.0f32 }
-		let by0 = if is_right { w.run.arch_right_y[0] - 42.0f32 } else { w.run.arch_left_y[0] }
-		let span = 460.0f32
-		let bw = 86.0f32
-		let (p0x, p0y) = if is_right { brainrot_sim.world_to_ndc(bx0 - bw, by0 - span, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0 - span, by0 - bw, cam_u, cam_v, zoom, view_w, view_h) }
-		let (p1x, p1y) = if is_right { brainrot_sim.world_to_ndc(bx0 + bw, by0 - span, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0, by0 - bw, cam_u, cam_v, zoom, view_w, view_h) }
-		let (p2x, p2y) = if is_right { brainrot_sim.world_to_ndc(bx0 + bw, by0, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0, by0 + bw, cam_u, cam_v, zoom, view_w, view_h) }
-		let (p3x, p3y) = if is_right { brainrot_sim.world_to_ndc(bx0 - bw, by0, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0 - span, by0 + bw, cam_u, cam_v, zoom, view_w, view_h) }
-		rw.push_poly_2d(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, floor_tex, fu0, fv0, fu1, fv1, render.Color.rgba(0.68f32, 0.72f32, 0.78f32, 0.74f32), false)
-	}
-
-	// LAYER 3 & 4: Isometric Floor Paving + Beveled Multi-Layer Cornices + Vertical Masonry Cliffs + Sconce Lamps
-	let cliff_h = lay.tile * 0.71f32
-	let max_diag = lay.rows + lay.cols
-	let floor_tint_col = match realm {
-		0u32 => render.Color.rgb(0.84f32, 0.76f32, 0.80f32),
-		1u32 => render.Color.rgb(0.72f32, 0.84f32, 0.88f32),
-		_ => render.Color.rgb(0.82f32, 0.74f32, 0.80f32),
-	}
-
-	for diag in 0u32..max_diag {
-		for r in 0u32..lay.rows {
-			let ci_i = diag.to_i32() - r.to_i32()
-			if ci_i >= 0i32 && ci_i < lay.cols.to_i32() {
-				let c = ci_i.to_u32()
-				if brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32()) {
-					let wx0 = lay.x0 + c.to_f32() * lay.tile
-					let wy0 = lay.y0 + r.to_f32() * lay.tile
-					let wx1 = wx0 + lay.tile
-					let wy1 = wy0 + lay.tile
-
-					let (t_top_x, t_top_y) = brainrot_sim.world_to_ndc(wx0, wy0, cam_u, cam_v, zoom, view_w, view_h)
-					let (t_right_x, t_right_y) = brainrot_sim.world_to_ndc(wx1, wy0, cam_u, cam_v, zoom, view_w, view_h)
-					let (t_bot_x, t_bot_y) = brainrot_sim.world_to_ndc(wx1, wy1, cam_u, cam_v, zoom, view_w, view_h)
-					let (t_left_x, t_left_y) = brainrot_sim.world_to_ndc(wx0, wy1, cam_u, cam_v, zoom, view_w, view_h)
-
-					let tf_u0 = if (c & 1u32) == 0u32 { fu0 } else { fu1 }
-					let tf_u1 = if (c & 1u32) == 0u32 { fu1 } else { fu0 }
-					let tf_v0 = if (r & 1u32) == 0u32 { fv0 } else { fv1 }
-					let tf_v1 = if (r & 1u32) == 0u32 { fv1 } else { fv0 }
-
-					// Diagonal atmospheric light shaft modulation (`ambient()` from `src/island-terrain.ts`)
-					let shaft = 1.0f32 - std.f32.abs(((c.to_f32() + r.to_f32()) / (lay.cols.to_f32() + lay.rows.to_f32())) - 0.44f32) * 0.32f32
-					rw.push_poly_2d(
-						t_top_x, t_top_y, t_right_x, t_right_y, t_bot_x, t_bot_y, t_left_x, t_left_y,
-						floor_tex, tf_u0, tf_v0, tf_u1, tf_v1,
-						render.Color.rgb(floor_tint_col.r * shaft, floor_tint_col.g * shaft, floor_tint_col.b * shaft), false,
-					)
-
-					let has_n = brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32() - 1i32)
-					let has_s = brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32() + 1i32)
-					let has_w = brainrot_sim.layout_solid_floor(lay, ci_i - 1i32, r.to_i32())
-					let has_e = brainrot_sim.layout_solid_floor(lay, ci_i + 1i32, r.to_i32())
-
-					// 1:1 Multi-layer beveled cornices with dark inner shadow + diamond filigree!
-					if !has_n { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy0, wx1, wy0, 0.0f32, 1.0f32, false, realm, cam_u, cam_v, zoom, view_w, view_h) }
-					if !has_w { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy0, wx0, wy1, 1.0f32, 0.0f32, false, realm, cam_u, cam_v, zoom, view_w, view_h) }
-					if !has_e { brainrot_sim.draw_beveled_rim(mut rw, wx1, wy0, wx1, wy1, -1.0f32, 0.0f32, true, realm, cam_u, cam_v, zoom, view_w, view_h) }
-					if !has_s { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy1, wx1, wy1, 0.0f32, -1.0f32, true, realm, cam_u, cam_v, zoom, view_w, view_h) }
-
-					// Corner brass caps at convex corners
-					if !has_s && !has_e {
-						let (ccx, ccy) = brainrot_sim.world_to_ndc(wx1 - 14.0f32, wy1 - 14.0f32, cam_u, cam_v, zoom, view_w, view_h)
-						rw.push_diamond_2d(ccx, ccy, (15.0f32 * zoom) / (view_w * 0.5f32), (15.0f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), pal.edge)
-						rw.push_diamond_2d(ccx, ccy, (10.0f32 * zoom) / (view_w * 0.5f32), (10.0f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), pal.glint)
-					}
-
-					// Front vertical masonry cliffs (`cotto.webp` row 1, height = tile * 0.71)
-					let cliff_ndc_dy = (cliff_h * zoom) / (view_h * 0.5f32)
-					let flip_bay = ((c * 13u32 + r * 19u32) & 1u32) == 1u32
-					let wall_u0 = if flip_bay { cu1 } else { cu0 }
-					let wall_u1 = if flip_bay { cu0 } else { cu1 }
-					if !has_s {
-						rw.push_poly_2d(t_left_x, t_left_y, t_bot_x, t_bot_y, t_bot_x, t_bot_y - cliff_ndc_dy, t_left_x, t_left_y - cliff_ndc_dy, cliff_tex, wall_u0, cv0, wall_u1, cv1, render.Color.rgb(0.84f32, 0.84f32, 0.90f32), false)
-						rw.push_poly_2d(t_left_x, t_left_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 1.18f32, t_left_x, t_left_y - cliff_ndc_dy * 1.18f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.78f32), false)
-					}
-					if !has_e {
-						rw.push_poly_2d(t_right_x, t_right_y, t_bot_x, t_bot_y, t_bot_x, t_bot_y - cliff_ndc_dy, t_right_x, t_right_y - cliff_ndc_dy, cliff_tex, wall_u0, cv0, wall_u1, cv1, render.Color.rgb(0.56f32, 0.58f32, 0.68f32), false)
-						rw.push_poly_2d(t_right_x, t_right_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 1.18f32, t_right_x, t_right_y - cliff_ndc_dy * 1.18f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.78f32), false)
-					}
-
-					// Compass rose medallion on Boss Throne `B` or Entry `S` (`src/island-terrain.ts` `medallion()`)
-					let cell_ch = brainrot_sim.layout_cell(lay, ci_i, r.to_i32())
-					if cell_ch == 66u8 || cell_ch == 83u8 {
-						let mcx = wx0 + lay.tile * 0.5f32
-						let mcy = wy0 + lay.tile * 0.5f32
-						let mr = if cell_ch == 66u8 { lay.tile * 1.65f32 } else { lay.tile * 0.61f32 }
-						brainrot_sim.draw_medallion_1to1(mut rw, mcx, mcy, mr, realm, cell_ch == 66u8, cam_u, cam_v, zoom, view_w, view_h)
-					}
-
-					// Wall-mounted sconce lamps (`scorci.webp` col 2) + additive warm/cyan floor & flame halos!
-					if atlas.has_art && atlas.scorci > 0u32 && ((!has_n && (c % 3u32 == 1u32)) || (!has_w && (r % 3u32 == 0u32))) {
-						let lx = if !has_n { wx0 + lay.tile * 0.5f32 } else { wx0 + 18.0f32 }
-						let ly = if !has_n { wy0 + 18.0f32 } else { wy0 + lay.tile * 0.5f32 }
-						let (su0, sv0, su1, sv1) = brainrot_sim.uv_grid(2u32, realm, 3u32, 3u32, 0.005f32)
-						brainrot_sim.draw_world_billboard(mut rw, lx, ly, lay.tile * 0.78f32, lay.tile * 0.78f32, 10.0f32, !has_w, atlas.scorci, su0, sv0, su1, sv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
-					}
-				}
-			}
-		}
+	// Pass 2: Either blit the baked offscreen stage terrain RenderTarget (1 quad!) or emit live terrain
+	if cached_terrain_tex > 0u32 && rt_w > 0.0f32 && half_u > 0.0f32 {
+		let rt_zoom = rt_w / (half_u * 2.0f32)
+		let u_min = center_u - (rt_w * 0.5f32) / rt_zoom
+		let u_max = center_u + (rt_w * 0.5f32) / rt_zoom
+		let v_min = center_v - (rt_h * 0.53f32) / rt_zoom
+		let v_max = center_v + (rt_h * 0.47f32) / rt_zoom
+		let sx0 = view_w * 0.5f32 + (u_min - cam_u) * zoom
+		let sx1 = view_w * 0.5f32 + (u_max - cam_u) * zoom
+		let sy0 = view_h * 0.53f32 + (v_min - cam_v) * zoom
+		let sy1 = view_h * 0.53f32 + (v_max - cam_v) * zoom
+		let (nx0, ny0) = brainrot_sim.px_to_ndc(sx0, sy0, view_w, view_h)
+		let (nx1, ny1) = brainrot_sim.px_to_ndc(sx1, sy1, view_w, view_h)
+		rw.push_poly_2d(nx0, ny0, nx1, ny0, nx1, ny1, nx0, ny1, cached_terrain_tex, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false)
+	} else {
+		emit_static_terrain_pass(w, mut rw, atlas, lay, realm, pal, cam_u, cam_v, zoom, view_w, view_h)
 	}
 
 	// Pass 3 starts with floor decals after batched terrain.
-	brainrot_sim.batch_quad_range(mut rw, terrain_start, rw.quads_2d.len(), 0u32, atlas, floor_tex, cliff_tex)
+	let floor_tex = if atlas.has_art && atlas.cotto > 0u32 { atlas.cotto } else { render.TEX_CHECKER }
+	let cliff_tex = if atlas.has_art && atlas.cotto > 0u32 { atlas.cotto } else { render.TEX_BRICK }
 	let floor_fx_start = rw.quads_2d.len()
 	for em in 0u32..22u32 {
 		let t = w.run.clock[0]

@@ -204,6 +204,7 @@ priv fn apply_live_camera(mut sc: render.SkyScene, w: skybreak_sim.SkybreakWorld
 }
 
 priv fn push_live_entities(mut sc: render.SkyScene, w: skybreak_sim.SkybreakWorld) {
+	if w.runners.len() == 0u64 { return () }
 	skybreak_sim.apply_live_camera(mut sc, w)
 	let island = if w.match_state.len() > 0u64 { w.match_state.island[0] } else { 0u32 }
 	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
@@ -1159,6 +1160,45 @@ pub fn skybreak_sim.extract_sky_scene_with_fonts(w: skybreak_sim.SkybreakWorld, 
 /// Dispatches to the active island's full 3D+HUD SkyScene for interactive play & offscreen renders.
 pub fn skybreak_sim.extract_sky_scene(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
 	skybreak_sim.extract_sky_scene_with_fonts(w, skybreak_sim.HudFontPack.fallback())
+}
+
+/// Extracts ONLY the static island environment (terrain, water, mountains, trees, landmarks, sky config)
+/// once per island so hosts can retain the static opaque VBO on the GPU without re-generating it every frame.
+pub fn skybreak_sim.extract_island_static_scene(island: u32) -> render.SkyScene {
+	let w = skybreak_sim.SkybreakWorld {
+		entities: ecs.Entities.new(),
+		runners: skybreak_sim.Runner.Columns.new(),
+		builds: skybreak_sim.BuildPiece.Columns.new(),
+		chests: skybreak_sim.LootChest.Columns.new(),
+		vehicles: skybreak_sim.Vehicle.Columns.new(),
+		match_state: skybreak_sim.MatchState.Columns.new(),
+		tracers: skybreak_sim.Tracer.Columns.new(),
+	}
+	let ms_e = w.entities.spawn()
+	let ms = skybreak_sim.MatchState {
+		island: island % 4u32,
+		clock: 0.001f32,
+	}
+	w.match_state.insert(ms_e, ms, 0u64)
+	skybreak_sim.extract_sky_scene(w)
+}
+
+/// Extracts ONLY the per-frame dynamic entities (camera, runners, bots, builds, vehicles, chests,
+/// tracers, storm curtain, updrafts) and HUD using a cached island `base_sky`.
+pub fn skybreak_sim.extract_live_dynamic_scene(
+	w: skybreak_sim.SkybreakWorld,
+	base_sky: render.SkyConfig,
+	font_pack: skybreak_sim.HudFontPack,
+) -> render.SkyScene {
+	let sc = render.SkyScene.new()
+	sc.sky = base_sky.clone()
+	if w.match_state.len() > 0u64 {
+		sc.sky.clock = w.match_state.clock[0]
+	}
+	skybreak_sim.push_live_entities(mut sc, w)
+	let fonts = skybreak_sim.register_hud_fonts(mut sc.hud, font_pack)
+	skybreak_sim.push_live_hud_styled(mut sc.hud, w, fonts.font_ui, fonts.font_display)
+	sc
 }
 
 /// Compact 2D top-down + HUD RenderWorld projection used by `skybreak_wasm` pull-ABI & TUI view.

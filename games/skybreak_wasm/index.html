@@ -194,8 +194,9 @@
       const input = attachBloodyInput(canvas, { exports: ex, pointerLock: true });
 
       const syncSize = () => {
-        const w = Math.max(640, Math.min(1920, Math.floor(window.innerWidth)));
-        const h = Math.max(360, Math.min(1080, Math.floor(window.innerHeight)));
+        const scale = renderer.isSoftware ? 0.72 : 1.0;
+        const w = Math.max(640, Math.min(1920, Math.floor(window.innerWidth * scale)));
+        const h = Math.max(360, Math.min(1080, Math.floor(window.innerHeight * scale)));
         renderer.resize(w, h);
       };
       syncSize();
@@ -312,11 +313,12 @@
 
         if (fpsAccum >= 500) {
           const fps = Math.round((frames * 1000) / fpsAccum);
+          const st = typeof ex.static_opaque_tris === 'function' ? (ex.static_opaque_tris() >>> 0) : 0;
           const op = ex.opaque_tris() >>> 0;
           const tr = ex.translucent_tris() >>> 0;
           const ad = ex.additive_tris() >>> 0;
           const hq = ex.hud_quads() >>> 0;
-          statsEl.textContent = `${renderer.backend.toUpperCase()} | ${fps} FPS | tris ${op}/${tr}/${ad} | HUD ${hq}`;
+          statsEl.textContent = `${renderer.backend.toUpperCase()} | ${fps} FPS | static ${st} + dyn ${op}/${tr}/${ad} | HUD ${hq}`;
           frames = 0;
           fpsAccum = 0;
         }

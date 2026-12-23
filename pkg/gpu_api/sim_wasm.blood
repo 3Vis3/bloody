@@ -506,6 +506,33 @@ pub fn gpu_api.wasm_state_drop(box_id: u64) {
 	std.hot.box_drop<gpu_api.WasmGpuState>(box_id)
 }
 
+pub fn gpu_api.wasm_emit_begin_rt(box_id: u64, tex_id: u32, width: u32, height: u32, clear: gpu_api.ClearColor) {
+	let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+		st.cur_blend = 0xFFFF_FFFFu32
+		st.cur_tex = 0xFFFF_FFFFu32
+		st.cmd_buf.push_u32_le(gpu_api.WASM_OP_BEGIN_RT)
+		st.cmd_buf.push_u32_le(28u32)
+		st.cmd_buf.push_u32_le(tex_id)
+		st.cmd_buf.push_u32_le(width)
+		st.cmd_buf.push_u32_le(height)
+		st.cmd_buf.push_u32_le(std.f32.to_bits(clear.r))
+		st.cmd_buf.push_u32_le(std.f32.to_bits(clear.g))
+		st.cmd_buf.push_u32_le(std.f32.to_bits(clear.b))
+		st.cmd_buf.push_u32_le(std.f32.to_bits(clear.a))
+		st.cmd_buf.len()
+	}
+}
+
+pub fn gpu_api.wasm_emit_end_rt(box_id: u64) {
+	let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+		st.cur_blend = 0xFFFF_FFFFu32
+		st.cur_tex = 0xFFFF_FFFFu32
+		st.cmd_buf.push_u32_le(gpu_api.WASM_OP_END_RT)
+		st.cmd_buf.push_u32_le(0u32)
+		st.cmd_buf.len()
+	}
+}
+
 pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 	fn device_gen() -> u64 { std.hot.with_box<gpu_api.WasmGpuState, u64>(box_id) { st => st.device_gen } }
 	fn capabilities() -> gpu_api.Capabilities {
@@ -608,14 +635,16 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 
 	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass {
 		let p = gpu_api.take_encoder(move e)
-		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
-			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_CLEAR_PASS)
-			st.cmd_buf.push_u32_le(16u32)
-			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.r))
-			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.g))
-			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.b))
-			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.a))
-			st.cmd_buf.len()
+		if desc.load == gpu_api.LoadOp.Clear {
+			let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_CLEAR_PASS)
+				st.cmd_buf.push_u32_le(16u32)
+				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.r))
+				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.g))
+				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.b))
+				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.a))
+				st.cmd_buf.len()
+			}
 		}
 		gpu_api.make_render_pass(p.raw, p.issuer, p.device_gen)
 	}

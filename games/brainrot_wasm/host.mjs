@@ -24,11 +24,24 @@ const OP_SET_TEX = 7;
 const OP_SET_SCISSOR = 8;
 const OP_DEFINE_TEX = 9;
 const OP_WRITE_TEX = 10;
+const OP_BEGIN_RT = 11;
+const OP_END_RT = 12;
 
-// Warm-up 10 frames
+// Warm-up 10 frames (frame 0 bakes cached stage terrain RT once)
+let warmupRtBakes = 0;
 for (let w = 0; w < 10; w++) {
-  ex.step_frame(0.5, 0.25, w % 4 === 0 ? 1 : 0);
+  const n = ex.step_frame(0.5, 0.25, w % 4 === 0 ? 1 : 0) >>> 0;
+  const p = ex.cmd_ptr() >>> 0;
+  const wdv = new DataView(ex.memory.buffer, p, n);
+  let o = 0;
+  while (o < n) {
+    const op = wdv.getUint32(o, true);
+    const plen = wdv.getUint32(o + 4, true);
+    if (op === OP_BEGIN_RT) warmupRtBakes++;
+    o += 8 + plen;
+  }
 }
+assert.equal(warmupRtBakes, 1, `expected exactly 1 terrain RT bake during warm-up, got ${warmupRtBakes}`);
 
 const memBefore = ex.memory.buffer.byteLength;
 const frameTimes = new Float64Array(benchFrames);
@@ -76,7 +89,7 @@ while (off < len) {
     blendSwitches++;
   } else if (op === OP_SET_TEX) {
     texSwitches++;
-  } else if (op === OP_SET_SCISSOR || op === OP_DEFINE_TEX || op === OP_WRITE_TEX) {
+  } else if (op === OP_SET_SCISSOR || op === OP_DEFINE_TEX || op === OP_WRITE_TEX || op === OP_BEGIN_RT || op === OP_END_RT) {
     // valid pull-ABI opcodes
   } else if (op === OP_SUBMIT) {
     hasSubmit = true;
@@ -87,7 +100,7 @@ while (off < len) {
 }
 assert.equal(off, len, 'command framing mismatch');
 assert.ok(hasClear && hasSubmit, 'missing CLEAR or SUBMIT');
-assert.ok(drawVerts >= 600, `expected rich isometric vertices, got ${drawVerts}`);
+assert.ok(drawVerts >= 180, `expected isometric actors + cached terrain + HUD vertices, got ${drawVerts}`);
 assert.ok(drawCalls <= 45, `expected <= 45 batched draw runs, got ${drawCalls}`);
 assert.ok(audioEventFrames > 0, 'expected Audio.Wasm events during active combat');
 

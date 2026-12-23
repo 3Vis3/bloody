@@ -28,6 +28,7 @@ Package {
 			"font_atlas_width",
 			"font_atlas_height",
 			"opaque_tris",
+			"static_opaque_tris",
 			"translucent_tris",
 			"additive_tris",
 			"hud_quads",

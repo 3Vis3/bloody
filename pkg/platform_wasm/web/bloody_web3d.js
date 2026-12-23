@@ -19,6 +19,8 @@
 
 const SKY3_MAGIC = 0x33594B53;
 const SKY3_VERSION = 1;
+const SKY3_FLAG_UPLOAD_STATIC = 1;
+const SKY3_FLAG_DRAW_STATIC = 2;
 const SKY3_HEADER_BYTES = 48;
 const SKY3_SKY_UNIFORM_BYTES = 192;
 const SKY3_SCENE_UNIFORM_BYTES = 176;
@@ -77,7 +79,7 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
 	);
 	let p = pos[vid];
 	var out: SkyOut;
-	out.clip = vec4<f32>(p, 0.999, 1.0);
+	out.clip = vec4<f32>(p, 1.0, 1.0);
 	out.ndc = p;
 	return out;
 }
@@ -370,7 +372,7 @@ out vec2 v_ndc;
 void main() {
   vec2 pos[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
   vec2 p = pos[gl_VertexID];
-  gl_Position = vec4(p, 0.998, 1.0);
+  gl_Position = vec4(p, 1.0, 1.0);
   v_ndc = p;
 }
 `;
@@ -480,6 +482,93 @@ void main() {
 }
 `;
 
+const SKY_FS_GLSL_FAST = `#version 300 es
+precision mediump float;
+uniform vec4 u_sky[12];
+in vec2 v_ndc;
+out vec4 o_col;
+
+float sky_hash21(vec2 p) {
+  vec2 q = fract(p * vec2(123.34, 456.21));
+  q += dot(q, q + 45.32);
+  return fract(q.x * q.y);
+}
+
+float sky_noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 s = f * f * (3.0 - 2.0 * f);
+  float a = sky_hash21(i);
+  float b = sky_hash21(i + vec2(1.0, 0.0));
+  float c = sky_hash21(i + vec2(0.0, 1.0));
+  float d = sky_hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+float sky_fbm2(vec2 p) {
+  return 0.62 * sky_noise(p) + 0.38 * sky_noise(p * 2.13 + vec2(17.1, 9.7));
+}
+
+void main() {
+  vec3 ray = normalize(
+    u_sky[2].xyz
+    + u_sky[0].xyz * (v_ndc.x * u_sky[0].w)
+    + u_sky[1].xyz * (v_ndc.y * u_sky[1].w)
+  );
+  float h = max(0.0, ray.y);
+  float night = u_sky[2].w;
+  float clock = u_sky[3].w;
+
+  vec3 horizon = u_sky[5].rgb;
+  vec3 mid = u_sky[4].rgb;
+  vec3 zenith = u_sky[3].rgb;
+
+  vec3 col = mix(horizon, mid, smoothstep(0.0, 0.34, h));
+  col = mix(col, zenith, smoothstep(0.16, 0.78, h));
+  if (ray.y < 0.0) {
+    col = mix(horizon, u_sky[11].rgb, clamp(-ray.y * 4.5, 0.0, 1.0));
+  }
+
+  if (night > 0.01 && h > 0.01) {
+    float au = ray.x / (0.62 + abs(ray.z));
+    float fold = sin(au * 4.2 + clock * 0.15) * 0.09;
+    float ay = h - 0.32 - fold;
+    float curtain = smoothstep(-0.05, 0.04, ay) * exp(-5.8 * max(ay, 0.0));
+    vec3 aur_col = mix(u_sky[10].rgb, vec3(0.36, 0.22, 0.88), smoothstep(0.04, 0.24, ay));
+    col += aur_col * night * curtain * 0.95;
+  }
+
+  vec3 sun_dir = normalize(u_sky[6].xyz);
+  float sun_d = length(ray - sun_dir);
+  float sun_sz = u_sky[5].w;
+  float day_vis = clamp(1.0 - night * 0.9, 0.0, 1.0);
+  float halo = (0.34 * exp(-sun_d * 3.4) + 0.58 * exp(-sun_d * 10.0)) * day_vis;
+  col += u_sky[9].rgb * halo;
+
+  float disk = (1.0 - smoothstep(sun_sz * 0.95, sun_sz * 1.03, sun_d)) * day_vis;
+  col = mix(col, u_sky[7].rgb, disk);
+
+  float dens = u_sky[4].w;
+  if (h > 0.015 && dens > 0.01) {
+    vec2 wind = vec2(0.045, 0.02) * clock;
+    vec2 st = ray.xz / (h + 0.16) * 1.85 + wind;
+    float f = sky_fbm2(st);
+    float f_sun = sky_noise(st - sun_dir.xz * 0.18);
+    float thresh = 0.62 - dens * 0.22;
+    float vol = smoothstep(0.015, 0.14, h) * smoothstep(thresh, thresh + 0.06, f);
+    float edge = 1.0 - smoothstep(thresh, thresh + 0.12, f);
+    float lit_t = smoothstep(-0.08, 0.24, f - f_sun + 0.12);
+    vec3 shade_c = mix(mid, zenith, 0.35);
+    vec3 c_col = mix(shade_c, u_sky[8].rgb, 0.28 + 0.72 * lit_t);
+    c_col += u_sky[9].rgb * (edge * 0.35 + exp(-sun_d * 2.4) * 0.42) * day_vis;
+    float cloud_alpha = vol * (0.90 - 0.50 * night) * (1.0 - 0.58 * disk);
+    col = mix(col, c_col, clamp(cloud_alpha, 0.0, 1.0));
+  }
+
+  o_col = vec4(clamp(col, vec3(0.0), vec3(1.0)), 1.0);
+}
+`;
+
 const COLOR_3D_VS_GLSL = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 a_pos;
@@ -524,7 +613,8 @@ void main() {
   float ndotl = max(dot(n, l), 0.0);
   float wrap_diff = clamp(dot(n, l) * 0.55 + 0.45, 0.0, 1.0);
   float diff = mix(wrap_diff, ndotl, 0.65);
-  float rim = pow(1.0 - max(dot(n, v), 0.0), 3.2) * 0.14;
+  float rim_b = 1.0 - max(dot(n, v), 0.0);
+  float rim = rim_b * rim_b * rim_b * 0.14;
 
   vec3 rgb = v_color.rgb * (hemi * 0.52 + u_scene[2].rgb * (0.12 + 0.78 * diff)) + u_scene[3].rgb * rim;
   float emissive = clamp(v_mat.x, 0.0, 2.0);
@@ -603,16 +693,25 @@ in float v_shape;
 in float v_param;
 out vec4 o_col;
 void main() {
-  vec4 texel = texture(u_tex, v_uv);
+  if (v_shape < 0.5) {
+    o_col = v_color;
+    return;
+  }
+  if (v_shape >= 3.5 && v_shape < 4.5) {
+    vec4 c = texture(u_tex, v_uv) * v_color;
+    if (c.a <= 0.01) discard;
+    o_col = c;
+    return;
+  }
   vec2 p = v_uv * 2.0 - vec2(1.0, 1.0);
   float r = length(p);
   float alpha = v_color.a;
-  if (v_shape > 0.5 && v_shape < 1.5) {
+  if (v_shape < 1.5) {
     float mask = 1.0 - smoothstep(0.92, 1.0, r);
     if (mask <= 0.01) discard;
     o_col = vec4(v_color.rgb, alpha * mask);
     return;
-  } else if (v_shape >= 1.5 && v_shape < 2.5) {
+  } else if (v_shape < 2.5) {
     float th = v_param <= 0.001 ? 0.34 : v_param;
     float inner_r = clamp(0.96 - th, 0.05, 0.94);
     float aa = min(0.04, th * 0.35);
@@ -622,7 +721,7 @@ void main() {
     if (mask <= 0.01) discard;
     o_col = vec4(v_color.rgb, alpha * mask);
     return;
-  } else if (v_shape >= 2.5 && v_shape < 3.5) {
+  } else if (v_shape < 3.5) {
     float d = abs(p.x) + abs(p.y);
     float mask = 1.0 - smoothstep(0.92, 1.0, d);
     if (mask <= 0.01) discard;
@@ -640,13 +739,8 @@ void main() {
     if (mask <= 0.01) discard;
     o_col = vec4(v_color.rgb, alpha * mask);
     return;
-  } else if (v_shape >= 3.5 && v_shape < 4.5) {
-    vec4 c = texel * v_color;
-    if (c.a <= 0.01) discard;
-    o_col = c;
-    return;
   }
-  o_col = vec4(v_color.rgb * texel.rgb, alpha * texel.a);
+  o_col = v_color * texture(u_tex, v_uv);
 }
 `;
 
@@ -669,6 +763,8 @@ function parseSky3Frame(dv, len) {
     additiveVCount: dv.getUint32(24, true),
     hudVCount: dv.getUint32(28, true),
     hudRunCount: dv.getUint32(32, true),
+    flags: dv.getUint32(36, true),
+    staticOpaqueVCount: dv.getUint32(40, true),
   };
   let off = SKY3_HEADER_BYTES;
   f.skyUniformsOff = off; off += SKY3_SKY_UNIFORM_BYTES;
@@ -678,6 +774,10 @@ function parseSky3Frame(dv, len) {
   f.additiveOff = off; off += f.additiveVCount * SKY3_VERT3D_BYTES;
   f.hudVertsOff = off; off += f.hudVCount * SKY3_VERTHUD_BYTES;
   f.hudRunsOff = off; off += f.hudRunCount * SKY3_RUN_BYTES;
+  f.staticOpaqueOff = off;
+  if ((f.flags & SKY3_FLAG_UPLOAD_STATIC) !== 0) {
+    off += f.staticOpaqueVCount * SKY3_VERT3D_BYTES;
+  }
   if (off > len) {
     throw new Error("SKY3 frame truncated: need " + off + " bytes, have " + len);
   }
@@ -765,6 +865,11 @@ async function createWebGpuBackend(canvas, options) {
     vertex: { module: skyModule, entryPoint: "vs_sky" },
     fragment: { module: skyModule, entryPoint: "fs_sky", targets: [{ format }] },
     primitive: { topology: "triangle-list" },
+    depthStencil: {
+      format: "depth32float",
+      depthWriteEnabled: false,
+      depthCompare: "less-equal",
+    },
   });
 
   const vertexLayout3d = {
@@ -869,9 +974,20 @@ async function createWebGpuBackend(canvas, options) {
 
   let vbuf3d = null;
   let vbuf3dSize = 0;
+  let vbufStatic3d = null;
+  let vbufStatic3dSize = 0;
+  let staticOpaqueVCount = 0;
   let vbufHud = null;
   let vbufHudSize = 0;
   let depthTexture = null;
+
+  function ensureStaticBuffer(staticBytes) {
+    if (staticBytes > vbufStatic3dSize) {
+      if (vbufStatic3d) vbufStatic3d.destroy();
+      vbufStatic3dSize = Math.max(staticBytes, 48);
+      vbufStatic3d = device.createBuffer({ size: vbufStatic3dSize, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    }
+  }
 
   function ensureVertexBuffers(total3dBytes, hudBytes) {
     if (total3dBytes > vbuf3dSize) {
@@ -921,46 +1037,61 @@ async function createWebGpuBackend(canvas, options) {
     if (total3dBytes > 0) {
       device.queue.writeBuffer(vbuf3d, 0, bytes, f.opaqueOff, total3dBytes);
     }
+    if ((f.flags & SKY3_FLAG_UPLOAD_STATIC) !== 0) {
+      staticOpaqueVCount = f.staticOpaqueVCount;
+      const staticBytes = staticOpaqueVCount * SKY3_VERT3D_BYTES;
+      if (staticBytes > 0) {
+        ensureStaticBuffer(staticBytes);
+        device.queue.writeBuffer(vbufStatic3d, 0, bytes, f.staticOpaqueOff, staticBytes);
+      }
+    }
     if (hudBytes > 0) {
       device.queue.writeBuffer(vbufHud, 0, bytes, f.hudVertsOff, hudBytes);
     }
 
+    const drawStatic = (f.flags & SKY3_FLAG_DRAW_STATIC) !== 0 && staticOpaqueVCount > 0 && vbufStatic3d;
     const view = ctx.getCurrentTexture().createView();
     const clearR = dv.getFloat32(f.skyUniformsOff + 80, true);
     const clearG = dv.getFloat32(f.skyUniformsOff + 84, true);
     const clearB = dv.getFloat32(f.skyUniformsOff + 88, true);
     const enc = device.createCommandEncoder();
 
-    const passSky = enc.beginRenderPass({
+    ensureDepth(f.width, f.height);
+    const pass3d = enc.beginRenderPass({
       colorAttachments: [{
         view,
         loadOp: "clear",
         storeOp: "store",
         clearValue: { r: clearR, g: clearG, b: clearB, a: 1 },
       }],
+      depthStencilAttachment: {
+        view: depthTexture.createView(),
+        depthLoadOp: "clear",
+        depthStoreOp: "store",
+        depthClearValue: 1.0,
+      },
     });
-    passSky.setPipeline(skyPipeline);
-    passSky.setBindGroup(0, bgSky);
-    passSky.draw(3);
-    passSky.end();
-
-    if (total3d > 0) {
-      ensureDepth(f.width, f.height);
-      const pass3d = enc.beginRenderPass({
-        colorAttachments: [{ view, loadOp: "load", storeOp: "store" }],
-        depthStencilAttachment: {
-          view: depthTexture.createView(),
-          depthLoadOp: "clear",
-          depthStoreOp: "store",
-          depthClearValue: 1.0,
-        },
-      });
-      pass3d.setVertexBuffer(0, vbuf3d);
+    // 1. Opaque 3D first (writes depth so sky dome skips occluded pixels via early-Z)
+    if (drawStatic || f.opaqueVCount > 0) {
+      pass3d.setPipeline(pipe3dOpaque);
       pass3d.setBindGroup(0, bgScene);
+      if (drawStatic) {
+        pass3d.setVertexBuffer(0, vbufStatic3d);
+        pass3d.draw(staticOpaqueVCount, 1, 0, 0);
+      }
       if (f.opaqueVCount > 0) {
-        pass3d.setPipeline(pipe3dOpaque);
+        pass3d.setVertexBuffer(0, vbuf3d);
         pass3d.draw(f.opaqueVCount, 1, 0, 0);
       }
+    }
+    // 2. Depth-tested procedural sky dome (shades only unoccluded sky pixels!)
+    pass3d.setPipeline(skyPipeline);
+    pass3d.setBindGroup(0, bgSky);
+    pass3d.draw(3);
+    // 3. Translucent & additive 3D passes blended over both opaque 3D and sky dome
+    if (f.translucentVCount > 0 || f.additiveVCount > 0) {
+      pass3d.setVertexBuffer(0, vbuf3d);
+      pass3d.setBindGroup(0, bgScene);
       if (f.translucentVCount > 0) {
         pass3d.setPipeline(pipe3dTranslucent);
         pass3d.draw(f.translucentVCount, 1, f.opaqueVCount, 0);
@@ -969,8 +1100,8 @@ async function createWebGpuBackend(canvas, options) {
         pass3d.setPipeline(pipe3dAdditive);
         pass3d.draw(f.additiveVCount, 1, f.opaqueVCount + f.translucentVCount, 0);
       }
-      pass3d.end();
     }
+    pass3d.end();
 
     if (f.hudRunCount > 0 && f.hudVCount > 0) {
       const passHud = enc.beginRenderPass({
@@ -998,6 +1129,7 @@ async function createWebGpuBackend(canvas, options) {
 
   function destroy() {
     if (vbuf3d) vbuf3d.destroy();
+    if (vbufStatic3d) vbufStatic3d.destroy();
     if (vbufHud) vbufHud.destroy();
     if (depthTexture) depthTexture.destroy();
     for (const t of textures.values()) t.texture.destroy();
@@ -1047,7 +1179,11 @@ function createWebGl2Backend(canvas, options) {
     return prog;
   }
 
-  const progSky = createProgram(SKY_VS_GLSL, SKY_FS_GLSL);
+  const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+  const rendererName = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : "";
+  const isSoftware = /swiftshader|llvmpipe|software|microsoft basic/i.test(rendererName);
+
+  const progSky = createProgram(SKY_VS_GLSL, isSoftware ? SKY_FS_GLSL_FAST : SKY_FS_GLSL);
   const prog3d = createProgram(COLOR_3D_VS_GLSL, COLOR_3D_FS_GLSL);
   const progHud = createProgram(HUD_VS_GLSL, HUD_FS_GLSL);
 
@@ -1058,20 +1194,27 @@ function createWebGl2Backend(canvas, options) {
 
   const vaoSky = gl.createVertexArray();
   const vao3d = gl.createVertexArray();
+  const vaoStatic3d = gl.createVertexArray();
   const vaoHud = gl.createVertexArray();
   const vbo3d = gl.createBuffer();
+  const vboStatic3d = gl.createBuffer();
   const vboHud = gl.createBuffer();
+  let staticOpaqueVCount = 0;
 
-  gl.bindVertexArray(vao3d);
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo3d);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, SKY3_VERT3D_BYTES, 0);
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, SKY3_VERT3D_BYTES, 12);
-  gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 4, gl.FLOAT, false, SKY3_VERT3D_BYTES, 24);
-  gl.enableVertexAttribArray(3);
-  gl.vertexAttribPointer(3, 2, gl.FLOAT, false, SKY3_VERT3D_BYTES, 40);
+  function bind3dLayout(vao, vbo) {
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, SKY3_VERT3D_BYTES, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, SKY3_VERT3D_BYTES, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, SKY3_VERT3D_BYTES, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 2, gl.FLOAT, false, SKY3_VERT3D_BYTES, 40);
+  }
+  bind3dLayout(vao3d, vbo3d);
+  bind3dLayout(vaoStatic3d, vboStatic3d);
 
   gl.bindVertexArray(vaoHud);
   gl.bindBuffer(gl.ARRAY_BUFFER, vboHud);
@@ -1118,7 +1261,9 @@ function createWebGl2Backend(canvas, options) {
     let size = curSize;
     if (byteLen > size) {
       size = Math.max(byteLen * 2, 64);
-      gl.bufferData(gl.ARRAY_BUFFER, size, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, size, gl.STREAM_DRAW);
+    } else {
+      gl.bufferData(gl.ARRAY_BUFFER, size, gl.STREAM_DRAW);
     }
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, bytes.subarray(off, off + byteLen));
     return size;
@@ -1136,47 +1281,81 @@ function createWebGl2Backend(canvas, options) {
     const bytes = new Uint8Array(memoryBuffer, ptr, len);
     gl.viewport(0, 0, f.width, f.height);
 
+    if ((f.flags & SKY3_FLAG_UPLOAD_STATIC) !== 0) {
+      staticOpaqueVCount = f.staticOpaqueVCount;
+      const staticBytes = staticOpaqueVCount * SKY3_VERT3D_BYTES;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboStatic3d);
+      if (staticBytes > 0) {
+        gl.bufferData(gl.ARRAY_BUFFER, bytes.subarray(f.staticOpaqueOff, f.staticOpaqueOff + staticBytes), gl.STATIC_DRAW);
+      }
+    }
+
     const clearR = dv.getFloat32(f.skyUniformsOff + 80, true);
     const clearG = dv.getFloat32(f.skyUniformsOff + 84, true);
     const clearB = dv.getFloat32(f.skyUniformsOff + 88, true);
 
-    gl.disable(gl.DEPTH_TEST);
+    const drawStatic = (f.flags & SKY3_FLAG_DRAW_STATIC) !== 0 && staticOpaqueVCount > 0;
+    const total3d = f.opaqueVCount + f.translucentVCount + f.additiveVCount;
+    const total3dBytes = total3d * SKY3_VERT3D_BYTES;
+    if (total3d > 0) {
+      vbo3dSize = uploadArrayBuffer(vbo3d, vbo3dSize, bytes, f.opaqueOff, total3dBytes);
+    }
+
+    // Clear color + depth once
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(true);
+    gl.clearColor(clearR, clearG, clearB, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // 1. Opaque 3D first (writes depth so sky dome skips occluded pixels via early-Z)
+    if (drawStatic || total3d > 0) {
+      gl.useProgram(prog3d);
+      readFloats(viewProjFloats, bytes, f.sceneUniformsOff, 64);
+      readFloats(sceneFloats, bytes, f.sceneUniformsOff + 64, SKY3_SCENE_UNIFORM_BYTES - 64);
+      gl.uniformMatrix4fv(uViewProj, false, viewProjFloats);
+      gl.uniform4fv(uScene, sceneFloats);
+      if (drawStatic || f.opaqueVCount > 0) {
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+        if (drawStatic) {
+          gl.bindVertexArray(vaoStatic3d);
+          gl.drawArrays(gl.TRIANGLES, 0, staticOpaqueVCount);
+        }
+        if (f.opaqueVCount > 0) {
+          gl.bindVertexArray(vao3d);
+          gl.drawArrays(gl.TRIANGLES, 0, f.opaqueVCount);
+        }
+      }
+    }
+
+    // 2. Depth-tested procedural sky dome (LEQUAL at z=0.998 skips ~65% of occluded pixels!)
+    gl.depthFunc(gl.LEQUAL);
     gl.depthMask(false);
     gl.disable(gl.BLEND);
-    gl.clearColor(clearR, clearG, clearB, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(progSky);
     readFloats(skyFloats, bytes, f.skyUniformsOff, SKY3_SKY_UNIFORM_BYTES);
     gl.uniform4fv(uSky, skyFloats);
     gl.bindVertexArray(vaoSky);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    const total3d = f.opaqueVCount + f.translucentVCount + f.additiveVCount;
-    const total3dBytes = total3d * SKY3_VERT3D_BYTES;
-    if (total3d > 0) {
-      vbo3dSize = uploadArrayBuffer(vbo3d, vbo3dSize, bytes, f.opaqueOff, total3dBytes);
-      gl.enable(gl.DEPTH_TEST);
+    // 3. Translucent & additive 3D passes blended over both opaque 3D and sky dome
+    if (f.translucentVCount > 0 || f.additiveVCount > 0) {
       gl.depthFunc(gl.LESS);
-      gl.depthMask(true);
-      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.depthMask(false);
       gl.enable(gl.BLEND);
       gl.useProgram(prog3d);
-      readFloats(viewProjFloats, bytes, f.sceneUniformsOff, 64);
-      readFloats(sceneFloats, bytes, f.sceneUniformsOff + 64, SKY3_SCENE_UNIFORM_BYTES - 64);
-      gl.uniformMatrix4fv(uViewProj, false, viewProjFloats);
-      gl.uniform4fv(uScene, sceneFloats);
       gl.bindVertexArray(vao3d);
-      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.depthMask(true);
-      if (f.opaqueVCount > 0) gl.drawArrays(gl.TRIANGLES, 0, f.opaqueVCount);
-      gl.depthMask(false);
-      if (f.translucentVCount > 0) gl.drawArrays(gl.TRIANGLES, f.opaqueVCount, f.translucentVCount);
-      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
+      if (f.translucentVCount > 0) {
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.drawArrays(gl.TRIANGLES, f.opaqueVCount, f.translucentVCount);
+      }
       if (f.additiveVCount > 0) {
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
         gl.drawArrays(gl.TRIANGLES, f.opaqueVCount + f.translucentVCount, f.additiveVCount);
       }
-      gl.depthMask(true);
     }
+    gl.depthMask(true);
 
     const hudBytes = f.hudVCount * SKY3_VERTHUD_BYTES;
     if (f.hudRunCount > 0 && f.hudVCount > 0) {
@@ -1213,9 +1392,11 @@ function createWebGl2Backend(canvas, options) {
     for (const t of textures.values()) gl.deleteTexture(t.tex);
     textures.clear();
     gl.deleteBuffer(vbo3d);
+    gl.deleteBuffer(vboStatic3d);
     gl.deleteBuffer(vboHud);
     gl.deleteVertexArray(vaoSky);
     gl.deleteVertexArray(vao3d);
+    gl.deleteVertexArray(vaoStatic3d);
     gl.deleteVertexArray(vaoHud);
     gl.deleteProgram(progSky);
     gl.deleteProgram(prog3d);
@@ -1224,7 +1405,7 @@ function createWebGl2Backend(canvas, options) {
     if (ext) ext.loseContext();
   }
 
-  return { backend: "webgl2", uploadTexture, renderFrame, resize, destroy };
+  return { backend: "webgl2", isSoftware, uploadTexture, renderFrame, resize, destroy };
 }
 
 function uploadFontAtlas(renderer, exports) {

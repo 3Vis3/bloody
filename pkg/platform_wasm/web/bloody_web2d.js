@@ -11,6 +11,8 @@ const OP_SET_TEX = 7;
 const OP_SET_SCISSOR = 8;
 const OP_DEFINE_TEX = 9;
 const OP_WRITE_TEX = 10;
+const OP_BEGIN_RT = 11;
+const OP_END_RT = 12;
 
 const BLEND_ALPHA = 0;
 const BLEND_ADDITIVE = 1;
@@ -153,12 +155,13 @@ layout(location=0) in vec2 a_pos;
 layout(location=1) in vec2 a_uv;
 layout(location=2) in vec4 a_color;
 layout(location=3) in vec2 a_shape_flags;
+uniform float u_flip_y;
 out vec2 v_uv;
 out vec4 v_color;
 out float v_shape;
 out float v_param;
 void main() {
-  gl_Position = vec4(a_pos, 0.0, 1.0);
+  gl_Position = vec4(a_pos.x, a_pos.y * u_flip_y, 0.0, 1.0);
   v_uv = a_uv;
   v_color = a_color;
   v_shape = a_shape_flags.x;
@@ -295,10 +298,15 @@ function createWebGL2Backend(canvas, textureMap) {
   gl.bindVertexArray(null);
 
   const uTexLoc = gl.getUniformLocation(prog, "u_tex");
+  const uFlipYLoc = gl.getUniformLocation(prog, "u_flip_y");
   gl.useProgram(prog);
   gl.uniform1i(uTexLoc, 0);
+  gl.uniform1f(uFlipYLoc, 1.0);
 
   const glTextures = new Map();
+  const glFbos = new Map();
+  let activeRtTex = null;
+  let activeRtId = -1;
   const whiteTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, whiteTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16).fill(255));
@@ -315,15 +323,22 @@ function createWebGL2Backend(canvas, textureMap) {
       glTextures.set(id, tex);
     }
     gl.bindTexture(gl.TEXTURE_2D, tex);
+    const w = source.width || source.displayWidth || 2;
+    const h = source.height || source.displayHeight || 2;
     if (source.data) {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, source.width, source.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, source.data);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, source.data);
     } else if (source instanceof ImageBitmap || source instanceof HTMLCanvasElement || source instanceof HTMLImageElement) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     }
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (w >= 16 && h >= 16) {
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    } else {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    }
   }
 
   for (const [id, src] of textureMap) {
@@ -360,7 +375,63 @@ function createWebGL2Backend(canvas, textureMap) {
       uploadTexture(id, source);
       curTex = -1;
     },
+    beginRenderTarget(id, w, h, clearR, clearG, clearB, clearA) {
+      let entry = glFbos.get(id);
+      if (!entry || entry.w !== w || entry.h !== h) {
+        if (entry) {
+          gl.deleteFramebuffer(entry.fbo);
+          gl.deleteTexture(entry.tex);
+        }
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        const fbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        entry = { fbo, tex, w, h };
+        glFbos.set(id, entry);
+        glTextures.set(id, tex);
+      } else {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, entry.fbo);
+      }
+      activeRtTex = entry.tex;
+      activeRtId = id;
+      if (scissorEnabled) {
+        gl.disable(gl.SCISSOR_TEST);
+        scissorEnabled = false;
+      }
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(clearR, clearG, clearB, clearA);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(prog);
+      gl.uniform1f(uFlipYLoc, -1.0);
+      gl.bindVertexArray(vao);
+      gl.enable(gl.BLEND);
+      gl.activeTexture(gl.TEXTURE0);
+      curBlend = -1;
+      curTex = -1;
+      applyBlend(BLEND_ALPHA);
+      applyTexture(0);
+    },
+    endRenderTarget() {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (activeRtTex) {
+        gl.bindTexture(gl.TEXTURE_2D, activeRtTex);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      }
+      activeRtTex = null;
+      activeRtId = -1;
+      gl.useProgram(prog);
+      gl.uniform1f(uFlipYLoc, 1.0);
+      curTex = -1;
+    },
     beginFrame(clearR, clearG, clearB, clearA) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       if (scissorEnabled) {
         gl.disable(gl.SCISSOR_TEST);
         scissorEnabled = false;
@@ -369,6 +440,7 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.clearColor(clearR, clearG, clearB, clearA);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.useProgram(prog);
+      gl.uniform1f(uFlipYLoc, 1.0);
       gl.bindVertexArray(vao);
       gl.enable(gl.BLEND);
       gl.activeTexture(gl.TEXTURE0);
@@ -543,11 +615,79 @@ async function createWebGPUBackend(canvas, textureMap) {
     drawCap = next;
   }
 
+  let activeRtView = null;
+  function flushPass(targetView) {
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: targetView,
+        loadOp: "clear",
+        storeOp: "store",
+        clearValue,
+      }],
+    });
+    pass.setVertexBuffer(0, vbuf);
+    let lastBlend = -1;
+    let lastTex = -1;
+    for (let i = 0; i < numDraws; i++) {
+      const b = drawBlend[i];
+      if (b !== lastBlend) {
+        pass.setPipeline(b === BLEND_ADDITIVE ? pipeAdd : b === BLEND_PREMULTIPLIED ? pipePremul : pipeAlpha);
+        lastBlend = b;
+      }
+      const t = drawTex[i];
+      if (t !== lastTex) {
+        pass.setBindGroup(0, bindGroups.get(t) || bindGroups.get(0));
+        lastTex = t;
+      }
+      if (drawHasScissor[i]) {
+        const so = i * 4;
+        pass.setScissorRect(drawScissor[so], drawScissor[so + 1], drawScissor[so + 2], drawScissor[so + 3]);
+      }
+      pass.draw(drawCount[i], 1, drawFirst[i], 0);
+    }
+    pass.end();
+    device.queue.submit([enc.finish()]);
+    numDraws = 0;
+  }
+
   return {
     kind: "WebGPU",
     device,
     uploadTexture(id, source) { uploadTexture(id, source); },
+    beginRenderTarget(id, w, h, r, g, b, a) {
+      let tex = gpuTextures.get(id);
+      if (!tex || tex.width !== w || tex.height !== h) {
+        if (tex) tex.destroy();
+        tex = device.createTexture({
+          size: [w, h],
+          format,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        gpuTextures.set(id, tex);
+        bindGroups.set(id, device.createBindGroup({
+          layout: bgLayout,
+          entries: [
+            { binding: 0, resource: tex.createView() },
+            { binding: 1, resource: sampler },
+          ],
+        }));
+      }
+      activeRtView = tex.createView();
+      clearValue.r = r; clearValue.g = g; clearValue.b = b; clearValue.a = a;
+      numDraws = 0;
+      curBlend = BLEND_ALPHA;
+      curTex = 0;
+      hasScissor = false;
+    },
+    endRenderTarget() {
+      if (activeRtView) {
+        flushPass(activeRtView);
+        activeRtView = null;
+      }
+    },
     beginFrame(r, g, b, a) {
+      activeRtView = null;
       clearValue.r = r; clearValue.g = g; clearValue.b = b; clearValue.a = a;
       numDraws = 0;
       curBlend = BLEND_ALPHA;
@@ -585,37 +725,7 @@ async function createWebGPUBackend(canvas, textureMap) {
       }
     },
     endFrame() {
-      const enc = device.createCommandEncoder();
-      const pass = enc.beginRenderPass({
-        colorAttachments: [{
-          view: ctx.getCurrentTexture().createView(),
-          loadOp: "clear",
-          storeOp: "store",
-          clearValue,
-        }],
-      });
-      pass.setVertexBuffer(0, vbuf);
-      let lastBlend = -1;
-      let lastTex = -1;
-      for (let i = 0; i < numDraws; i++) {
-        const b = drawBlend[i];
-        if (b !== lastBlend) {
-          pass.setPipeline(b === BLEND_ADDITIVE ? pipeAdd : b === BLEND_PREMULTIPLIED ? pipePremul : pipeAlpha);
-          lastBlend = b;
-        }
-        const t = drawTex[i];
-        if (t !== lastTex) {
-          pass.setBindGroup(0, bindGroups.get(t) || bindGroups.get(0));
-          lastTex = t;
-        }
-        if (drawHasScissor[i]) {
-          const so = i * 4;
-          pass.setScissorRect(drawScissor[so], drawScissor[so + 1], drawScissor[so + 2], drawScissor[so + 3]);
-        }
-        pass.draw(drawCount[i], 1, drawFirst[i], 0);
-      }
-      pass.end();
-      device.queue.submit([enc.finish()]);
+      flushPass(ctx.getCurrentTexture().createView());
     },
   };
 }
@@ -664,36 +774,49 @@ export async function createBloodyWeb2D(canvas, textureMap) {
 
       let off = ptr;
       const end = ptr + len;
-      let clearR = 0.04, clearG = 0.06, clearB = 0.12, clearA = 1.0;
-
-      // Scan for clear color
-      while (off < end) {
-        const op = dv.getUint32(off, true);
-        const plen = dv.getUint32(off + 4, true);
-        off += 8;
-        if (op === OP_CLEAR) {
-          clearR = dv.getFloat32(off, true);
-          clearG = dv.getFloat32(off + 4, true);
-          clearB = dv.getFloat32(off + 8, true);
-          clearA = dv.getFloat32(off + 12, true);
-          break;
-        }
-        off += plen;
-      }
-
-      backend.beginFrame(clearR, clearG, clearB, clearA);
       let verts = 0;
       let draws = 0;
       let uploadedVerts = false;
       let pendingVertOff = 0;
       let pendingVertLen = 0;
+      let inMainFrame = false;
+      let inRt = false;
 
-      off = ptr;
       while (off < end) {
         const op = dv.getUint32(off, true);
         const plen = dv.getUint32(off + 4, true);
         off += 8;
         switch (op) {
+          case OP_BEGIN_RT: {
+            const rtId = dv.getUint32(off, true);
+            const rtW = dv.getUint32(off + 4, true);
+            const rtH = dv.getUint32(off + 8, true);
+            const r = dv.getFloat32(off + 12, true);
+            const g = dv.getFloat32(off + 16, true);
+            const b = dv.getFloat32(off + 20, true);
+            const a = dv.getFloat32(off + 24, true);
+            backend.beginRenderTarget(rtId, rtW, rtH, r, g, b, a);
+            inRt = true;
+            uploadedVerts = false;
+            break;
+          }
+          case OP_END_RT: {
+            if (inRt) {
+              backend.endRenderTarget();
+              inRt = false;
+            }
+            uploadedVerts = false;
+            break;
+          }
+          case OP_CLEAR: {
+            const r = dv.getFloat32(off, true);
+            const g = dv.getFloat32(off + 4, true);
+            const b = dv.getFloat32(off + 8, true);
+            const a = dv.getFloat32(off + 12, true);
+            backend.beginFrame(r, g, b, a);
+            inMainFrame = true;
+            break;
+          }
           case OP_WRITE_BUF: {
             const byteLen = dv.getUint32(off + 8, true);
             pendingVertOff = off + 12;
@@ -734,11 +857,17 @@ export async function createBloodyWeb2D(canvas, textureMap) {
               uploadedVerts = true;
             }
             backend.draw(vertCount, firstVert);
-            verts += vertCount;
-            draws++;
+            if (!inRt) {
+              verts += vertCount;
+              draws++;
+            }
             break;
           }
           case OP_SUBMIT: {
+            if (inMainFrame) {
+              backend.endFrame();
+              inMainFrame = false;
+            }
             break;
           }
           case OP_DEFINE_TEX:
@@ -749,7 +878,7 @@ export async function createBloodyWeb2D(canvas, textureMap) {
         off += plen;
       }
 
-      backend.endFrame();
+      if (inMainFrame) backend.endFrame();
       stats.vertices = verts;
       stats.draws = draws;
     },

@@ -15,6 +15,7 @@ priv struct brainrot_wasm.WasmApp {
 	pub breakfast: u32
 	pub spicy: bool
 	pub stage: u32
+	pub cached_terrain_stage: u32
 }
 
 /// Deterministic texture slot IDs (`100..115`) matched by the browser host.
@@ -106,6 +107,7 @@ pub fn brainrot_wasm.init() -> u32 {
 			breakfast: breakfast,
 			spicy: spicy,
 			stage: stage,
+			cached_terrain_stage: 0u32,
 		}
 		let h = std.hot.box_new<brainrot_wasm.WasmApp>(move app)
 		platform_wasm.slot_set(h)
@@ -308,10 +310,17 @@ pub fn brainrot_wasm.step_frame(axis_x: f32, axis_y: f32, buttons: u32) -> u32 {
 			}
 
 			gpu_api.wasm_state_begin_frame(gbox)
-			app.rw.reset()
-			brainrot_sim.extract_isometric_with_atlas(app.world, mut app.rw, app.atlas, 1280.0f32, 720.0f32, false)
+			let cur_stage = if app.world.run.len() > 0u64 { app.world.run.stage[0] } else { 0u32 }
 			let ok = provide { gpu_api.Gpu.Wasm(gbox) } {
 				try {
+					if cur_stage != app.cached_terrain_stage {
+						app.rw.reset()
+						brainrot_sim.extract_stage_terrain_baked(app.world, mut app.rw, app.atlas, 1536.0f32, 896.0f32, 1180.0f32)
+						let _ = render.render_2d_to_rt_wasm(app.rw, mut app.scratch, gbox, 250u32, 1536u32, 896u32)?
+						app.cached_terrain_stage = cur_stage
+					}
+					app.rw.reset()
+					brainrot_sim.extract_isometric_with_atlas_cached(app.world, mut app.rw, app.atlas, 1280.0f32, 720.0f32, false, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
 					let _ = render.render_2d_swapchain_batched(app.rw, mut app.scratch)?
 					true
 				} catch {

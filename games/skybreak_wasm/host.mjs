@@ -42,18 +42,26 @@ function validateSky3Frame(expectedLen) {
   const adVerts = dv.getUint32(24, true);
   const hudVerts = dv.getUint32(28, true);
   const hudRuns = dv.getUint32(32, true);
+  const flags = dv.getUint32(36, true);
+  const staticVerts = dv.getUint32(40, true);
 
   assert.equal(magic, SKY3_MAGIC, `bad SKY3 magic 0x${magic.toString(16)}`);
   assert.equal(version, SKY3_VERSION, `bad SKY3 version ${version}`);
   assert.equal(width, 1280);
   assert.equal(height, 720);
 
+  const uploadStatic = (flags & 1) !== 0;
+  const drawStatic = (flags & 2) !== 0;
   const expectedTotal =
-    48 + 192 + 176 + (opVerts + trVerts + adVerts) * 48 + hudVerts * 40 + hudRuns * 16;
+    48 + 192 + 176 + (opVerts + trVerts + adVerts + (uploadStatic ? staticVerts : 0)) * 48 + hudVerts * 40 + hudRuns * 16;
   assert.equal(len, expectedTotal, `SKY3 byte length mismatch: ${len} != ${expectedTotal}`);
 
   return {
     bytes: len,
+    flags,
+    uploadStatic,
+    drawStatic,
+    staticOpaqueTris: staticVerts / 3,
     opaqueTris: opVerts / 3,
     translucentTris: trVerts / 3,
     additiveTris: adVerts / 3,
@@ -62,15 +70,23 @@ function validateSky3Frame(expectedLen) {
   };
 }
 
-// Verify all 4 islands produce full 3D geometry and live HUD.
+// Verify all 4 islands upload rich static geometry once on frame 1, then send only dynamic meshes on frame 2.
 const islandSummaries = [];
 for (let isl = 0; isl < 4; isl++) {
   assert.equal(ex.select_island(isl) >>> 0, isl);
-  const n = ex.step_frame_3d(0.2, -0.6, 0.015, -0.005, 0, 0, 1280, 720) >>> 0;
-  const info = validateSky3Frame(n);
-  assert.ok(info.opaqueTris >= 1000, `island ${isl} expected rich 3D opaque geometry, got ${info.opaqueTris}`);
-  assert.ok(info.hudQuads >= 20, `island ${isl} expected live HUD quads, got ${info.hudQuads}`);
-  islandSummaries.push({ island: isl, ...info });
+  const n1 = ex.step_frame_3d(0.2, -0.6, 0.015, -0.005, 0, 0, 1280, 720) >>> 0;
+  const info1 = validateSky3Frame(n1);
+  assert.equal(info1.uploadStatic, true, `island ${isl} frame 1 must upload static mesh`);
+  assert.equal(info1.drawStatic, true, `island ${isl} frame 1 must draw static mesh`);
+  assert.ok(info1.staticOpaqueTris >= 1000, `island ${isl} expected rich 3D static geometry, got ${info1.staticOpaqueTris}`);
+  assert.ok(info1.hudQuads >= 20, `island ${isl} expected live HUD quads, got ${info1.hudQuads}`);
+
+  const n2 = ex.step_frame_3d(0.2, -0.6, 0.015, -0.005, 0, 0, 1280, 720) >>> 0;
+  const info2 = validateSky3Frame(n2);
+  assert.equal(info2.uploadStatic, false, `island ${isl} frame 2 must NOT re-upload static mesh`);
+  assert.equal(info2.drawStatic, true, `island ${isl} frame 2 must keep drawing retained static mesh`);
+  assert.ok(info2.bytes < info1.bytes * 0.4, `island ${isl} steady frame should be < 40% of upload frame (${info2.bytes} vs ${info1.bytes})`);
+  islandSummaries.push({ island: isl, uploadBytes: info1.bytes, steadyBytes: info2.bytes, staticOpaqueTris: info1.staticOpaqueTris, dynamicOpaqueTris: info2.opaqueTris, hudQuads: info2.hudQuads });
 }
 
 // Reset to Duskfall and test building + combat actions + 300-frame benchmark.

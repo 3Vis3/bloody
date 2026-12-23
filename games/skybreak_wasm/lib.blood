@@ -8,6 +8,11 @@ priv struct skybreak_wasm.WasmApp {
 	pub stats: render.SkyWasmFrameStats
 	pub prev_pad_buttons: u32
 	pub tick: u64
+	pub cached_island: u32
+	pub cached_static_tris: u32
+	pub cached_sky: render.SkyConfig
+	pub cached_static_tr: Vec<render.ColorVert3D>
+	pub cached_static_ad: Vec<render.ColorVert3D>
 }
 
 priv fn make_live_world(island: u32) -> skybreak_sim.SkybreakWorld {
@@ -40,6 +45,11 @@ pub fn skybreak_wasm.init() -> u32 {
 			},
 			prev_pad_buttons: 0u32,
 			tick: 0u64,
+			cached_island: 99u32,
+			cached_static_tris: 0u32,
+			cached_sky: render.SkyConfig.default(),
+			cached_static_tr: [],
+			cached_static_ad: [],
 		}
 		let h = std.hot.box_new<skybreak_wasm.WasmApp>(move app)
 		platform_wasm.slot_set(h)
@@ -55,6 +65,7 @@ pub fn skybreak_wasm.select_island(island: u32) -> u32 {
 		std.hot.with_box_mut<skybreak_wasm.WasmApp, u32>(h) { mut app =>
 			let isl = island % 4u32
 			app.world = make_live_world(isl)
+			app.cached_island = 99u32
 			isl
 		}
 	}
@@ -128,8 +139,28 @@ priv fn step_and_encode_3d(
 	}
 	let vw = if width == 0u32 { 1280u32 } else { width }
 	let vh = if height == 0u32 { 720u32 } else { height }
-	let sc = skybreak_sim.extract_sky_scene(app.world)
-	let st = render.encode_sky_scene_wasm_stats(sc, vw, vh, mut app.frame_buf)
+	let isl = if app.world.match_state.len() > 0u64 { app.world.match_state.island[0] } else { 0u32 }
+	let upload_static = app.cached_island != isl
+	let static_opaque = if upload_static {
+		let static_sc = skybreak_sim.extract_island_static_scene(isl)
+		app.cached_island = isl
+		app.cached_sky = static_sc.sky
+		app.cached_static_tris = (static_sc.opaque.verts.len() / 3u64).to_u32()
+		app.cached_static_tr = static_sc.translucent.verts
+		app.cached_static_ad = static_sc.additive.verts
+		static_sc.opaque
+	} else {
+		render.ColorMesh.new()
+	}
+	let sc = skybreak_sim.extract_live_dynamic_scene(app.world, app.cached_sky, skybreak_sim.HudFontPack.fallback())
+	for ti in 0..app.cached_static_tr.len() {
+		sc.translucent.verts.push(app.cached_static_tr[ti])
+	}
+	for ai in 0..app.cached_static_ad.len() {
+		sc.additive.verts.push(app.cached_static_ad[ai])
+	}
+	let static_flags = render.SKY3_FLAG_DRAW_STATIC | (if upload_static { render.SKY3_FLAG_UPLOAD_STATIC } else { 0u32 })
+	let st = render.encode_sky_scene_wasm_split(sc, static_opaque, static_flags, vw, vh, mut app.frame_buf)
 	app.stats = st
 	st.total_bytes
 }
@@ -234,6 +265,15 @@ pub fn skybreak_wasm.opaque_tris() -> u32 {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
 		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.stats.opaque_tris }
+	}
+}
+
+@export("static_opaque_tris")
+pub fn skybreak_wasm.static_opaque_tris() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.cached_static_tris }
 	}
 }
 

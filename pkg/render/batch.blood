@@ -160,6 +160,104 @@ pub fn render.render_2d_swapchain_batched(rw: render.RenderWorld, mut scratch: r
 	runs
 }
 
+/// Renders a 2D `RenderWorld` into a persistent offscreen Wasm RenderTarget texture slot
+/// (`WASM_OP_BEGIN_RT` .. `WASM_OP_END_RT`) so static layers (terrain, backdrops, UI caches)
+/// bake once and blit as a single quad on subsequent frames.
+pub fn render.render_2d_to_rt_wasm(
+	rw: render.RenderWorld,
+	mut scratch: render.FrameScratch2D,
+	wasm_box: u64,
+	rt_tex_id: u32,
+	rt_w: u32,
+	rt_h: u32,
+) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let vcount = render.build_2d_vertex_bytes_into(rw.quads_2d, mut scratch.verts)
+	let vb_size = if scratch.verts.len() > 0u64 { scratch.verts.len() } else { 40u64 }
+	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: vb_size, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move vbuf)
+
+	gpu_api.wasm_emit_begin_rt(wasm_box, rt_tex_id, rt_w, rt_h, rw.clear_color)
+	if vcount > 0u32 {
+		gpu_api.Gpu.write_buffer(mut vbuf, 0u64, scratch.verts.view_of())
+	}
+
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh)
+	let vlayout = gpu_api.VertexLayoutDesc {
+		stride: 40u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
+		],
+	}
+	let caps = gpu_api.Gpu.capabilities()
+	let pipe_alpha = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout.clone()) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_alpha)
+	let pipe_add = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_add)
+
+	let dummy_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: rt_w, height: rt_h, format: caps.swapchain_format, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move dummy_tex)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc { color: dummy_tex.target(), depth: .None, load: .Load, store: .Store, clear: rw.clear_color },
+	)
+
+	let runs: u32 = 0u32
+	if vcount > 0u32 {
+		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, scratch.verts.len())
+		let n = rw.quads_2d.len()
+		let i: u64 = 0u64
+		while i < n {
+			let q = rw.quads_2d[i]
+			let tex = q.texture_id
+			let add = q.additive
+			let start_q = i
+			while i < n {
+				let qn = rw.quads_2d[i]
+				if qn.texture_id != tex || qn.additive != add { break }
+				i += 1u64
+			}
+			let first_vert = (start_q * 6u64).to_u32()
+			let run_verts = ((i - start_q) * 6u64).to_u32()
+			if add {
+				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+			}
+			let lt = gpu_api.make_texture(tex.to_u64(), 0u64, 1u64)
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_texture(mut bgb, 0u32, lt)
+			let _ = gpu_api.take_texture(move lt)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg)
+			gpu_api.Gpu.destroy_bind_group(move bg)
+			gpu_api.Gpu.draw(mut pass, run_verts, 1u32, first_vert, 0u32)
+			runs += 1u32
+		}
+	}
+
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	gpu_api.Gpu.discard_commands(move cmd)
+	gpu_api.wasm_emit_end_rt(wasm_box)
+	runs
+}
+
 test "render batch: zero-churn scratch reuse and byte-exact vertex packing" {
 	let quads: Vec<render.Quad2D> = [
 		render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.5f32, half_h: 0.5f32, color: render.Color.rgb(1.0f32, 0.0f32, 0.0f32), shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE },

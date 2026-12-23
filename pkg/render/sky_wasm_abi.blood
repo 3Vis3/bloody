@@ -29,6 +29,8 @@ namespace render;
 
 pub const render.SKY3_MAGIC: u32 = 0x33594B53u32
 pub const render.SKY3_VERSION: u32 = 1u32
+pub const render.SKY3_FLAG_UPLOAD_STATIC: u32 = 1u32
+pub const render.SKY3_FLAG_DRAW_STATIC: u32 = 2u32
 
 @derive(Copy, std.Show)
 pub struct render.SkyWasmFrameStats {
@@ -38,6 +40,7 @@ pub struct render.SkyWasmFrameStats {
 	pub additive_tris: u32
 	pub hud_quads: u32
 	pub hud_runs: u32
+	pub static_opaque_tris: u32 = 0u32
 }
 
 /// Returns the built-in font atlas as RGBA8 texture data for Wasm HUD text rendering.
@@ -85,7 +88,24 @@ pub fn render.encode_sky_scene_wasm_stats(
 	height: u32,
 	mut out: Vec<u8>,
 ) -> render.SkyWasmFrameStats {
+	render.encode_sky_scene_wasm_split(scene, render.ColorMesh.new(), 0u32, width, height, mut out)
+}
+
+/// Encodes a SkyScene with an optional retained static opaque 3D mesh buffer.
+/// Bit flags in `static_flags` combine `SKY3_FLAG_UPLOAD_STATIC` (append `static_opaque`
+/// once for the host to upload to a persistent GPU VBO) and `SKY3_FLAG_DRAW_STATIC`
+/// (draw the persistent static VBO alongside `scene.opaque` on every frame).
+pub fn render.encode_sky_scene_wasm_split(
+	scene: render.SkyScene,
+	static_opaque: render.ColorMesh,
+	static_flags: u32,
+	width: u32,
+	height: u32,
+	mut out: Vec<u8>,
+) -> render.SkyWasmFrameStats {
 	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
+	let upload_static = (static_flags & render.SKY3_FLAG_UPLOAD_STATIC) != 0u32
+	let draw_static = (static_flags & render.SKY3_FLAG_DRAW_STATIC) != 0u32
 
 	// Pack all body sections
 	let dome_bytes = render.sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
@@ -95,14 +115,17 @@ pub fn render.encode_sky_scene_wasm_stats(
 	let ad_bytes = render.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
 	let (hud_bytes, hud_vcount) = render.build_2d_vertex_bytes(scene.hud.quads_2d)
 	let (run_first, run_count, run_tex, run_add) = sky_compute_hud_runs(scene.hud.quads_2d)
+	let st_bytes = if upload_static { render.sky_pack_verts(static_opaque.verts) } else { [] }
 
 	let op_vcount = scene.opaque.verts.len().to_u32()
 	let tr_vcount = (scene.translucent.verts.len() / 3u64 * 3u64).to_u32()
 	let ad_vcount = (scene.additive.verts.len() / 3u64 * 3u64).to_u32()
 	let hud_run_count = run_first.len().to_u32()
+	let st_vcount = if upload_static { static_opaque.verts.len().to_u32() } else { 0u32 }
+	let flags = (if upload_static { render.SKY3_FLAG_UPLOAD_STATIC } else { 0u32 }) | (if draw_static { render.SKY3_FLAG_DRAW_STATIC } else { 0u32 })
 
 	// Build the complete frame in a Bytes buffer
-	let total = 48u64 + dome_bytes.len() + u3d_bytes.len() + op_bytes.len() + tr_bytes.len() + ad_bytes.len() + hud_bytes.len() + run_first.len() * 16u64
+	let total = 48u64 + dome_bytes.len() + u3d_bytes.len() + op_bytes.len() + tr_bytes.len() + ad_bytes.len() + hud_bytes.len() + run_first.len() * 16u64 + st_bytes.len()
 	let buf = std.bytes.Bytes.with_capacity(total)
 
 	// Header (48 bytes = 12 x u32 LE)
@@ -115,8 +138,8 @@ pub fn render.encode_sky_scene_wasm_stats(
 	buf.push_u32_le(ad_vcount)
 	buf.push_u32_le(hud_vcount)
 	buf.push_u32_le(hud_run_count)
-	buf.push_u32_le(0u32)
-	buf.push_u32_le(0u32)
+	buf.push_u32_le(flags)
+	buf.push_u32_le(st_vcount)
 	buf.push_u32_le(0u32)
 
 	// Body
@@ -131,6 +154,9 @@ pub fn render.encode_sky_scene_wasm_stats(
 		buf.push_u32_le(run_count[r])
 		buf.push_u32_le(run_tex[r])
 		buf.push_u32_le(run_add[r])
+	}
+	if upload_static && st_bytes.len() > 0u64 {
+		buf.push_bytes(st_bytes.view_of())
 	}
 
 	let frame = std.bytes.Bytes.into_vec(move buf)
@@ -148,5 +174,6 @@ pub fn render.encode_sky_scene_wasm_stats(
 		additive_tris: ad_vcount / 3u32,
 		hud_quads: scene.hud.quads_2d.len().to_u32(),
 		hud_runs: hud_run_count,
+		static_opaque_tris: st_vcount / 3u32,
 	}
 }
