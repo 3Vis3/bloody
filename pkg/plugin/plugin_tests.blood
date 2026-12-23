@@ -444,7 +444,7 @@ test "WorldView refreshes on same-tick writes, paused edits, world_spawn/despawn
 
 	// Mutate app.world at the SAME tick 5 (simulating paused Studio edit or second write in same tick)
 	app.world.positions.insert(e0, PluginTestPos { x: 42.0f32, y: 2.0f32 }, 5u64)
-	// dispatch_studio_events MUST sync WorldView (detecting chunk_hash change even at same tick!) BEFORE calling on_studio_event
+	// dispatch_studio_events MUST sync WorldView (detecting table_write_seq change even at same tick!) BEFORE calling on_studio_event
 	let evs: Vec<agent.PluginEventEnvelope> = [
 		agent.PluginEventEnvelope {
 			plugin_id: "ev.reader",
@@ -499,4 +499,71 @@ test "WorldView table_write_seq refreshes only modified tables, catches row 70 a
 	assert(view.tables_reencoded == 3u64)
 	let js70 = view.tables.lookup("table_a") ?? Map.new<u64, str>()
 	assert(js70.lookup(ents[70].to_u64()) == .Some("{\"x\":999.0,\"y\":1.0}"))
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+priv struct PluginTestConfig {
+	pub speed: f32 = 1.0f32
+}
+
+@derive(ecs.World)
+priv struct ResourceAndEmptySpawnWorld {
+	pub entities: ecs.Entities
+	pub positions: PluginTestPos.Columns
+	@ecs.World(kind: "resource")
+	pub config: ecs.Resource<PluginTestConfig>
+}
+
+test "WorldView entities_write_seq replaces component-free placeholders and supports resource commands" {
+	let w = ResourceAndEmptySpawnWorld {
+		entities: ecs.Entities.new(),
+		positions: PluginTestPos.Columns.new(),
+		config: ecs.Resource.new(PluginTestConfig { speed: 2.0f32 }, 0u64),
+	}
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.sync_world_view(w, mut ctx.world)
+	assert(ctx.world.entities.len() == 0u64)
+	let initial_reencoded = ctx.world.tables_reencoded
+
+	// Resource is readable under ENTITY_INVALID even when there are 0 live entities
+	let .Some(res0) = ctx.world_get<ecs.Resource<PluginTestConfig>>("config", ecs.ENTITY_INVALID) else {
+		assert(false)
+		return ()
+	}
+	assert(res0.value.speed == 2.0f32)
+
+	// Spawn a component-free entity: placeholder (gen 0) enters ctx.world.entities, flush creates real entity (gen 1)
+	let ph = ctx.world_spawn()
+	assert(ph.gen == 0u32 && ctx.world.entities.len() == 1u64 && ctx.world.entities[0].gen == 0u32)
+	plugin.flush_world_commands(mut w, mut ctx)
+	plugin.sync_world_view(w, mut ctx.world)
+	// Same entity count (1), zero tables modified, yet entities_write_seq replaced the gen-0 placeholder!
+	assert(ctx.world.entities.len() == 1u64 && ctx.world.entities[0].gen == 1u32)
+	assert(ctx.world.tables_reencoded == initial_reencoded)
+
+	// Despawn + spawn of component-free entities in the same stage keeps count=1 but updates the entity generation
+	let e_first = ctx.world.entities[0]
+	ctx.world_despawn(e_first)
+	let _ = ctx.world_spawn()
+	plugin.flush_world_commands(mut w, mut ctx)
+	plugin.sync_world_view(w, mut ctx.world)
+	assert(ctx.world.entities.len() == 1u64 && ctx.world.entities[0] != e_first && ctx.world.entities[0].gen == 2u32)
+
+	// Resource write via ctx.world_set does not corrupt Resource<T> JSON mid-stage,
+	// flushes through apply_commands, and refreshes only the resource table on next sync
+	ctx.world_set<PluginTestConfig>("config", ecs.ENTITY_INVALID, PluginTestConfig { speed: 7.5f32 })
+	let .Some(res_mid) = ctx.world_get<ecs.Resource<PluginTestConfig>>("config", ecs.ENTITY_INVALID) else {
+		assert(false)
+		return ()
+	}
+	assert(res_mid.value.speed == 2.0f32)
+	plugin.flush_world_commands(mut w, mut ctx)
+	assert(w.config.value.speed == 7.5f32)
+	plugin.sync_world_view(w, mut ctx.world)
+	assert(ctx.world.tables_reencoded == initial_reencoded + 1u64)
+	let .Some(res1) = ctx.world_get<ecs.Resource<PluginTestConfig>>("config", ecs.ENTITY_INVALID) else {
+		assert(false)
+		return ()
+	}
+	assert(res1.value.speed == 7.5f32)
 }

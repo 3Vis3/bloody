@@ -853,3 +853,29 @@ test "Relation.set_parent, despawn_recursive, QueryFilter, filter_entities, and 
 	assert(!ecs.Reflect.is_entity_alive(w, a) && !ecs.Reflect.is_entity_alive(w, b))
 	assert(ecs.Reflect.is_entity_alive(w, c) && ecs.Reflect.is_entity_alive(w, d))
 }
+
+test "apply_commands writes resource tables via ENTITY_INVALID and Entities.write_seq tracks mutations" {
+	let w = make_test_tracked_world()
+	let .Some(cfg_idx) = ecs.find_table_by_name(w, "config") else { assert(false); return () }
+	let seq_before = ecs.Reflect.table_write_seq(w, cfg_idx)
+	let cmds = ecs.CommandBuffer.new()
+	cmds.set_json("config", ecs.ENTITY_INVALID, "{\"gravity\":-3.5,\"score\":777,\"paused\":true}")
+	let _ = ecs.apply_commands(mut w, mut cmds, 4u64)
+	assert(w.config.value.score == 777u64 && w.config.value.paused)
+	assert(ecs.Reflect.table_write_seq(w, cfg_idx) > seq_before)
+
+	// Entities.write_seq advances monotonically across spawn, despawn, clear, and restore
+	let e_seq0 = ecs.Reflect.entities_write_seq(w)
+	let e0 = ecs.Reflect.spawn_entity(mut w)
+	let e_seq1 = ecs.Reflect.entities_write_seq(w)
+	assert(e_seq1 > e_seq0)
+	assert(ecs.Reflect.despawn_entity(mut w, e0, 5u64))
+	let e_seq2 = ecs.Reflect.entities_write_seq(w)
+	assert(e_seq2 > e_seq1)
+
+	let snap = ecs.Reflect.snapshot_json(w)
+	let w2 = make_test_tracked_world()
+	assert(ecs.Reflect.restore_json(mut w2, snap, 6u64))
+	assert(w2.entities == w.entities)
+	assert(ecs.Reflect.entities_write_seq(w2) > e_seq2)
+}

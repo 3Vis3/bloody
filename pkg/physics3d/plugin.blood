@@ -17,6 +17,9 @@ pub struct physics3d.Physics3DPlugin {
 	pub enabled: bool = true
 	pub show_bvh: bool = false
 	pub last_islands: u64 = 0u64
+	/// Optional `app.world` table name (e.g. `"rigid_bodies"`) synced each fixed step.
+	/// When enabled, `bodies` shares the entity ID space with `app.world.entities`; allocate any
+	/// plugin-only bodies from `app.world.entities` rather than a separate `ecs.Entities` allocator.
 	pub sync_world_table: str = ""
 	pub synced_world_entities: Set<u64> = Set.new<u64>()
 }
@@ -86,6 +89,62 @@ priv fn wake_all_3d(mut p: physics3d.Physics3DPlugin, tick: u64) {
 	}
 	if n > 0u64 {
 		p.bodies.mark_changed(tick)
+	}
+}
+
+priv fn import_synced_bodies_3d(mut p: physics3d.Physics3DPlugin, ctx: plugin.PluginCtx) -> Set<u64> {
+	let was_sleeping = Set.new<u64>()
+	let sync_tbl = p.sync_world_table
+	if sync_tbl.is_empty() || !ctx.world_has_table(sync_tbl) {
+		return was_sleeping
+	}
+	let rows = ctx.world_table_rows(sync_tbl)
+	let current_ids = Set.new<u64>()
+	for i in 0u64..rows.len() {
+		let (e, _js) = rows[i]
+		let _ = current_ids.insert(e.to_u64())
+	}
+	let stale: Vec<ecs.Entity> = []
+	for i in 0u64..p.bodies.len() {
+		let e = p.bodies.entities[i]
+		let id = e.to_u64()
+		if p.synced_world_entities.contains(id) && !current_ids.contains(id) {
+			stale.push(e)
+		}
+	}
+	for i in 0u64..stale.len() {
+		let _ = p.bodies.remove(stale[i], ctx.tick)
+	}
+	for i in 0u64..rows.len() {
+		let (e, js) = rows[i]
+		let parsed: Option<physics3d.RigidBody3D> = try { .Some(std.json.decode<physics3d.RigidBody3D>(js)?) } catch { std.json.Bad { .. } => .None }
+		if parsed is .Some(rb) {
+			if rb.sleeping {
+				let _ = was_sleeping.insert(e.to_u64())
+			}
+			p.bodies.insert(e, rb, ctx.tick)
+		}
+	}
+	p.synced_world_entities = current_ids
+	was_sleeping
+}
+
+priv fn write_back_synced_bodies_3d(p: physics3d.Physics3DPlugin, mut ctx: plugin.PluginCtx, was_sleeping: Set<u64>) {
+	let sync_tbl = p.sync_world_table
+	if sync_tbl.is_empty() || !ctx.world_has_table(sync_tbl) {
+		return ()
+	}
+	for i in 0u64..p.bodies.len() {
+		let e = p.bodies.entities[i]
+		let id = e.to_u64()
+		if p.synced_world_entities.contains(id) && !p.bodies.is_static[i] {
+			let stayed_asleep = was_sleeping.contains(id) && p.bodies.sleeping[i]
+			if !stayed_asleep {
+				if p.bodies.get(e) is .Some(rb) {
+					ctx.world_set<physics3d.RigidBody3D>(sync_tbl, e, rb)
+				}
+			}
+		}
 	}
 }
 
@@ -171,35 +230,7 @@ impl plugin.Plugin for physics3d.Physics3DPlugin {
 		}
 		// Optional WorldView sync: prune despawned world rows, import live world rows,
 		// and never leak plugin-only bodies into app.world.
-		let sync_tbl = p.sync_world_table
-		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
-			let rows = ctx.world_table_rows(sync_tbl)
-			let current_ids = Set.new<u64>()
-			for i in 0u64..rows.len() {
-				let (e, _js) = rows[i]
-				let _ = current_ids.insert(e.to_u64())
-			}
-			// Prune previously synced world bodies that were removed/despawned from app.world
-			let stale: Vec<ecs.Entity> = []
-			for i in 0u64..p.bodies.len() {
-				let e = p.bodies.entities[i]
-				let id = e.to_u64()
-				if p.synced_world_entities.contains(id) && !current_ids.contains(id) {
-					stale.push(e)
-				}
-			}
-			for i in 0u64..stale.len() {
-				let _ = p.bodies.remove(stale[i], ctx.tick)
-			}
-			for i in 0u64..rows.len() {
-				let (e, js) = rows[i]
-				let parsed: Option<physics3d.RigidBody3D> = try { .Some(std.json.decode<physics3d.RigidBody3D>(js)?) } catch { std.json.Bad { .. } => .None }
-				if parsed is .Some(rb) {
-					p.bodies.insert(e, rb, ctx.tick)
-				}
-			}
-			p.synced_world_entities = current_ids
-		}
+		let was_sleeping = import_synced_bodies_3d(mut p, ctx)
 		physics3d.integrate_rigid_bodies_3d(mut p.bodies, 0.0f32, p.gravity_y, 0.0f32, ctx.fixed_dt, ctx.tick)
 		let _ = physics3d.solve_manifolds_warm_3d(
 			mut p.bodies,
@@ -221,17 +252,10 @@ impl plugin.Plugin for physics3d.Physics3DPlugin {
 			ctx.tick,
 		)
 		p.last_islands = islands.len()
-		// Write back ONLY live, dynamic, awake bodies that originated from `app.world`.
-		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
-			for i in 0u64..p.bodies.len() {
-				let e = p.bodies.entities[i]
-				if p.synced_world_entities.contains(e.to_u64()) && !p.bodies.is_static[i] && !p.bodies.sleeping[i] {
-					if p.bodies.get(e) is .Some(rb) {
-						ctx.world_set<physics3d.RigidBody3D>(sync_tbl, e, rb)
-					}
-				}
-			}
-		}
+		// Write back live, dynamic world-owned bodies unless they stayed asleep for the whole tick.
+		// Writing back on the sleep transition tick commits `sleeping = true` to `app.world`;
+		// subsequent idle sleeping ticks skip write-back so `write_seq` stays quiet.
+		write_back_synced_bodies_3d(p, mut ctx, was_sleeping)
 	}
 
 	fn update(mut _p: physics3d.Physics3DPlugin, mut _ctx: plugin.PluginCtx) {}
@@ -329,7 +353,9 @@ impl plugin.Plugin for physics3d.Physics3DPlugin {
 			}
 			agent.StudioEvent.Command { command_id, .. } => {
 				if command_id == "wake_all" {
+					let _ = import_synced_bodies_3d(mut p, ctx)
 					wake_all_3d(mut p, ctx.tick)
+					write_back_synced_bodies_3d(p, mut ctx, Set.new<u64>())
 					ctx.log("physics3d:wake_all")
 					true
 				} else if command_id == "rebuild_bvh" {
@@ -477,12 +503,9 @@ test "Physics3DPlugin sync_world_table reads and updates app.world.rigid_bodies 
 	assert(app.world.rigid_bodies.py[0] < 7.99)
 	assert(app.world.rigid_bodies.vy[0] < 0.0f32)
 
-	// Plugin-only body added to app.phys3d.bodies must NEVER leak into app.world.rigid_bodies
-	let local_ents = ecs.Entities.new()
-	let local_only = local_ents.spawn()
-	let local_only_2 = local_ents.spawn()
-	let _ = local_only
-	app.phys3d.bodies.insert(local_only_2, physics3d.RigidBody3D { px: 5.0, py: 5.0, pz: 5.0, inv_mass: 1.0f32 }, 4u64)
+	// Plugin-only body allocated from app.world.entities (single allocator) must NEVER leak into app.world.rigid_bodies
+	let local_only = app.world.entities.spawn()
+	app.phys3d.bodies.insert(local_only, physics3d.RigidBody3D { px: 5.0, py: 5.0, pz: 5.0, inv_mass: 1.0f32 }, 4u64)
 	let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(2u64), input.HidKeys.empty())
 	assert(app.world.rigid_bodies.len() == 1u64)
 
@@ -492,4 +515,57 @@ test "Physics3DPlugin sync_world_table reads and updates app.world.rigid_bodies 
 	assert(app.world.rigid_bodies.len() == 0u64)
 	assert(app.phys3d.bodies.row_of(e).is_none())
 	assert(app.phys3d.bodies.len() == 1u64)
+}
+
+test "Physics3DPlugin sync_world_table commits sleep to app.world, skips idle write-backs, and wakes via wake_all" {
+	let w = Physics3DSyncWorld {
+		entities: ecs.Entities.new(),
+		rigid_bodies: physics3d.RigidBody3D.Columns.new(),
+	}
+	let floor = w.entities.spawn()
+	let box_e = w.entities.spawn()
+	w.rigid_bodies.insert(floor, physics3d.RigidBody3D {
+		px: 0.0, py: -0.5, pz: 0.0,
+		half_x: 10.0f32, half_y: 0.5f32, half_z: 10.0f32,
+		inv_mass: 0.0f32, inv_ix: 0.0f32, inv_iy: 0.0f32, inv_iz: 0.0f32,
+		is_static: true, shape: physics3d.SHAPE_BOX,
+	}, 0u64)
+	w.rigid_bodies.insert(box_e, physics3d.RigidBody3D {
+		px: 0.0, py: 0.49, pz: 0.0,
+		half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+		inv_mass: 1.0f32, shape: physics3d.SHAPE_BOX,
+	}, 0u64)
+
+	let p = physics3d.Physics3DPlugin.new()
+	p.sync_world_table = "rigid_bodies"
+	let app = Physics3DSyncApp { world: w, phys3d: p }
+	let lp = plugin.AppLoop.new(60u32)
+	assert(lp.startup(mut app).ok)
+
+	let dt = 1.0f32 / 60.0f32 + 0.0001f32
+	for f in 1u64..=60u64 {
+		let _ = lp.step_frame(mut app, dt, input.InputFrame.empty(f), input.HidKeys.empty())
+	}
+	// Resting synced dynamic body falls asleep in app.world.rigid_bodies!
+	assert(app.world.rigid_bodies.sleeping[1])
+
+	// Subsequent idle ticks keep the body asleep and do NOT bump app.world.rigid_bodies.write_seq
+	let asleep_wseq = app.world.rigid_bodies.write_seq
+	for f in 61u64..=65u64 {
+		let _ = lp.step_frame(mut app, dt, input.InputFrame.empty(f), input.HidKeys.empty())
+	}
+	assert(app.world.rigid_bodies.sleeping[1])
+	assert(app.world.rigid_bodies.write_seq == asleep_wseq)
+
+	// Studio `wake_all` command wakes the synced body in app.world as well
+	let evs: Vec<agent.PluginEventEnvelope> = [
+		agent.PluginEventEnvelope {
+			plugin_id: "bloody.physics3d",
+			event: agent.StudioEvent.Command { command_id: "wake_all", params_json: "{}" },
+		},
+	]
+	assert(plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx) == 1u64)
+	assert(!app.world.rigid_bodies.sleeping[1])
+	let _ = lp.step_frame(mut app, dt, input.InputFrame.empty(66u64), input.HidKeys.empty())
+	assert(!app.world.rigid_bodies.sleeping[1])
 }

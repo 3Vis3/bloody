@@ -108,10 +108,18 @@ pub fn ecs.apply_commands<W: ecs.Reflect>(mut w: W, mut cmds: ecs.CommandBuffer,
 				let _ = despawn_recursive_via_reflect(mut w, relation_table, target, tick)
 			}
 			ecs.Command.SetJson { table, entity, json } => {
-				let target = resolve_cmd_entity(entity, spawned_map)
-				if ecs.Reflect.is_entity_alive(w, target) {
-					if ecs.find_table_by_name(w, table) is .Some(tidx) {
-						let _ = ecs.Reflect.set_json(mut w, tidx, target, json, tick)
+				if ecs.find_table_by_name(w, table) is .Some(tidx) {
+					let is_resource = match ecs.Reflect.table_info(w, tidx) {
+						.Some(info) => info.storage == "resource",
+						.None => false,
+					}
+					if is_resource {
+						let _ = ecs.Reflect.set_json(mut w, tidx, ecs.ENTITY_INVALID, json, tick)
+					} else {
+						let target = resolve_cmd_entity(entity, spawned_map)
+						if ecs.Reflect.is_entity_alive(w, target) {
+							let _ = ecs.Reflect.set_json(mut w, tidx, target, json, tick)
+						}
 					}
 				}
 			}

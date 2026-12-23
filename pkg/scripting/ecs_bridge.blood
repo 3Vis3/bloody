@@ -31,6 +31,7 @@ impl ecs.Reflect for scripting.NoWorld {
 	fn spawn_entity(mut _w: scripting.NoWorld) -> ecs.Entity { ecs.ENTITY_INVALID }
 	fn is_entity_alive(_w: scripting.NoWorld, _e: ecs.Entity) -> bool { false }
 	fn live_entities(_w: scripting.NoWorld) -> Vec<ecs.Entity> { [] }
+	fn entities_write_seq(_w: scripting.NoWorld) -> u64 { 0u64 }
 	fn despawn_entity(mut _w: scripting.NoWorld, _e: ecs.Entity, _tick: u64) -> bool { false }
 	fn entity_mask(_w: scripting.NoWorld, _e: ecs.Entity) -> ecs.Mask { ecs.Mask.empty() }
 	fn world_schema(_w: scripting.NoWorld) -> ecs.WorldSchema { ecs.WorldSchema { name: "NoWorld", tables: [] } }

@@ -293,17 +293,13 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 	agent.dispatch_rpc(mut session, mut w, req_line, tick)
 }
 
-/// Unified bridge connecting a live TCP `RpcServer` directly to a `@derive(plugin.App)` `AppLoop`.
-/// Because `@derive(plugin.App)` implements both `plugin.AppRunner` and `ecs.Reflect`, `poll_with_app`
-/// mutates `app.world` directly without aliasing, executes `sim.step` in lockstep with `lp.clock.tick`,
-/// marks `lp.ctx.world` dirty on external RPC edits, and syncs contributions on one registry.
-pub fn agent_native.RpcServer.poll_with_app<A: plugin.AppRunner + ecs.Reflect>(
+priv fn poll_app_prefix<A: plugin.AppRunner + ecs.Reflect>(
 	mut srv: agent_native.RpcServer,
 	mut lp: plugin.AppLoop,
 	mut app: A,
 	mut session: agent.AgentSession,
 	frame_us: u64,
-) -> u64 needs { std.sys.Net } {
+) -> (u64, u64, bool) needs { std.sys.Net } {
 	let query = agent.StudioQuery { tick: lp.ctx.tick, paused: srv.paused }
 	plugin.AppRunner.sync_studio_all(app, query, mut srv.extensions, mut srv.media_catalog)
 	for i in 0u64..lp.media_catalog.entries.len() {
@@ -323,16 +319,53 @@ pub fn agent_native.RpcServer.poll_with_app<A: plugin.AppRunner + ecs.Reflect>(
 
 	// Drain Studio/agent plugin events from the single server registry directly into `app`
 	let evs = srv.drain_plugin_events()
-	if !evs.is_empty() {
+	let had_evs = !evs.is_empty()
+	if had_evs {
 		let _ = plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx)
 	}
+	(handled, pending_steps, had_evs)
+}
 
+/// Unified bridge connecting a live TCP `RpcServer` directly to a `@derive(plugin.App)` `AppLoop`,
+/// forwarding `on_fixed_step` into `AppLoop.step_fixed_n_with` so Studio `sim.step` executes
+/// per-fixed-step `Pool` kernels and hardware service bridges in lockstep with `lp.clock.tick`.
+pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
+	mut srv: agent_native.RpcServer,
+	mut lp: plugin.AppLoop,
+	mut app: A,
+	mut session: agent.AgentSession,
+	frame_us: u64,
+	on_fixed_step: (mut A, u64, f32) -> (),
+) -> u64 needs { std.sys.Net } {
+	let (handled, pending_steps, had_evs) = poll_app_prefix(mut srv, mut lp, mut app, mut session, frame_us)
 	// Execute Studio `sim.step` in lockstep with `lp.clock.tick` so unpausing never moves tick backwards
+	if pending_steps > 0u64 {
+		lp.step_fixed_n_with(mut app, pending_steps) { mut a, step_tick, step_dt =>
+			on_fixed_step(mut a, step_tick, step_dt)
+		}
+	}
+	if handled > 0u64 || had_evs || pending_steps > 0u64 {
+		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
+		plugin.AppRunner.sync_studio_all(app, post_q, mut srv.extensions, mut srv.media_catalog)
+	}
+	handled
+}
+
+/// Unified bridge connecting a live TCP `RpcServer` directly to a `@derive(plugin.App)` `AppLoop`.
+/// Uses `AppLoop.step_fixed_n` (no per-fixed-step callback); use `poll_app_with` when driving
+/// `Pool` kernels or hardware service bridges on Studio `sim.step`.
+pub fn agent_native.RpcServer.poll_with_app<A: plugin.AppRunner + ecs.Reflect>(
+	mut srv: agent_native.RpcServer,
+	mut lp: plugin.AppLoop,
+	mut app: A,
+	mut session: agent.AgentSession,
+	frame_us: u64,
+) -> u64 needs { std.sys.Net } {
+	let (handled, pending_steps, had_evs) = poll_app_prefix(mut srv, mut lp, mut app, mut session, frame_us)
 	if pending_steps > 0u64 {
 		lp.step_fixed_n(mut app, pending_steps)
 	}
-
-	if handled > 0u64 || !evs.is_empty() || pending_steps > 0u64 {
+	if handled > 0u64 || had_evs || pending_steps > 0u64 {
 		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
 		plugin.AppRunner.sync_studio_all(app, post_q, mut srv.extensions, mut srv.media_catalog)
 	}

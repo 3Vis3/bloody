@@ -152,6 +152,15 @@ pub fn ecs.entities_is_alive(es: ecs.Entities, e: ecs.Entity) -> bool { es.is_al
 pub fn ecs.entities_live(es: ecs.Entities) -> Vec<ecs.Entity> { es.live_entities() }
 pub fn ecs.entities_despawn(mut es: ecs.Entities, e: ecs.Entity) -> bool { es.despawn(e) }
 pub fn ecs.entities_eq(a: ecs.Entities, b: ecs.Entities) -> bool { a == b }
+pub fn ecs.entities_write_seq(es: ecs.Entities) -> u64 { es.write_seq }
+pub fn ecs.entities_restore(mut dst: ecs.Entities, src: ecs.Entities) {
+	let base = if dst.write_seq >= src.write_seq { dst.write_seq } else { src.write_seq }
+	dst.gens = src.gens.clone()
+	dst.alive = src.alive.clone()
+	dst.free = src.free.clone()
+	dst.live_count = src.live_count
+	dst.write_seq = base + 1u64
+}
 pub fn ecs.mask_empty() -> ecs.Mask { ecs.Mask.empty() }
 pub fn ecs.mask_set(mut m: ecs.Mask, bit: u64) { m.set(bit) }
 pub fn ecs.columns_show(name: str, len: u64, epoch: u64, mut out: str) {
@@ -388,6 +397,7 @@ pub trait ecs.Reflect {
 	fn spawn_entity(mut w: Self) -> ecs.Entity;
 	fn is_entity_alive(w: Self, e: ecs.Entity) -> bool;
 	fn live_entities(w: Self) -> Vec<ecs.Entity>;
+	fn entities_write_seq(w: Self) -> u64;
 	fn despawn_entity(mut w: Self, e: ecs.Entity, tick: u64) -> bool;
 	fn entity_mask(w: Self, e: ecs.Entity) -> ecs.Mask;
 	fn world_schema(w: Self) -> ecs.WorldSchema;
@@ -1433,6 +1443,7 @@ impl<R> ecs.Table for ecs.Relation<R> {
 		t.pairs = rs.pairs
 		t.epoch = rs.epoch
 		t.rebuild_index()
+		t.write_seq += 1u64
 		true
 	}
 	fn chunk_hash(t: ecs.Relation<R>, chunk_idx: u64) -> [u8; 32] {
@@ -1460,6 +1471,7 @@ impl<R> ecs.Table for ecs.Relation<R> {
 		t.pairs = rs.pairs
 		t.epoch = rs.epoch
 		t.rebuild_index()
+		t.write_seq += 1u64
 		true
 	}
 }

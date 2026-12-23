@@ -1314,6 +1314,8 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 		ecs.resource_unpack,          // 37
 		ecs.resource_restore_json,    // 38
 		ecs.resource_write_seq,       // 39
+		ecs.entities_write_seq,       // 40
+		ecs.entities_restore,         // 41
 	],
 )
 pub trait ecs.World {}
@@ -1381,6 +1383,8 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	let u_res_unpack = s.uses[37]
 	let u_res_restore = s.uses[38]
 	let u_res_wseq = s.uses[39]
+	let u_ents_wseq = s.uses[40]
+	let u_ents_restore = s.uses[41]
 
 	let _ = u_ents
 	let _ = u_wsnap
@@ -1825,10 +1829,11 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	ch_arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), std.meta.fn_call(mut b, u_zero_h32, [])))
 	let r_chunk_hash = std.meta.match_expr(mut b, p1, ch_arms)
 
-	// spawn_entity, is_entity_alive, live_entities
+	// spawn_entity, is_entity_alive, live_entities, entities_write_seq
 	let r_spawn = std.meta.fn_call(mut b, u_ents_spawn, [std.meta.inout_arg(ents_f)])
 	let r_alive = std.meta.fn_call(mut b, u_ents_alive, [std.meta.read_arg(ents_f), std.meta.read_arg(p1)])
 	let r_live = std.meta.fn_call(mut b, u_ents_live, [std.meta.read_arg(ents_f)])
+	let r_ents_wseq = std.meta.fn_call(mut b, u_ents_wseq, [std.meta.read_arg(ents_f)])
 
 	// world_schema(w) -> WorldSchema (with live row_count and epoch!)
 	let ws_loc = std.meta.local(mut b, "__tables")
@@ -1917,7 +1922,9 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	let snap_loc = std.meta.local(mut b, "__wsnap")
 	let snap_ents = std.meta.field_expr(mut b, snap_loc, "entities")
 	let snap_tbls = std.meta.field_expr(mut b, snap_loc, "tables")
-	let rs_stmts: Vec<std.meta.Expr> = [assign_expr(mut b, ents_f, snap_ents)]
+	let rs_stmts: Vec<std.meta.Expr> = [
+		std.meta.fn_call(mut b, u_ents_restore, [std.meta.inout_arg(ents_f), std.meta.read_arg(snap_ents)]),
+	]
 	for i in 0..tables.len() {
 		let t = tables[i]
 		let tf = std.meta.field_expr(mut b, p0, t.name)
@@ -1993,6 +2000,7 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 			std.meta.ImplFn { name: "spawn_entity", overflow: std.meta.OverflowMode.Default, body: r_spawn },
 			std.meta.ImplFn { name: "is_entity_alive", overflow: std.meta.OverflowMode.Default, body: r_alive },
 			std.meta.ImplFn { name: "live_entities", overflow: std.meta.OverflowMode.Default, body: r_live },
+			std.meta.ImplFn { name: "entities_write_seq", overflow: std.meta.OverflowMode.Default, body: r_ents_wseq },
 			std.meta.ImplFn { name: "despawn_entity", overflow: std.meta.OverflowMode.Default, body: despawn_body },
 			std.meta.ImplFn { name: "entity_mask", overflow: std.meta.OverflowMode.Default, body: mask_body },
 			std.meta.ImplFn { name: "world_schema", overflow: std.meta.OverflowMode.Default, body: r_world_schema },

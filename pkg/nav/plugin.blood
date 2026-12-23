@@ -15,6 +15,9 @@ pub struct nav.NavPlugin {
 	pub goal_handle_x: f32 = 0.5f32
 	pub goal_handle_y: f32 = 0.5f32
 	pub time_horizon: f32 = 1.5f32
+	/// Optional `app.world` table name (e.g. `"nav_agents"`) synced each fixed step.
+	/// When enabled, `agents` shares the entity ID space with `app.world.entities`; allocate any
+	/// plugin-only agents from `app.world.entities` rather than a separate `ecs.Entities` allocator.
 	pub sync_world_table: str = ""
 	pub synced_world_entities: Set<u64> = Set.new<u64>()
 }
@@ -36,12 +39,143 @@ pub fn nav.NavPlugin.new(move mesh: nav.NavMesh) -> nav.NavPlugin {
 
 /// Steps goal steering and ORCA crowd avoidance using the caller-provided `nav.CrowdAvoidKern` layer (`Serial` or `Pool`).
 /// Set `p.auto_serial_step = false` when driving `NavPlugin` through `CrowdAvoidKern.Pool`.
+/// When `p.sync_world_table` is non-empty, call `step_with_kern_synced(mut app.world, dt, tick)` or
+/// `write_back_to_world(mut app.world, tick)` so stepped agent positions reach `app.world`.
 pub fn nav.NavPlugin.step_with_kern(mut p: nav.NavPlugin, dt: f32, tick: u64) needs { nav.CrowdAvoidKern } {
 	if dt <= 0.0f32 || p.agents.len() == 0u64 {
 		return ()
 	}
 	nav.update_preferred_velocities(mut p.agents, dt, tick)
 	nav.step_crowd(mut p.agents, p.time_horizon, dt, tick)
+}
+
+/// Writes live, world-owned agents back into `w` when `p.sync_world_table` is configured.
+/// Call after `step_with_kern` inside `AppLoop.step_frame_with`, `AppLoop.step_fixed_n_with`,
+/// or `RpcServer.poll_app_with` when `p.auto_serial_step` is `false`.
+pub fn nav.NavPlugin.write_back_to_world<W: ecs.Reflect>(p: nav.NavPlugin, mut w: W, tick: u64) {
+	if p.sync_world_table.is_empty() {
+		return ()
+	}
+	let .Some(tidx) = ecs.find_table_by_name(w, p.sync_world_table) else {
+		return ()
+	}
+	for i in 0u64..p.agents.len() {
+		let e = p.agents.entities[i]
+		if p.synced_world_entities.contains(e.to_u64())
+			&& ecs.Reflect.is_entity_alive(w, e)
+			&& ecs.Reflect.has_entity(w, tidx, e)
+		{
+			if p.agents.get(e) is .Some(ag) {
+				let _ = ecs.Reflect.set_json(mut w, tidx, e, std.json.encode(ag), tick)
+			}
+		}
+	}
+}
+
+/// Imports live rows from `w`'s `p.sync_world_table` directly into `p.agents` and prunes
+/// previously synced entities that were despawned or removed from that table.
+pub fn nav.NavPlugin.import_from_world<W: ecs.Reflect>(mut p: nav.NavPlugin, w: W, tick: u64) {
+	if p.sync_world_table.is_empty() {
+		return ()
+	}
+	let .Some(tidx) = ecs.find_table_by_name(w, p.sync_world_table) else {
+		return ()
+	}
+	let row_n = match ecs.Reflect.table_info(w, tidx) {
+		.Some(info) => info.row_count,
+		.None => 0u64,
+	}
+	let current_ids = Set.new<u64>()
+	let fresh_ents: Vec<ecs.Entity> = []
+	for r in 0u64..row_n {
+		if ecs.Reflect.entity_at(w, tidx, r) is .Some(e) {
+			if ecs.Reflect.is_entity_alive(w, e) {
+				let _ = current_ids.insert(e.to_u64())
+				fresh_ents.push(e)
+			}
+		}
+	}
+	let stale: Vec<ecs.Entity> = []
+	for i in 0u64..p.agents.len() {
+		let e = p.agents.entities[i]
+		let id = e.to_u64()
+		if p.synced_world_entities.contains(id) && !current_ids.contains(id) {
+			stale.push(e)
+		}
+	}
+	for i in 0u64..stale.len() {
+		let _ = p.agents.remove(stale[i], tick)
+	}
+	for i in 0u64..fresh_ents.len() {
+		let e = fresh_ents[i]
+		if ecs.Reflect.get_json(w, tidx, e) is .Some(js) {
+			let parsed: Option<nav.NavAgent> = try { .Some(std.json.decode<nav.NavAgent>(js)?) } catch { std.json.Bad { .. } => .None }
+			if parsed is .Some(ag) {
+				p.agents.insert(e, ag, tick)
+			}
+		}
+	}
+	p.synced_world_entities = current_ids
+}
+
+/// Steps goal steering and ORCA crowd avoidance under the caller's `nav.CrowdAvoidKern` layer.
+/// Imports post-flush rows from `w` first so edits, spawns, and despawns made by any plugin during
+/// `step_fixed_all` are preserved, then writes synced world-owned agents back into `w`.
+pub fn nav.NavPlugin.step_with_kern_synced<W: ecs.Reflect>(
+	mut p: nav.NavPlugin,
+	mut w: W,
+	dt: f32,
+	tick: u64,
+) needs { nav.CrowdAvoidKern } {
+	p.import_from_world(w, tick)
+	p.step_with_kern(dt, tick)
+	p.write_back_to_world(mut w, tick)
+}
+
+priv fn import_synced_agents_nav(mut p: nav.NavPlugin, ctx: plugin.PluginCtx) {
+	let sync_tbl = p.sync_world_table
+	if sync_tbl.is_empty() || !ctx.world_has_table(sync_tbl) {
+		return ()
+	}
+	let rows = ctx.world_table_rows(sync_tbl)
+	let current_ids = Set.new<u64>()
+	for i in 0u64..rows.len() {
+		let (e, _js) = rows[i]
+		let _ = current_ids.insert(e.to_u64())
+	}
+	let stale: Vec<ecs.Entity> = []
+	for i in 0u64..p.agents.len() {
+		let e = p.agents.entities[i]
+		let id = e.to_u64()
+		if p.synced_world_entities.contains(id) && !current_ids.contains(id) {
+			stale.push(e)
+		}
+	}
+	for i in 0u64..stale.len() {
+		let _ = p.agents.remove(stale[i], ctx.tick)
+	}
+	for i in 0u64..rows.len() {
+		let (e, js) = rows[i]
+		let parsed: Option<nav.NavAgent> = try { .Some(std.json.decode<nav.NavAgent>(js)?) } catch { std.json.Bad { .. } => .None }
+		if parsed is .Some(ag) {
+			p.agents.insert(e, ag, ctx.tick)
+		}
+	}
+	p.synced_world_entities = current_ids
+}
+
+priv fn write_back_ctx_nav(p: nav.NavPlugin, mut ctx: plugin.PluginCtx) {
+	let sync_tbl = p.sync_world_table
+	if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
+		for i in 0u64..p.agents.len() {
+			let e = p.agents.entities[i]
+			if p.synced_world_entities.contains(e.to_u64()) {
+				if p.agents.get(e) is .Some(ag) {
+					ctx.world_set<nav.NavAgent>(sync_tbl, e, ag)
+				}
+			}
+		}
+	}
 }
 
 priv fn parse_bool_nav(raw: str) -> Option<bool> {
@@ -114,47 +248,13 @@ impl plugin.Plugin for nav.NavPlugin {
 		if ctx.fixed_dt <= 0.0f32 {
 			return ()
 		}
-		let sync_tbl = p.sync_world_table
-		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
-			let rows = ctx.world_table_rows(sync_tbl)
-			let current_ids = Set.new<u64>()
-			for i in 0u64..rows.len() {
-				let (e, _js) = rows[i]
-				let _ = current_ids.insert(e.to_u64())
-			}
-			let stale: Vec<ecs.Entity> = []
-			for i in 0u64..p.agents.len() {
-				let e = p.agents.entities[i]
-				let id = e.to_u64()
-				if p.synced_world_entities.contains(id) && !current_ids.contains(id) {
-					stale.push(e)
+		if p.auto_serial_step {
+			import_synced_agents_nav(mut p, ctx)
+			if p.agents.len() > 0u64 {
+				provide { nav.CrowdAvoidKern.Serial } {
+					p.step_with_kern(ctx.fixed_dt, ctx.tick)
 				}
-			}
-			for i in 0u64..stale.len() {
-				let _ = p.agents.remove(stale[i], ctx.tick)
-			}
-			for i in 0u64..rows.len() {
-				let (e, js) = rows[i]
-				let parsed: Option<nav.NavAgent> = try { .Some(std.json.decode<nav.NavAgent>(js)?) } catch { std.json.Bad { .. } => .None }
-				if parsed is .Some(ag) {
-					p.agents.insert(e, ag, ctx.tick)
-				}
-			}
-			p.synced_world_entities = current_ids
-		}
-		if p.auto_serial_step && p.agents.len() > 0u64 {
-			provide { nav.CrowdAvoidKern.Serial } {
-				p.step_with_kern(ctx.fixed_dt, ctx.tick)
-			}
-		}
-		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
-			for i in 0u64..p.agents.len() {
-				let e = p.agents.entities[i]
-				if p.synced_world_entities.contains(e.to_u64()) {
-					if p.agents.get(e) is .Some(ag) {
-						ctx.world_set<nav.NavAgent>(sync_tbl, e, ag)
-					}
-				}
+				write_back_ctx_nav(p, mut ctx)
 			}
 		}
 	}
@@ -213,9 +313,11 @@ impl plugin.Plugin for nav.NavPlugin {
 		match ev {
 			agent.StudioEvent.HandleDragged { handle_id, nx, ny, .. } => {
 				if handle_id == "nav_goal" {
+					import_synced_agents_nav(mut p, ctx)
 					p.goal_handle_x = std.f32.clamp(nx, 0.0f32, 1.0f32)
 					p.goal_handle_y = std.f32.clamp(ny, 0.0f32, 1.0f32)
 					sync_agent_goals_nav(mut p, ctx.tick)
+					write_back_ctx_nav(p, mut ctx)
 					ctx.log("nav:goal_dragged")
 					true
 				} else {
@@ -241,9 +343,11 @@ impl plugin.Plugin for nav.NavPlugin {
 					ctx.log("nav:clear_obstacles")
 					true
 				} else if command_id == "recompute_paths" {
+					import_synced_agents_nav(mut p, ctx)
 					p.mesh.apply_dynamic_obstacles(p.obstacles.view_of())
 					sync_agent_goals_nav(mut p, ctx.tick)
 					nav.update_preferred_velocities(mut p.agents, ctx.fixed_dt, ctx.tick)
+					write_back_ctx_nav(p, mut ctx)
 					ctx.log("nav:recompute_paths")
 					true
 				} else if command_id == "toggle_corridors" {
@@ -330,4 +434,91 @@ test "NavPlugin integrates with @derive(plugin.App) and AppLoop" {
 	lp.sync_studio(app, agent.StudioQuery { tick: lp.ctx.tick })
 	assert(lp.extensions.contributions.len() == 1u64 && lp.extensions.contributions[0].id == "bloody.nav")
 	lp.shutdown(mut app)
+}
+
+@derive(ecs.World)
+priv struct NavPoolSyncWorld {
+	pub entities: ecs.Entities
+	pub nav_agents: nav.NavAgent.Columns
+}
+
+@derive(Copy)
+priv struct GoalFlipPlugin {
+	pub flipped: bool
+}
+
+impl plugin.Plugin for GoalFlipPlugin {
+	fn meta(_p: GoalFlipPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "test.goal_flip", name: "Goal Flip", version: "0.1", stage_mask: plugin.STAGE_FIXED }
+	}
+	fn init(mut _p: GoalFlipPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut p: GoalFlipPlugin, mut ctx: plugin.PluginCtx) {
+		if !p.flipped {
+			let rows = ctx.world_table_rows("nav_agents")
+			for i in 0u64..rows.len() {
+				let (e, _js) = rows[i]
+				if ctx.world_get<nav.NavAgent>("nav_agents", e) is .Some(ag) {
+					ag.goal_x = -10.0f32
+					ag.goal_z = 0.0f32
+					ctx.world_set<nav.NavAgent>("nav_agents", e, ag)
+				}
+			}
+			p.flipped = true
+		}
+	}
+	fn update(mut _p: GoalFlipPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: GoalFlipPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: GoalFlipPlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(_p: GoalFlipPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> { .None }
+	fn on_studio_event(mut _p: GoalFlipPlugin, _ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool { false }
+	fn shutdown(mut _p: GoalFlipPlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct NavPoolSyncApp {
+	@plugin.App(kind: "world")
+	pub world: NavPoolSyncWorld
+
+	@plugin.App(order: "10")
+	pub nav_mod: nav.NavPlugin
+
+	@plugin.App(order: "20")
+	pub flipper: GoalFlipPlugin
+}
+
+test "NavPlugin step_with_kern_synced preserves edits from plugins running after NavPlugin in the same tick" {
+	let blocked: Vec<bool> = [false, false, false, false]
+	let mesh = nav.NavMesh.from_grid(2u64, 2u64, 4.0f32, blocked.view_of())
+	let w = NavPoolSyncWorld {
+		entities: ecs.Entities.new(),
+		nav_agents: nav.NavAgent.Columns.new(),
+	}
+	let e = w.entities.spawn()
+	w.nav_agents.insert(e, nav.NavAgent {
+		px: 0.0f32, pz: 0.0f32, vx: 0.0f32, vz: 0.0f32,
+		max_speed: 4.0f32, goal_x: 10.0f32, goal_z: 0.0f32,
+	}, 0u64)
+
+	let np = nav.NavPlugin.new(move mesh)
+	np.sync_world_table = "nav_agents"
+	np.auto_serial_step = false
+	let app = NavPoolSyncApp {
+		world: w,
+		nav_mod: np,
+		flipper: GoalFlipPlugin { flipped: false },
+	}
+	let lp = plugin.AppLoop.new(60u32)
+	assert(lp.startup(mut app).ok)
+
+	provide { std.tasks.Tasks.Deterministic } {
+		provide { nav.CrowdAvoidKern.Pool } {
+			let s = lp.step_frame_with(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(1u64), input.HidKeys.empty()) { mut a, step_tick, step_dt =>
+				a.nav_mod.step_with_kern_synced(mut a.world, step_dt, step_tick)
+			}
+			assert(s == 1u32)
+		}
+	}
+	// GoalFlipPlugin ran AFTER NavPlugin in fixed_update; step_with_kern_synced preserved goal_x = -10.0 and steered left!
+	assert(app.world.nav_agents.goal_x[0] == -10.0f32)
+	assert(app.world.nav_agents.px[0] < 0.0f32)
 }

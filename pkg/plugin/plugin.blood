@@ -2,7 +2,7 @@ namespace plugin;
 
 // ---------------------------------------------------------------------------
 // Bloody Compile-Time Plugin System (`pkg/plugin`, `caps: []`)
-// Zero-unsafe, zero-dyn-Trait plugin lifecycle, dirty/hash-aware WorldView
+// Zero-unsafe, zero-dyn-Trait plugin lifecycle, monotonic write_seq-based WorldView
 // inside PluginCtx, cached stage_mask gating, strict execution-order validation,
 // and generic fixed-timestep `AppLoop` for `@derive(plugin.App)` apps.
 // ---------------------------------------------------------------------------
@@ -40,17 +40,17 @@ pub struct plugin.PluginMessage {
 	pub tick: u64 = 0u64
 }
 
-/// Reflection snapshot of the game's `World`, kept fresh per table using each table's
-/// monotonic `ecs.Reflect.table_write_seq` counter. Only tables whose `write_seq` advanced
-/// are re-encoded, with zero per-stage hashing and zero false invalidation on read-only RPCs.
+/// Reflection snapshot of the game's `World`, kept fresh per table and entity list using
+/// monotonic `ecs.Reflect.table_write_seq` and `ecs.Reflect.entities_write_seq` counters.
+/// Unchanged stages allocate nothing and re-encode zero tables; modified tables re-encode selectively.
 pub struct plugin.WorldView {
 	pub bound: bool
 	pub schema: ecs.WorldSchema
 	pub entities: Vec<ecs.Entity>
+	pub entities_write_seq: u64
 	pub table_write_seqs: Vec<u64>
 	pub tables: Map<str, Map<u64, str>>
 	pub table_entities: Map<str, Vec<ecs.Entity>>
-	pub synced_count: u64
 	pub tables_reencoded: u64
 }
 
@@ -59,54 +59,54 @@ pub fn plugin.WorldView.empty() -> plugin.WorldView {
 		bound: false,
 		schema: ecs.WorldSchema { name: "", tables: [] },
 		entities: [],
+		entities_write_seq: 0xFFFF_FFFF_FFFF_FFFFu64,
 		table_write_seqs: [],
 		tables: Map.new<str, Map<u64, str>>(),
 		table_entities: Map.new<str, Vec<ecs.Entity>>(),
-		synced_count: 0u64,
 		tables_reencoded: 0u64,
 	}
 }
 
-/// Invalidates every cached table write_seq so the next sync refreshes all tables.
-pub fn plugin.WorldView.mark_dirty(mut view: plugin.WorldView) {
-	for wseq in mut view.table_write_seqs {
-		wseq = 0xFFFF_FFFF_FFFF_FFFFu64
-	}
-}
-
-/// Refreshes `view` from `w: W` in O(tables) when unchanged, re-encoding ONLY tables whose
-/// monotonic `table_write_seq` changed (covering any row index, same-tick writes, and paused edits).
+/// Refreshes `view` from `w: W` in O(tables) with zero allocations when unchanged, refreshing
+/// `entities` whenever `entities_write_seq` advances and re-encoding ONLY tables whose monotonic
+/// `table_write_seq` changed (covering any row index, same-tick writes, resources, and paused edits).
 pub fn plugin.sync_world_view<W: ecs.Reflect>(w: W, mut view: plugin.WorldView) {
-	view.bound = true
 	let tc = ecs.Reflect.table_count(w)
-	let needs_init = view.table_write_seqs.len() != tc
+	let needs_init = !view.bound || view.table_write_seqs.len() != tc
+	view.bound = true
 	if needs_init {
 		view.table_write_seqs = Vec.with_capacity<u64>(tc)
 		for _ in 0u64..tc {
 			view.table_write_seqs.push(0xFFFF_FFFF_FFFF_FFFFu64)
 		}
+		view.entities_write_seq = 0xFFFF_FFFF_FFFF_FFFFu64
 		view.tables = Map.new<str, Map<u64, str>>()
 		view.table_entities = Map.new<str, Vec<ecs.Entity>>()
 	}
-	let any_changed = needs_init
-	if !any_changed {
+	let ewseq = ecs.Reflect.entities_write_seq(w)
+	let ents_changed = needs_init || view.entities_write_seq != ewseq
+	let any_table_changed = needs_init
+	if !any_table_changed {
 		for ti in 0u64..tc {
 			if view.table_write_seqs[ti] != ecs.Reflect.table_write_seq(w, ti) {
-				any_changed = true
+				any_table_changed = true
 				break
 			}
 		}
 	}
-	if !any_changed {
-		let live = ecs.Reflect.live_entities(w)
-		if live.len() != view.entities.len() {
-			view.entities = live
-		}
+	if !ents_changed && !any_table_changed {
+		return ()
+	}
+
+	if ents_changed {
+		view.entities = ecs.Reflect.live_entities(w)
+		view.entities_write_seq = ewseq
+	}
+	if !any_table_changed {
 		return ()
 	}
 
 	view.schema = ecs.Reflect.world_schema(w)
-	view.entities = ecs.Reflect.live_entities(w)
 	for ti in 0u64..tc {
 		let wseq = ecs.Reflect.table_write_seq(w, ti)
 		if !needs_init && view.table_write_seqs[ti] == wseq {
@@ -114,23 +114,34 @@ pub fn plugin.sync_world_view<W: ecs.Reflect>(w: W, mut view: plugin.WorldView) 
 		}
 		view.table_write_seqs[ti] = wseq
 		view.tables_reencoded += 1u64
-		let tname = match ecs.Reflect.table_info(w, ti) {
-			.Some(info) => info.name,
+		let tinfo = ecs.Reflect.table_info(w, ti)
+		let tname = match tinfo {
+			.Some(info) => info.name.clone(),
 			.None => "table_${ti}",
+		}
+		let is_resource = match tinfo {
+			.Some(info) => info.storage == "resource",
+			.None => false,
 		}
 		let row_map = Map.new<u64, str>()
 		let row_ents: Vec<ecs.Entity> = []
-		for ei in 0u64..view.entities.len() {
-			let e = view.entities[ei]
-			if ecs.Reflect.get_json(w, ti, e) is .Some(val) {
-				let _ = row_map.insert(e.to_u64(), val)
-				row_ents.push(e)
+		if is_resource {
+			if ecs.Reflect.get_json(w, ti, ecs.ENTITY_INVALID) is .Some(val) {
+				let _ = row_map.insert(ecs.ENTITY_INVALID.to_u64(), val)
+				row_ents.push(ecs.ENTITY_INVALID)
+			}
+		} else {
+			for ei in 0u64..view.entities.len() {
+				let e = view.entities[ei]
+				if ecs.Reflect.get_json(w, ti, e) is .Some(val) {
+					let _ = row_map.insert(e.to_u64(), val)
+					row_ents.push(e)
+				}
 			}
 		}
 		let _ = view.tables.insert(tname.clone(), move row_map)
 		let _ = view.table_entities.insert(tname, move row_ents)
 	}
-	view.synced_count += 1u64
 }
 
 /// Shared execution context passed into every plugin lifecycle hook.
@@ -215,10 +226,28 @@ pub fn plugin.PluginCtx.world_table_rows(ctx: plugin.PluginCtx, table_name: str)
 	out
 }
 
-/// Queues a JSON write to `(table_name, e)` and updates `ctx.world` immediately so later plugins
-/// in the same stage observe the write before commands flush.
+/// Queues a JSON write to `(table_name, e)` and updates `ctx.world` immediately for component
+/// tables so later plugins in the same stage observe the write before commands flush.
+/// For resource tables (`storage == "resource"`), skips speculative overwrite to avoid mixing
+/// inner `T` JSON with `ecs.Resource<T>` wrapper JSON; resource writes become visible in
+/// `WorldView` on the next stage sync after commands flush.
 pub fn plugin.PluginCtx.world_set_json(mut ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity, json: str) {
 	ctx.commands.set_json(table_name, e, json)
+	let is_resource = false
+	for ti in 0u64..ctx.world.schema.tables.len() {
+		if ctx.world.schema.tables[ti].name == table_name {
+			if ctx.world.schema.tables[ti].storage == "resource" {
+				is_resource = true
+			}
+			if ti < ctx.world.table_write_seqs.len() {
+				ctx.world.table_write_seqs[ti] = 0xFFFF_FFFF_FFFF_FFFFu64
+			}
+			break
+		}
+	}
+	if is_resource {
+		return ()
+	}
 	let row_map = match ctx.world.tables.remove(table_name) {
 		.Some(m) => m,
 		.None => Map.new<u64, str>(),
@@ -245,12 +274,14 @@ pub fn plugin.PluginCtx.world_set<T: std.Json>(mut ctx: plugin.PluginCtx, table_
 pub fn plugin.PluginCtx.world_spawn(mut ctx: plugin.PluginCtx) -> ecs.Entity {
 	let ph = ctx.commands.spawn()
 	ctx.world.entities.push(ph)
+	ctx.world.entities_write_seq = 0xFFFF_FFFF_FFFF_FFFFu64
 	ph
 }
 
 /// Queues despawning `e` in `app.world` and strips `e` from `ctx.world` immediately for the rest of the stage.
 pub fn plugin.PluginCtx.world_despawn(mut ctx: plugin.PluginCtx, e: ecs.Entity) {
 	ctx.commands.despawn(e)
+	ctx.world.entities_write_seq = 0xFFFF_FFFF_FFFF_FFFFu64
 	let kept_ents: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(ctx.world.entities.len())
 	for i in 0u64..ctx.world.entities.len() {
 		if ctx.world.entities[i] != e {
@@ -262,7 +293,9 @@ pub fn plugin.PluginCtx.world_despawn(mut ctx: plugin.PluginCtx, e: ecs.Entity) 
 	for ti in 0u64..ctx.world.schema.tables.len() {
 		let tname = ctx.world.schema.tables[ti].name
 		if ctx.world.tables.remove(tname) is .Some(row_map) {
-			let _ = row_map.remove(key)
+			if row_map.remove(key).is_some() && ti < ctx.world.table_write_seqs.len() {
+				ctx.world.table_write_seqs[ti] = 0xFFFF_FFFF_FFFF_FFFFu64
+			}
 			let _ = ctx.world.tables.insert(tname.clone(), move row_map)
 		}
 		if ctx.world.table_entities.remove(tname) is .Some(tents) {
@@ -586,21 +619,35 @@ pub fn plugin.AppLoop.startup<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut a
 	report
 }
 
-/// Runs `steps` explicit fixed ticks in lockstep with `lp.clock.tick` (used by Studio `sim.step`).
-pub fn plugin.AppLoop.step_fixed_n<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut app: A, steps: u64) {
+/// Runs `steps` explicit fixed ticks in lockstep with `lp.clock.tick`, invoking `on_fixed_step`
+/// right after each `step_fixed_all` tick (used by Studio `sim.step` with `Pool` kernels or service bridges).
+pub fn plugin.AppLoop.step_fixed_n_with<A: plugin.AppRunner>(
+	mut lp: plugin.AppLoop,
+	mut app: A,
+	steps: u64,
+	on_fixed_step: (mut A, u64, f32) -> (),
+) {
 	for _ in 0u64..steps {
 		lp.clock.tick += 1u64
-		lp.ctx.tick = lp.clock.tick
-		lp.ctx.elapsed_s += lp.ctx.fixed_dt.to_f64()
+		let step_tick = lp.clock.tick
+		let step_dt = lp.ctx.fixed_dt
+		lp.ctx.tick = step_tick
+		lp.ctx.elapsed_s += step_dt.to_f64()
 		plugin.AppRunner.step_fixed_all(mut app, mut lp.ctx)
+		on_fixed_step(mut app, step_tick, step_dt)
 		lp.ctx.swap_messages()
 	}
 	lp.ctx.alpha = lp.clock.alpha()
 }
 
+/// Runs `steps` explicit fixed ticks in lockstep with `lp.clock.tick` (used by Studio `sim.step`).
+pub fn plugin.AppLoop.step_fixed_n<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut app: A, steps: u64) {
+	lp.step_fixed_n_with(mut app, steps) { mut _app, _tick, _fdt => {} }
+}
+
 /// Advances one variable-timestep frame with a per-fixed-step callback `on_fixed_step` invoked
 /// right after each `step_fixed_all` tick (allowing `Pool` kernels and hardware service bridges
-/// such as `NavPlugin.step_with_kern`, `AudioPlugin.flush_audio`, or `NetPlugin.flush_transport`
+/// such as `NavPlugin.step_with_kern_synced`, `AudioPlugin.flush_audio`, or `NetPlugin.flush_transport`
 /// to execute once per fixed tick in lockstep with `FixedClock`).
 pub fn plugin.AppLoop.step_frame_with<A: plugin.AppRunner>(
 	mut lp: plugin.AppLoop,

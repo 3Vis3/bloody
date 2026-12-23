@@ -9,7 +9,4 @@ Package {
 		Dep { name: "render" }
 		Dep { name: "agent" }
 	]
-	test_deps: [
-		Dep { name: "verify", source: .Blood }
-	]
 }

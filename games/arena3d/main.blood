@@ -876,18 +876,21 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 	assert(app_a.orbit.last_pulse == app_b.orbit.last_pulse)
 	assert(app_a.telemetry.pulse_messages_seen == 3u64 && app_b.telemetry.pulse_messages_seen == 3u64)
 
-	// Verify step_frame_with runs NavPlugin.step_with_kern under CrowdAvoidKern.Pool once per fixed tick!
+	// Verify step_frame_with runs NavPlugin.step_with_kern_synced under CrowdAvoidKern.Pool once per fixed tick
+	// and updates app_b.world.nav_agents across BOTH ticks (not just plugin-private state)!
 	app_b.nav_mod.auto_serial_step = false
-	let prev_nav_x = app_b.nav_mod.agents.px[0]
+	let prev_world_nav_x = app_b.world.nav_agents.px[0]
+	let prev_world_nav_z = app_b.world.nav_agents.pz[0]
 	provide { std.tasks.Tasks.Deterministic } {
 		provide { nav.CrowdAvoidKern.Pool } {
 			let s_pool = lp_b.step_frame_with(mut app_b, 2.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(4u64), input.HidKeys.empty()) { mut a, step_tick, step_dt =>
-				a.nav_mod.step_with_kern(step_dt, step_tick)
+				a.nav_mod.step_with_kern_synced(mut a.world, step_dt, step_tick)
 			}
 			assert(s_pool == 2u32)
 		}
 	}
-	assert(app_b.nav_mod.agents.px[0] > prev_nav_x)
+	assert(app_b.world.nav_agents.px[0] > prev_world_nav_x + 0.05f32)
+	assert(app_b.world.nav_agents.pz[0] > prev_world_nav_z + 0.05f32)
 	// extract_3d renders both orbital bodies and synced dynamic rigid_bodies!
 	let rw_world = arena3d.extract_3d(app_a.world)
 	assert(rw_world.draws_3d.len() >= 12u64)
@@ -958,19 +961,21 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 	assert(shut_telem_idx >= 0i64 && shut_orbit_idx > shut_telem_idx)
 }
 
-test "arena3d ArenaApp attaches live to agent_native.RpcServer.poll_with_app without world aliasing" {
+test "arena3d ArenaApp attaches live to agent_native.RpcServer.poll_app_with without world aliasing" {
 	provide { std.sys.Net.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "Arena3D")?
 		defer agent_native.RpcServer.close(move srv)
 		let app = arena3d.ArenaApp.new()
+		app.nav_mod.auto_serial_step = false
 		let lp = plugin.AppLoop.new(60u32)
 		assert(lp.startup(mut app).ok)
 		let session = agent.AgentSession.new()
+		let start_nav_x = app.world.nav_agents.px[0]
 
 		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
 		defer agent_native.RpcClient.close(move cli)
 
-		// Pause via Studio RPC, step 2 ticks via sim.step, and drag OrbitPlugin handle over TCP
+		// Pause via Studio RPC, step 2 ticks via sim.step (running Pool nav callback), and drag OrbitPlugin handle over TCP
 		let req1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.pause" })}\n"
 		let req2 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "sim.step", params_json: std.json.encode(agent.StepParams { ticks: 2u64 }) })}\n"
 		let ev_p = std.json.encode(agent.PluginEventEnvelope {
@@ -980,13 +985,20 @@ test "arena3d ArenaApp attaches live to agent_native.RpcServer.poll_with_app wit
 		let req3 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.plugin_event", params_json: ev_p })}\n"
 		std.sys.Net.send(cli.fd, "${req1}${req2}${req3}")?
 
-		for _ in 0u32..4096u32 {
-			let _ = srv.poll_with_app(mut lp, mut app, mut session, 16667u64)
-			if srv.requests_served >= 3u64 { break }
+		provide { std.tasks.Tasks.Deterministic } {
+			provide { nav.CrowdAvoidKern.Pool } {
+				for _ in 0u32..4096u32 {
+					let _ = srv.poll_app_with(mut lp, mut app, mut session, 16667u64) { mut a, step_tick, step_dt =>
+						a.nav_mod.step_with_kern_synced(mut a.world, step_dt, step_tick)
+					}
+					if srv.requests_served >= 3u64 { break }
+				}
+			}
 		}
 		assert(srv.requests_served >= 3u64)
 		assert(srv.paused && lp.ctx.paused)
 		assert(lp.clock.tick == 2u64 && lp.ctx.tick == 2u64 && app.orbit.fixed_ticks == 2u64)
+		assert(app.world.nav_agents.px[0] > start_nav_x + 0.05f32)
 		assert(app.orbit.anchor_x == 0.65f32 && app.orbit.anchor_y == 0.45f32)
 		assert(srv.extensions.contributions.len() == 6u64)
 	}
