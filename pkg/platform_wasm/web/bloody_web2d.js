@@ -175,15 +175,27 @@ uniform sampler2D u_tex;
 out vec4 outColor;
 void main() {
   vec4 texel = texture(u_tex, v_uv);
+  if (v_shape < 0.5) {
+    vec4 c = vec4(v_color.rgb * texel.rgb, v_color.a * texel.a);
+    if (c.a <= 0.005) discard;
+    outColor = c;
+    return;
+  }
+  if (v_shape >= 3.5 && v_shape < 4.5) {
+    vec4 c = texel * v_color;
+    if (c.a <= 0.01) discard;
+    outColor = c;
+    return;
+  }
   vec2 p = v_uv * 2.0 - vec2(1.0, 1.0);
   float r = length(p);
   float alpha = v_color.a;
-  if (v_shape > 0.5 && v_shape < 1.5) {
+  if (v_shape < 1.5) {
     float mask = 1.0 - smoothstep(0.92, 1.0, r);
     if (mask <= 0.01) discard;
     outColor = vec4(v_color.rgb, alpha * mask);
     return;
-  } else if (v_shape >= 1.5 && v_shape < 2.5) {
+  } else if (v_shape < 2.5) {
     float th = v_param <= 0.001 ? 0.34 : v_param;
     float inner_r = clamp(0.96 - th, 0.05, 0.94);
     float aa = min(0.04, th * 0.35);
@@ -193,13 +205,13 @@ void main() {
     if (mask <= 0.01) discard;
     outColor = vec4(v_color.rgb, alpha * mask);
     return;
-  } else if (v_shape >= 2.5 && v_shape < 3.5) {
+  } else if (v_shape < 3.5) {
     float d = abs(p.x) + abs(p.y);
     float mask = 1.0 - smoothstep(0.92, 1.0, d);
     if (mask <= 0.01) discard;
     outColor = vec4(v_color.rgb, alpha * mask);
     return;
-  } else if (v_shape >= 4.5 && v_shape < 5.5) {
+  } else if (v_shape < 5.5) {
     float th = v_param <= 0.001 ? 0.06 : v_param;
     float inner_r = clamp(0.96 - th, 0.05, 0.94);
     float aa = min(0.04, th * 0.35);
@@ -211,12 +223,7 @@ void main() {
     if (mask <= 0.01) discard;
     outColor = vec4(v_color.rgb, alpha * mask);
     return;
-  } else if (v_shape >= 3.5 && v_shape < 4.5) {
-    vec4 c = texel * v_color;
-    if (c.a <= 0.01) discard;
-    outColor = c;
-    return;
-  } else if (v_shape >= 5.5 && v_shape < 6.5) {
+  } else if (v_shape < 6.5) {
     float ang = atan(p.x, -p.y);
     float normalized = (ang < 0.0 ? ang + 6.2831853 : ang) / 6.2831853;
     if (normalized > v_param) discard;
@@ -233,8 +240,22 @@ void main() {
 // ---------------------------------------------------------------------------
 
 function createWebGL2Backend(canvas, textureMap) {
-  const gl = canvas.getContext("webgl2", { alpha: false, antialias: true, premultipliedAlpha: false });
+  const gl = canvas.getContext("webgl2", {
+    alpha: false,
+    antialias: false,
+    powerPreference: "high-performance",
+    premultipliedAlpha: false,
+  });
   if (!gl) return null;
+
+  let isSoftware = false;
+  try {
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    if (dbg) {
+      const r = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
+      isSoftware = /SwiftShader|llvmpipe|Software|Basic Render/i.test(r);
+    }
+  } catch (_) {}
 
   function compileShader(type, src) {
     const sh = gl.createShader(type);
@@ -333,6 +354,7 @@ function createWebGL2Backend(canvas, textureMap) {
 
   return {
     kind: "WebGL2",
+    isSoftware,
     gl,
     uploadTexture(id, source) {
       uploadTexture(id, source);
@@ -359,8 +381,8 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       if (byteLen > vboCapacity) {
         vboCapacity = Math.max(byteLen * 2, 512 * 1024);
-        gl.bufferData(gl.ARRAY_BUFFER, vboCapacity, gl.DYNAMIC_DRAW);
       }
+      gl.bufferData(gl.ARRAY_BUFFER, vboCapacity, gl.STREAM_DRAW);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, bytes.subarray(0, byteLen));
     },
     setBlend(mode) { applyBlend(mode); },
@@ -632,6 +654,7 @@ export async function createBloodyWeb2D(canvas, textureMap) {
 
   return {
     backend: backend.kind,
+    isSoftware: !!backend.isSoftware,
     stats,
     setTexture(id, source) { backend.uploadTexture(id, source); },
     executeFrame(memory, ptr, len) {

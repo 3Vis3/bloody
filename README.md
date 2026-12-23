@@ -72,7 +72,7 @@ Thirteen game packages under `games/` exercise every engine layer without encodi
 
 Prerequisites: Blood `v0.0.19` on `PATH`, Clang 16+, `lld` (`ld.lld` and `wasm-ld`), and `wgpu-native` v29 in `/usr/local` for native GPU builds.
 
-1. Check all packages and run the full test suite (`122` tests across `pkg/` and `games/`):
+1. Check all packages and run the full test suite (`146` tests across `pkg/` and `games/`):
 
 ```sh
 blood check

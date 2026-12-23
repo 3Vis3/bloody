@@ -318,14 +318,15 @@ async function boot() {
   writeFontDescToWasm(exp.memory, fptr, fontUiSolid.desc, 202);
   exp.apply_font_desc(2, 202);
 
-  fitCanvasDpr(canvas, 2.0);
-  exp.set_canvas(canvas.width, canvas.height, Math.min(window.devicePixelRatio || 1, 2.0));
+  const web2d = await createBloodyWeb2D(canvas, textures);
+  const maxDpr = web2d.isSoftware ? 1.0 : 2.0;
+  const initDpr = fitCanvasDpr(canvas, maxDpr);
+  exp.set_canvas(canvas.width, canvas.height, initDpr);
   window.addEventListener("resize", () => {
-    const dpr = fitCanvasDpr(canvas, 2.0);
+    const dpr = fitCanvasDpr(canvas, maxDpr);
     exp.set_canvas(canvas.width, canvas.height, dpr);
   });
 
-  const web2d = await createBloodyWeb2D(canvas, textures);
   backendEl.textContent = web2d.backend;
   statusEl.classList.add("hidden");
 
