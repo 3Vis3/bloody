@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brainrot Inferno</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=Fugaz+One&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #080b14;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #game {
+    width: min(100vw, 100vh * 16 / 9);
+    aspect-ratio: 16 / 9;
+    background: #080b14;
+    display: block;
+    touch-action: none;
+    outline: none;
+  }
+  #status {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #080b14;
+    color: #8b8b95;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+    z-index: 10;
+    transition: opacity 0.25s ease;
+  }
+  #status.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" tabindex="0"></canvas>
+<div id="status">Loading...</div>
+
+<script type="module">
+import { createBloodyWeb2D, createProceduralTextures } from "/engine/bloody_web2d.js";
+import { BloodyWebAudio } from "/engine/bloody_webaudio.js";
+import { buildWebFontAtlas, writeFontDescToWasm } from "/engine/bloody_webfont.js";
+import { attachWebInput, fitCanvasDpr, createFixedLoop, setCursorStyle } from "/engine/bloody_webinput.js";
+
+// ---------------------------------------------------------------------------
+// Deterministic art atlas slots 100..133 (matches lib.blood wasm_art_atlas)
+// ---------------------------------------------------------------------------
+const ART_FILES = [
+  [100, "/art/voragini.webp"],
+  [101, "/art/scorci.webp"],
+  [102, "/art/cotto.webp"],
+  [103, "/art/moka.webp"],
+  [104, "/art/squadra.webp"],
+  [105, "/art/brigata.webp"],
+  [106, "/art/mantelli.webp"],
+  [107, "/art/utensili.webp"],
+  [108, "/art/demoni.webp"],
+  [109, "/art/dogana.webp"],
+  [110, "/art/ostacoli.webp"],
+  [111, "/art/archi.webp"],
+  [112, "/art/reliquie.webp"],
+  [113, "/art/colazione.webp"],
+  [114, "/art/icone.webp"],
+  [115, "/art/doni.webp"],
+  [116, "/art/inferno-ampio.webp"],
+  [117, "/art/verticale.webp"],
+  [118, "/art/marchio.webp"],
+  [119, "/art/azioni.webp"],
+  [120, "/art/bar.webp"],
+  [121, "/art/bar-verticale.webp"],
+  [122, "/art/bottegai.webp"],
+  [123, "/art/clienti.webp"],
+  [124, "/art/compagni.webp"],
+  [125, "/art/dei.webp"],
+  [126, "/art/evocazioni.webp"],
+  [127, "/art/storie.webp"],
+  [128, "/art/colosseo.webp"],
+  [129, "/art/abissi.webp"],
+  [130, "/art/vesuvio.webp"],
+  [131, "/art/portico.webp"],
+  [132, "/art/laguna.webp"],
+  [133, "/art/fucina.webp"],
+];
+
+const STORAGE_KEY = "inferno:profilo:v2";
+
+// Gamepad button bits (match input.PAD_*)
+const PAD_SOUTH = 1 << 0, PAD_EAST = 1 << 1, PAD_WEST = 1 << 2, PAD_NORTH = 1 << 3;
+const PAD_LB = 1 << 4, PAD_RB = 1 << 5;
+const PAD_DPAD_UP = 1 << 10, PAD_DPAD_DOWN = 1 << 11, PAD_DPAD_LEFT = 1 << 12, PAD_DPAD_RIGHT = 1 << 13;
+
+// ---------------------------------------------------------------------------
+// Procedural WebAudio music synthesis — clean looping buffers for tracks 1..7
+// ---------------------------------------------------------------------------
+
+function synthTrack(ctx, trackId) {
+  const sr = ctx.sampleRate;
+  const bpmTable = { 1: 72, 2: 96, 3: 120, 4: 108, 5: 132, 6: 100, 7: 144 };
+  const rootTable = { 1: 220.0, 2: 196.0, 3: 164.81, 4: 174.61, 5: 146.83, 6: 130.81, 7: 110.0 };
+  const bpm = bpmTable[trackId] || 100;
+  const root = rootTable[trackId] || 220.0;
+  const beatSec = 60.0 / bpm;
+  const bars = 4;
+  const beatsPerBar = 4;
+  const totalSec = beatSec * beatsPerBar * bars;
+  const frames = Math.floor(totalSec * sr);
+  const buf = ctx.createBuffer(2, frames, sr);
+  const L = buf.getChannelData(0);
+  const R = buf.getChannelData(1);
+
+  // Minorpentatonic scale ratios for a dark Italian folk feel
+  const scale = [1.0, 1.2, 1.335, 1.5, 1.78, 2.0];
+  const bassPattern = [0, 0, 3, 0, 0, 4, 3, 0];
+  const leadPattern = [0, 2, 4, 3, 5, 4, 2, 1, 0, 2, 3, 4, 5, 3, 2, 0];
+
+  const totalBeats = beatsPerBar * bars;
+  for (let beat = 0; beat < totalBeats; beat++) {
+    const t0 = beat * beatSec;
+    const startFrame = Math.floor(t0 * sr);
+    const endFrame = Math.min(frames, Math.floor((t0 + beatSec) * sr));
+
+    // Bass: root-fifth pulse on each beat
+    const bassNote = root * 0.5 * scale[bassPattern[beat % bassPattern.length] % scale.length];
+    // Lead: plucked melody on eighth notes
+    for (let eighth = 0; eighth < 2; eighth++) {
+      const noteIdx = leadPattern[(beat * 2 + eighth) % leadPattern.length];
+      const leadFreq = root * 2.0 * scale[noteIdx % scale.length];
+      const noteStart = startFrame + Math.floor(eighth * beatSec * 0.5 * sr);
+      const noteEnd = Math.min(endFrame, noteStart + Math.floor(beatSec * 0.5 * sr));
+      const dur = Math.max(1, noteEnd - noteStart);
+      for (let i = 0; i < dur; i++) {
+        const t = i / sr;
+        const env = Math.exp(-t * 6.0) * (1.0 - Math.exp(-t * 200.0));
+        // Plucked string: fundamental + harmonics with slight detune
+        const s =
+          Math.sin(2 * Math.PI * leadFreq * t) * 0.5 +
+          Math.sin(2 * Math.PI * leadFreq * 2.01 * t) * 0.25 +
+          Math.sin(2 * Math.PI * leadFreq * 3.02 * t) * 0.12;
+        const idx = noteStart + i;
+        if (idx < frames) {
+          const pan = 0.3 * Math.sin(2 * Math.PI * t * 0.5 + beat);
+          L[idx] += s * env * 0.12 * (1.0 - pan);
+          R[idx] += s * env * 0.12 * (1.0 + pan);
+        }
+      }
+    }
+
+    // Bass drum thump on beats 0 and 2 of each bar
+    if (beat % 4 === 0 || beat % 4 === 2) {
+      const dur = Math.floor(beatSec * 0.25 * sr);
+      for (let i = 0; i < dur; i++) {
+        const t = i / sr;
+        const env = Math.exp(-t * 18.0);
+        const freq = 55.0 * Math.exp(-t * 8.0) + 30.0;
+        const s = Math.sin(2 * Math.PI * freq * t) * env * 0.5;
+        const idx = startFrame + i;
+        if (idx < frames) { L[idx] += s; R[idx] += s; }
+      }
+    }
+
+    // Bass line under everything
+    {
+      const dur = Math.floor(beatSec * 0.9 * sr);
+      for (let i = 0; i < dur; i++) {
+        const t = i / sr;
+        const env = Math.exp(-t * 3.0) * (1.0 - Math.exp(-t * 80.0));
+        const s =
+          Math.sin(2 * Math.PI * bassNote * t) * 0.6 +
+          Math.sin(2 * Math.PI * bassNote * 2.0 * t) * 0.2;
+        const idx = startFrame + i;
+        if (idx < frames) { L[idx] += s * env * 0.18; R[idx] += s * env * 0.18; }
+      }
+    }
+
+    // Hi-hat tick on off-beats
+    if (beat % 2 === 1) {
+      const dur = Math.floor(beatSec * 0.08 * sr);
+      for (let i = 0; i < dur; i++) {
+        const t = i / sr;
+        const env = Math.exp(-t * 60.0);
+        const s = (Math.random() * 2 - 1) * env * 0.06;
+        const idx = startFrame + i;
+        if (idx < frames) { L[idx] += s; R[idx] += s; }
+      }
+    }
+  }
+
+  // Soft limiter + fade edges for clean looping
+  const fadeFrames = Math.floor(sr * 0.02);
+  for (let i = 0; i < frames; i++) {
+    let l = L[i], r = R[i];
+    l = Math.tanh(l * 1.2) * 0.7;
+    r = Math.tanh(r * 1.2) * 0.7;
+    if (i < fadeFrames) { const g = i / fadeFrames; l *= g; r *= g; }
+    if (i > frames - fadeFrames) { const g = (frames - i) / fadeFrames; l *= g; r *= g; }
+    L[i] = l; R[i] = r;
+  }
+  return buf;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+async function loadArtBitmaps() {
+  const map = new Map();
+  await Promise.all(ART_FILES.map(async ([id, url]) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
+    const blob = await res.blob();
+    const bmp = await createImageBitmap(blob);
+    map.set(id, bmp);
+  }));
+  return map;
+}
+
+async function waitForFonts(timeoutMs = 3000) {
+  if (!document.fonts || !document.fonts.ready) return;
+  await Promise.race([
+    document.fonts.ready,
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return bytes;
+}
+
+function bytesToHex(bytes) {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+async function boot() {
+  const canvas = document.getElementById("game");
+  const statusEl = document.getElementById("status");
+
+  const [wasmResp, bmpMap] = await Promise.all([
+    fetch("/brainrot_web.wasm"),
+    loadArtBitmaps(),
+    waitForFonts(),
+  ]);
+  if (!wasmResp.ok) throw new Error(`Failed to fetch /brainrot_web.wasm (${wasmResp.status})`);
+  const { instance } = await WebAssembly.instantiate(await wasmResp.arrayBuffer(), {});
+  const exp = instance.exports;
+  if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
+  if ((exp.init() >>> 0) !== 1) throw new Error("brainrot_wasm init failed");
+
+  // Load persisted profile from localStorage into Wasm storage buffer
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) {
+      const bytes = hexToBytes(saved);
+      const sptr = exp.storage_ptr() >>> 0;
+      const mem = new Uint8Array(exp.memory.buffer, sptr, bytes.length);
+      mem.set(bytes);
+      exp.storage_load(bytes.length);
+    }
+  } catch (e) { /* ignore corrupted save */ }
+
+  const textures = createProceduralTextures();
+  for (const [id, bmp] of bmpMap) textures.set(id, bmp);
+
+  // Build 3 font atlases: 200 (display), 201 (UI outlined), 202 (UI solid)
+  const fontDisplay = buildWebFontAtlas({
+    family: "'Fugaz One', 'Barlow Condensed', system-ui, sans-serif",
+    weight: "400",
+    pixelSize: 44,
+    outlinePx: 3,
+    outlineColor: "rgba(9, 10, 21, 0.96)",
+  });
+  const fontUi = buildWebFontAtlas({
+    family: "'Barlow Condensed', system-ui, sans-serif",
+    weight: "800",
+    pixelSize: 42,
+    outlinePx: 2.5,
+    outlineColor: "rgba(9, 10, 21, 0.94)",
+  });
+  const fontUiSolid = buildWebFontAtlas({
+    family: "'Barlow Condensed', system-ui, sans-serif",
+    weight: "700",
+    pixelSize: 42,
+    outlinePx: 0,
+  });
+
+  textures.set(200, fontDisplay.canvas);
+  textures.set(201, fontUi.canvas);
+  textures.set(202, fontUiSolid.canvas);
+
+  const fptr = exp.font_desc_ptr() >>> 0;
+  writeFontDescToWasm(exp.memory, fptr, fontDisplay.desc, 200);
+  exp.apply_font_desc(0, 200);
+  writeFontDescToWasm(exp.memory, fptr, fontUi.desc, 201);
+  exp.apply_font_desc(1, 201);
+  writeFontDescToWasm(exp.memory, fptr, fontUiSolid.desc, 202);
+  exp.apply_font_desc(2, 202);
+
+  const web2d = await createBloodyWeb2D(canvas, textures);
+  const maxDpr = web2d.isSoftware ? 1.0 : 2.0;
+  const initDpr = fitCanvasDpr(canvas, maxDpr);
+  exp.set_canvas(canvas.width, canvas.height, initDpr);
+  window.addEventListener("resize", () => {
+    const dpr = fitCanvasDpr(canvas, maxDpr);
+    exp.set_canvas(canvas.width, canvas.height, dpr);
+  });
+
+  statusEl.classList.add("hidden");
+
+  // -------------------------------------------------------------------------
+  // Audio: unlock on first gesture, synthesize + register tracks 1..7
+  // -------------------------------------------------------------------------
+  const audio = new BloodyWebAudio();
+  let audioUnlocked = false;
+  const ensureAudio = async () => {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    try {
+      await audio.unlock();
+      for (let trackId = 1; trackId <= 7; trackId++) {
+        const buf = synthTrack(audio.ctx, trackId);
+        audio.registerTrack(trackId, buf);
+      }
+    } catch (e) { /* audio unavailable */ }
+  };
+
+  // -------------------------------------------------------------------------
+  // Keyboard action bitmask:
+  //   bit 0 (1):   KeyJ / KeyF / KeyZ       (attack)
+  //   bit 1 (2):   Space / ShiftLeft/Right  (dash)
+  //   bit 2 (4):   KeyK / KeyE / KeyX       (espresso)
+  //   bit 3 (8):   Digit1                   (opt1)
+  //   bit 4 (16):  Digit2                   (opt2)
+  //   bit 5 (32):  Digit3                   (opt3)
+  //   bit 6 (64):  KeyR                     (redraw/restart)
+  //   bit 7 (128): Escape / KeyP            (pause)
+  //   bit 8 (256): Enter                    (confirm)
+  // -------------------------------------------------------------------------
+  function keyboardButtons(keys) {
+    let b = 0;
+    if (keys.has("KeyJ") || keys.has("KeyF") || keys.has("KeyZ")) b |= 1;
+    if (keys.has("Space") || keys.has("ShiftLeft") || keys.has("ShiftRight")) b |= 2;
+    if (keys.has("KeyK") || keys.has("KeyE") || keys.has("KeyX")) b |= 4;
+    if (keys.has("Digit1")) b |= 8;
+    if (keys.has("Digit2")) b |= 16;
+    if (keys.has("Digit3")) b |= 32;
+    if (keys.has("KeyR")) b |= 64;
+    if (keys.has("Escape") || keys.has("KeyP")) b |= 128;
+    if (keys.has("Enter")) b |= 256;
+    return b;
+  }
+
+  // Key tap latching: capture fast key presses between fixed steps
+  let latchedKeyButtons = 0;
+  const KEY_TAP_MAP = {
+    KeyJ: 1, KeyF: 1, KeyZ: 1,
+    Space: 2, ShiftLeft: 2, ShiftRight: 2,
+    KeyK: 4, KeyE: 4, KeyX: 4,
+    Digit1: 8, Digit2: 16, Digit3: 32,
+    KeyR: 64, Escape: 128, KeyP: 128, Enter: 256,
+  };
+
+  let wheelDelta = 0;
+
+  const inputMgr = attachWebInput(canvas, {
+    onKeyDown(code) {
+      ensureAudio();
+      const bit = KEY_TAP_MAP[code];
+      if (bit) latchedKeyButtons |= bit;
+    },
+    onPointerMove(x, y) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const p = inputMgr.getPointer();
+        exp.set_pointer(x / rect.width, y / rect.height, p.buttons, 0);
+      }
+    },
+    onPointerDown(x, y, bit) {
+      ensureAudio();
+      canvas.focus();
+      const rect = canvas.getBoundingClientRect();
+      const nx = rect.width > 0 ? x / rect.width : 0.5;
+      const ny = rect.height > 0 ? y / rect.height : 0.5;
+      const p = inputMgr.getPointer();
+      exp.set_pointer(nx, ny, p.buttons, 0);
+    },
+    onPointerUp(x, y) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const p = inputMgr.getPointer();
+        exp.set_pointer(x / rect.width, y / rect.height, p.buttons, 0);
+      }
+    },
+    onWheel(delta) {
+      wheelDelta += delta;
+    },
+  });
+
+  // -------------------------------------------------------------------------
+  // Fixed-timestep loop with STRICT step/render separation.
+  //   stepSimOnce:  pure simulation (step_sim) + audio drain + profile persist
+  //   renderFrameOnce: ONE render_frame per display frame + web2d.executeFrame
+  // -------------------------------------------------------------------------
+
+  let fpsFrames = 0;
+  let fpsAccum = 0;
+  let fpsValue = 0;
+  let lastFpsTs = performance.now();
+
+  function stepSimOnce() {
+    const keys = inputMgr.keysDown;
+    let ax = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+    let ay = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
+    let btns = keyboardButtons(keys) | latchedKeyButtons;
+    latchedKeyButtons = 0;
+
+    const pads = inputMgr.pollGamepads();
+    if (pads) {
+      for (let s = 0; s < 4; s++) {
+        const st = pads[s];
+        if (st && st.connected) {
+          exp.set_gamepad(s, 1, st.buttons >>> 0, st.lx, st.ly, st.rx, st.ry, st.lt, st.rt);
+          if (s === 0) {
+            if (Math.abs(st.lx) > 0.15) ax = st.lx;
+            if (Math.abs(st.ly) > 0.15) ay = st.ly;
+            if (st.buttons & PAD_DPAD_LEFT) ax = -1;
+            if (st.buttons & PAD_DPAD_RIGHT) ax = 1;
+            if (st.buttons & PAD_DPAD_UP) ay = -1;
+            if (st.buttons & PAD_DPAD_DOWN) ay = 1;
+            if ((st.buttons & PAD_WEST) || st.rt > 0.35) btns |= 1;
+            if (st.buttons & (PAD_SOUTH | PAD_RB)) btns |= 2;
+            if (st.buttons & (PAD_NORTH | PAD_LB)) btns |= 4;
+          }
+          const rawPads = navigator.getGamepads();
+          const gp = rawPads[s];
+          if (gp && gp.vibrationActuator) {
+            const ms = exp.pop_rumble_ms(s) >>> 0;
+            if (ms > 0) {
+              gp.vibrationActuator.playEffect("dual-rumble", {
+                startDelay: 0,
+                duration: ms,
+                strongMagnitude: Math.max(0, Math.min(1, exp.rumble_low(s))),
+                weakMagnitude: Math.max(0, Math.min(1, exp.rumble_high(s))),
+              }).catch(() => {});
+            }
+          }
+        } else {
+          exp.set_gamepad(s, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+      }
+    }
+
+    // Flush accumulated wheel delta into pointer state
+    if (wheelDelta !== 0) {
+      const p = inputMgr.getPointer();
+      const rect = canvas.getBoundingClientRect();
+      const nx = rect.width > 0 ? p.x / rect.width : 0.5;
+      const ny = rect.height > 0 ? p.y / rect.height : 0.5;
+      exp.set_pointer(nx, ny, p.buttons, wheelDelta);
+      wheelDelta = 0;
+    }
+
+    // PURE SIMULATION STEP — never touches the GPU command buffer
+    exp.step_sim(ax, ay, btns >>> 0);
+
+    // Drain audio events produced by this sim step
+    const alen = exp.audio_len() >>> 0;
+    if (alen > 0) {
+      const aptr = exp.audio_ptr() >>> 0;
+      audio.drainEvents(exp.memory, aptr, alen);
+    }
+
+    // Persist dirty profile to localStorage
+    const dirtyLen = exp.storage_take_dirty() >>> 0;
+    if (dirtyLen > 0) {
+      try {
+        const sptr = exp.storage_ptr() >>> 0;
+        const bytes = new Uint8Array(exp.memory.buffer, sptr, dirtyLen);
+        localStorage.setItem(STORAGE_KEY, bytesToHex(bytes));
+      } catch (e) { /* storage full or unavailable */ }
+    }
+
+    // Update canvas cursor from engine hint
+    setCursorStyle(canvas, exp.get_cursor() >>> 0);
+  }
+
+  function renderFrameOnce() {
+    // ONE render_frame per display frame — owns the entire GPU cmd buffer
+    const cmdLen = exp.render_frame() >>> 0;
+    if (cmdLen > 0) {
+      const cmdPtr = exp.cmd_ptr() >>> 0;
+      web2d.executeFrame(exp.memory, cmdPtr, cmdLen);
+    }
+
+    // Rolling FPS measurement
+    const now = performance.now();
+    fpsFrames++;
+    fpsAccum += now - lastFpsTs;
+    lastFpsTs = now;
+    if (fpsAccum >= 500) {
+      fpsValue = Math.round((fpsFrames * 1000) / fpsAccum);
+      fpsFrames = 0;
+      fpsAccum = 0;
+    }
+  }
+
+  // Live stats for automated browser testing (zero visible UI)
+  window.__brainrot = {
+    exp,
+    getStats: () => ({
+      backend: web2d.backend,
+      fps: fpsValue,
+      runs: exp.last_runs() >>> 0,
+      verts: exp.last_verts() >>> 0,
+      screen: exp.screen_num() >>> 0,
+      stage: exp.stage_num() >>> 0,
+      phase: exp.phase_num() >>> 0,
+      gold: exp.profile_gold() >>> 0,
+      audioPlays: exp.audio_plays() >>> 0,
+    }),
+  };
+
+  // Run one initial sim step so state is ready before the first render
+  stepSimOnce();
+  const loop = createFixedLoop({
+    stepHz: 60,
+    maxSteps: 4,
+    onStep: stepSimOnce,
+    onRender: renderFrameOnce,
+  });
+  loop.start();
+}
+
+boot().catch((err) => {
+  const el = document.getElementById("status");
+  el.textContent = `Error: ${err.message}`;
+  el.classList.remove("hidden");
+  console.error(err);
+});
+</script>
+</body>
+</html>
