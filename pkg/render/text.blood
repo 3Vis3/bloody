@@ -50,6 +50,56 @@ pub fn render.FontAtlas.fallback() -> render.FontAtlas {
 	}
 }
 
+priv fn read_u32_le_at(bytes: [u8], off: u64) -> u32 {
+	let b0 = bytes[off].to_u32()
+	let b1 = bytes[off + 1u64].to_u32()
+	let b2 = bytes[off + 2u64].to_u32()
+	let b3 = bytes[off + 3u64].to_u32()
+	b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn read_f32_le_at(bytes: [u8], off: u64) -> f32 {
+	std.f32.from_bits(read_u32_le_at(bytes, off))
+}
+
+/// Parses an 800-byte LE binary font descriptor (e.g. from a browser Canvas2D rasterizer)
+/// into a proportional `FontAtlas`. `tex_id` overrides the descriptor's stored id when nonzero.
+pub fn render.FontAtlas.from_wasm_desc(desc: [u8], tex_id: u32) -> render.FontAtlas {
+	if desc.len() < 800u64 {
+		return render.FontAtlas.fallback()
+	}
+	let desc_tex = read_u32_le_at(desc, 0u64)
+	let effective_tex = if tex_id != 0u32 { tex_id } else { desc_tex }
+	let cols = read_u32_le_at(desc, 4u64)
+	let rows = read_u32_le_at(desc, 8u64)
+	let cell_w = read_f32_le_at(desc, 12u64)
+	let cell_h = read_f32_le_at(desc, 16u64)
+	let pixel_size = read_f32_le_at(desc, 20u64)
+	let baseline_ratio = read_f32_le_at(desc, 24u64)
+	let origin_x_ratio = read_f32_le_at(desc, 28u64)
+	let advances: Vec<f32> = Vec.with_capacity<f32>(96u64)
+	for i in 0..96u64 {
+		advances.push(read_f32_le_at(desc, 32u64 + i * 4u64))
+	}
+	let bearing_x: Vec<f32> = Vec.with_capacity<f32>(96u64)
+	for i in 0..96u64 {
+		bearing_x.push(read_f32_le_at(desc, 416u64 + i * 4u64))
+	}
+	render.FontAtlas {
+		tex_id: effective_tex,
+		cols: cols,
+		rows: rows,
+		cell_w: cell_w,
+		cell_h: cell_h,
+		pixel_size: pixel_size,
+		baseline_ratio: baseline_ratio,
+		origin_x_ratio: origin_x_ratio,
+		advances: advances,
+		bearing_x: bearing_x,
+		valid: cols > 0u32 && rows > 0u32 && pixel_size > 0.0f32,
+	}
+}
+
 pub fn render.FontAtlas.from_data(mut rw: render.RenderWorld, move data: render.FontAtlasData) -> render.FontAtlas {
 	let tex_id = rw.register_texture(move data.texture)
 	render.FontAtlas {
@@ -199,6 +249,132 @@ pub fn render.push_text_px(
 		}
 		pen_x = pen_x + adv_px
 	}
+}
+
+priv fn codepoint_u32(ch: u32) -> u32 { ch }
+
+/// Draws proportional TrueType text (or fallback bitmap text) word-wrapped to `max_w_px`.
+/// Returns the number of lines drawn.
+pub fn render.push_text_wrapped_px(
+	mut rw: render.RenderWorld,
+	font: render.FontAtlas,
+	x_px: f32,
+	y_px: f32,
+	max_w_px: f32,
+	height_px: f32,
+	line_step_px: f32,
+	text: str,
+	color: render.Color,
+	view_w: f32,
+	view_h: f32,
+) -> u32 {
+	let cps: Vec<u32> = Vec.with_capacity<u32>(160u64)
+	let advs: Vec<f32> = Vec.with_capacity<f32>(160u64)
+	for ch in text.chars() {
+		let cp = codepoint_u32(ch)
+		cps.push(cp)
+		let adv = if !font.valid {
+			height_px * 0.62f32
+		} else {
+			slot_advance(font, glyph_slot(cp)) * height_px
+		}
+		advs.push(adv)
+	}
+	let total_n = cps.len()
+	if total_n == 0u64 { return 0u32 }
+
+	let scale = if font.valid { height_px / font.pixel_size } else { 1.0f32 }
+	let quad_w = font.cell_w * scale
+	let quad_h = font.cell_h * scale
+	let origin_x_px = font.cell_w * font.origin_x_ratio * scale
+	let baseline_cell_px = font.cell_h * font.baseline_ratio
+	let atlas_w = font.cols.to_f32() * font.cell_w
+	let atlas_h = font.rows.to_f32() * font.cell_h
+	let eps_u = if atlas_w > 0.0f32 { 0.5f32 / atlas_w } else { 0.0f32 }
+	let eps_v = if atlas_h > 0.0f32 { 0.5f32 / atlas_h } else { 0.0f32 }
+	let inv_cols = if font.cols > 0u32 { 1.0f32 / font.cols.to_f32() } else { 1.0f32 }
+	let inv_rows = if font.rows > 0u32 { 1.0f32 / font.rows.to_f32() } else { 1.0f32 }
+
+	let lines: u32 = 0u32
+	let idx: u64 = 0u64
+	let cur_y = y_px
+	while idx < total_n {
+		// Skip leading spaces on wrapped lines
+		while idx < total_n && cps[idx] == 32u32 {
+			idx += 1u64
+		}
+		if idx >= total_n { break }
+		let line_start = idx
+		let line_end = idx
+		let last_space = idx
+		let has_space = false
+		let w_acc = 0.0f32
+		while idx < total_n {
+			let ch = cps[idx]
+			if ch == 10u32 {
+				line_end = idx
+				idx += 1u64
+				break
+			}
+			let cw = advs[idx]
+			if ch == 32u32 {
+				last_space = idx
+				has_space = true
+			}
+			if w_acc + cw > max_w_px && idx > line_start {
+				if has_space && last_space > line_start {
+					line_end = last_space
+					idx = last_space + 1u64
+				} else {
+					line_end = idx
+				}
+				break
+			}
+			w_acc = w_acc + cw
+			idx += 1u64
+			line_end = idx
+		}
+		// Trim trailing spaces
+		while line_end > line_start && cps[line_end - 1u64] == 32u32 {
+			line_end -= 1u64
+		}
+
+		// Render glyphs in [line_start, line_end)
+		if font.valid {
+			let cell_top_y = cur_y - (baseline_cell_px - font.pixel_size * 0.80f32) * scale
+			let pen_x = x_px
+			for gi in line_start..line_end {
+				let slot = glyph_slot(cps[gi])
+				let adv_px = advs[gi]
+				if slot > 0u32 {
+					let col = (slot % font.cols).to_f32()
+					let row = (slot / font.cols).to_f32()
+					let u0 = col * inv_cols + eps_u
+					let u1 = (col + 1.0f32) * inv_cols - eps_u
+					let v0 = row * inv_rows + eps_v
+					let v1 = (row + 1.0f32) * inv_rows - eps_v
+					let qx0 = pen_x - origin_x_px
+					let qy0 = cell_top_y
+					let qx1 = qx0 + quad_w
+					let qy1 = qy0 + quad_h
+					let (nx0, ny0) = ui_px_to_ndc(qx0, qy0, view_w, view_h)
+					let (nx1, ny1) = ui_px_to_ndc(qx1, qy0, view_w, view_h)
+					let (nx2, ny2) = ui_px_to_ndc(qx1, qy1, view_w, view_h)
+					let (nx3, ny3) = ui_px_to_ndc(qx0, qy1, view_w, view_h)
+					rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, font.tex_id, u0, v0, u1, v1, color, false)
+				}
+				pen_x = pen_x + adv_px
+			}
+		} else {
+			let (nx, ny) = ui_px_to_ndc(x_px, cur_y, view_w, view_h)
+			rw.push_text_2d(nx, ny, (height_px * 0.62f32) / (view_w * 0.5f32), height_px / (view_h * 0.5f32), text, color)
+			lines += 1u32
+			break
+		}
+		lines += 1u32
+		cur_y = cur_y + line_step_px
+	}
+	lines
 }
 
 priv fn push_rect_px(mut rw: render.RenderWorld, x: f32, y: f32, w: f32, h: f32, color: render.Color, view_w: f32, view_h: f32) {
@@ -394,4 +570,65 @@ test "render.FontAtlas fallback and UI primitives emit valid quads" {
 	render.push_rounded_panel_px(mut rw, 20.0f32, 20.0f32, 200.0f32, 60.0f32, 8.0f32, 2.0f32, render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.85f32), render.Color.rgb(0.95f32, 0.74f32, 0.30f32), 1280.0f32, 720.0f32)
 	render.push_bevel_bar_px(mut rw, 40.0f32, 100.0f32, 220.0f32, 22.0f32, 6.0f32, 0.75f32, render.Color.rgb(1.0f32, 0.36f32, 0.25f32), render.Color.rgb(0.75f32, 0.12f32, 0.16f32), render.Color.rgb(0.25f32, 0.12f32, 0.18f32), render.Color.rgb(0.95f32, 0.74f32, 0.30f32), 1280.0f32, 720.0f32)
 	assert(rw.quads_2d.len() > 25u64)
+}
+
+priv fn put_u32_le_at(mut buf: Vec<u8>, off: u64, v: u32) {
+	buf[off] = (v & 0xFFu32).to_u8()
+	buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+	buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+	buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_f32_le_at(mut buf: Vec<u8>, off: u64, v: f32) {
+	put_u32_le_at(mut buf, off, std.f32.to_bits(v))
+}
+
+test "render.FontAtlas.from_wasm_desc parses proportional advances for iii vs WWW" {
+	// Build an 800-byte LE descriptor with distinct advances for 'i' (slot 73) and 'W' (slot 55)
+	let desc: Vec<u8> = Vec.with_capacity<u8>(800u64)
+	for _ in 0..800u64 { desc.push(0u8) }
+
+	// Header
+	put_u32_le_at(mut desc, 0u64, 42u32)       // reserved/tex_id
+	put_u32_le_at(mut desc, 4u64, 16u32)       // cols
+	put_u32_le_at(mut desc, 8u64, 6u32)        // rows
+	put_f32_le_at(mut desc, 12u64, 16.0f32)    // cell_w
+	put_f32_le_at(mut desc, 16u64, 20.0f32)    // cell_h
+	put_f32_le_at(mut desc, 20u64, 16.0f32)    // pixel_size
+	put_f32_le_at(mut desc, 24u64, 0.80f32)    // baseline_ratio
+	put_f32_le_at(mut desc, 28u64, 0.0f32)     // origin_x_ratio
+
+	// Advances: slot 73 = 'i' (105 - 32), slot 55 = 'W' (87 - 32)
+	for i in 0..96u64 {
+		put_f32_le_at(mut desc, 32u64 + i * 4u64, 0.5f32)
+	}
+	put_f32_le_at(mut desc, 32u64 + 73u64 * 4u64, 0.25f32)  // 'i' advance
+	put_f32_le_at(mut desc, 32u64 + 55u64 * 4u64, 0.95f32)  // 'W' advance
+
+	let font = render.FontAtlas.from_wasm_desc(desc.view_of(), 0u32)
+	assert(font.valid)
+	assert(font.tex_id == 42u32)
+	assert(font.cols == 16u32 && font.rows == 6u32)
+
+	// tex_id argument overrides descriptor
+	let font2 = render.FontAtlas.from_wasm_desc(desc.view_of(), 7u32)
+	assert(font2.tex_id == 7u32)
+
+	// Proportional measurement: "iii" should be much narrower than "WWW"
+	let w_iii = render.measure_text_px(font, "iii", 16.0f32)
+	let w_www = render.measure_text_px(font, "WWW", 16.0f32)
+	// iii = 3 * 0.25 * 16 = 12.0
+	// WWW = 3 * 0.95 * 16 = 45.6
+	assert(w_iii > 11.0f32 && w_iii < 13.0f32)
+	assert(w_www > 44.0f32 && w_www < 47.0f32)
+	assert(w_iii < w_www * 0.5f32)
+
+	// Word wrapping splits long strings across multiple lines cleanly
+	let rw = render.RenderWorld.new()
+	let lines = render.push_text_wrapped_px(
+		mut rw, font, 20.0f32, 20.0f32, 80.0f32, 16.0f32, 22.0f32,
+		"alpha beta gamma delta epsilon", render.Color.rgb(1.0f32, 1.0f32, 1.0f32), 1280.0f32, 720.0f32,
+	)
+	assert(lines >= 3u32)
+	assert(rw.quads_2d.len() >= 20u64)
 }

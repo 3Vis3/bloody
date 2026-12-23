@@ -1,6 +1,7 @@
 Package {
 	name: "agent_native"
-	caps: [.Stdio]
+	caps: []
+	test_caps: [.Net]
 	deps: [
 		Dep { name: "ecs" }
 		Dep { name: "agent" }

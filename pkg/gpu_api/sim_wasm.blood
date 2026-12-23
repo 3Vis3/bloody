@@ -465,6 +465,11 @@ pub struct gpu_api.WasmGpuState {
 	pub cmd_buf: std.bytes.Bytes
 	pub frame_count: u64
 	pub draw_count: u64
+	pub pipe_blends: Map<u64, u32>
+	pub bg_textures: Map<u64, u32>
+	pub cur_blend: u32
+	pub cur_tex: u32
+	pub next_bg_id: u64
 }
 
 pub fn gpu_api.wasm_state_new() -> u64 {
@@ -474,6 +479,11 @@ pub fn gpu_api.wasm_state_new() -> u64 {
 		cmd_buf: std.bytes.Bytes.with_capacity(4096u64),
 		frame_count: 0u64,
 		draw_count: 0u64,
+		pipe_blends: Map.new<u64, u32>(),
+		bg_textures: Map.new<u64, u32>(),
+		cur_blend: 0xFFFF_FFFFu32,
+		cur_tex: 0xFFFF_FFFFu32,
+		next_bg_id: 1u64,
 	}
 	std.hot.box_new<gpu_api.WasmGpuState>(move st)
 }
@@ -481,6 +491,8 @@ pub fn gpu_api.wasm_state_new() -> u64 {
 pub fn gpu_api.wasm_state_begin_frame(box_id: u64) {
 	let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
 		st.cmd_buf.clear()
+		st.cur_blend = 0xFFFF_FFFFu32
+		st.cur_tex = 0xFFFF_FFFFu32
 		st.frame_count += 1u64
 		st.frame_count
 	}
@@ -492,6 +504,33 @@ pub fn gpu_api.wasm_state_cmd_len(box_id: u64) -> u32 {
 
 pub fn gpu_api.wasm_state_drop(box_id: u64) {
 	std.hot.box_drop<gpu_api.WasmGpuState>(box_id)
+}
+
+pub fn gpu_api.wasm_emit_begin_rt(box_id: u64, tex_id: u32, width: u32, height: u32, clear: gpu_api.ClearColor) {
+	let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+		st.cur_blend = 0xFFFF_FFFFu32
+		st.cur_tex = 0xFFFF_FFFFu32
+		st.cmd_buf.push_u32_le(gpu_api.WASM_OP_BEGIN_RT)
+		st.cmd_buf.push_u32_le(28u32)
+		st.cmd_buf.push_u32_le(tex_id)
+		st.cmd_buf.push_u32_le(width)
+		st.cmd_buf.push_u32_le(height)
+		st.cmd_buf.push_u32_le(std.f32.to_bits(clear.r))
+		st.cmd_buf.push_u32_le(std.f32.to_bits(clear.g))
+		st.cmd_buf.push_u32_le(std.f32.to_bits(clear.b))
+		st.cmd_buf.push_u32_le(std.f32.to_bits(clear.a))
+		st.cmd_buf.len()
+	}
+}
+
+pub fn gpu_api.wasm_emit_end_rt(box_id: u64) {
+	let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+		st.cur_blend = 0xFFFF_FFFFu32
+		st.cur_tex = 0xFFFF_FFFFu32
+		st.cmd_buf.push_u32_le(gpu_api.WASM_OP_END_RT)
+		st.cmd_buf.push_u32_le(0u32)
+		st.cmd_buf.len()
+	}
 }
 
 pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
@@ -540,24 +579,54 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 		gpu_api.make_shader(id, gpu_api.ISSUER_WASM, 1u64)
 	}
 	fn destroy_shader(move s: gpu_api.Shader) { let _ = gpu_api.take_shader(move s) }
-	fn create_render_pipeline(_shader: gpu_api.Shader, _vs_entry: str, _fs_entry: str, _desc: gpu_api.RenderPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error } {
-		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st => let i = st.next_id; st.next_id += 1u64; i }
+	fn create_render_pipeline(_shader: gpu_api.Shader, _vs_entry: str, _fs_entry: str, desc: gpu_api.RenderPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error } {
+		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			let i = st.next_id
+			st.next_id += 1u64
+			let blend: u32 = if desc.additive { 1u32 } else { 0u32 }
+			let _ = st.pipe_blends.insert(i, blend)
+			i
+		}
 		gpu_api.make_pipeline(id, gpu_api.ISSUER_WASM, 1u64)
 	}
-	fn destroy_render_pipeline(move p: gpu_api.Pipeline) { let _ = gpu_api.take_pipeline(move p) }
+	fn destroy_render_pipeline(move p: gpu_api.Pipeline) {
+		let parts = gpu_api.take_pipeline(move p)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, bool>(box_id) { mut st =>
+			st.pipe_blends.remove(parts.raw).is_some()
+		}
+	}
 	fn create_compute_pipeline(_shader: gpu_api.Shader, _entry: str) -> gpu_api.ComputePipeline fails { gpu_api.Error } {
 		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st => let i = st.next_id; st.next_id += 1u64; i }
 		gpu_api.make_compute_pipeline(id, gpu_api.ISSUER_WASM, 1u64)
 	}
 	fn destroy_compute_pipeline(move p: gpu_api.ComputePipeline) { let _ = gpu_api.take_compute_pipeline(move p) }
 
-	fn begin_bind_group() -> gpu_api.BindGroupBuilder { gpu_api.make_bind_group_builder(1u64, gpu_api.ISSUER_WASM, 1u64) }
+	fn begin_bind_group() -> gpu_api.BindGroupBuilder {
+		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			let i = st.next_bg_id
+			st.next_bg_id += 1u64
+			i
+		}
+		gpu_api.make_bind_group_builder(id, gpu_api.ISSUER_WASM, 1u64)
+	}
 	fn bind_buffer(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _b: gpu_api.Buffer, _offset: u64, _size: u64) {}
-	fn bind_texture(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _t: gpu_api.Texture) {}
+	fn bind_texture(mut bg: gpu_api.BindGroupBuilder, _binding: u32, t: gpu_api.Texture) {
+		let bgp = gpu_api.bind_group_builder_parts(bg)
+		let tp = gpu_api.texture_parts(t)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			let _ = st.bg_textures.insert(bgp.raw, tp.raw.to_u32())
+			0u64
+		}
+	}
 	fn bind_sampler(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _linear_filter: bool) {}
 	fn build_bind_group(move bg: gpu_api.BindGroupBuilder) -> gpu_api.BindGroup { let p = gpu_api.take_bind_group_builder(move bg); gpu_api.make_bind_group(p.raw, p.issuer, p.device_gen) }
 	fn discard_bind_group(move bg: gpu_api.BindGroupBuilder) { let _ = gpu_api.take_bind_group_builder(move bg) }
-	fn destroy_bind_group(move g: gpu_api.BindGroup) { let _ = gpu_api.take_bind_group(move g) }
+	fn destroy_bind_group(move g: gpu_api.BindGroup) {
+		let p = gpu_api.take_bind_group(move g)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, bool>(box_id) { mut st =>
+			st.bg_textures.remove(p.raw).is_some()
+		}
+	}
 
 	fn begin_encoder() -> gpu_api.Encoder { gpu_api.make_encoder(1u64, gpu_api.ISSUER_WASM, 1u64) }
 	fn copy_buffer(mut _e: gpu_api.Encoder, _src: gpu_api.Buffer, _src_off: u64, _dst: gpu_api.Buffer, _dst_off: u64, _len: u64) {}
@@ -566,22 +635,62 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 
 	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass {
 		let p = gpu_api.take_encoder(move e)
-		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
-			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_CLEAR_PASS)
-			st.cmd_buf.push_u32_le(16u32)
-			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.r))
-			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.g))
-			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.b))
-			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.a))
-			st.cmd_buf.len()
+		if desc.load == gpu_api.LoadOp.Clear {
+			let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_CLEAR_PASS)
+				st.cmd_buf.push_u32_le(16u32)
+				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.r))
+				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.g))
+				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.b))
+				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.a))
+				st.cmd_buf.len()
+			}
 		}
 		gpu_api.make_render_pass(p.raw, p.issuer, p.device_gen)
 	}
-	fn set_render_pipeline(mut _p: gpu_api.RenderPass, _pipe: gpu_api.Pipeline) {}
-	fn set_render_bind_group(mut _p: gpu_api.RenderPass, _index: u32, _group: gpu_api.BindGroup) {}
+	fn set_render_pipeline(mut _p: gpu_api.RenderPass, pipe: gpu_api.Pipeline) {
+		let pp = gpu_api.pipeline_parts(pipe)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			let blend: u32 = match st.pipe_blends.lookup(pp.raw) {
+				.Some(b) => b,
+				.None => 0u32,
+			}
+			if blend != st.cur_blend {
+				st.cur_blend = blend
+				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_SET_BLEND)
+				st.cmd_buf.push_u32_le(4u32)
+				st.cmd_buf.push_u32_le(blend)
+			}
+			st.cmd_buf.len()
+		}
+	}
+	fn set_render_bind_group(mut _p: gpu_api.RenderPass, _index: u32, group: gpu_api.BindGroup) {
+		let gp = gpu_api.bind_group_parts(group)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			if st.bg_textures.lookup(gp.raw) is .Some(tex_id) {
+				if tex_id != st.cur_tex {
+					st.cur_tex = tex_id
+					st.cmd_buf.push_u32_le(gpu_api.WASM_OP_SET_TEX)
+					st.cmd_buf.push_u32_le(4u32)
+					st.cmd_buf.push_u32_le(tex_id)
+				}
+			}
+			st.cmd_buf.len()
+		}
+	}
 	fn set_vertex_buffer(mut _p: gpu_api.RenderPass, _slot: u32, _b: gpu_api.Buffer, _offset: u64, _size: u64) {}
 	fn set_index_buffer(mut _p: gpu_api.RenderPass, _b: gpu_api.Buffer, _format: gpu_api.IndexFormat, _offset: u64, _size: u64) {}
-	fn set_scissor(mut _p: gpu_api.RenderPass, _rect: gpu_api.DeviceBox) {}
+	fn set_scissor(mut _p: gpu_api.RenderPass, rect: gpu_api.DeviceBox) {
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_SET_SCISSOR)
+			st.cmd_buf.push_u32_le(16u32)
+			st.cmd_buf.push_u32_le(rect.x)
+			st.cmd_buf.push_u32_le(rect.y)
+			st.cmd_buf.push_u32_le(rect.width)
+			st.cmd_buf.push_u32_le(rect.height)
+			st.cmd_buf.len()
+		}
+	}
 	fn draw(mut _p: gpu_api.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
 		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
 			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_DRAW)
@@ -769,4 +878,129 @@ test "gpu sim validates HDR, sRGB, depth-only shadow pass, and depth_write=false
 	}
 	let (draws, submits) = gpu_api.sim_stats(box_id)
 	assert(draws == 2u64 && submits == 1u64)
+}
+
+test "gpu wasm emits set_blend, set_tex, set_scissor, and draw with first_vertex offsets" {
+	let box_id = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(box_id)
+	gpu_api.wasm_state_begin_frame(box_id)
+	provide { gpu_api.Gpu.Wasm(box_id) } {
+		let sh = gpu_api.Gpu.compile_shader(.Wgsl, "fn main() {}")?
+		defer gpu_api.Gpu.destroy_shader(move sh)
+		let pipe_alpha = gpu_api.Gpu.create_render_pipeline(
+			sh, "vs", "fs",
+			gpu_api.RenderPipelineDesc { additive: false },
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move pipe_alpha)
+		let pipe_add = gpu_api.Gpu.create_render_pipeline(
+			sh, "vs", "fs",
+			gpu_api.RenderPipelineDesc { additive: true },
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move pipe_add)
+
+		let tex_a = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move tex_a)
+		let tex_b = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 8u32, height: 8u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move tex_b)
+
+		let bgb_a = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_texture(mut bgb_a, 0u32, tex_a)
+		let bg_a = gpu_api.Gpu.build_bind_group(move bgb_a)
+		defer gpu_api.Gpu.destroy_bind_group(move bg_a)
+
+		let bgb_b = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_texture(mut bgb_b, 0u32, tex_b)
+		let bg_b = gpu_api.Gpu.build_bind_group(move bgb_b)
+		defer gpu_api.Gpu.destroy_bind_group(move bg_b)
+
+		let sc_tex = gpu_api.Gpu.acquire_swapchain_texture()?
+		defer gpu_api.Gpu.present_swapchain_texture(move sc_tex)
+		let enc = gpu_api.Gpu.begin_encoder()
+		let pass = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color: sc_tex.target(),
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+
+		// First pipeline set: alpha (blend=0), cur_blend starts at 0xFFFFFFFF so this emits SET_BLEND
+		gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg_a)
+		gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: 10u32, y: 20u32, width: 100u32, height: 50u32 })
+		gpu_api.Gpu.draw(mut pass, 6u32, 1u32, 0u32, 0u32)
+
+		// Same pipeline again: no new SET_BLEND (cur_blend already 0)
+		gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+		gpu_api.Gpu.draw(mut pass, 6u32, 1u32, 6u32, 0u32)
+
+		// Switch to additive: emits SET_BLEND with blend=1
+		gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
+		// Switch texture: emits SET_TEX
+		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg_b)
+		gpu_api.Gpu.draw(mut pass, 12u32, 1u32, 12u32, 0u32)
+
+		let enc2 = gpu_api.Gpu.end_render(move pass)
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+	}
+
+	// Parse the command buffer and verify opcode sequence
+	let len = gpu_api.wasm_state_cmd_len(box_id)
+	assert(len > 0u32)
+	let found_set_blend_0 = false
+	let found_set_blend_1 = false
+	let found_set_tex = false
+	let found_set_scissor = false
+	let found_draw_fv6 = false
+	let found_draw_fv12 = false
+	std.hot.with_box<gpu_api.WasmGpuState, u64>(box_id) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let off: u64 = 0u64
+		while off + 8u64 <= bytes.len() {
+			let op = read_u32_le(bytes, off)
+			let plen = read_u32_le(bytes, off + 4u64).to_u64()
+			off += 8u64
+			if op == gpu_api.WASM_OP_SET_BLEND {
+				let blend = read_u32_le(bytes, off)
+				if blend == 0u32 { found_set_blend_0 = true }
+				if blend == 1u32 { found_set_blend_1 = true }
+			} else if op == gpu_api.WASM_OP_SET_TEX {
+				found_set_tex = true
+			} else if op == gpu_api.WASM_OP_SET_SCISSOR {
+				let sx = read_u32_le(bytes, off)
+				let sy = read_u32_le(bytes, off + 4u64)
+				let sw = read_u32_le(bytes, off + 8u64)
+				let sh = read_u32_le(bytes, off + 12u64)
+				if sx == 10u32 && sy == 20u32 && sw == 100u32 && sh == 50u32 {
+					found_set_scissor = true
+				}
+			} else if op == gpu_api.WASM_OP_DRAW {
+				let fv = read_u32_le(bytes, off + 8u64)
+				if fv == 6u32 { found_draw_fv6 = true }
+				if fv == 12u32 { found_draw_fv12 = true }
+			}
+			off += plen
+		}
+		0u64
+	}
+	assert(found_set_blend_0)
+	assert(found_set_blend_1)
+	assert(found_set_tex)
+	assert(found_set_scissor)
+	assert(found_draw_fv6)
+	assert(found_draw_fv12)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+	let b0 = bytes[off].to_u32()
+	let b1 = bytes[off + 1u64].to_u32()
+	let b2 = bytes[off + 2u64].to_u32()
+	let b3 = bytes[off + 3u64].to_u32()
+	b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
 }

@@ -1,10 +1,60 @@
 namespace brainrot_wasm;
 
 priv struct brainrot_wasm.WasmApp {
-	pub world: brainrot_sim.InfernoWorld
+	pub shell: brainrot_sim.GameShell
+	pub rw: render.RenderWorld
+	pub scratch: render.FrameScratch2D
+	pub atlas: brainrot_sim.ArtAtlas
+	pub font_desc_buf: Vec<u8>
 	pub gpu_box: u64
 	pub audio_box: u64
 	pub tick: u64
+	pub last_music_track: u32
+	pub cached_terrain_stage: u32
+}
+
+/// Deterministic texture slot IDs (`100..133`) matched by the browser host.
+priv fn wasm_art_atlas() -> brainrot_sim.ArtAtlas {
+	brainrot_sim.ArtAtlas {
+		has_art: true,
+		voragini: 100u32,
+		scorci: 101u32,
+		cotto: 102u32,
+		moka: 103u32,
+		squadra: 104u32,
+		brigata: 105u32,
+		mantelli: 106u32,
+		utensili: 107u32,
+		demoni: 108u32,
+		dogana: 109u32,
+		ostacoli: 110u32,
+		archi: 111u32,
+		reliquie: 112u32,
+		colazione: 113u32,
+		icone: 114u32,
+		doni: 115u32,
+		inferno_ampio: 116u32,
+		verticale: 117u32,
+		marchio: 118u32,
+		azioni: 119u32,
+		bar: 120u32,
+		bar_verticale: 121u32,
+		bottegai: 122u32,
+		clienti: 123u32,
+		compagni: 124u32,
+		dei: 125u32,
+		evocazioni: 126u32,
+		storie: 127u32,
+		colosseo: 128u32,
+		abissi: 129u32,
+		vesuvio: 130u32,
+		portico: 131u32,
+		laguna: 132u32,
+		fucina: 133u32,
+		font_display: render.FontAtlas.fallback(),
+		font_ui: render.FontAtlas.fallback(),
+		font_ui_solid: render.FontAtlas.fallback(),
+	}
 }
 
 @export("init")
@@ -13,18 +63,21 @@ pub fn brainrot_wasm.init() -> u32 {
 		if platform_wasm.slot_get() != 0u64 {
 			return 1u32
 		}
-		let w = brainrot_sim.new_world()
-		let abox = audio_api.sim_state_new()
-		provide { audio_api.Audio.Sim(abox) } {
-			let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_CAVATAPPI, brainrot_sim.PACT_SATURNITA, brainrot_sim.BREAKFAST_CORNETTO, 2u32, 2u32, 1u32, 0u64)
-			let _ = brainrot_sim.spawn_hero(mut w, 1u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_GRANITA, 1u32, 1u32, 1u32, 0u64)
-			brainrot_sim.setup_stage(mut w, 6u32, true, 1u64)
-		}
+		let abox = audio_api.wasm_audio_state_new()
+		let shell = brainrot_sim.shell_new()
+		let fbuf: Vec<u8> = Vec.with_capacity<u8>(800u64)
+		for _ in 0..800u64 { fbuf.push(0u8) }
 		let app = brainrot_wasm.WasmApp {
-			world: move w,
+			shell: move shell,
+			rw: render.RenderWorld.new(),
+			scratch: render.FrameScratch2D.new(),
+			atlas: wasm_art_atlas(),
+			font_desc_buf: move fbuf,
 			gpu_box: gpu_api.wasm_state_new(),
 			audio_box: abox,
 			tick: 0u64,
+			last_music_track: 0u32,
+			cached_terrain_stage: 0u32,
 		}
 		let h = std.hot.box_new<brainrot_wasm.WasmApp>(move app)
 		platform_wasm.slot_set(h)
@@ -40,23 +93,94 @@ pub fn brainrot_wasm.step_frame(axis_x: f32, axis_y: f32, buttons: u32) -> u32 {
 		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
 			app.tick += 1u64
 			let tick = app.tick
-			let f = input.InputFrame.empty(tick)
-			f.axis_x = axis_x
-			f.axis_y = axis_y
-			if (buttons & 1u32) != 0u32 { f.set_action(brainrot_sim.ACT_ATTACK) }
-			if (buttons & 2u32) != 0u32 { f.set_action(brainrot_sim.ACT_DASH) }
-			if (buttons & 4u32) != 0u32 { f.set_action(brainrot_sim.ACT_ESPRESSO) }
 
+			// Merge gamepad 0 into axis/buttons
+			let ax = axis_x
+			let ay = axis_y
+			let btns = buttons
+			let pad0 = platform_wasm.read_gamepad(0u32)
+			if pad0.connected {
+				let (sx, sy) = input.GamepadState.left_stick(pad0, 0.16f32)
+				if sx * sx + sy * sy > 0.01f32 { ax = sx; ay = sy }
+				if pad0.has_button(input.PAD_DPAD_LEFT) { ax = -1.0f32 }
+				if pad0.has_button(input.PAD_DPAD_RIGHT) { ax = 1.0f32 }
+				if pad0.has_button(input.PAD_DPAD_UP) { ay = -1.0f32 }
+				if pad0.has_button(input.PAD_DPAD_DOWN) { ay = 1.0f32 }
+				if pad0.has_button(input.PAD_WEST) || pad0.rt > 0.35f32 { btns = btns | 1u32 }
+				if pad0.has_button(input.PAD_SOUTH) || pad0.has_button(input.PAD_RB) {
+					btns = btns | 2u32
+					platform_wasm.request_rumble(0u32, 0.25f32, 0.40f32, 55u32)
+				}
+				if pad0.has_button(input.PAD_NORTH) || pad0.has_button(input.PAD_LB) {
+					btns = btns | 4u32
+					platform_wasm.request_rumble(0u32, 0.70f32, 0.50f32, 140u32)
+				}
+				if pad0.has_button(input.PAD_START) { btns = btns | 128u32 }
+			}
+
+			let ptr_st = platform_wasm.read_pointer()
 			let abox = app.audio_box
 			let gbox = app.gpu_box
-			provide { audio_api.Audio.Sim(abox) } {
-				brainrot_sim.step_tick(mut app.world, [f], brainrot_sim.STEP, tick)
+
+			// Begin audio frame, then step the full multi-screen shell
+			audio_api.wasm_audio_state_begin_frame(abox)
+			provide { audio_api.Audio.Wasm(abox) } {
+				brainrot_sim.shell_step(mut app.shell, ax, ay, btns, ptr_st.x, ptr_st.y, ptr_st.buttons, brainrot_sim.STEP, tick)
 			}
+
+			// Cursor hint from shell hover/screen state
+			platform_wasm.set_cursor(brainrot_sim.shell_desired_cursor(app.shell))
+
+			// Sync audio bus gains when profile audio settings change
+			if app.shell.audio_dirty {
+				let master = if app.shell.profile.sound_on { app.shell.profile.vol_master.to_f32() / 100.0f32 } else { 0.0f32 }
+				provide { audio_api.Audio.Wasm(abox) } {
+					audio_api.Audio.set_master_gain(master)
+				}
+				audio_api.wasm_audio_set_bus_gain(abox, 0u32, app.shell.profile.vol_sfx.to_f32() / 100.0f32)
+				audio_api.wasm_audio_set_bus_gain(abox, 1u32, app.shell.profile.vol_music.to_f32() / 100.0f32)
+				audio_api.wasm_audio_set_bus_gain(abox, 2u32, app.shell.profile.vol_speech.to_f32() / 100.0f32)
+				audio_api.wasm_audio_set_bus_gain(abox, 3u32, app.shell.profile.vol_sfx.to_f32() / 100.0f32 * 0.45f32)
+				app.shell.audio_dirty = false
+			}
+
+			// Sync music track when the desired track changes
+			let desired_track = brainrot_sim.shell_desired_music_track(app.shell)
+			if desired_track != app.last_music_track {
+				audio_api.wasm_audio_set_track(abox, 1u32, desired_track, 0.35f32)
+				app.last_music_track = desired_track
+			}
+
+			// Sync persistent profile storage when dirty
+			if app.shell.profile_dirty {
+				let words = brainrot_sim.shell_serialize_profile(app.shell.profile)
+				for i in 0u64..32u64 {
+					platform_wasm.storage_write_u32(i.to_u32(), words[i])
+				}
+				platform_wasm.storage_mark_dirty(128u32)
+				app.shell.profile_dirty = false
+			}
+
+			// Render frame with cached terrain RT 250 preserved across frames
 			gpu_api.wasm_state_begin_frame(gbox)
-			let rw = brainrot_sim.extract_isometric_2d(app.world)
+			let screen = app.shell.screen
+			let cur_stage = if app.shell.world.run.len() > 0u64 { app.shell.world.run.stage[0] } else { 0u32 }
+			let needs_terrain = screen == brainrot_sim.SCREEN_ARENA
+				|| screen == brainrot_sim.SCREEN_PAUSE
+				|| screen == brainrot_sim.SCREEN_VICTORY
+				|| screen == brainrot_sim.SCREEN_DEFEAT
+
 			let ok = provide { gpu_api.Gpu.Wasm(gbox) } {
 				try {
-					render.render_2d_swapchain(rw)?
+					if needs_terrain && cur_stage != app.cached_terrain_stage && cur_stage >= 1u32 {
+						app.rw.reset()
+						brainrot_sim.extract_stage_terrain_baked(app.shell.world, mut app.rw, app.atlas, 1536.0f32, 896.0f32, 1180.0f32)
+						let _ = render.render_2d_to_rt_wasm(app.rw, mut app.scratch, gbox, 250u32, 1536u32, 896u32)?
+						app.cached_terrain_stage = cur_stage
+					}
+					app.rw.reset()
+					brainrot_sim.extract_shell_frame(mut app.shell, mut app.rw, app.atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
+					let _ = render.render_2d_swapchain_batched(app.rw, mut app.scratch)?
 					true
 				} catch {
 					gpu_api.Error.InvalidHandle => false,
@@ -66,6 +190,51 @@ pub fn brainrot_wasm.step_frame(axis_x: f32, axis_y: f32, buttons: u32) -> u32 {
 				}
 			}
 			if ok { platform_wasm.gpu_cmd_len(gbox) } else { 0u32 }
+		}
+	}
+}
+
+@export("set_pointer")
+pub fn brainrot_wasm.set_pointer(nx: f32, ny: f32, buttons: u32, wheel: f32) {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.write_pointer(nx, ny, buttons, wheel)
+	}
+}
+
+@export("set_canvas")
+pub fn brainrot_wasm.set_canvas(width: u32, height: u32, dpr: f32) {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.write_canvas(width, height, dpr)
+	}
+}
+
+@export("font_desc_ptr")
+pub fn brainrot_wasm.font_desc_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app =>
+			platform_wasm.slice_ptr(app.font_desc_buf.view_of())
+		}
+	}
+}
+
+@export("apply_font_desc")
+pub fn brainrot_wasm.apply_font_desc(slot: u32, tex_id: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			let font = render.FontAtlas.from_wasm_desc(app.font_desc_buf.view_of(), tex_id)
+			let ok = font.valid
+			if slot == 0u32 {
+				app.atlas.font_display = font
+			} else if slot == 1u32 {
+				app.atlas.font_ui = font
+			} else {
+				app.atlas.font_ui_solid = font
+			}
+			if ok { 1u32 } else { 0u32 }
 		}
 	}
 }
@@ -90,11 +259,293 @@ pub fn brainrot_wasm.cmd_len() -> u32 {
 	}
 }
 
+@export("audio_ptr")
+pub fn brainrot_wasm.audio_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		let abox = std.hot.with_box<brainrot_wasm.WasmApp, u64>(h) { app => app.audio_box }
+		platform_wasm.audio_event_ptr(abox)
+	}
+}
+
+@export("audio_len")
+pub fn brainrot_wasm.audio_len() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		let abox = std.hot.with_box<brainrot_wasm.WasmApp, u64>(h) { app => app.audio_box }
+		platform_wasm.audio_event_len(abox)
+	}
+}
+
+@export("audio_plays")
+pub fn brainrot_wasm.audio_plays() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		let abox = std.hot.with_box<brainrot_wasm.WasmApp, u64>(h) { app => app.audio_box }
+		audio_api.wasm_audio_total_played(abox).to_u32()
+	}
+}
+
+@export("last_runs")
+pub fn brainrot_wasm.last_runs() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app => app.scratch.last_runs }
+	}
+}
+
+@export("last_verts")
+pub fn brainrot_wasm.last_verts() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app => app.scratch.last_verts }
+	}
+}
+
+@export("set_gamepad")
+pub fn brainrot_wasm.set_gamepad(slot: u32, connected: u32, buttons: u32, lx: f32, ly: f32, rx: f32, ry: f32, lt: f32, rt: f32) {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.write_gamepad(slot, input.GamepadState {
+			connected: connected != 0u32,
+			buttons: buttons,
+			lx: lx, ly: ly, rx: rx, ry: ry, lt: lt, rt: rt,
+		})
+	}
+}
+
+@export("pop_rumble_ms")
+pub fn brainrot_wasm.pop_rumble_ms(slot: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.pop_rumble_ms(slot) }
+}
+
+@export("rumble_low")
+pub fn brainrot_wasm.rumble_low(slot: u32) -> f32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_low(slot) }
+}
+
+@export("rumble_high")
+pub fn brainrot_wasm.rumble_high(slot: u32) -> f32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_high(slot) }
+}
+
 @export("stage_num")
 pub fn brainrot_wasm.stage_num() -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
-		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app => if app.world.run.len() > 0u64 { app.world.run.stage[0] } else { 0u32 } }
+		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app =>
+			if app.shell.world.run.len() > 0u64 { app.shell.world.run.stage[0] } else { 0u32 }
+		}
+	}
+}
+
+@export("phase_num")
+pub fn brainrot_wasm.phase_num() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app =>
+			if app.shell.world.run.len() > 0u64 { app.shell.world.run.phase[0] } else { 0u32 }
+		}
+	}
+}
+
+@export("is_paused")
+pub fn brainrot_wasm.is_paused() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app =>
+			if app.shell.world.run.len() > 0u64 && app.shell.world.run.paused[0] { 1u32 } else { 0u32 }
+		}
+	}
+}
+
+// ---- New shell-centric exports ----
+
+@export("screen_num")
+pub fn brainrot_wasm.screen_num() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app => app.shell.screen }
+	}
+}
+
+@export("profile_gold")
+pub fn brainrot_wasm.profile_gold() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<brainrot_wasm.WasmApp, u32>(h) { app => app.shell.profile.gold }
+	}
+}
+
+@export("get_cursor")
+pub fn brainrot_wasm.get_cursor() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.get_cursor()
+	}
+}
+
+@export("storage_ptr")
+pub fn brainrot_wasm.storage_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.storage_ptr()
+	}
+}
+
+@export("storage_cap")
+pub fn brainrot_wasm.storage_cap() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.storage_cap()
+	}
+}
+
+@export("storage_load")
+pub fn brainrot_wasm.storage_load(len: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			if len < 128u32 { return 0u32 }
+			let words: Vec<u32> = Vec.with_capacity<u32>(32u64)
+			for i in 0u32..32u32 {
+				words.push(platform_wasm.storage_read_u32(i))
+			}
+			let profile = brainrot_sim.shell_deserialize_profile(words.view_of())
+			app.shell.profile = profile
+			app.shell.audio_dirty = true
+			1u32
+		}
+	}
+}
+
+@export("storage_take_dirty")
+pub fn brainrot_wasm.storage_take_dirty() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.storage_take_dirty()
+	}
+}
+
+@export("dispatch_action")
+pub fn brainrot_wasm.dispatch_action(action: u32, param: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			let abox = app.audio_box
+			let tick = app.tick
+			provide { audio_api.Audio.Wasm(abox) } {
+				brainrot_sim.shell_dispatch_action(mut app.shell, action, param, tick)
+			}
+			app.shell.screen
+		}
+	}
+}
+
+@export("set_stage")
+pub fn brainrot_wasm.set_stage(stage: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			let abox = app.audio_box
+			let tick = app.tick
+			let st = if stage < 1u32 { 1u32 } else if stage > 18u32 { 18u32 } else { stage }
+			provide { audio_api.Audio.Wasm(abox) } {
+				brainrot_sim.shell_start_run(mut app.shell, st, app.shell.run_coop_ally, tick)
+			}
+			app.shell.screen
+		}
+	}
+}
+
+@export("set_loadout")
+pub fn brainrot_wasm.set_loadout(weapon: u32, pact: u32, breakfast: u32, spicy: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			app.shell.profile.weapon = weapon % 6u32
+			app.shell.profile.pact = pact % 3u32
+			app.shell.profile.breakfast = breakfast % 4u32
+			app.shell.profile.spicy = spicy != 0u32
+			app.shell.profile_dirty = true
+			1u32
+		}
+	}
+}
+
+@export("restart_run")
+pub fn brainrot_wasm.restart_run() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			let abox = app.audio_box
+			let tick = app.tick
+			provide { audio_api.Audio.Wasm(abox) } {
+				brainrot_sim.shell_dispatch_action(mut app.shell, brainrot_sim.UI_ACT_RESTART_RUN, 0u32, tick)
+			}
+			app.shell.screen
+		}
+	}
+}
+
+@export("toggle_pause")
+pub fn brainrot_wasm.toggle_pause() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			let abox = app.audio_box
+			let tick = app.tick
+			provide { audio_api.Audio.Wasm(abox) } {
+				if app.shell.screen == brainrot_sim.SCREEN_PAUSE {
+					brainrot_sim.shell_dispatch_action(mut app.shell, brainrot_sim.UI_ACT_PAUSE_RESUME, 0u32, tick)
+				} else if app.shell.screen == brainrot_sim.SCREEN_ARENA {
+					brainrot_sim.shell_dispatch_action(mut app.shell, brainrot_sim.UI_ACT_ARENA_PAUSE, 0u32, tick)
+				}
+			}
+			if app.shell.world.run.len() > 0u64 && app.shell.world.run.paused[0] { 1u32 } else { 0u32 }
+		}
+	}
+}
+
+@export("choose_gift")
+pub fn brainrot_wasm.choose_gift(idx: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			let abox = app.audio_box
+			let tick = app.tick
+			provide { audio_api.Audio.Wasm(abox) } {
+				brainrot_sim.shell_dispatch_action(mut app.shell, brainrot_sim.UI_ACT_CHOOSE_GIFT, idx, tick)
+			}
+			app.shell.screen
+		}
+	}
+}
+
+@export("redraw_gift")
+pub fn brainrot_wasm.redraw_gift() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
+			let abox = app.audio_box
+			let tick = app.tick
+			provide { audio_api.Audio.Wasm(abox) } {
+				brainrot_sim.shell_dispatch_action(mut app.shell, brainrot_sim.UI_ACT_REDRAW_GIFT, 0u32, tick)
+			}
+			app.shell.screen
+		}
 	}
 }

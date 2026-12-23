@@ -1,0 +1,325 @@
+namespace render;
+
+// ---------------------------------------------------------------------------
+// Zero-Churn Reusable 2D Batch Packing
+// ---------------------------------------------------------------------------
+
+/// Reusable per-frame scratch buffer for 2D vertex packing. Retains capacity across frames.
+pub struct render.FrameScratch2D {
+	pub verts: std.bytes.Bytes
+	pub last_verts: u32
+	pub last_runs: u32
+}
+
+pub fn render.FrameScratch2D.new() -> render.FrameScratch2D {
+	render.FrameScratch2D {
+		verts: std.bytes.Bytes.with_capacity(262144u64),
+		last_verts: 0u32,
+		last_runs: 0u32,
+	}
+}
+
+priv fn batch_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn batch_push_vert_2d(mut out: std.bytes.Bytes, x: f32, y: f32, u: f32, v: f32, c: render.Color, shape: u32, param: f32) {
+	batch_push_f32_le(mut out, x)
+	batch_push_f32_le(mut out, y)
+	batch_push_f32_le(mut out, u)
+	batch_push_f32_le(mut out, v)
+	batch_push_f32_le(mut out, c.r)
+	batch_push_f32_le(mut out, c.g)
+	batch_push_f32_le(mut out, c.b)
+	batch_push_f32_le(mut out, c.a)
+	batch_push_f32_le(mut out, shape.to_f32())
+	batch_push_f32_le(mut out, param)
+}
+
+/// Packs all quads into `out` (40 bytes/vert, matching `build_2d_vertex_bytes` byte-for-byte)
+/// without allocating a new `Bytes` each frame. Returns the vertex count.
+pub fn render.build_2d_vertex_bytes_into(quads: Vec<render.Quad2D>, mut out: std.bytes.Bytes) -> u32 {
+	out.clear()
+	for i in 0..quads.len() {
+		let q = quads[i]
+		if q.custom_corners {
+			batch_push_vert_2d(mut out, q.px3, q.py3, q.u0, q.v1, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, q.px2, q.py2, q.u1, q.v1, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, q.px1, q.py1, q.u1, q.v0, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, q.px3, q.py3, q.u0, q.v1, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, q.px1, q.py1, q.u1, q.v0, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, q.px0, q.py0, q.u0, q.v0, q.color, q.shape, q.shape_param)
+		} else {
+			let x0 = q.cx - q.half_w
+			let x1 = q.cx + q.half_w
+			let y0 = q.cy - q.half_h
+			let y1 = q.cy + q.half_h
+			batch_push_vert_2d(mut out, x0, y0, q.u0, q.v1, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, x1, y0, q.u1, q.v1, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, x1, y1, q.u1, q.v0, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, x0, y0, q.u0, q.v1, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, x1, y1, q.u1, q.v0, q.color, q.shape, q.shape_param)
+			batch_push_vert_2d(mut out, x0, y1, q.u0, q.v0, q.color, q.shape, q.shape_param)
+		}
+	}
+	(quads.len() * 6u64).to_u32()
+}
+
+/// Renders `rw.quads_2d` to the swapchain using a reusable scratch buffer and contiguous
+/// run batching on `(texture_id, additive)`. Returns the number of draw runs.
+pub fn render.render_2d_swapchain_batched(rw: render.RenderWorld, mut scratch: render.FrameScratch2D) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+	defer gpu_api.Gpu.present_swapchain_texture(move sc)
+
+	let vcount = render.build_2d_vertex_bytes_into(rw.quads_2d, mut scratch.verts)
+
+	let vb_size = if scratch.verts.len() > 0u64 { scratch.verts.len() } else { 40u64 }
+	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: vb_size, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move vbuf)
+	if vcount > 0u32 {
+		gpu_api.Gpu.write_buffer(mut vbuf, 0u64, scratch.verts.view_of())
+	}
+
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh)
+
+	let vlayout = gpu_api.VertexLayoutDesc {
+		stride: 40u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
+		],
+	}
+	let caps = gpu_api.Gpu.capabilities()
+	let pipe_alpha = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout.clone()) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_alpha)
+	let pipe_add = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_add)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc { color: sc.target(), depth: .None, load: .Clear, store: .Store, clear: rw.clear_color },
+	)
+
+	let runs: u32 = 0u32
+	if vcount > 0u32 {
+		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, scratch.verts.len())
+
+		let n = rw.quads_2d.len()
+		let i: u64 = 0u64
+		while i < n {
+			let q = rw.quads_2d[i]
+			let tex = q.texture_id
+			let add = q.additive
+			let start_q = i
+			while i < n {
+				let qn = rw.quads_2d[i]
+				if qn.texture_id != tex || qn.additive != add { break }
+				i += 1u64
+			}
+			let first_vert = (start_q * 6u64).to_u32()
+			let run_verts = ((i - start_q) * 6u64).to_u32()
+
+			if add {
+				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+			}
+
+			let lt = gpu_api.make_texture(tex.to_u64(), 0u64, 1u64)
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_texture(mut bgb, 0u32, lt)
+			let _ = gpu_api.take_texture(move lt)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg)
+			gpu_api.Gpu.destroy_bind_group(move bg)
+
+			gpu_api.Gpu.draw(mut pass, run_verts, 1u32, first_vert, 0u32)
+			runs += 1u32
+		}
+	}
+
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	scratch.last_verts = vcount
+	scratch.last_runs = runs
+	runs
+}
+
+/// Renders a 2D `RenderWorld` into a persistent offscreen Wasm RenderTarget texture slot
+/// (`WASM_OP_BEGIN_RT` .. `WASM_OP_END_RT`) so static layers (terrain, backdrops, UI caches)
+/// bake once and blit as a single quad on subsequent frames.
+pub fn render.render_2d_to_rt_wasm(
+	rw: render.RenderWorld,
+	mut scratch: render.FrameScratch2D,
+	wasm_box: u64,
+	rt_tex_id: u32,
+	rt_w: u32,
+	rt_h: u32,
+) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let vcount = render.build_2d_vertex_bytes_into(rw.quads_2d, mut scratch.verts)
+	let vb_size = if scratch.verts.len() > 0u64 { scratch.verts.len() } else { 40u64 }
+	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: vb_size, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move vbuf)
+
+	gpu_api.wasm_emit_begin_rt(wasm_box, rt_tex_id, rt_w, rt_h, rw.clear_color)
+	if vcount > 0u32 {
+		gpu_api.Gpu.write_buffer(mut vbuf, 0u64, scratch.verts.view_of())
+	}
+
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh)
+	let vlayout = gpu_api.VertexLayoutDesc {
+		stride: 40u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
+		],
+	}
+	let caps = gpu_api.Gpu.capabilities()
+	let pipe_alpha = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout.clone()) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_alpha)
+	let pipe_add = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_add)
+
+	let dummy_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: rt_w, height: rt_h, format: caps.swapchain_format, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move dummy_tex)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc { color: dummy_tex.target(), depth: .None, load: .Load, store: .Store, clear: rw.clear_color },
+	)
+
+	let runs: u32 = 0u32
+	if vcount > 0u32 {
+		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, scratch.verts.len())
+		let n = rw.quads_2d.len()
+		let i: u64 = 0u64
+		while i < n {
+			let q = rw.quads_2d[i]
+			let tex = q.texture_id
+			let add = q.additive
+			let start_q = i
+			while i < n {
+				let qn = rw.quads_2d[i]
+				if qn.texture_id != tex || qn.additive != add { break }
+				i += 1u64
+			}
+			let first_vert = (start_q * 6u64).to_u32()
+			let run_verts = ((i - start_q) * 6u64).to_u32()
+			if add {
+				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+			}
+			let lt = gpu_api.make_texture(tex.to_u64(), 0u64, 1u64)
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_texture(mut bgb, 0u32, lt)
+			let _ = gpu_api.take_texture(move lt)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg)
+			gpu_api.Gpu.destroy_bind_group(move bg)
+			gpu_api.Gpu.draw(mut pass, run_verts, 1u32, first_vert, 0u32)
+			runs += 1u32
+		}
+	}
+
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	gpu_api.Gpu.discard_commands(move cmd)
+	gpu_api.wasm_emit_end_rt(wasm_box)
+	runs
+}
+
+test "render batch: zero-churn scratch reuse and byte-exact vertex packing" {
+	let quads: Vec<render.Quad2D> = [
+		render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.5f32, half_h: 0.5f32, color: render.Color.rgb(1.0f32, 0.0f32, 0.0f32), shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE },
+		render.Quad2D { cx: 0.5f32, cy: 0.5f32, half_w: 0.25f32, half_h: 0.25f32, color: render.Color.rgb(0.0f32, 1.0f32, 0.0f32), shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE },
+	]
+
+	// Byte-exact match with build_2d_vertex_bytes
+	let (ref_bytes, ref_vcount) = render.build_2d_vertex_bytes(quads)
+	let scratch = render.FrameScratch2D.new()
+	let vcount = render.build_2d_vertex_bytes_into(quads, mut scratch.verts)
+	assert(vcount == ref_vcount)
+	assert(scratch.verts.len() == ref_bytes.len())
+	for i in 0..ref_bytes.len() {
+		assert(scratch.verts.view_of()[i] == ref_bytes[i])
+	}
+
+	// Zero-churn: reuse the same scratch across multiple frames
+	let s2 = render.FrameScratch2D.new()
+	let vc1 = render.build_2d_vertex_bytes_into(quads, mut s2.verts)
+	let len1 = s2.verts.len()
+	let vc2 = render.build_2d_vertex_bytes_into(quads, mut s2.verts)
+	let len2 = s2.verts.len()
+	assert(vc1 == vc2)
+	assert(len1 == len2)
+}
+
+test "render batch: run batching under Gpu.Sim and Gpu.Wasm" {
+	// Build a world with alternating texture/additive runs
+	let rw = render.RenderWorld.new()
+	rw.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE })
+	rw.push_quad(render.Quad2D { cx: 0.2f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE })
+	// Different texture -> new run
+	rw.push_sprite_2d(0.4f32, 0.0f32, 0.1f32, 0.1f32, render.TEX_CHECKER, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+	// Same texture, additive -> new run
+	rw.quads_2d.push(render.Quad2D { cx: 0.6f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), shape: render.SHAPE_TEXTURED, texture_id: render.TEX_CHECKER, additive: true })
+	// Same texture+additive -> merges with previous run
+	rw.quads_2d.push(render.Quad2D { cx: 0.8f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), shape: render.SHAPE_TEXTURED, texture_id: render.TEX_CHECKER, additive: true })
+
+	// Expected runs: [white/alpha x2], [checker/alpha x1], [checker/additive x2] = 3 runs
+
+	// Test under Gpu.Sim
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let scratch = render.FrameScratch2D.new()
+		let runs = render.render_2d_swapchain_batched(rw, mut scratch)?
+		assert(runs == 3u32)
+		assert(scratch.last_runs == 3u32)
+		assert(scratch.last_verts == 30u32)
+	}
+
+	// Test under Gpu.Wasm
+	let wasm_box = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wasm_box)
+	gpu_api.wasm_state_begin_frame(wasm_box)
+	provide { gpu_api.Gpu.Wasm(wasm_box) } {
+		let scratch = render.FrameScratch2D.new()
+		let runs = render.render_2d_swapchain_batched(rw, mut scratch)?
+		assert(runs == 3u32)
+		assert(scratch.last_runs == 3u32)
+		assert(scratch.last_verts == 30u32)
+	}
+	// Verify the Wasm command buffer is non-empty
+	assert(gpu_api.wasm_state_cmd_len(wasm_box) > 0u32)
+}

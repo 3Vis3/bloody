@@ -11,5 +11,9 @@ Package {
 		Dep { name: "gpu_native", allow_ffi: true }
 		Dep { name: "platform_native", allow_ffi: true }
 		Dep { name: "render" }
+		Dep { name: "agent" }
+		Dep { name: "agent_native" }
+		Dep { name: "physics3d" }
+		Dep { name: "world_stream" }
 	]
 }

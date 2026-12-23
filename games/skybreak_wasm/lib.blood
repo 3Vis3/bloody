@@ -2,9 +2,23 @@ namespace skybreak_wasm;
 
 priv struct skybreak_wasm.WasmApp {
 	pub world: skybreak_sim.SkybreakWorld
-	pub gpu_box: u64
 	pub audio_box: u64
+	pub frame_buf: Vec<u8>
+	pub font_atlas: assets.TextureData
+	pub stats: render.SkyWasmFrameStats
+	pub prev_pad_buttons: u32
 	pub tick: u64
+	pub cached_island: u32
+	pub cached_static_tris: u32
+	pub cached_sky: render.SkyConfig
+	pub cached_static_tr: Vec<render.ColorVert3D>
+	pub cached_static_ad: Vec<render.ColorVert3D>
+}
+
+priv fn make_live_world(island: u32) -> skybreak_sim.SkybreakWorld {
+	let w = skybreak_sim.new_world(island % 4u32)
+	skybreak_sim.spawn_lobby_bots(mut w, 6u32, 0u64)
+	w
 }
 
 @export("init")
@@ -13,17 +27,161 @@ pub fn skybreak_wasm.init() -> u32 {
 		if platform_wasm.slot_get() != 0u64 {
 			return 1u32
 		}
-		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+		let w = make_live_world(skybreak_sim.ISLAND_DUSKFALL)
 		let abox = audio_api.sim_state_new()
+		let atlas = render.default_font_atlas_rgba8()
 		let app = skybreak_wasm.WasmApp {
 			world: move w,
-			gpu_box: gpu_api.wasm_state_new(),
 			audio_box: abox,
+			frame_buf: Vec.with_capacity<u8>(1048576u64),
+			font_atlas: move atlas,
+			stats: render.SkyWasmFrameStats {
+				total_bytes: 0u32,
+				opaque_tris: 0u32,
+				translucent_tris: 0u32,
+				additive_tris: 0u32,
+				hud_quads: 0u32,
+				hud_runs: 0u32,
+			},
+			prev_pad_buttons: 0u32,
 			tick: 0u64,
+			cached_island: 99u32,
+			cached_static_tris: 0u32,
+			cached_sky: render.SkyConfig.default(),
+			cached_static_tr: [],
+			cached_static_ad: [],
 		}
 		let h = std.hot.box_new<skybreak_wasm.WasmApp>(move app)
 		platform_wasm.slot_set(h)
 		1u32
+	}
+}
+
+@export("select_island")
+pub fn skybreak_wasm.select_island(island: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<skybreak_wasm.WasmApp, u32>(h) { mut app =>
+			let isl = island % 4u32
+			app.world = make_live_world(isl)
+			app.cached_island = 99u32
+			isl
+		}
+	}
+}
+
+priv fn step_and_encode_3d(
+	mut app: skybreak_wasm.WasmApp,
+	axis_x: f32,
+	axis_y: f32,
+	look_dx: f32,
+	look_dy: f32,
+	actions: u32,
+	pointer_buttons: u32,
+	width: u32,
+	height: u32,
+) -> u32 needs { platform_wasm.WasmBridgeC } {
+	app.tick += 1u64
+	let tick = app.tick
+	let f = input.InputFrame.empty(tick)
+	f.axis_x = axis_x
+	f.axis_y = axis_y
+	f.axis2_x = look_dx
+	f.axis2_y = look_dy
+	f.action_bits = actions.to_u64()
+	f.pointer_buttons = (pointer_buttons & 255u32).to_u8()
+
+	let in_build = app.world.runners.len() > 0u64 && app.world.runners.build_mode[0]
+	let pad0 = platform_wasm.read_gamepad(0u32)
+	if pad0.connected {
+		let edge = pad0.buttons & (app.prev_pad_buttons ^ std.u32.MAX)
+		let (sx, sy) = input.GamepadState.left_stick(pad0, 0.16f32)
+		if sx * sx + sy * sy > 0.01f32 {
+			f.axis_x = sx
+			f.axis_y = sy
+		}
+		let (rx, ry) = input.GamepadState.right_stick(pad0, 0.18f32)
+		f.axis2_x = f.axis2_x + rx * 0.055f32
+		f.axis2_y = f.axis2_y + ry * 0.045f32
+		if pad0.has_button(input.PAD_SOUTH) {
+			f.set_action(skybreak_sim.ACT_JUMP)
+			f.set_action(skybreak_sim.ACT_GLIDE)
+		}
+		if pad0.has_button(input.PAD_LSTICK) { f.set_action(skybreak_sim.ACT_SPRINT) }
+		if (edge & (1u32 << input.PAD_EAST)) != 0u32 { f.set_action(skybreak_sim.ACT_BUILD_MODE) }
+		if (edge & (1u32 << input.PAD_NORTH)) != 0u32 { f.set_action(skybreak_sim.ACT_WEAPON_NEXT) }
+		if pad0.lt > 0.45f32 { f.set_action(skybreak_sim.ACT_ADS) }
+		if pad0.rt > 0.45f32 {
+			if in_build { f.set_action(skybreak_sim.ACT_PLACE) } else { f.set_action(skybreak_sim.ACT_FIRE) }
+			platform_wasm.request_rumble(0u32, 0.35f32, 0.50f32, 70u32)
+		}
+		if (edge & (1u32 << input.PAD_RB)) != 0u32 { f.set_action(skybreak_sim.ACT_ROTATE) }
+		if (edge & (1u32 << input.PAD_LB)) != 0u32 { f.set_action(skybreak_sim.ACT_CYCLE_PIECE) }
+		if (edge & (1u32 << input.PAD_WEST)) != 0u32 { f.set_action(skybreak_sim.ACT_INTERACT) }
+		if (edge & (1u32 << input.PAD_DPAD_UP)) != 0u32 { f.set_action(skybreak_sim.ACT_HEAL) }
+		if pad0.has_button(input.PAD_DPAD_DOWN) { f.set_action(skybreak_sim.ACT_CROUCH) }
+		if (edge & ((1u32 << input.PAD_DPAD_LEFT) | (1u32 << input.PAD_DPAD_RIGHT))) != 0u32 {
+			f.set_action(skybreak_sim.ACT_CYCLE_MAT)
+		}
+		if (edge & (1u32 << input.PAD_SELECT)) != 0u32 {
+			let cur = if app.world.match_state.len() > 0u64 { app.world.match_state.island[0] } else { 0u32 }
+			app.world = make_live_world((cur + 1u32) % 4u32)
+		}
+		app.prev_pad_buttons = pad0.buttons
+	} else {
+		app.prev_pad_buttons = 0u32
+	}
+
+	let abox = app.audio_box
+	provide { audio_api.Audio.Sim(abox) } {
+		skybreak_sim.step_tick(mut app.world, f, skybreak_sim.STEP, tick)
+	}
+	let vw = if width == 0u32 { 1280u32 } else { width }
+	let vh = if height == 0u32 { 720u32 } else { height }
+	let isl = if app.world.match_state.len() > 0u64 { app.world.match_state.island[0] } else { 0u32 }
+	let upload_static = app.cached_island != isl
+	let static_opaque = if upload_static {
+		let static_sc = skybreak_sim.extract_island_static_scene(isl)
+		app.cached_island = isl
+		app.cached_sky = static_sc.sky
+		app.cached_static_tris = (static_sc.opaque.verts.len() / 3u64).to_u32()
+		app.cached_static_tr = static_sc.translucent.verts
+		app.cached_static_ad = static_sc.additive.verts
+		static_sc.opaque
+	} else {
+		render.ColorMesh.new()
+	}
+	let sc = skybreak_sim.extract_live_dynamic_scene(app.world, app.cached_sky, skybreak_sim.HudFontPack.fallback())
+	for ti in 0..app.cached_static_tr.len() {
+		sc.translucent.verts.push(app.cached_static_tr[ti])
+	}
+	for ai in 0..app.cached_static_ad.len() {
+		sc.additive.verts.push(app.cached_static_ad[ai])
+	}
+	let static_flags = render.SKY3_FLAG_DRAW_STATIC | (if upload_static { render.SKY3_FLAG_UPLOAD_STATIC } else { 0u32 })
+	let st = render.encode_sky_scene_wasm_split(sc, static_opaque, static_flags, vw, vh, mut app.frame_buf)
+	app.stats = st
+	st.total_bytes
+}
+
+@export("step_frame_3d")
+pub fn skybreak_wasm.step_frame_3d(
+	axis_x: f32,
+	axis_y: f32,
+	look_dx: f32,
+	look_dy: f32,
+	actions: u32,
+	pointer_buttons: u32,
+	width: u32,
+	height: u32,
+) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<skybreak_wasm.WasmApp, u32>(h) { mut app =>
+			step_and_encode_3d(mut app, axis_x, axis_y, look_dx, look_dy, actions, pointer_buttons, width, height)
+		}
 	}
 }
 
@@ -32,57 +190,153 @@ pub fn skybreak_wasm.step_frame(axis_x: f32, axis_y: f32, buttons: u32) -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
+		let act: u32 = 0u32
+		if (buttons & 1u32) != 0u32 { act = act | (1u32 << skybreak_sim.ACT_JUMP.to_u32()) }
+		if (buttons & 2u32) != 0u32 { act = act | (1u32 << skybreak_sim.ACT_PLACE.to_u32()) }
+		if (buttons & 4u32) != 0u32 { act = act | (1u32 << skybreak_sim.ACT_ROTATE.to_u32()) }
 		std.hot.with_box_mut<skybreak_wasm.WasmApp, u32>(h) { mut app =>
-			app.tick += 1u64
-			let tick = app.tick
-			let f = input.InputFrame.empty(tick)
-			f.axis_x = axis_x
-			f.axis_y = axis_y
-			if (buttons & 1u32) != 0u32 { f.set_action(skybreak_sim.ACT_JUMP) }
-			if (buttons & 2u32) != 0u32 { f.set_action(skybreak_sim.ACT_PLACE) }
-			if (buttons & 4u32) != 0u32 { f.set_action(skybreak_sim.ACT_ROTATE) }
-
-			let abox = app.audio_box
-			let gbox = app.gpu_box
-			provide { audio_api.Audio.Sim(abox) } {
-				skybreak_sim.step_tick(mut app.world, f, skybreak_sim.STEP, tick)
-			}
-			gpu_api.wasm_state_begin_frame(gbox)
-			let rw = skybreak_sim.extract_2d_view(app.world)
-			let ok = provide { gpu_api.Gpu.Wasm(gbox) } {
-				try {
-					render.render_2d_swapchain(rw)?
-					true
-				} catch {
-					gpu_api.Error.InvalidHandle => false,
-					gpu_api.Error.BadState => false,
-					gpu_api.Error.SwapchainOutdated => false,
-					gpu_api.Error.DeviceError(_) => false,
-				}
-			}
-			if ok { platform_wasm.gpu_cmd_len(gbox) } else { 0u32 }
+			step_and_encode_3d(mut app, axis_x, axis_y, 0.0f32, 0.0f32, act, 0u32, 1280u32, 720u32)
 		}
+	}
+}
+
+@export("frame_ptr")
+pub fn skybreak_wasm.frame_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app =>
+			platform_wasm.slice_ptr(app.frame_buf.view_of())
+		}
+	}
+}
+
+@export("frame_len")
+pub fn skybreak_wasm.frame_len() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.frame_buf.len().to_u32() }
 	}
 }
 
 @export("cmd_ptr")
 pub fn skybreak_wasm.cmd_ptr() -> u32 {
-	provide { platform_wasm.WasmBridgeC } {
-		let h = platform_wasm.slot_get()
-		if h == 0u64 { return 0u32 }
-		let gbox = std.hot.with_box<skybreak_wasm.WasmApp, u64>(h) { app => app.gpu_box }
-		platform_wasm.gpu_cmd_ptr(gbox)
-	}
+	skybreak_wasm.frame_ptr()
 }
 
 @export("cmd_len")
 pub fn skybreak_wasm.cmd_len() -> u32 {
+	skybreak_wasm.frame_len()
+}
+
+@export("font_atlas_ptr")
+pub fn skybreak_wasm.font_atlas_ptr() -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
-		let gbox = std.hot.with_box<skybreak_wasm.WasmApp, u64>(h) { app => app.gpu_box }
-		platform_wasm.gpu_cmd_len(gbox)
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app =>
+			platform_wasm.slice_ptr(app.font_atlas.rgba.view_of())
+		}
 	}
+}
+
+@export("font_atlas_width")
+pub fn skybreak_wasm.font_atlas_width() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.font_atlas.width }
+	}
+}
+
+@export("font_atlas_height")
+pub fn skybreak_wasm.font_atlas_height() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.font_atlas.height }
+	}
+}
+
+@export("opaque_tris")
+pub fn skybreak_wasm.opaque_tris() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.stats.opaque_tris }
+	}
+}
+
+@export("static_opaque_tris")
+pub fn skybreak_wasm.static_opaque_tris() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.cached_static_tris }
+	}
+}
+
+@export("translucent_tris")
+pub fn skybreak_wasm.translucent_tris() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.stats.translucent_tris }
+	}
+}
+
+@export("additive_tris")
+pub fn skybreak_wasm.additive_tris() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.stats.additive_tris }
+	}
+}
+
+@export("hud_quads")
+pub fn skybreak_wasm.hud_quads() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.stats.hud_quads }
+	}
+}
+
+@export("hud_runs")
+pub fn skybreak_wasm.hud_runs() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.stats.hud_runs }
+	}
+}
+
+@export("set_gamepad")
+pub fn skybreak_wasm.set_gamepad(slot: u32, connected: u32, buttons: u32, lx: f32, ly: f32, rx: f32, ry: f32, lt: f32, rt: f32) {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.write_gamepad(slot, input.GamepadState {
+			connected: connected != 0u32,
+			buttons: buttons,
+			lx: lx, ly: ly, rx: rx, ry: ry, lt: lt, rt: rt,
+		})
+	}
+}
+
+@export("pop_rumble_ms")
+pub fn skybreak_wasm.pop_rumble_ms(slot: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.pop_rumble_ms(slot) }
+}
+
+@export("rumble_low")
+pub fn skybreak_wasm.rumble_low(slot: u32) -> f32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_low(slot) }
+}
+
+@export("rumble_high")
+pub fn skybreak_wasm.rumble_high(slot: u32) -> f32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_high(slot) }
 }
 
 @export("island_num")
@@ -90,7 +344,9 @@ pub fn skybreak_wasm.island_num() -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
-		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => if app.world.match_state.len() > 0u64 { app.world.match_state.island[0] } else { 0u32 } }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app =>
+			if app.world.match_state.len() > 0u64 { app.world.match_state.island[0] } else { 0u32 }
+		}
 	}
 }
 
@@ -100,5 +356,27 @@ pub fn skybreak_wasm.build_count() -> u32 {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
 		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.world.builds.len().to_u32() }
+	}
+}
+
+@export("alive_count")
+pub fn skybreak_wasm.alive_count() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app =>
+			if app.world.match_state.len() > 0u64 { app.world.match_state.alive_count[0] } else { 0u32 }
+		}
+	}
+}
+
+@export("elims_count")
+pub fn skybreak_wasm.elims_count() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app =>
+			if app.world.runners.len() > 0u64 { app.world.runners.elims[0] } else { 0u32 }
+		}
 	}
 }

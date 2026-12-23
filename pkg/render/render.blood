@@ -374,6 +374,13 @@ pub fn render.RenderWorld.clear(mut rw: render.RenderWorld) {
 	rw.hud_lines.clear()
 }
 
+/// Clears per-frame draw lists while retaining vector capacity and registered textures/meshes.
+pub fn render.RenderWorld.reset(mut rw: render.RenderWorld) {
+	rw.quads_2d.clear()
+	rw.draws_3d.clear()
+	rw.hud_lines.clear()
+}
+
 pub fn render.RenderWorld.register_mesh(mut rw: render.RenderWorld, move mesh: assets.MeshData) -> u32 {
 	let id = 100u32 + rw.custom_meshes.len().to_u32()
 	rw.custom_meshes.push(move mesh)

@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 // AppKit owns the view and its layer. Blood holds the window until close.
@@ -33,6 +34,13 @@ static uint64_t keyMask(unsigned short code) {
         case 20: return 1ull << 17; // 3
         case 12: return 1ull << 18; // Q
         case 15: return 1ull << 19; // R
+        case 8:  return 1ull << 22; // C
+        case 11: return 1ull << 23; // B
+        case 5:  return 1ull << 24; // G
+        case 21: return 1ull << 25; // 4
+        case 23: return 1ull << 26; // 5
+        case 48: return 1ull << 27; // Tab
+        case 46: return 1ull << 28; // M
         default: return 0;
     }
 }
@@ -41,10 +49,11 @@ static uint64_t keyMask(unsigned short code) {
 @public
     uint32_t width, height, buttons, clicks;
     uint64_t keys, pressed;
-    float mouseX, mouseY;
-    BOOL closed, resized;
+    float mouseX, mouseY, dx, dy, scroll;
+    BOOL closed, resized, grabbed, wantsGrab;
 }
 - (void)syncSize;
+- (void)grab:(BOOL)enable;
 @end
 
 @implementation BpnWindow
@@ -62,11 +71,26 @@ static uint64_t keyMask(unsigned short code) {
         layer.drawableSize = CGSizeMake(w, h);
     }
 }
+- (void)grab:(BOOL)enable {
+    if (enable == grabbed) return;
+    if (enable) {
+        if (!self.keyWindow || !NSApp.active) return;
+        if (CGAssociateMouseAndMouseCursorPosition(false) != kCGErrorSuccess) return;
+        [NSCursor hide];
+    } else {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        [NSCursor unhide];
+    }
+    grabbed = enable;
+}
 - (void)close {
+    wantsGrab = NO;
+    [self grab:NO];
     closed = YES;
     [super close];
 }
 - (void)resignKeyWindow {
+    [self grab:NO];
     keys = pressed = buttons = clicks = 0;
     [super resignKeyWindow];
 }
@@ -89,6 +113,11 @@ static uint64_t keyMask(unsigned short code) {
         case NSEventTypeFlagsChanged:
             if (event.modifierFlags & NSEventModifierFlagShift) keys |= 1ull << 20;
             else keys &= ~(1ull << 20);
+            if (event.modifierFlags & NSEventModifierFlagControl) keys |= 1ull << 21;
+            else keys &= ~(1ull << 21);
+            break;
+        case NSEventTypeScrollWheel:
+            scroll += event.scrollingDeltaY;
             break;
         case NSEventTypeMouseMoved:
         case NSEventTypeLeftMouseDown:
@@ -102,6 +131,11 @@ static uint64_t keyMask(unsigned short code) {
             if (event.type == NSEventTypeLeftMouseUp) buttons &= ~1u;
             if (event.type == NSEventTypeRightMouseUp) buttons &= ~2u;
             if (!NSPointInRect(p, view.bounds)) break;
+            if (event.type == NSEventTypeMouseMoved || event.type == NSEventTypeLeftMouseDragged ||
+                event.type == NSEventTypeRightMouseDragged) {
+                dx += event.deltaX;
+                dy += event.deltaY;
+            }
             if (event.type == NSEventTypeLeftMouseDown) { buttons |= 1u; clicks |= 1u; }
             if (event.type == NSEventTypeRightMouseDown) { buttons |= 2u; clicks |= 2u; }
             mouseX = 2 * p.x / view.bounds.size.width - 1;
@@ -168,6 +202,7 @@ uint32_t bpn_window_poll(uint64_t handle) {
         // Keep taps that begin and end in one frame visible to the simulation.
         win->pressed = 0;
         win->clicks = 0;
+        win->dx = win->dy = win->scroll = 0;
         // AppKit can deliver the first visibility change after makeKeyAndOrderFront.
         // Limit the wait so the caller can still run timers while hidden.
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.05];
@@ -180,7 +215,11 @@ uint32_t bpn_window_poll(uint64_t handle) {
         }
         if (!win->closed) {
             [NSApp updateWindows];
-            if (!(win.occlusionState & NSWindowOcclusionStateVisible)) return 2;
+            if (!(win.occlusionState & NSWindowOcclusionStateVisible)) {
+                [win grab:NO];
+                return 2;
+            }
+            [win grab:win->wantsGrab];
             [win syncSize];
         }
         return win->closed;
@@ -195,6 +234,15 @@ uint64_t bpn_window_x11_window(uint64_t h) { (void)h; return 0; }
 uint32_t bpn_window_width(uint64_t h) { return h ? ((BpnWindow *)h)->width : 0; }
 uint32_t bpn_window_height(uint64_t h) { return h ? ((BpnWindow *)h)->height : 0; }
 uint32_t bpn_window_resized(uint64_t h) { return h ? ((BpnWindow *)h)->resized : 0; }
+float bpn_window_mouse_dx(uint64_t h) { return h ? ((BpnWindow *)h)->dx : 0; }
+float bpn_window_mouse_dy(uint64_t h) { return h ? ((BpnWindow *)h)->dy : 0; }
+float bpn_window_scroll_delta(uint64_t h) { return h ? ((BpnWindow *)h)->scroll : 0; }
+void bpn_window_set_cursor_grab(uint64_t h, uint32_t enabled) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win || win->closed) return;
+    win->wantsGrab = enabled != 0;
+    [win grab:win->wantsGrab];
+}
 uint64_t bpn_window_keys_mask(uint64_t h) {
     BpnWindow *win = (BpnWindow *)h;
     return win ? win->keys | win->pressed : 0;

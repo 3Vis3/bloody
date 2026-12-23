@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brainrot Inferno</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=Fugaz+One&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #080b14;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #game {
+    width: min(100vw, 100vh * 16 / 9);
+    aspect-ratio: 16 / 9;
+    background: #080b14;
+    display: block;
+    touch-action: none;
+    outline: none;
+  }
+  #status {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #080b14;
+    color: #8b8b95;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+    z-index: 10;
+    transition: opacity 0.25s ease;
+  }
+  #status.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" tabindex="0"></canvas>
+<div id="status">Loading...</div>
+
+<script type="module">
+import { createBloodyWeb2D, createProceduralTextures } from "/engine/bloody_web2d.js";
+import { BloodyWebAudio } from "/engine/bloody_webaudio.js";
+import { buildWebFontAtlas, writeFontDescToWasm } from "/engine/bloody_webfont.js";
+import { attachWebInput, fitCanvasDpr, createFixedLoop, setCursorStyle } from "/engine/bloody_webinput.js";
+
+const ART_FILES = [
+  [100, "/art/voragini.webp"],
+  [101, "/art/scorci.webp"],
+  [102, "/art/cotto.webp"],
+  [103, "/art/moka.webp"],
+  [104, "/art/squadra.webp"],
+  [105, "/art/brigata.webp"],
+  [106, "/art/mantelli.webp"],
+  [107, "/art/utensili.webp"],
+  [108, "/art/demoni.webp"],
+  [109, "/art/dogana.webp"],
+  [110, "/art/ostacoli.webp"],
+  [111, "/art/archi.webp"],
+  [112, "/art/reliquie.webp"],
+  [113, "/art/colazione.webp"],
+  [114, "/art/icone.webp"],
+  [115, "/art/doni.webp"],
+  [116, "/art/inferno-ampio.webp"],
+  [117, "/art/verticale.webp"],
+  [118, "/art/marchio.webp"],
+  [119, "/art/azioni.webp"],
+  [120, "/art/bar.webp"],
+  [121, "/art/bar-verticale.webp"],
+  [122, "/art/bottegai.webp"],
+  [123, "/art/clienti.webp"],
+  [124, "/art/compagni.webp"],
+  [125, "/art/dei.webp"],
+  [126, "/art/evocazioni.webp"],
+  [127, "/art/storie.webp"],
+  [128, "/art/colosseo.webp"],
+  [129, "/art/abissi.webp"],
+  [130, "/art/vesuvio.webp"],
+  [131, "/art/portico.webp"],
+  [132, "/art/laguna.webp"],
+  [133, "/art/fucina.webp"],
+];
+
+const PAD_SOUTH = 1 << 0, PAD_EAST = 1 << 1, PAD_WEST = 1 << 2, PAD_NORTH = 1 << 3;
+const PAD_LB = 1 << 4, PAD_RB = 1 << 5;
+const PAD_DPAD_UP = 1 << 10, PAD_DPAD_DOWN = 1 << 11, PAD_DPAD_LEFT = 1 << 12, PAD_DPAD_RIGHT = 1 << 13;
+
+const STORAGE_KEY = "inferno:profilo:v1";
+
+async function loadArtBitmaps() {
+  const map = new Map();
+  await Promise.all(ART_FILES.map(async ([id, url]) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
+    const blob = await res.blob();
+    const bmp = await createImageBitmap(blob);
+    map.set(id, bmp);
+  }));
+  return map;
+}
+
+async function waitForFonts(timeoutMs = 2000) {
+  if (!document.fonts || !document.fonts.ready) return;
+  await Promise.race([
+    document.fonts.ready,
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return bytes;
+}
+
+function bytesToHex(bytes) {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+async function boot() {
+  const canvas = document.getElementById("game");
+  const statusEl = document.getElementById("status");
+
+  const [wasmResp, bmpMap] = await Promise.all([
+    fetch("/brainrot_web.wasm"),
+    loadArtBitmaps(),
+    waitForFonts(),
+  ]);
+  if (!wasmResp.ok) throw new Error(`Failed to fetch /brainrot_web.wasm (${wasmResp.status})`);
+  const { instance } = await WebAssembly.instantiate(await wasmResp.arrayBuffer(), {});
+  const exp = instance.exports;
+  if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
+  exp.init();
+
+  // Load persisted profile from localStorage into Wasm storage buffer
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) {
+      const bytes = hexToBytes(saved);
+      const sptr = exp.storage_ptr() >>> 0;
+      const mem = new Uint8Array(exp.memory.buffer, sptr, bytes.length);
+      mem.set(bytes);
+      exp.storage_load(bytes.length);
+    }
+  } catch (e) { /* ignore corrupted save */ }
+
+  const textures = createProceduralTextures();
+  for (const [id, bmp] of bmpMap) textures.set(id, bmp);
+
+  const fontDisplay = buildWebFontAtlas({
+    family: "'Fugaz One', 'Barlow Condensed', system-ui, sans-serif",
+    weight: "400",
+    pixelSize: 44,
+    outlinePx: 3,
+    outlineColor: "rgba(9, 10, 21, 0.96)",
+  });
+  const fontUi = buildWebFontAtlas({
+    family: "'Barlow Condensed', system-ui, sans-serif",
+    weight: "800",
+    pixelSize: 42,
+    outlinePx: 2.5,
+    outlineColor: "rgba(9, 10, 21, 0.94)",
+  });
+  const fontUiSolid = buildWebFontAtlas({
+    family: "'Barlow Condensed', system-ui, sans-serif",
+    weight: "800",
+    pixelSize: 42,
+    outlinePx: 0,
+  });
+
+  textures.set(200, fontDisplay.canvas);
+  textures.set(201, fontUi.canvas);
+  textures.set(202, fontUiSolid.canvas);
+
+  const fptr = exp.font_desc_ptr() >>> 0;
+  writeFontDescToWasm(exp.memory, fptr, fontDisplay.desc, 200);
+  exp.apply_font_desc(0, 200);
+  writeFontDescToWasm(exp.memory, fptr, fontUi.desc, 201);
+  exp.apply_font_desc(1, 201);
+  writeFontDescToWasm(exp.memory, fptr, fontUiSolid.desc, 202);
+  exp.apply_font_desc(2, 202);
+
+  const web2d = await createBloodyWeb2D(canvas, textures);
+  const maxDpr = web2d.isSoftware ? 1.0 : 2.0;
+  const initDpr = fitCanvasDpr(canvas, maxDpr);
+  exp.set_canvas(canvas.width, canvas.height, initDpr);
+  window.addEventListener("resize", () => {
+    const dpr = fitCanvasDpr(canvas, maxDpr);
+    exp.set_canvas(canvas.width, canvas.height, dpr);
+  });
+
+  statusEl.classList.add("hidden");
+
+  const audio = new BloodyWebAudio();
+  let audioUnlocked = false;
+  const ensureAudio = () => {
+    if (!audioUnlocked) {
+      audioUnlocked = true;
+      audio.unlock().catch(() => {});
+    }
+  };
+
+  // Keyboard action bitmask:
+  // bit 0 (1):   KeyJ / KeyF / KeyZ       (attack)
+  // bit 1 (2):   Space / ShiftLeft/Right  (dash)
+  // bit 2 (4):   KeyK / KeyE / KeyX       (espresso)
+  // bit 3 (8):   Digit1                   (opt1)
+  // bit 4 (16):  Digit2                   (opt2)
+  // bit 5 (32):  Digit3                   (opt3)
+  // bit 6 (64):  KeyR                     (redraw/restart)
+  // bit 7 (128): Escape / KeyP            (pause)
+  // bit 8 (256): Enter                    (confirm)
+  function keyboardButtons(keys) {
+    let b = 0;
+    if (keys.has("KeyJ") || keys.has("KeyF") || keys.has("KeyZ")) b |= 1;
+    if (keys.has("Space") || keys.has("ShiftLeft") || keys.has("ShiftRight")) b |= 2;
+    if (keys.has("KeyK") || keys.has("KeyE") || keys.has("KeyX")) b |= 4;
+    if (keys.has("Digit1")) b |= 8;
+    if (keys.has("Digit2")) b |= 16;
+    if (keys.has("Digit3")) b |= 32;
+    if (keys.has("KeyR")) b |= 64;
+    if (keys.has("Escape") || keys.has("KeyP")) b |= 128;
+    if (keys.has("Enter")) b |= 256;
+    return b;
+  }
+
+  let wheelDelta = 0;
+  let latchedPointerButtons = 0;
+  let latchedPtrX = 0.5;
+  let latchedPtrY = 0.5;
+  const latchedKeys = new Set();
+
+  const inputMgr = attachWebInput(canvas, {
+    onKeyDown(code) {
+      ensureAudio();
+      latchedKeys.add(code);
+    },
+    onPointerMove(x, y) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0 && latchedPointerButtons === 0) {
+        const p = inputMgr.getPointer();
+        exp.set_pointer(x / rect.width, y / rect.height, p.buttons, 0);
+      }
+    },
+    onPointerDown(x, y, bit) {
+      ensureAudio();
+      canvas.focus();
+      const rect = canvas.getBoundingClientRect();
+      const nx = rect.width > 0 ? x / rect.width : 0.5;
+      const ny = rect.height > 0 ? y / rect.height : 0.5;
+      const p = inputMgr.getPointer();
+      latchedPointerButtons |= (p.buttons || bit || 1);
+      latchedPtrX = nx;
+      latchedPtrY = ny;
+      exp.set_pointer(nx, ny, p.buttons | latchedPointerButtons, 0);
+    },
+    onPointerUp(x, y) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0 && latchedPointerButtons === 0) {
+        const p = inputMgr.getPointer();
+        exp.set_pointer(x / rect.width, y / rect.height, p.buttons, 0);
+      }
+    },
+    onWheel(delta) {
+      wheelDelta += delta;
+    },
+  });
+
+  let lastCmdPtr = 0;
+  let lastCmdLen = 0;
+  let backend = web2d.backend;
+
+  function stepOnce() {
+    const keys = inputMgr.keysDown;
+    let ax = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+    let ay = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
+    let btns = keyboardButtons(keys) | keyboardButtons(latchedKeys);
+    latchedKeys.clear();
+
+    const pads = inputMgr.pollGamepads();
+    if (pads) {
+      for (let s = 0; s < 4; s++) {
+        const st = pads[s];
+        if (st && st.connected) {
+          exp.set_gamepad(s, 1, st.buttons >>> 0, st.lx, st.ly, st.rx, st.ry, st.lt, st.rt);
+          if (s === 0) {
+            if (Math.abs(st.lx) > 0.15) ax = st.lx;
+            if (Math.abs(st.ly) > 0.15) ay = st.ly;
+            if (st.buttons & PAD_DPAD_LEFT) ax = -1;
+            if (st.buttons & PAD_DPAD_RIGHT) ax = 1;
+            if (st.buttons & PAD_DPAD_UP) ay = -1;
+            if (st.buttons & PAD_DPAD_DOWN) ay = 1;
+            if ((st.buttons & PAD_WEST) || st.rt > 0.35) btns |= 1;
+            if (st.buttons & (PAD_SOUTH | PAD_RB)) btns |= 2;
+            if (st.buttons & (PAD_NORTH | PAD_LB)) btns |= 4;
+          }
+          const rawPads = navigator.getGamepads();
+          const gp = rawPads[s];
+          if (gp && gp.vibrationActuator) {
+            const ms = exp.pop_rumble_ms(s) >>> 0;
+            if (ms > 0) {
+              gp.vibrationActuator.playEffect("dual-rumble", {
+                startDelay: 0,
+                duration: ms,
+                strongMagnitude: Math.max(0, Math.min(1, exp.rumble_low(s))),
+                weakMagnitude: Math.max(0, Math.min(1, exp.rumble_high(s))),
+              }).catch(() => {});
+            }
+          }
+        } else {
+          exp.set_gamepad(s, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+      }
+    }
+
+    // Flush latched pointer clicks and accumulated wheel delta into pointer state
+    const hadLatchedClick = latchedPointerButtons !== 0;
+    if (hadLatchedClick) {
+      const p = inputMgr.getPointer();
+      exp.set_pointer(latchedPtrX, latchedPtrY, p.buttons | latchedPointerButtons, wheelDelta);
+      wheelDelta = 0;
+    } else if (wheelDelta !== 0) {
+      const p = inputMgr.getPointer();
+      const rect = canvas.getBoundingClientRect();
+      const nx = rect.width > 0 ? p.x / rect.width : 0.5;
+      const ny = rect.height > 0 ? p.y / rect.height : 0.5;
+      exp.set_pointer(nx, ny, p.buttons, wheelDelta);
+      wheelDelta = 0;
+    }
+
+    lastCmdLen = exp.step_frame(ax, ay, btns >>> 0) >>> 0;
+    lastCmdPtr = exp.cmd_ptr() >>> 0;
+
+    if (hadLatchedClick) {
+      latchedPointerButtons = 0;
+      const p = inputMgr.getPointer();
+      const rect = canvas.getBoundingClientRect();
+      const nx = rect.width > 0 ? p.x / rect.width : 0.5;
+      const ny = rect.height > 0 ? p.y / rect.height : 0.5;
+      exp.set_pointer(nx, ny, p.buttons, 0);
+    }
+
+    // Drain audio events
+    const alen = exp.audio_len() >>> 0;
+    if (alen > 0) {
+      const aptr = exp.audio_ptr() >>> 0;
+      audio.drainEvents(exp.memory, aptr, alen);
+    }
+
+    // Persist profile if dirty
+    const dirtyLen = exp.storage_take_dirty() >>> 0;
+    if (dirtyLen > 0) {
+      try {
+        const sptr = exp.storage_ptr() >>> 0;
+        const bytes = new Uint8Array(exp.memory.buffer, sptr, dirtyLen);
+        localStorage.setItem(STORAGE_KEY, bytesToHex(bytes));
+      } catch (e) { /* storage full or unavailable */ }
+    }
+
+    // Update canvas cursor from engine hint
+    setCursorStyle(canvas, exp.get_cursor() >>> 0);
+  }
+
+  function renderOnce() {
+    if (lastCmdLen > 0) {
+      web2d.executeFrame(exp.memory, lastCmdPtr, lastCmdLen);
+    }
+  }
+
+  // Live stats for automated browser testing (zero visible UI)
+  window.__brainrot = {
+    exp,
+    getStats: () => ({
+      backend,
+      fps: 0,
+      runs: web2d.stats.draws,
+      verts: web2d.stats.vertices,
+      screen: exp.screen_num() >>> 0,
+      stage: exp.stage_num() >>> 0,
+      phase: exp.phase_num() >>> 0,
+      gold: exp.profile_gold() >>> 0,
+    }),
+  };
+
+  // Run one initial step so first frame is immediately ready
+  stepOnce();
+  const loop = createFixedLoop({
+    stepHz: 60,
+    maxSteps: 4,
+    onStep: stepOnce,
+    onRender: renderOnce,
+  });
+  loop.start();
+}
+
+boot().catch((err) => {
+  const el = document.getElementById("status");
+  el.textContent = `Error: ${err.message}`;
+  el.classList.remove("hidden");
+  console.error(err);
+});
+</script>
+</body>
+</html>

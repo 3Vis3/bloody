@@ -206,6 +206,144 @@ pub fn skybreak_sim.push_kitsune_runner(
 	}
 }
 
+@derive(Copy)
+pub struct skybreak_sim.LiveRunnerVisual {
+	pub is_bot: bool = false
+	pub gliding: bool = false
+	pub crouching: bool = false
+	pub build_mode: bool = false
+	pub active_weapon: u32 = 0u32
+}
+
+/// Builds a runner from live movement and combat state.
+pub fn skybreak_sim.push_live_runner(
+	mut op: render.ColorMesh,
+	mut tr: render.ColorMesh,
+	mut ad: render.ColorMesh,
+	x: f32, y: f32, z: f32,
+	yaw: f32,
+	scarf_phase: f32,
+	stride: f32,
+	state: skybreak_sim.LiveRunnerVisual,
+) {
+	let scale = if state.crouching { 0.76f32 } else { 1.0f32 }
+	skybreak_sim.push_kitsune_runner(mut op, mut tr, x, y, z, yaw, scale, scarf_phase, stride)
+	if state.gliding {
+		skybreak_sim.push_sunbird_glider(mut op, mut ad, x, y + 1.55f32, z, yaw, 0.0f32, 0.42f32)
+	}
+	if !state.build_mode {
+		let weapon_col = match state.active_weapon {
+			skybreak_sim.WEAP_PULSE => skybreak_sim.rgb(0.30f32, 0.92f32, 1.0f32),
+			skybreak_sim.WEAP_SCATTER => skybreak_sim.rgb(1.0f32, 0.55f32, 0.18f32),
+			_ => skybreak_sim.rgb(0.72f32, 0.42f32, 1.0f32),
+		}
+		let ink = skybreak_sim.rgb(0.12f32, 0.14f32, 0.20f32)
+		push_local_box(mut op, x, y, z, yaw, 0.38f32 * scale, 1.02f32 * scale, -0.34f32 * scale, 0.16f32 * scale, 0.18f32 * scale, 0.52f32 * scale, 0.0f32, 0.0f32, 0.0f32, ink, 0.0f32)
+		push_local_box(mut op, x, y, z, yaw, 0.38f32 * scale, 1.08f32 * scale, -0.55f32 * scale, 0.10f32 * scale, 0.10f32 * scale, 0.34f32 * scale, 0.0f32, 0.0f32, 0.0f32, weapon_col, 0.75f32)
+		let muzzle = xf_pt(x, y, z, yaw, 0.38f32 * scale, 1.08f32 * scale, -0.86f32 * scale)
+		ad.push_sphere_colored(muzzle.x, muzzle.y, muzzle.z, 0.065f32 * scale, 0.065f32 * scale, 0.065f32 * scale, 4u32, 6u32, weapon_col, weapon_col, 1.25f32)
+	}
+	if state.is_bot {
+		let hostile = skybreak_sim.rgb(1.0f32, 0.20f32, 0.28f32)
+		op.push_box_colored(x, y + 2.24f32 * scale, z, 0.18f32, 0.18f32, 0.18f32, yaw + 0.785398f32, hostile, 1.1f32)
+	}
+}
+
+/// Builds a low-cost hostile runner for live matches with several bots.
+pub fn skybreak_sim.push_simple_bot(
+	mut op: render.ColorMesh,
+	x: f32, y: f32, z: f32,
+	yaw: f32,
+	scarf_phase: f32,
+	stride: f32,
+) {
+	let armor = skybreak_sim.rgb(0.34f32, 0.18f32, 0.24f32)
+	let ink = skybreak_sim.rgb(0.10f32, 0.11f32, 0.16f32)
+	let red = skybreak_sim.rgb(1.0f32, 0.20f32, 0.28f32)
+	let visor = skybreak_sim.rgb(1.0f32, 0.72f32, 0.24f32)
+	let swing = std.f32.sin(stride) * 0.18f32
+	for side in 0..2 {
+		let s = if side == 0 { -1.0f32 } else { 1.0f32 }
+		let step_z = if side == 0 { swing } else { -swing }
+		push_local_box(mut op, x, y, z, yaw, s * 0.16f32, 0.42f32, step_z, 0.20f32, 0.78f32, 0.24f32, 0.0f32, 0.0f32, 0.0f32, ink, 0.0f32)
+		push_local_box(mut op, x, y, z, yaw, s * 0.38f32, 1.08f32, -step_z * 0.4f32, 0.18f32, 0.58f32, 0.20f32, 0.0f32, 0.0f32, 0.0f32, armor, 0.0f32)
+	}
+	push_local_box(mut op, x, y, z, yaw, 0.0f32, 1.10f32, 0.0f32, 0.62f32, 0.62f32, 0.36f32, 0.0f32, 0.0f32, 0.0f32, armor, 0.0f32)
+	push_local_box(mut op, x, y, z, yaw, 0.0f32, 1.60f32, 0.0f32, 0.46f32, 0.44f32, 0.44f32, 0.0f32, 0.0f32, 0.0f32, ink, 0.0f32)
+	let visor_a = xf_pt(x, y, z, yaw, -0.18f32, 1.64f32, -0.23f32)
+	let visor_b = xf_pt(x, y, z, yaw, 0.18f32, 1.64f32, -0.23f32)
+	let visor_c = xf_pt(x, y, z, yaw, 0.18f32, 1.50f32, -0.23f32)
+	let visor_d = xf_pt(x, y, z, yaw, -0.18f32, 1.50f32, -0.23f32)
+	op.push_quad_flat(visor_a, visor_b, visor_c, visor_d, visor, 0.85f32)
+	for side in 0..2 {
+		let s = if side == 0 { -1.0f32 } else { 1.0f32 }
+		let base_a = xf_pt(x, y, z, yaw, s * 0.08f32, 1.80f32, 0.0f32)
+		let base_b = xf_pt(x, y, z, yaw, s * 0.24f32, 1.80f32, 0.0f32)
+		let tip = xf_pt(x, y, z, yaw, s * 0.20f32, 2.14f32, 0.0f32)
+		op.push_tri_flat(base_a, base_b, tip, armor, 0.0f32)
+	}
+	let scarf_a = xf_pt(x, y, z, yaw, 0.0f32, 1.40f32, 0.20f32)
+	let scarf_b = xf_pt(x, y, z, yaw, 0.20f32, 1.38f32, 0.20f32)
+	let scarf_c = xf_pt(x, y, z, yaw, 0.42f32 + std.f32.sin(scarf_phase) * 0.08f32, 0.86f32, 0.64f32)
+	let scarf_d = xf_pt(x, y, z, yaw, 0.16f32, 0.90f32, 0.64f32)
+	op.push_quad_flat(scarf_a, scarf_b, scarf_c, scarf_d, red, 0.25f32)
+	push_local_box(mut op, x, y, z, yaw, 0.38f32, 1.08f32, -0.42f32, 0.14f32, 0.14f32, 0.68f32, 0.0f32, 0.0f32, 0.0f32, visor, 0.65f32)
+	op.push_box_colored(x, y + 2.32f32, z, 0.16f32, 0.16f32, 0.16f32, yaw + 0.785398f32, red, 1.1f32)
+}
+
+/// Builds a low-cost live Dunefox with the same seat and wheel silhouette.
+pub fn skybreak_sim.push_live_buggy(
+	mut op: render.ColorMesh,
+	mut tr: render.ColorMesh,
+	cx: f32, cy: f32, cz: f32,
+	yaw: f32,
+	scale: f32,
+	kind: u32,
+) {
+	let sc = scale
+	let body = if kind == skybreak_sim.VEH_SKIMMER {
+		skybreak_sim.rgb(0.16f32, 0.72f32, 0.86f32)
+	} else {
+		skybreak_sim.rgb(0.92f32, 0.36f32, 0.14f32)
+	}
+	let ink = skybreak_sim.rgb(0.12f32, 0.13f32, 0.19f32)
+	let cyan = skybreak_sim.rgb(0.32f32, 0.96f32, 1.0f32)
+	push_ground_shadow(mut tr, cx, cy, cz, 1.95f32 * sc, 1.35f32 * sc)
+	push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 0.60f32 * sc, 0.0f32, 1.60f32 * sc, 0.36f32 * sc, 3.10f32 * sc, 0.0f32, 0.0f32, 0.0f32, ink, 0.0f32)
+	push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 0.92f32 * sc, 0.0f32, 1.72f32 * sc, 0.34f32 * sc, 3.20f32 * sc, 0.0f32, 0.0f32, 0.0f32, body, 0.0f32)
+	push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 1.28f32 * sc, 0.10f32 * sc, 1.20f32 * sc, 0.42f32 * sc, 1.20f32 * sc, 0.0f32, 0.0f32, 0.0f32, ink, 0.0f32)
+	push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 1.54f32 * sc, 0.10f32 * sc, 1.28f32 * sc, 0.08f32 * sc, 1.18f32 * sc, 0.0f32, 0.0f32, 0.0f32, body, 0.0f32)
+	for side in 0..2 {
+		let s = if side == 0 { -1.0f32 } else { 1.0f32 }
+		push_local_box(mut op, cx, cy, cz, yaw, s * 0.90f32 * sc, 0.82f32 * sc, 0.0f32, 0.10f32 * sc, 0.20f32 * sc, 1.50f32 * sc, 0.0f32, 0.0f32, 0.0f32, cyan, 0.85f32)
+		push_local_box(mut op, cx, cy, cz, yaw, s * 0.56f32 * sc, 1.10f32 * sc, 1.50f32 * sc, 0.18f32 * sc, 0.24f32 * sc, 0.48f32 * sc, 0.0f32, 0.0f32, 0.0f32, body, 0.35f32)
+		for axle in 0..2 {
+			let az = if axle == 0 { -1.10f32 } else { 1.10f32 }
+			push_local_box(mut op, cx, cy, cz, yaw, s * 0.94f32 * sc, 0.52f32 * sc, az * sc, 0.34f32 * sc, 0.64f32 * sc, 0.64f32 * sc, 0.0f32, 0.0f32, 0.0f32, ink, 0.0f32)
+		}
+	}
+}
+
+/// Builds a crossed-quad weapon beam and a small muzzle flash.
+pub fn skybreak_sim.push_tracer_beam(
+	mut ad: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	width: f32,
+	col: render.Color,
+) {
+	let axis = b.sub(a)
+	let len = axis.len()
+	if len <= 0.0001f32 { return () }
+	let dir = axis.scale(1.0f32 / len)
+	let ref_up = if std.f32.abs(dir.y) < 0.92f32 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(1.0f32, 0.0f32, 0.0f32) }
+	let side_a = dir.cross(ref_up).normalize().scale(width)
+	let side_b = dir.cross(side_a).normalize().scale(width)
+	ad.push_quad_flat(a.add(side_a), a.sub(side_a), b.sub(side_a), b.add(side_a), col, 1.45f32)
+	ad.push_quad_flat(a.add(side_b), a.sub(side_b), b.sub(side_b), b.add(side_b), col, 1.45f32)
+	ad.push_box_colored(a.x, a.y, a.z, width * 2.4f32, width * 2.4f32, width * 2.4f32, 0.0f32, col, 1.5f32)
+}
+
 /// Builds the iconic cyan 6-piece Shelter build hologram matching `quick-build.jpg`:
 /// glowing golden gridded floor + translucent cyan gridded walls with front doorway & rear window +
 /// pitched pyramid roof + crisp glowing cyan/gold wireframe edges.
@@ -296,6 +434,66 @@ pub fn skybreak_sim.push_shelter_hologram(
 	tr.push_wire_edge(w_rb, w_rt, 0.020f32, cyan_wire, 1.0f32)
 }
 
+/// Builds a live build preview in cyan when valid and red when blocked.
+pub fn skybreak_sim.push_build_preview(
+	mut tr: render.ColorMesh,
+	kind: u32,
+	cx: f32, cy: f32, cz: f32,
+	yaw: f32,
+	valid: bool,
+) {
+	let fill = if valid {
+		skybreak_sim.rgba(0.3725f32, 1.0f32, 0.9333f32, 0.20f32)
+	} else {
+		skybreak_sim.rgba(1.0f32, 0.3255f32, 0.3765f32, 0.24f32)
+	}
+	let wire = if valid {
+		skybreak_sim.rgba(0.3725f32, 1.0f32, 0.9333f32, 0.94f32)
+	} else {
+		skybreak_sim.rgba(1.0f32, 0.3255f32, 0.3765f32, 0.96f32)
+	}
+	let height = match kind {
+		skybreak_sim.PIECE_SHELTER => 4.40f32,
+		skybreak_sim.PIECE_LOOKOUT => 3.60f32,
+		skybreak_sim.PIECE_BRIDGE => 0.72f32,
+		_ => 2.80f32,
+	}
+	push_local_box(mut tr, cx, cy, cz, yaw, 0.0f32, 0.05f32, 0.0f32, 4.0f32, 0.10f32, 4.0f32, 0.0f32, 0.0f32, 0.0f32, fill, 0.70f32)
+	if kind == skybreak_sim.PIECE_SHELTER {
+		push_local_box(mut tr, cx, cy, cz, yaw, -1.95f32, 1.50f32, 0.0f32, 0.12f32, 3.0f32, 4.0f32, 0.0f32, 0.0f32, 0.0f32, fill, 0.70f32)
+		push_local_box(mut tr, cx, cy, cz, yaw, 1.95f32, 1.50f32, 0.0f32, 0.12f32, 3.0f32, 4.0f32, 0.0f32, 0.0f32, 0.0f32, fill, 0.70f32)
+		push_local_box(mut tr, cx, cy, cz, yaw, 0.0f32, 1.50f32, -1.95f32, 4.0f32, 3.0f32, 0.12f32, 0.0f32, 0.0f32, 0.0f32, fill, 0.70f32)
+		tr.push_cone_colored(cx, cy + 3.0f32, cz, 3.0f32, 1.40f32, 4u32, fill, wire, 0.85f32)
+	} else if kind == skybreak_sim.PIECE_LOOKOUT {
+		for ix in 0..2 {
+			let lx = if ix == 0 { -1.45f32 } else { 1.45f32 }
+			for iz in 0..2 {
+				let lz = if iz == 0 { -1.45f32 } else { 1.45f32 }
+				push_local_box(mut tr, cx, cy, cz, yaw, lx, 1.50f32, lz, 0.18f32, 3.0f32, 0.18f32, 0.0f32, 0.0f32, 0.0f32, fill, 0.70f32)
+			}
+		}
+		push_local_box(mut tr, cx, cy, cz, yaw, 0.0f32, 3.10f32, 0.0f32, 3.8f32, 0.20f32, 3.8f32, 0.0f32, 0.0f32, 0.0f32, fill, 0.75f32)
+	} else if kind == skybreak_sim.PIECE_BRIDGE {
+		push_local_box(mut tr, cx, cy, cz, yaw, 0.0f32, 0.38f32, 0.0f32, 4.0f32, 0.42f32, 4.0f32, 0.0f32, 0.0f32, 0.0f32, fill, 0.70f32)
+		push_local_box(mut tr, cx, cy, cz, yaw, -1.90f32, 0.90f32, 0.0f32, 0.12f32, 0.80f32, 4.0f32, 0.0f32, 0.0f32, 0.0f32, wire, 0.85f32)
+		push_local_box(mut tr, cx, cy, cz, yaw, 1.90f32, 0.90f32, 0.0f32, 0.12f32, 0.80f32, 4.0f32, 0.0f32, 0.0f32, 0.0f32, wire, 0.85f32)
+	} else {
+		for step in 0..6 {
+			let sf = step.to_f32()
+			push_local_box(mut tr, cx, cy, cz, yaw, 0.0f32, 0.20f32 + sf * 0.43f32, 1.50f32 - sf * 0.60f32, 2.8f32, 0.20f32, 0.68f32, 0.0f32, 0.0f32, 0.0f32, fill, 0.70f32)
+		}
+	}
+	for ix in 0..2 {
+		let lx = if ix == 0 { -1.95f32 } else { 1.95f32 }
+		for iz in 0..2 {
+			let lz = if iz == 0 { -1.95f32 } else { 1.95f32 }
+			let bottom = xf_pt(cx, cy, cz, yaw, lx, 0.10f32, lz)
+			let top = xf_pt(cx, cy, cz, yaw, lx, height, lz)
+			tr.push_wire_edge(bottom, top, 0.025f32, wire, 1.1f32)
+		}
+	}
+}
+
 /// Builds a solid placed quick-build structure (Alloy / Timber / Stone).
 pub fn skybreak_sim.push_placed_build(
 	mut op: render.ColorMesh,
@@ -325,9 +523,21 @@ pub fn skybreak_sim.push_placed_build(
 			let sf = s.to_f32()
 			push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 0.28f32 + sf * 0.45f32, 1.5f32 - sf * 0.6f32, 2.8f32, 0.24f32, 0.68f32, 0.0f32, 0.0f32, 0.0f32, col, 0.0f32)
 		}
+	} else if kind == skybreak_sim.PIECE_LOOKOUT {
+		for ix in 0..2 {
+			let lx = if ix == 0 { -1.55f32 } else { 1.55f32 }
+			for iz in 0..2 {
+				let lz = if iz == 0 { -1.55f32 } else { 1.55f32 }
+				push_local_box(mut op, cx, cy, cz, yaw, lx, 1.50f32, lz, 0.24f32, 3.0f32, 0.24f32, 0.0f32, 0.0f32, 0.0f32, col, 0.0f32)
+			}
+		}
+		push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 3.05f32, 0.0f32, 3.9f32, 0.30f32, 3.9f32, 0.0f32, 0.0f32, 0.0f32, trim, 0.0f32)
+		push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 3.45f32, -1.80f32, 3.9f32, 0.65f32, 0.16f32, 0.0f32, 0.0f32, 0.0f32, col, 0.0f32)
 	} else {
 		push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 0.35f32, 0.0f32, 3.8f32, 0.5f32, 3.8f32, 0.0f32, 0.0f32, 0.0f32, col, 0.0f32)
 		push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 0.65f32, 0.0f32, 3.9f32, 0.12f32, 3.9f32, 0.0f32, 0.0f32, 0.0f32, trim, 0.0f32)
+		push_local_box(mut op, cx, cy, cz, yaw, -1.85f32, 1.05f32, 0.0f32, 0.14f32, 0.72f32, 3.8f32, 0.0f32, 0.0f32, 0.0f32, trim, 0.0f32)
+		push_local_box(mut op, cx, cy, cz, yaw, 1.85f32, 1.05f32, 0.0f32, 0.14f32, 0.72f32, 3.8f32, 0.0f32, 0.0f32, 0.0f32, trim, 0.0f32)
 	}
 }
 
@@ -488,6 +698,30 @@ pub fn skybreak_sim.push_loot_chest(
 	let g2 = xf_pt(cx, cy, cz, yaw, 0.25f32 * sc, 2.2f32 * sc, 0.0f32)
 	let g3 = xf_pt(cx, cy, cz, yaw, -0.25f32 * sc, 2.2f32 * sc, 0.0f32)
 	ad.push_quad_grad(g0, g1, g2, g3, glow, skybreak_sim.rgba(1.0f32, 0.82f32, 0.30f32, 0.0f32), 1.0f32)
+}
+
+/// Builds a chest from its live opened state. Opened chests have a raised lid and no gold aura.
+pub fn skybreak_sim.push_live_loot_chest(
+	mut op: render.ColorMesh,
+	mut ad: render.ColorMesh,
+	cx: f32, cy: f32, cz: f32,
+	yaw: f32,
+	scale: f32,
+	opened: bool,
+) {
+	if !opened {
+		skybreak_sim.push_loot_chest(mut op, mut ad, cx, cy, cz, yaw, scale)
+		return ()
+	}
+	let sc = scale
+	let wood = skybreak_sim.rgb(0.30f32, 0.20f32, 0.16f32)
+	let wood_hi = skybreak_sim.rgb(0.42f32, 0.28f32, 0.20f32)
+	let metal = skybreak_sim.rgb(0.42f32, 0.38f32, 0.32f32)
+	let dark = skybreak_sim.rgb(0.08f32, 0.07f32, 0.10f32)
+	push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 0.34f32 * sc, 0.0f32, 1.30f32 * sc, 0.64f32 * sc, 0.84f32 * sc, 0.0f32, 0.0f32, 0.0f32, wood, 0.0f32)
+	push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 0.68f32 * sc, 0.0f32, 1.10f32 * sc, 0.08f32 * sc, 0.64f32 * sc, 0.0f32, 0.0f32, 0.0f32, dark, 0.0f32)
+	push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 1.04f32 * sc, 0.30f32 * sc, 1.34f32 * sc, 0.22f32 * sc, 0.82f32 * sc, 0.0f32, -0.72f32, 0.0f32, wood_hi, 0.0f32)
+	push_local_box(mut op, cx, cy, cz, yaw, 0.0f32, 0.52f32 * sc, 0.0f32, 1.38f32 * sc, 0.09f32 * sc, 0.89f32 * sc, 0.0f32, 0.0f32, 0.0f32, metal, 0.0f32)
 }
 
 /// Builds a curved ringed coastal palm tree with flared buttress roots, orange coconuts,
@@ -1085,4 +1319,111 @@ pub fn skybreak_sim.push_ski_flag(
 	let f2 = xf_pt(cx, cy, cz, yaw, 1.15f32, 1.85f32, 0.12f32)
 	let f3 = xf_pt(cx, cy, cz, yaw, 1.25f32, 2.35f32, 0.14f32)
 	op.push_quad_flat(f0, f1, f2, f3, flag_col, 0.15f32)
+}
+
+/// Builds a circular flat annulus with two triangles per segment.
+pub fn skybreak_sim.push_flat_ring(
+	mut m: render.ColorMesh,
+	cx: f32,
+	y: f32,
+	cz: f32,
+	radius: f32,
+	width: f32,
+	segs: u32,
+	col: render.Color,
+	emissive: f32,
+) {
+	skybreak_sim.push_flat_ring_ellipse(mut m, cx, y, cz, radius, radius, width, segs, col, emissive)
+}
+
+/// Builds an elliptical flat annulus with two triangles per segment.
+pub fn skybreak_sim.push_flat_ring_ellipse(
+	mut m: render.ColorMesh,
+	cx: f32,
+	y: f32,
+	cz: f32,
+	radius_x: f32,
+	radius_z: f32,
+	width: f32,
+	segs: u32,
+	col: render.Color,
+	emissive: f32,
+) {
+	let tau = 6.2831853f32
+	let outer_x = radius_x + width * 0.5f32
+	let outer_z = radius_z + width * 0.5f32
+	let inner_x = std.f32.max(0.0f32, radius_x - width * 0.5f32)
+	let inner_z = std.f32.max(0.0f32, radius_z - width * 0.5f32)
+	for i in 0..segs {
+		let a0 = i.to_f32() / segs.to_f32() * tau
+		let a1 = (i + 1u32).to_f32() / segs.to_f32() * tau
+		let p0 = v3(cx + std.f32.cos(a0) * outer_x, y, cz + std.f32.sin(a0) * outer_z)
+		let p1 = v3(cx + std.f32.cos(a1) * outer_x, y, cz + std.f32.sin(a1) * outer_z)
+		let q0 = v3(cx + std.f32.cos(a0) * inner_x, y, cz + std.f32.sin(a0) * inner_z)
+		let q1 = v3(cx + std.f32.cos(a1) * inner_x, y, cz + std.f32.sin(a1) * inner_z)
+		m.push_quad_flat(p0, p1, q1, q0, col, emissive)
+	}
+}
+
+/// Builds the live violet storm wall and its two glowing boundary rings.
+pub fn skybreak_sim.push_storm_curtain(
+	mut tr: render.ColorMesh,
+	mut ad: render.ColorMesh,
+	cx: f32,
+	cz: f32,
+	radius: f32,
+	clock: f32,
+) {
+	if radius <= 0.05f32 { return () }
+	let segs: u32 = 48u32
+	let tau = 6.2831853f32
+	let base_y = -2.5f32
+	let height = 38.0f32
+	let pulse = 0.82f32 + std.f32.sin(clock * 2.0f32) * 0.12f32
+	let low = skybreak_sim.rgba(0.46f32, 0.16f32, 1.0f32, 0.20f32 * pulse)
+	let high = skybreak_sim.rgba(0.62f32, 0.32f32, 1.0f32, 0.018f32)
+	let wire = skybreak_sim.rgba(0.64f32, 0.36f32, 1.0f32, 0.72f32 * pulse)
+	for i in 0..segs {
+		let a0 = i.to_f32() / segs.to_f32() * tau
+		let a1 = (i + 1u32).to_f32() / segs.to_f32() * tau
+		let b0 = v3(cx + std.f32.cos(a0) * radius, base_y, cz + std.f32.sin(a0) * radius)
+		let b1 = v3(cx + std.f32.cos(a1) * radius, base_y, cz + std.f32.sin(a1) * radius)
+		let t0 = v3(b0.x, base_y + height, b0.z)
+		let t1 = v3(b1.x, base_y + height, b1.z)
+		tr.push_quad_grad(b0, b1, t1, t0, low, high, 0.72f32)
+	}
+	skybreak_sim.push_flat_ring(mut ad, cx, base_y, cz, radius, 0.12f32, segs, wire, 1.25f32)
+	skybreak_sim.push_flat_ring(mut ad, cx, base_y + height, cz, radius, 0.14f32, segs, wire, 1.35f32)
+}
+
+/// Builds an animated Cinder Crown thermal updraft column.
+pub fn skybreak_sim.push_thermal_updraft(
+	mut ad: render.ColorMesh,
+	cx: f32, cy: f32, cz: f32,
+	radius: f32,
+	height: f32,
+	clock: f32,
+) {
+	let segs: u32 = 12u32
+	let tau = 6.2831853f32
+	let pulse = 0.78f32 + std.f32.sin(clock * 2.4f32) * 0.16f32
+	let low = skybreak_sim.rgba(1.0f32, 0.30f32, 0.05f32, 0.15f32 * pulse)
+	let high = skybreak_sim.rgba(1.0f32, 0.82f32, 0.24f32, 0.0f32)
+	for i in 0..segs {
+		let a0 = i.to_f32() / segs.to_f32() * tau
+		let a1 = (i + 1u32).to_f32() / segs.to_f32() * tau
+		let b0 = v3(cx + std.f32.cos(a0) * radius, cy, cz + std.f32.sin(a0) * radius)
+		let b1 = v3(cx + std.f32.cos(a1) * radius, cy, cz + std.f32.sin(a1) * radius)
+		let t0 = v3(cx + std.f32.cos(a0) * radius * 0.55f32, cy + height, cz + std.f32.sin(a0) * radius * 0.55f32)
+		let t1 = v3(cx + std.f32.cos(a1) * radius * 0.55f32, cy + height, cz + std.f32.sin(a1) * radius * 0.55f32)
+		ad.push_quad_grad(b0, b1, t1, t0, low, high, 1.15f32)
+	}
+	for ring in 0..3u32 {
+		let raw_t = ring.to_f32() / 3.0f32 + clock * 0.16f32
+		let t = raw_t - std.f32.floor(raw_t)
+		let y = cy + t * height
+		let r = radius * (1.0f32 - t * 0.45f32)
+		let col = skybreak_sim.rgba(1.0f32, 0.62f32, 0.16f32, (1.0f32 - t) * 0.48f32 * pulse)
+		skybreak_sim.push_flat_ring(mut ad, cx, y, cz, r, 0.10f32, segs, col, 1.3f32)
+	}
 }

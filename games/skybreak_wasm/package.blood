@@ -4,12 +4,40 @@ Package {
 		Dep { name: "skybreak_sim" }
 		Dep { name: "ecs" }
 		Dep { name: "input" }
+		Dep { name: "assets" }
 		Dep { name: "audio_api" }
 		Dep { name: "gpu_api" }
 		Dep { name: "render" }
 		Dep { name: "platform_wasm", allow_ffi: true }
 	]
 	ffi: Ffi {
-		symbols: ["init", "step_frame", "cmd_ptr", "cmd_len", "island_num", "build_count", "bpw_*"]
+		symbols: [
+			"init",
+			"select_island",
+			"step_frame",
+			"step_frame_3d",
+			"set_gamepad",
+			"pop_rumble_ms",
+			"rumble_low",
+			"rumble_high",
+			"cmd_ptr",
+			"cmd_len",
+			"frame_ptr",
+			"frame_len",
+			"font_atlas_ptr",
+			"font_atlas_width",
+			"font_atlas_height",
+			"opaque_tris",
+			"static_opaque_tris",
+			"translucent_tris",
+			"additive_tris",
+			"hud_quads",
+			"hud_runs",
+			"island_num",
+			"build_count",
+			"alive_count",
+			"elims_count",
+			"bpw_*",
+		]
 	}
 }

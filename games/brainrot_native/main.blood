@@ -2,7 +2,7 @@ namespace brainrot_native;
 
 // ---------------------------------------------------------------------------
 // Brainrot Inferno 3.1 Native Runner (1:1 Visual Port on Blood & Bloody)
-// Loads all 16 original WebP sprite sheets via `platform_native.load_image_file`,
+// Loads all 34 WebP sprite sheets via `platform_native.load_image_file`,
 // renders at 1280x720 on Vulkan or Metal with alpha and additive blending.
 // ---------------------------------------------------------------------------
 
@@ -32,6 +32,24 @@ priv fn load_art_atlas(mut rw: render.RenderWorld, art_dir: str) -> brainrot_sim
 	let colazione = register_webp(mut rw, art_dir, "colazione.webp")
 	let icone = register_webp(mut rw, art_dir, "icone.webp")
 	let doni = register_webp(mut rw, art_dir, "doni.webp")
+	let inferno_ampio = register_webp(mut rw, art_dir, "inferno-ampio.webp")
+	let verticale = register_webp(mut rw, art_dir, "verticale.webp")
+	let marchio = register_webp(mut rw, art_dir, "marchio.webp")
+	let azioni = register_webp(mut rw, art_dir, "azioni.webp")
+	let bar = register_webp(mut rw, art_dir, "bar.webp")
+	let bar_verticale = register_webp(mut rw, art_dir, "bar-verticale.webp")
+	let bottegai = register_webp(mut rw, art_dir, "bottegai.webp")
+	let clienti = register_webp(mut rw, art_dir, "clienti.webp")
+	let compagni = register_webp(mut rw, art_dir, "compagni.webp")
+	let dei = register_webp(mut rw, art_dir, "dei.webp")
+	let evocazioni = register_webp(mut rw, art_dir, "evocazioni.webp")
+	let storie = register_webp(mut rw, art_dir, "storie.webp")
+	let colosseo = register_webp(mut rw, art_dir, "colosseo.webp")
+	let abissi = register_webp(mut rw, art_dir, "abissi.webp")
+	let vesuvio = register_webp(mut rw, art_dir, "vesuvio.webp")
+	let portico = register_webp(mut rw, art_dir, "portico.webp")
+	let laguna = register_webp(mut rw, art_dir, "laguna.webp")
+	let fucina = register_webp(mut rw, art_dir, "fucina.webp")
 
 	let display_fonts: Vec<str> = [
 		"/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
@@ -56,6 +74,12 @@ priv fn load_art_atlas(mut rw: render.RenderWorld, art_dir: str) -> brainrot_sim
 		utensili: utensili, demoni: demoni, dogana: dogana,
 		ostacoli: ostacoli, archi: archi, reliquie: reliquie,
 		colazione: colazione, icone: icone, doni: doni,
+		inferno_ampio: inferno_ampio, verticale: verticale, marchio: marchio,
+		azioni: azioni, bar: bar, bar_verticale: bar_verticale,
+		bottegai: bottegai, clienti: clienti, compagni: compagni,
+		dei: dei, evocazioni: evocazioni, storie: storie,
+		colosseo: colosseo, abissi: abissi, vesuvio: vesuvio,
+		portico: portico, laguna: laguna, fucina: fucina,
 		font_display: font_display,
 		font_ui: font_ui,
 		font_ui_solid: font_ui_solid,
@@ -162,7 +186,8 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 		provide { gpu_native.NativeShim } {
 			provide { platform_native.WindowShim } {
 				provide { platform_native.FontShim } {
-					provide { audio_native.AudioShim } {
+					provide { platform_native.GamepadShim } {
+						provide { audio_native.AudioShim } {
 					let args = std.os.args()
 					let cmd = if args.len() > 0u64 { args[0] } else { "render-chiuse" }
 					let out_path = if args.len() > 1u64 { args[1] } else { "/tmp/bloody-proofs/brainrot_chiuse.png" }
@@ -180,6 +205,57 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							std.sys.Stdio.write_out(frame)?
 						}
 						return 0u8
+					}
+
+					if cmd == "serve-rpc" {
+						let port_u64 = if args.len() > 1u64 {
+							try { std.num.parse_u64(args[1])? } catch { std.Malformed => 7777u64, std.Overflow => 7777u64 }
+						} else { 7777u64 }
+						let max_reqs = if args.len() > 2u64 {
+							try { std.num.parse_u64(args[2])? } catch { std.Malformed => 1000000u64, std.Overflow => 1000000u64 }
+						} else { 1000000u64 }
+						provide { audio_native.Audio.Native(adev) } {
+							provide { std.sys.Net.Live } {
+								let w = build_showcase_world("venezia")
+								let srv = agent_native.RpcServer.bind_loopback(port_u64.to_u16(), "Brainrot Inferno 3.1")?
+								defer agent_native.RpcServer.close(move srv)
+								let session = agent.AgentSession.new()
+								let tick: u64 = 22u64
+								let active_fx: u64 = 3u64
+								let show_aura = true
+								srv.register_extension(gas.studio_extension(active_fx, 12u64, 6u64, show_aura))
+								std.sys.Stdio.write_out("brainrot_native: rpc_listening=127.0.0.1:${srv.port}\n")?
+								while srv.requests_served < max_reqs {
+									let _ = srv.poll_once(mut session, mut w, mut tick, 14200u64) { mut world, move ctrl, mut t =>
+										match ctrl {
+											agent.ControlAction.Step { ticks } => {
+												for _ in 0u64..ticks {
+													t += 1u64
+													brainrot_sim.step_tick(mut world, [input.InputFrame.empty(t)], brainrot_sim.STEP, t)
+												}
+											}
+											agent.ControlAction.InjectInput { frame } => {
+												t += 1u64
+												brainrot_sim.step_tick(mut world, [frame], brainrot_sim.STEP, t)
+											}
+										}
+									}
+									let invs = srv.drain_ext_invocations()
+									for ii in 0..invs.len() {
+										let inv = invs[ii]
+										if inv.ext_id == "bloody.gas" && inv.command_id == "step_effects" {
+											active_fx += 1u64
+										} else if inv.ext_id == "bloody.gas" && inv.command_id == "toggle_aura" {
+											show_aura = !show_aura
+										}
+									}
+									if !invs.is_empty() {
+										srv.register_extension(gas.studio_extension(active_fx, 12u64, 6u64, show_aura))
+									}
+								}
+								return 0u8
+							}
+						}
 					}
 
 					if cmd == "coop-test" {
@@ -246,11 +322,15 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								let base_rw = render.RenderWorld.new()
 								let atlas = load_art_atlas(mut base_rw, art_dir)
 								if attached {
+									let pads = platform_native.gamepad_init()
+									defer platform_native.gamepad_shutdown(pads)
 									let tick: u64 = 1u64
 									let hidden = 0u64
 									while !smoke || tick <= 60u64 {
 										let polled = platform_native.poll_input(win, tick)
-										if polled.should_close || polled.frame.is_key_down(input.KEY_ESC) { break }
+										platform_native.gamepad_poll(pads)
+										let pad0 = platform_native.gamepad_state(pads, 0u32)
+										if polled.should_close || polled.frame.is_key_down(input.KEY_ESC) || pad0.has_button(input.PAD_START) { break }
 										if polled.occluded {
 											hidden += 1u64
 											if smoke && hidden >= 300u64 {
@@ -265,13 +345,39 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												width: polled.width, height: polled.height, format: gpu_api.Gpu.capabilities().swapchain_format,
 											})?
 										}
-										let frame = polled.frame
-										frame.axis_y = -frame.axis_y
-										if frame.has_action(20u64) { frame.set_action(brainrot_sim.ACT_DASH) }
-										if frame.has_action(13u64) { frame.set_action(brainrot_sim.ACT_ESPRESSO) }
-										if (frame.pointer_buttons & 1u8) != 0u8 { frame.set_action(brainrot_sim.ACT_ATTACK) }
-										if (frame.pointer_buttons & 2u8) != 0u8 { frame.set_action(brainrot_sim.ACT_ESPRESSO) }
-										brainrot_sim.step_tick(mut w, [frame], brainrot_sim.STEP, tick)
+										let frames: Vec<input.InputFrame> = []
+										let p0 = polled.frame
+										p0.axis_y = -p0.axis_y
+										if p0.is_key_down(input.KEY_LSHIFT) { p0.set_action(brainrot_sim.ACT_DASH) }
+										if p0.is_key_down(input.KEY_E) { p0.set_action(brainrot_sim.ACT_ESPRESSO) }
+										if (p0.pointer_buttons & 1u8) != 0u8 { p0.set_action(brainrot_sim.ACT_ATTACK) }
+										if (p0.pointer_buttons & 2u8) != 0u8 { p0.set_action(brainrot_sim.ACT_ESPRESSO) }
+										if pad0.connected {
+											platform_native.merge_gamepad_axes(mut p0, pad0, 0.16f32, true)
+											if pad0.has_button(input.PAD_WEST) || pad0.rt > 0.35f32 { p0.set_action(brainrot_sim.ACT_ATTACK) }
+											if pad0.has_button(input.PAD_SOUTH) || pad0.has_button(input.PAD_RB) {
+												p0.set_action(brainrot_sim.ACT_DASH)
+												let _ = platform_native.gamepad_rumble(pads, 0u32, 0.25f32, 0.40f32, 55u32)
+											}
+											if pad0.has_button(input.PAD_NORTH) || pad0.has_button(input.PAD_LB) {
+												p0.set_action(brainrot_sim.ACT_ESPRESSO)
+												let _ = platform_native.gamepad_rumble(pads, 0u32, 0.70f32, 0.50f32, 140u32)
+											}
+											if pad0.has_button(input.PAD_EAST) { p0.set_action(brainrot_sim.ACT_OPT2) }
+										}
+										frames.push(p0)
+										for slot in 1u32..4u32 {
+											let ps = platform_native.gamepad_state(pads, slot)
+											if ps.connected {
+												let pf = input.InputFrame.empty(tick)
+												platform_native.merge_gamepad_axes(mut pf, ps, 0.16f32, true)
+												if ps.has_button(input.PAD_WEST) || ps.rt > 0.35f32 { pf.set_action(brainrot_sim.ACT_ATTACK) }
+												if ps.has_button(input.PAD_SOUTH) || ps.has_button(input.PAD_RB) { pf.set_action(brainrot_sim.ACT_DASH) }
+												if ps.has_button(input.PAD_NORTH) || ps.has_button(input.PAD_LB) { pf.set_action(brainrot_sim.ACT_ESPRESSO) }
+												frames.push(pf)
+											}
+										}
+										brainrot_sim.step_tick(mut w, frames, brainrot_sim.STEP, tick)
 										base_rw.clear()
 										brainrot_sim.extract_isometric_with_atlas(w, mut base_rw, atlas, 1280.0f32, 720.0f32, false)
 										render.render_2d_to_surface(base_rw)?
@@ -339,6 +445,7 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							std.sys.Stdio.write_out("brainrot_native: mode=${cmd} art_loaded=${atlas.has_art} tex_sheets=${final_rw.custom_textures.len()} backend=${caps.backend_name} wgpu_errors=${errs} quads=${final_rw.quads_2d.len()} png=${out_path} png_bytes=${png.len()}\n")?
 							if errs == 0u32 { 0u8 } else { 1u8 }
 						}
+					}
 					}
 				}
 			}

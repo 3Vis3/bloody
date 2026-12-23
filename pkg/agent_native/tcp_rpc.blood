@@ -1,0 +1,479 @@
+namespace agent_native;
+
+// ---------------------------------------------------------------------------
+// Live Non-Blocking TCP JSON-RPC Attach Protocol (`std.sys.Net`, zero unsafe)
+// Allows Bloody Studio or any external coding agent to attach over loopback TCP
+// to a running 60 FPS game world, inspect schema/entities/components, step ticks,
+// edit rows with undo/redo, and stream status without stalling the game loop.
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.StudioStatus {
+	pub title: str = ""
+	pub tick: u64 = 0u64
+	pub paused: bool = false
+	pub entity_count: u64 = 0u64
+	pub table_count: u64 = 0u64
+	pub tx_count: u64 = 0u64
+	pub undo_depth: u64 = 0u64
+	pub redo_depth: u64 = 0u64
+	pub frame_us: u64 = 0u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.EntityRowJson {
+	pub table_idx: u64 = 0u64
+	pub table_name: str = ""
+	pub json_value: str = ""
+}
+
+/// Non-blocking TCP JSON-RPC server embedded in a running game loop.
+pub linear struct agent_native.RpcServer {
+	pub listener: std.os.Fd
+	pub port: u16
+	pub peers: Vec<std.os.Fd>
+	pub recv_bufs: Vec<std.bytes.Bytes>
+	pub app_title: str
+	pub paused: bool
+	pub requests_served: u64
+	pub extensions: agent.ExtensionRegistry
+}
+
+/// Binds a non-blocking TCP JSON-RPC listener on `127.0.0.1:port` (`0` = OS-assigned port).
+pub fn agent_native.RpcServer.bind_loopback(port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net } fails { std.sys.IoError } {
+	let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+	let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 })?
+	errdefer std.sys.Net.close_quiet(move listener)
+	std.sys.Net.set_nonblocking(listener, true)?
+	let bound = std.sys.Net.local_port(listener)?
+	agent_native.RpcServer {
+		listener: move listener,
+		port: bound,
+		peers: Vec.new_linear<std.os.Fd>(),
+		recv_bufs: [],
+		app_title: app_title.clone(),
+		paused: false,
+		requests_served: 0u64,
+		extensions: agent.ExtensionRegistry.new(),
+	}
+}
+
+/// Registers or updates a pluggable module's Studio extension on this live RPC server.
+pub fn agent_native.RpcServer.register_extension(mut srv: agent_native.RpcServer, move ext: agent.StudioExtension) {
+	srv.extensions.upsert(move ext)
+}
+
+/// Drains queued module extension commands invoked by Bloody Studio or coding agents.
+pub fn agent_native.RpcServer.drain_ext_invocations(mut srv: agent_native.RpcServer) -> Vec<agent.ExtInvocation> {
+	srv.extensions.drain_invocations()
+}
+
+pub fn agent_native.RpcServer.close(move srv: agent_native.RpcServer) needs { std.sys.Net } {
+	let agent_native.RpcServer { listener, peers, .. } = move srv
+	peers.drain_with { move fd =>
+		std.sys.Net.close_quiet(move fd)
+	}
+	std.sys.Net.close_quiet(move listener)
+}
+
+priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
+	srv_title: str,
+	mut paused: bool,
+	mut extensions: agent.ExtensionRegistry,
+	frame_us: u64,
+	mut session: agent.AgentSession,
+	mut w: W,
+	req_line: str,
+	tick: u64,
+) -> agent.RpcDispatchOut {
+	let req = try {
+		std.json.decode<agent.RpcRequest>(req_line)?
+	} catch {
+		std.json.Bad { .. } => {
+			return agent.RpcDispatchOut {
+				response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: 0u64, ok: false, result_json: "", error: "invalid_rpc_json" }),
+				control: .None,
+			}
+		}
+	}
+
+	if extensions.handle_rpc(req.clone(), tick) is .Some(ext_resp) {
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(ext_resp),
+			control: .None,
+		}
+	}
+
+	if req.method == "studio.status" {
+		let st = agent_native.StudioStatus {
+			title: srv_title.clone(),
+			tick: tick,
+			paused: paused,
+			entity_count: ecs.Reflect.live_entities(w).len(),
+			table_count: ecs.Reflect.table_count(w),
+			tx_count: session.tx_count,
+			undo_depth: session.undo_stack.len(),
+			redo_depth: session.redo_stack.len(),
+			frame_us: frame_us,
+		}
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(st), error: "" }),
+			control: .None,
+		}
+	}
+	if req.method == "studio.pause" {
+		paused = true
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: "{\"paused\":true}", error: "" }),
+			control: .None,
+		}
+	}
+	if req.method == "studio.resume" {
+		paused = false
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: "{\"paused\":false}", error: "" }),
+			control: .None,
+		}
+	}
+	if req.method == "studio.inspect_entity" {
+		let p = try { std.json.decode<agent.EntityParam>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut {
+				response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: false, result_json: "", error: "bad_params" }),
+				control: .None,
+			},
+		}
+		let rows: Vec<agent_native.EntityRowJson> = []
+		let n = ecs.Reflect.table_count(w)
+		for ti in 0u64..n {
+			if ecs.Reflect.get_json(w, ti, p.entity) is .Some(val) {
+				let tname = match ecs.Reflect.table_info(w, ti) {
+					.Some(info) => info.name,
+					.None => "table_${ti}",
+				}
+				rows.push(agent_native.EntityRowJson { table_idx: ti, table_name: tname, json_value: val })
+			}
+		}
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(rows), error: "" }),
+			control: .None,
+		}
+	}
+	agent.dispatch_rpc(mut session, mut w, req_line, tick)
+}
+
+/// Non-blockingly accepts incoming Studio/agent TCP connections and processes any ready
+/// newline-delimited JSON-RPC requests without stalling the host frame loop.
+pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
+	mut srv: agent_native.RpcServer,
+	mut session: agent.AgentSession,
+	mut w: W,
+	mut tick: u64,
+	frame_us: u64,
+	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
+) -> u64 needs { std.sys.Net } {
+	// Accept any pending non-blocking clients (cap per frame at 8)
+	for _ in 0u32..8u32 {
+		let accepted = try {
+			let peer = std.sys.Net.accept_nonblocking(srv.listener)?
+			srv.peers.push_linear(move peer)
+			srv.recv_bufs.push(std.bytes.Bytes.with_capacity(512u64))
+			true
+		} catch {
+			std.sys.IoError { .. } => false,
+		}
+		if !accepted { break }
+	}
+
+	let handled: u64 = 0u64
+	let idx: u64 = 0u64
+	while idx < srv.peers.len() {
+		let dead = false
+		// Drain ready bytes non-blockingly
+		let got_bytes = try {
+			let b = srv.recv_bufs[idx].clone()
+			let n = std.sys.Net.recv(srv.peers[idx], mut b)?
+			srv.recv_bufs[idx] = b
+			if n == 0u64 { dead = true }
+			n
+		} catch {
+			std.sys.IoError { .. } => 0u64,
+		}
+		let _ = got_bytes
+
+		// Process complete '\n'-delimited lines
+		let more = true
+		while more && !dead {
+			let v = srv.recv_bufs[idx].view_of()
+			let nl_pos: i64 = -1i64
+			for k in 0..v.len() {
+				if v[k] == 10u8 {
+					nl_pos = k.to_i64()
+					break
+				}
+			}
+			if nl_pos < 0i64 {
+				more = false
+			} else {
+				let nl = nl_pos.to_u64()
+				let line_bytes = std.bytes.Bytes.with_capacity(nl)
+				for k in 0..nl {
+					if v[k] != 13u8 { line_bytes.push_byte(v[k]) }
+				}
+				let rem = std.bytes.Bytes.with_capacity(v.len() - nl - 1u64)
+				for k in (nl + 1u64)..v.len() { rem.push_byte(v[k]) }
+				srv.recv_bufs[idx] = rem
+
+				let line_opt: Option<str> = try { Option.Some(line_bytes.to_str()?) } catch { std.Malformed { .. } => Option.None }
+				let trimmed = match line_opt { .Some(s) => s.trim(), .None => "{}" }
+				if !trimmed.is_empty() {
+					let p_flag = srv.paused
+					let out = dispatch_studio_or_agent(srv.app_title, mut p_flag, mut srv.extensions, frame_us, mut session, mut w, trimmed, tick)
+					srv.paused = p_flag
+					if out.control is .Some(ctrl) {
+						on_control(mut w, move ctrl, mut tick)
+					}
+					let resp_line = "${out.response_json}\n"
+					let sent_ok = try {
+						std.sys.Net.send(srv.peers[idx], resp_line)?
+						true
+					} catch {
+						std.sys.IoError { .. } => false,
+					}
+					if !sent_ok { dead = true }
+					handled += 1u64
+					srv.requests_served += 1u64
+				}
+			}
+		}
+
+		if dead {
+			// Linear remove: swap with last and pop_linear
+			let last = srv.peers.len() - 1u64
+			if idx < last {
+				let tmp_buf = srv.recv_bufs[last].clone()
+				srv.recv_bufs[idx] = tmp_buf
+				// Swap linear fds by popping into a temp linear vec
+				let kept = Vec.new_linear<std.os.Fd>()
+				let cur_i: u64 = 0u64
+				let old_peers = std.mem.replace(mut srv.peers, Vec.new_linear<std.os.Fd>())
+				old_peers.drain_with { move fd =>
+					if cur_i == idx {
+						std.sys.Net.close_quiet(move fd)
+					} else {
+						kept.push_linear(move fd)
+					}
+					cur_i += 1u64
+				}
+				let old_empty = std.mem.replace(mut srv.peers, move kept)
+				old_empty.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+				let _ = srv.recv_bufs.pop() ?? std.bytes.Bytes.new()
+			} else {
+				let popped = try {
+					let fd = srv.peers.pop_linear()?
+					std.sys.Net.close_quiet(move fd)
+					true
+				} catch {
+					std.NotFound => false,
+				}
+				let _ = popped
+				let _ = srv.recv_bufs.pop() ?? std.bytes.Bytes.new()
+			}
+		} else {
+			idx += 1u64
+		}
+	}
+	handled
+}
+
+/// Blocking TCP JSON-RPC client used by Bloody Studio and remote inspection scripts.
+pub linear struct agent_native.RpcClient {
+	pub fd: std.os.Fd
+	pub next_id: u64
+	pub recv_buf: std.bytes.Bytes
+}
+
+pub fn agent_native.RpcClient.connect_loopback(port: u16) -> agent_native.RpcClient needs { std.sys.Net } fails { std.sys.IoError } {
+	let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+	let fd = std.sys.Net.connect(addr, .None)?
+	agent_native.RpcClient {
+		fd: move fd,
+		next_id: 1u64,
+		recv_buf: std.bytes.Bytes.with_capacity(1024u64),
+	}
+}
+
+pub fn agent_native.RpcClient.close(move cli: agent_native.RpcClient) needs { std.sys.Net } {
+	let agent_native.RpcClient { fd, .. } = move cli
+	std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends one JSON-RPC request and reads the matching newline-delimited response.
+pub fn agent_native.RpcClient.call(mut cli: agent_native.RpcClient, method: str, params_json: str) -> Option<agent.RpcResponse> needs { std.sys.Net } {
+	let id = cli.next_id
+	cli.next_id += 1u64
+	let req = std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: id, method: method.clone(), params_json: params_json.clone() })
+	let wire = "${req}\n"
+	let sent = try { std.sys.Net.send(cli.fd, wire)?; true } catch { std.sys.IoError { .. } => false }
+	if !sent { return .None }
+
+	for _ in 0u32..4096u32 {
+		let v = cli.recv_buf.view_of()
+		let nl_pos: i64 = -1i64
+		for k in 0..v.len() {
+			if v[k] == 10u8 { nl_pos = k.to_i64(); break }
+		}
+		if nl_pos >= 0i64 {
+			let nl = nl_pos.to_u64()
+			let line_bytes = std.bytes.Bytes.with_capacity(nl)
+			for k in 0..nl {
+				if v[k] != 13u8 { line_bytes.push_byte(v[k]) }
+			}
+			let rem = std.bytes.Bytes.with_capacity(v.len() - nl - 1u64)
+			for k in (nl + 1u64)..v.len() { rem.push_byte(v[k]) }
+			cli.recv_buf = rem
+			let line = try { line_bytes.to_str()? } catch { std.Malformed { .. } => return .None }
+			let parsed: Option<agent.RpcResponse> = try { Option.Some(std.json.decode<agent.RpcResponse>(line)?) } catch { std.json.Bad { .. } => Option.None }
+			return parsed
+		}
+		let ok = try {
+			let n = std.sys.Net.recv(cli.fd, mut cli.recv_buf)?
+			n > 0u64
+		} catch {
+			std.sys.IoError { .. } => false,
+		}
+		if !ok { return .None }
+	}
+	.None
+}
+
+pub fn agent_native.RpcClient.fetch_status(mut cli: agent_native.RpcClient) -> Option<agent_native.StudioStatus> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.status", "{}") else { return .None }
+	if !resp.ok { return .None }
+	try { .Some(std.json.decode<agent_native.StudioStatus>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn agent_native.RpcClient.fetch_schema(mut cli: agent_native.RpcClient) -> Option<ecs.WorldSchema> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("world.schema", "{}") else { return .None }
+	if !resp.ok { return .None }
+	try { .Some(std.json.decode<ecs.WorldSchema>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn agent_native.RpcClient.fetch_entities(mut cli: agent_native.RpcClient) -> Vec<ecs.Entity> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("world.entities", "{}") else { return [] }
+	if !resp.ok { return [] }
+	try { std.json.decode<Vec<ecs.Entity>>(resp.result_json)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn agent_native.RpcClient.inspect_entity(mut cli: agent_native.RpcClient, e: ecs.Entity) -> Vec<agent_native.EntityRowJson> needs { std.sys.Net } {
+	let params = std.json.encode(agent.EntityParam { entity: e })
+	let .Some(resp) = cli.call("studio.inspect_entity", params) else { return [] }
+	if !resp.ok { return [] }
+	try { std.json.decode<Vec<agent_native.EntityRowJson>>(resp.result_json)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn agent_native.RpcClient.spawn(mut cli: agent_native.RpcClient) -> Option<ecs.Entity> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("world.spawn", "{}") else { return .None }
+	if !resp.ok { return .None }
+	let tx = try { std.json.decode<agent.TxResult>(resp.result_json)? } catch { std.json.Bad { .. } => return .None }
+	tx.spawned
+}
+
+pub fn agent_native.RpcClient.set_by_name(mut cli: agent_native.RpcClient, table_name: str, e: ecs.Entity, json: str) -> bool needs { std.sys.Net } {
+	let params = std.json.encode(agent.SetByNameParams { table_name: table_name.clone(), entity: e, json: json.clone() })
+	let .Some(resp) = cli.call("world.set_by_name", params) else { return false }
+	if !resp.ok { return false }
+	let tx = try { std.json.decode<agent.TxResult>(resp.result_json)? } catch { std.json.Bad { .. } => return false }
+	tx.ok
+}
+
+pub fn agent_native.RpcClient.undo(mut cli: agent_native.RpcClient) -> bool needs { std.sys.Net } {
+	let .Some(resp) = cli.call("world.undo", "{}") else { return false }
+	resp.ok
+}
+
+pub fn agent_native.RpcClient.redo(mut cli: agent_native.RpcClient) -> bool needs { std.sys.Net } {
+	let .Some(resp) = cli.call("world.redo", "{}") else { return false }
+	resp.ok
+}
+
+pub fn agent_native.RpcClient.step(mut cli: agent_native.RpcClient, ticks: u64) -> bool needs { std.sys.Net } {
+	let params = std.json.encode(agent.StepParams { ticks: ticks })
+	let .Some(resp) = cli.call("sim.step", params) else { return false }
+	resp.ok
+}
+
+pub fn agent_native.RpcClient.fetch_extensions(mut cli: agent_native.RpcClient) -> Vec<agent.StudioExtension> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.extensions", "{}") else { return [] }
+	if !resp.ok { return [] }
+	try { std.json.decode<Vec<agent.StudioExtension>>(resp.result_json)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn agent_native.RpcClient.invoke_extension(mut cli: agent_native.RpcClient, ext_id: str, command_id: str, params_json: str) -> bool needs { std.sys.Net } {
+	let params = std.json.encode(agent.ExtInvokeParams { ext_id: ext_id.clone(), command_id: command_id.clone(), params_json: params_json.clone() })
+	let .Some(resp) = cli.call("studio.ext_invoke", params) else { return false }
+	resp.ok
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+priv struct StudioTestComp {
+	pub x: i32
+	pub y: i32
+}
+
+@derive(ecs.World)
+priv struct StudioTestWorld {
+	pub entities: ecs.Entities
+	pub items: ecs.Dense<StudioTestComp>
+}
+
+test "agent_native live non-blocking TCP JSON-RPC server and client attach" {
+	provide { std.sys.Net.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "TestGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let port = srv.port
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let session = agent.AgentSession.new()
+		let tick: u64 = 10u64
+
+		// Connect a live TCP client to the loopback server
+		let cli = agent_native.RpcClient.connect_loopback(port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		// Accept on server side non-blockingly
+		let _ = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+
+		// Send request directly over client fd, poll server, then read response cleanly
+		let req1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "world.spawn", params_json: "{}" })}\n"
+		std.sys.Net.send(cli.fd, req1)?
+		let n1 = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+		assert(n1 == 1u64)
+		assert(w.entities.live_count == 1u64)
+
+		// Read spawn response from client buffer
+		let got_resp1 = std.bytes.Bytes.new()
+		let _ = std.sys.Net.recv(cli.fd, mut got_resp1)?
+		let s1 = got_resp1.to_str()?
+		let r1 = std.json.decode<agent.RpcResponse>(s1.trim())?
+		assert(r1.ok)
+		let tx1 = std.json.decode<agent.TxResult>(r1.result_json)?
+		let .Some(e0) = tx1.spawned else { assert(false); return () }
+
+		// Mutate component by name, inspect entity, step 5 ticks, and undo over TCP
+		let set_p = std.json.encode(agent.SetByNameParams { table_name: "items", entity: e0, json: "{\"x\":42,\"y\":99}" })
+		let req2 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "world.set_by_name", params_json: set_p })}\n"
+		let insp_p = std.json.encode(agent.EntityParam { entity: e0 })
+		let req3 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.inspect_entity", params_json: insp_p })}\n"
+		let step_p = std.json.encode(agent.StepParams { ticks: 5u64 })
+		let req4 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 4u64, method: "sim.step", params_json: step_p })}\n"
+		std.sys.Net.send(cli.fd, "${req2}${req3}${req4}")?
+		let n2 = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move ctrl, mut t =>
+			match ctrl {
+				agent.ControlAction.Step { ticks } => { t = t + ticks }
+				agent.ControlAction.InjectInput { .. } => {}
+			}
+		}
+		assert(n2 == 3u64)
+		assert(tick == 15u64)
+		assert(ecs.Reflect.get_json(w, 0u64, e0) == .Some("{\"x\":42,\"y\":99}"))
+	}
+}

@@ -36,6 +36,7 @@ pub struct brainrot_sim.Hero {
 	pub dash_vx: f32 = 0.0f32
 	pub dash_vy: f32 = 0.0f32
 	pub dodged_this_dash: bool = false
+	pub surf_hit_mask: u64 = 0u64
 	pub immune_t: f32 = 0.0f32
 	pub hurt_t: f32 = 0.0f32
 	pub special_cd: f32 = 0.0f32
@@ -114,6 +115,7 @@ pub struct brainrot_sim.Projectile {
 	pub life: f32 = 0.8f32
 	pub damage: f32 = 24.0f32
 	pub direct_hit: bool = true
+	pub crit: bool = false
 	pub piercing: bool = false
 	pub returning: bool = false
 	pub hit_mask: u64 = 0u64
@@ -147,7 +149,7 @@ pub struct brainrot_sim.Prop {
 /// Ephemeral visual effect (expanding rings, slash arcs, lightning bolts, Double Espresso beam, hit flashes).
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
 pub struct brainrot_sim.Vfx {
-	pub kind: u32 = 0u32 // 0=ring, 1=beam, 2=slash, 3=burst
+	pub kind: u32 = 0u32 // 0=ring, 1=beam, 2=slash, 3=burst, 4=arc, 5=spoon_arc, 6=knife_arc, 7=dash_trail
 	pub x0: f32 = 0.0f32
 	pub y0: f32 = 0.0f32
 	pub x1: f32 = 0.0f32
@@ -158,6 +160,18 @@ pub struct brainrot_sim.Vfx {
 	pub r: f32 = 1.0f32
 	pub g: f32 = 0.8f32
 	pub b: f32 = 0.3f32
+}
+
+/// Floating combat text with a real damage or healing value.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.DamageNum {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub value: i32 = 0i32
+	pub life: f32 = 0.61f32
+	pub max_life: f32 = 0.61f32
+	pub kind: u32 = 0u32 // 0=normal, 1=crit, 2=barrier, 3=heal, 4=hero_hurt
+	pub big: bool = false
 }
 
 /// Singleton run state stored inside the ECS World so `ecs.Reflect`, `agent`, `editor`, and `net` see everything.
@@ -244,6 +258,16 @@ pub struct brainrot_sim.RunState {
 	pub perfect_dodge_count: u32 = 0u32
 	// Screen shake
 	pub shake_t: f32 = 0.0f32
+	pub paused: bool = false
+	pub gift_opt0: u32 = 0u32
+	pub gift_opt1: u32 = 1u32
+	pub gift_opt2: u32 = 2u32
+	pub gift_is_talent: bool = false
+	pub wave_intermission: f32 = 0.0f32
+	pub crossing_t: f32 = 0.0f32
+	pub banner_kind: u32 = 0u32 // 0=none, 1=wave, 2=boss, 3=ritual, 4=cleared, 5=gift
+	pub banner_t: f32 = 0.0f32
+	pub elapsed: f32 = 0.0f32
 }
 
 /// Complete game-agnostic Bloody ECS World specialized for Brainrot Inferno.
@@ -261,6 +285,7 @@ pub struct brainrot_sim.InfernoWorld {
 	@ecs.World(policy: "replicate=all")
 	pub props: brainrot_sim.Prop.Columns
 	pub vfx: brainrot_sim.Vfx.Columns
+	pub dmg_nums: brainrot_sim.DamageNum.Columns
 	@ecs.World(policy: "replicate=all")
 	pub run: brainrot_sim.RunState.Columns
 }
@@ -274,6 +299,7 @@ pub fn brainrot_sim.new_world() -> brainrot_sim.InfernoWorld {
 		areas: brainrot_sim.HazardArea.Columns.with_capacity(32u64),
 		props: brainrot_sim.Prop.Columns.with_capacity(16u64),
 		vfx: brainrot_sim.Vfx.Columns.with_capacity(64u64),
+		dmg_nums: brainrot_sim.DamageNum.Columns.with_capacity(48u64),
 		run: brainrot_sim.RunState.Columns.with_capacity(1u64),
 	}
 	let re = w.entities.spawn()

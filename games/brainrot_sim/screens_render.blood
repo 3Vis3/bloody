@@ -1,0 +1,1574 @@
+namespace brainrot_sim;
+
+// ---------------------------------------------------------------------------
+// 1:1 Multi-Screen GPU Renderer & Interactive UI Extraction
+// All 16 screens rendered with all 34 art sheets in logical 1280x720 coordinates.
+// Every interactive element registers an exact UiHitRect via shell_push_hit.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Shared UI color palette (matches src/home.css :root variables)
+// ---------------------------------------------------------------------------
+
+priv fn ui_ink() -> render.Color { render.Color.rgb(0.031f32, 0.039f32, 0.075f32) }
+priv fn ui_ink2() -> render.Color { render.Color.rgb(0.078f32, 0.098f32, 0.157f32) }
+priv fn ui_gold() -> render.Color { render.Color.rgb(1.000f32, 0.769f32, 0.231f32) }
+priv fn ui_bright() -> render.Color { render.Color.rgb(1.000f32, 0.875f32, 0.443f32) }
+priv fn ui_paper() -> render.Color { render.Color.rgb(1.000f32, 0.953f32, 0.831f32) }
+priv fn ui_mute() -> render.Color { render.Color.rgb(0.737f32, 0.757f32, 0.808f32) }
+priv fn ui_red() -> render.Color { render.Color.rgb(0.984f32, 0.286f32, 0.204f32) }
+priv fn ui_panel_bg() -> render.Color { render.Color.rgba(0.035f32, 0.043f32, 0.090f32, 0.96f32) }
+priv fn ui_panel_border() -> render.Color { render.Color.rgba(1.000f32, 0.769f32, 0.231f32, 0.85f32) }
+priv fn ui_scrim() -> render.Color { render.Color.rgba(0.010f32, 0.012f32, 0.035f32, 0.78f32) }
+
+// ---------------------------------------------------------------------------
+// Shared UI helpers
+// ---------------------------------------------------------------------------
+
+/// Draws a fullscreen textured backdrop with optional dim scrim.
+priv fn draw_fullscreen_tex(mut rw: render.RenderWorld, tex_id: u32, tint: render.Color, view_w: f32, view_h: f32) {
+	if tex_id == 0u32 { return () }
+	rw.push_poly_2d(-1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, -1.0f32, tex_id, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tint, false)
+}
+
+/// Draws a fullscreen dark scrim overlay.
+priv fn draw_scrim(mut rw: render.RenderWorld, alpha: f32, view_w: f32, view_h: f32) {
+	rw.push_poly_2d(-1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, -1.0f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.010f32, 0.012f32, 0.035f32, alpha), false)
+}
+
+/// Draws a textured HUD sprite in logical 1280x720 pixel coordinates.
+priv fn hud_tex(mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, tex_id: u32, col: u32, row: u32, cols: u32, rows: u32, x: f32, y: f32, w: f32, h: f32, tint: render.Color, view_w: f32, view_h: f32) {
+	if tex_id == 0u32 { return () }
+	let (u0, v0, u1, v1) = brainrot_sim.uv_grid(col, row, cols, rows, 0.004f32)
+	brainrot_sim.draw_hud_sprite(mut rw, x, y, w, h, tex_id, u0, v0, u1, v1, tint, view_w, view_h)
+}
+
+/// Draws a clickable text button with hover brightening. Returns nothing; registers hit rect.
+priv fn ui_button(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, x: f32, y: f32, w: f32, h: f32, label: str, action: u32, param: u32, fill: render.Color, text_col: render.Color, view_w: f32, view_h: f32) {
+	let hovered = brainrot_sim.shell_is_hovered(shell, action, param)
+	let bg = if hovered {
+		render.Color.rgba(fill.r * 1.18f32, fill.g * 1.18f32, fill.b * 1.18f32, fill.a)
+	} else {
+		fill
+	}
+	render.push_rounded_panel_px(mut rw, x, y, w, h, 8.0f32, 2.0f32, bg, render.Color.rgba(1.0f32, 0.90f32, 0.60f32, if hovered { 0.95f32 } else { 0.40f32 }), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, x + w * 0.5f32, y + (h - 18.0f32) * 0.5f32, 18.0f32, 1u32, label, text_col, view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, x, y, w, h, action, param)
+}
+
+/// Draws a small icon button (square) with hover highlight.
+priv fn ui_icon_button(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, x: f32, y: f32, sz: f32, tex_id: u32, col: u32, row: u32, cols: u32, rows: u32, action: u32, param: u32, view_w: f32, view_h: f32) {
+	let hovered = brainrot_sim.shell_is_hovered(shell, action, param)
+	render.push_rounded_panel_px(mut rw, x, y, sz, sz, 8.0f32, 1.5f32, render.Color.rgba(0.055f32, 0.068f32, 0.125f32, 0.92f32), render.Color.rgba(1.0f32, 0.85f32, 0.50f32, if hovered { 0.95f32 } else { 0.35f32 }), view_w, view_h)
+	if tex_id > 0u32 {
+		hud_tex(mut rw, atlas, tex_id, col, row, cols, rows, x + 4.0f32, y + 4.0f32, sz - 8.0f32, sz - 8.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	brainrot_sim.shell_push_hit(mut shell, x, y, sz, sz, action, param)
+}
+
+/// Draws a gold pill with an icon and text (used for gold counter, etc).
+priv fn ui_gold_pill(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, x: f32, y: f32, w: f32, h: f32, icon_tex: u32, icon_col: u32, icon_row: u32, label: str, action: u32, param: u32, view_w: f32, view_h: f32) {
+	let hovered = brainrot_sim.shell_is_hovered(shell, action, param)
+	brainrot_sim.draw_hud_skew_quad(mut rw, x, y, w, h, 5.0f32, render.Color.rgba(0.027f32, 0.039f32, 0.082f32, 0.92f32), view_w, view_h)
+	brainrot_sim.draw_hud_skew_quad(mut rw, x, y, w, 2.0f32, 5.0f32, render.Color.rgba(1.0f32, 0.77f32, 0.23f32, if hovered { 0.95f32 } else { 0.55f32 }), view_w, view_h)
+	if icon_tex > 0u32 {
+		hud_tex(mut rw, atlas, icon_tex, icon_col, icon_row, 3u32, 3u32, x - 4.0f32, y - 4.0f32, h + 8.0f32, h + 8.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	render.push_text_px(mut rw, atlas.font_display, x + w - 12.0f32, y + (h - 18.0f32) * 0.5f32, 18.0f32, 2u32, label, ui_paper(), view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, x, y, w, h, action, param)
+}
+
+/// Draws a modal panel frame with gold top accent bar and X close button.
+priv fn ui_modal_frame(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, x: f32, y: f32, w: f32, h: f32, title: str, view_w: f32, view_h: f32) {
+	render.push_rounded_panel_px(mut rw, x, y, w, h, 14.0f32, 2.5f32, ui_panel_bg(), ui_panel_border(), view_w, view_h)
+	// Gold top accent bar
+	render.push_rounded_rect_px(mut rw, x + 16.0f32, y + 10.0f32, w - 32.0f32, 4.0f32, 2.0f32, ui_gold(), view_w, view_h)
+	// Title
+	render.push_text_px(mut rw, atlas.font_display, x + w * 0.5f32, y + 24.0f32, 26.0f32, 1u32, title, ui_gold(), view_w, view_h)
+	// X close button (top-right)
+	let close_sz = 36.0f32
+	let close_x = x + w - close_sz - 14.0f32
+	let close_y = y + 14.0f32
+	let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_BACK, 0u32)
+	render.push_rounded_panel_px(mut rw, close_x, close_y, close_sz, close_sz, 8.0f32, 1.5f32, render.Color.rgba(0.10f32, 0.06f32, 0.08f32, 0.92f32), render.Color.rgba(1.0f32, 0.40f32, 0.35f32, if hovered { 0.95f32 } else { 0.45f32 }), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, close_x + close_sz * 0.5f32, close_y + 6.0f32, 22.0f32, 1u32, "X", ui_paper(), view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, close_x, close_y, close_sz, close_sz, brainrot_sim.UI_ACT_BACK, 0u32)
+}
+
+/// Draws a crisp text-badge icon button (for Mute / Settings) with hover highlight.
+priv fn ui_tool_button(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, x: f32, y: f32, w: f32, h: f32, label: str, active: bool, action: u32, param: u32, view_w: f32, view_h: f32) {
+	let hovered = brainrot_sim.shell_is_hovered(shell, action, param)
+	let bg = if active {
+		render.Color.rgba(0.065f32, 0.080f32, 0.145f32, 0.94f32)
+	} else {
+		render.Color.rgba(0.18f32, 0.06f32, 0.08f32, 0.94f32)
+	}
+	let border = if hovered {
+		ui_bright()
+	} else if active {
+		render.Color.rgba(1.0f32, 0.82f32, 0.42f32, 0.45f32)
+	} else {
+		render.Color.rgba(1.0f32, 0.38f32, 0.30f32, 0.65f32)
+	}
+	render.push_rounded_panel_px(mut rw, x, y, w, h, 8.0f32, 1.5f32, bg, border, view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui, x + w * 0.5f32, y + (h - 14.0f32) * 0.5f32, 14.0f32, 1u32, label, if active { ui_paper() } else { ui_red() }, view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, x, y, w, h, action, param)
+}
+
+/// Draws animated rising ember particles from shell.embers (normalized [0..1] coords).
+/// Batched into 2 passes (additive halos first, then crisp cores) = 2 draw runs total!
+priv fn draw_embers(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, view_w: f32, view_h: f32) {
+	if shell.profile.reduce_motion { return () }
+	let clock = shell.ui_clock
+	// Pass 1: additive glow halos (single TEX_RADIAL_GLOW batch)
+	for i in 0..shell.embers.len() {
+		let e = shell.embers[i]
+		let a = e.phase + clock * 2.6f32
+		let alpha = std.f32.min(1.0f32, e.y * 3.0f32) * (1.0f32 + std.f32.cos(a)) * 0.38f32
+		if alpha <= 0.02f32 { continue }
+		let px = e.x * view_w + std.f32.sin(a * 0.46f32) * 14.0f32
+		let py = e.y * view_h
+		let (nx, ny) = brainrot_sim.px_to_ndc(px, py, view_w, view_h)
+		let rx = (e.radius * 4.5f32) / (view_w * 0.5f32)
+		let ry = (e.radius * 6.5f32) / (view_h * 0.5f32)
+		let col = if e.warm_alt {
+			render.Color.rgba(1.0f32, 0.635f32, 0.094f32, alpha)
+		} else {
+			render.Color.rgba(1.0f32, 0.290f32, 0.043f32, alpha)
+		}
+		rw.push_poly_2d(nx - rx, ny + ry, nx + rx, ny + ry, nx + rx, ny - ry, nx - rx, ny - ry, render.TEX_RADIAL_GLOW, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, true)
+	}
+	// Pass 2: bright ember sparks (single TEX_WHITE batch)
+	for i in 0..shell.embers.len() {
+		let e = shell.embers[i]
+		let a = e.phase + clock * 2.6f32
+		let alpha = std.f32.min(1.0f32, e.y * 3.0f32) * (1.0f32 + std.f32.cos(a)) * 0.55f32
+		if alpha <= 0.03f32 { continue }
+		let px = e.x * view_w + std.f32.sin(a * 0.46f32) * 14.0f32
+		let py = e.y * view_h
+		let (nx, ny) = brainrot_sim.px_to_ndc(px, py, view_w, view_h)
+		let rx = (e.radius * 1.1f32) / (view_w * 0.5f32)
+		let ry = (e.radius * 2.4f32) / (view_h * 0.5f32)
+		let col = if e.warm_alt {
+			render.Color.rgba(1.0f32, 0.82f32, 0.28f32, alpha)
+		} else {
+			render.Color.rgba(1.0f32, 0.44f32, 0.12f32, alpha)
+		}
+		rw.push_poly_2d(nx - rx, ny + ry, nx + rx, ny + ry, nx + rx, ny - ry, nx - rx, ny - ry, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, true)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_TITLE (matches docs/menu.webp)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_title(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let clock = shell.ui_clock
+	let reduce_motion = p.reduce_motion
+
+	// Full-bleed inferno_ampio backdrop with subtle breathe zoom
+	if atlas.has_art && atlas.inferno_ampio > 0u32 {
+		let breathe = if reduce_motion { 1.0f32 } else { 1.0f32 + 0.015f32 * std.f32.sin(clock * 0.4f32) }
+		let zw = 1.0f32 / breathe
+		let zx = (1.0f32 - zw) * 0.5f32
+		rw.push_poly_2d(-1.0f32 + zx, 1.0f32 - zx, 1.0f32 - zx, 1.0f32 - zx, 1.0f32 - zx, -1.0f32 + zx, -1.0f32 + zx, -1.0f32 + zx, atlas.inferno_ampio, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false)
+	} else {
+		rw.clear_color = gpu_api.ClearColor { r: 0.063f32, g: 0.043f32, b: 0.141f32, a: 1.0f32 }
+	}
+
+	// Smooth stepped left & top/bottom dark vignette bands (matches home.css .shade)
+	let v_stops: Vec<(f32, f32, f32)> = [
+		(-1.00f32, -0.58f32, 0.54f32),
+		(-0.58f32, -0.34f32, 0.42f32),
+		(-0.34f32, -0.14f32, 0.28f32),
+		(-0.14f32,  0.04f32, 0.14f32),
+		( 0.04f32,  0.18f32, 0.05f32),
+	]
+	for vi in 0..v_stops.len() {
+		let (lx0, lx1, la) = v_stops[vi]
+		rw.push_poly_2d(lx0, 1.0f32, lx1, 1.0f32, lx1, -1.0f32, lx0, -1.0f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.016f32, 0.024f32, 0.055f32, la), false)
+	}
+	rw.push_poly_2d(-1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.84f32, -1.0f32, 0.84f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.01f32, 0.012f32, 0.03f32, 0.36f32), false)
+	rw.push_poly_2d(-1.0f32, -0.82f32, 1.0f32, -0.82f32, 1.0f32, -1.0f32, -1.0f32, -1.0f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.01f32, 0.012f32, 0.03f32, 0.46f32), false)
+
+	// Animated rising ember particles
+	draw_embers(mut shell, mut rw, view_w, view_h)
+
+	// --- Top-left profile bar ---
+	let prof_x = 24.0f32
+	let prof_y = 20.0f32
+	// Octagon/framed Moka avatar
+	brainrot_sim.draw_portrait_badge(mut rw, prof_x, prof_y, 56.0f32, view_w, view_h)
+	if atlas.has_art && atlas.icone > 0u32 {
+		hud_tex(mut rw, atlas, atlas.icone, 0u32, 0u32, 3u32, 3u32, prof_x + 3.0f32, prof_y + 3.0f32, 50.0f32, 50.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	// Name + level
+	render.push_text_px(mut rw, atlas.font_display, prof_x + 68.0f32, prof_y + 2.0f32, 20.0f32, 0u32, "MOKARINO", ui_paper(), view_w, view_h)
+	let lvl = brainrot_sim.profile_level(p)
+	render.push_text_px(mut rw, atlas.font_ui, prof_x + 68.0f32, prof_y + 26.0f32, 14.0f32, 0u32, "LIV. ${lvl}", ui_gold(), view_w, view_h)
+	// Skewed gold-orange XP bar
+	let xp_prog = brainrot_sim.profile_level_progress(p)
+	render.push_bevel_bar_px(mut rw, prof_x + 68.0f32, prof_y + 44.0f32, 160.0f32, 10.0f32, 3.0f32, xp_prog, ui_bright(), ui_gold(), render.Color.rgb(0.15f32, 0.10f32, 0.08f32), render.Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32), view_w, view_h)
+	// Clickable profile area -> SCREEN_RECORD
+	brainrot_sim.shell_push_hit(mut shell, prof_x, prof_y, 240.0f32, 58.0f32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_RECORD)
+
+	// --- Top-right bar: gold pill, mute, settings ---
+	let tr_y = 20.0f32
+	ui_tool_button(mut shell, mut rw, atlas, view_w - 68.0f32, tr_y, 52.0f32, 38.0f32, "OPT", true, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SETTINGS, view_w, view_h)
+	let mute_lbl = if p.sound_on { "VOL" } else { "OFF" }
+	ui_tool_button(mut shell, mut rw, atlas, view_w - 128.0f32, tr_y, 52.0f32, 38.0f32, mute_lbl, p.sound_on, brainrot_sim.UI_ACT_TOGGLE_MUTE, 0u32, view_w, view_h)
+	// Gold pill
+	let gold_txt = "${p.gold} +"
+	let gold_w = render.measure_text_px(atlas.font_display, gold_txt, 18.0f32) + 56.0f32
+	ui_gold_pill(mut shell, mut rw, atlas, view_w - 144.0f32 - gold_w, tr_y, gold_w, 38.0f32, atlas.icone, 1u32, 0u32, gold_txt, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SHOP, view_w, view_h)
+
+	// --- Left-center hero column ---
+	let col_x = 64.0f32
+	// Wordmark logo (marchio, 1280x640 aspect 2:1) with dark drop shadow
+	if atlas.has_art && atlas.marchio > 0u32 {
+		let logo_w = 470.0f32
+		let logo_h = logo_w * 0.5f32
+		let logo_y = 104.0f32
+		hud_tex(mut rw, atlas, atlas.marchio, 0u32, 0u32, 1u32, 1u32, col_x + 4.0f32, logo_y + 7.0f32, logo_w, logo_h, render.Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.62f32), view_w, view_h)
+		hud_tex(mut rw, atlas, atlas.marchio, 0u32, 0u32, 1u32, 1u32, col_x, logo_y, logo_w, logo_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+
+	// Primary yellow blade button: GIOCA DA SOLO / RIPRENDI RUN (chunky 88px blade matching docs/menu.webp)
+	let btn_y = 344.0f32
+	let btn_w = 420.0f32
+	let btn_h = 88.0f32
+	let solo_label = if p.has_resume { "RIPRENDI RUN" } else { "GIOCA DA SOLO" }
+	let solo_hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_SOLO, 0u32)
+	if atlas.has_art && atlas.azioni > 0u32 {
+		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(0u32, 0u32, 1u32, 3u32, 0.002f32)
+		let scale = if solo_hovered { 1.035f32 } else { 1.0f32 }
+		let bw = btn_w * scale
+		let bh = btn_h * scale
+		let bx = col_x + 20.0f32 - (bw - btn_w) * 0.5f32
+		let by = btn_y - (bh - btn_h) * 0.5f32
+		brainrot_sim.draw_hud_sprite(mut rw, bx, by, bw, bh, atlas.azioni, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	} else {
+		render.push_rounded_panel_px(mut rw, col_x + 20.0f32, btn_y, btn_w, btn_h, 10.0f32, 2.0f32, ui_gold(), ui_bright(), view_w, view_h)
+	}
+	render.push_text_px(mut rw, atlas.font_display, col_x + 20.0f32 + btn_w * 0.5f32, btn_y + 30.0f32, 25.0f32, 1u32, solo_label, render.Color.rgb(0.08f32, 0.05f32, 0.06f32), view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, col_x + 20.0f32, btn_y + 8.0f32, btn_w, btn_h - 16.0f32, brainrot_sim.UI_ACT_SOLO, 0u32)
+
+	// Secondary red blade button: CO-OP ONLINE
+	let coop_y = btn_y + btn_h + 6.0f32
+	let coop_hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_COOP_QUICK, 0u32)
+	if atlas.has_art && atlas.azioni > 0u32 {
+		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(0u32, 1u32, 1u32, 3u32, 0.002f32)
+		let scale = if coop_hovered { 1.035f32 } else { 1.0f32 }
+		let bw = btn_w * scale
+		let bh = btn_h * scale
+		let bx = col_x + 20.0f32 - (bw - btn_w) * 0.5f32
+		let by = coop_y - (bh - btn_h) * 0.5f32
+		brainrot_sim.draw_hud_sprite(mut rw, bx, by, bw, bh, atlas.azioni, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	} else {
+		render.push_rounded_panel_px(mut rw, col_x + 20.0f32, coop_y, btn_w, btn_h, 10.0f32, 2.0f32, ui_red(), render.Color.rgb(1.0f32, 0.50f32, 0.40f32), view_w, view_h)
+	}
+	render.push_text_px(mut rw, atlas.font_display, col_x + 20.0f32 + btn_w * 0.5f32, coop_y + 30.0f32, 25.0f32, 1u32, "CO-OP ONLINE", ui_paper(), view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, col_x + 20.0f32, coop_y + 8.0f32, btn_w, btn_h - 16.0f32, brainrot_sim.UI_ACT_COOP_QUICK, 0u32)
+
+	// Extras row: PANTHEON (icone cell 6 = col 0, row 2) | RECORD (icone cell 7 = col 1, row 2)
+	let extras_y = coop_y + btn_h + 16.0f32
+	let extra_w = 180.0f32
+	let extra_h = 44.0f32
+	let ex_x = col_x + 56.0f32
+	ui_icon_button(mut shell, mut rw, atlas, ex_x, extras_y, extra_h, atlas.icone, 0u32, 2u32, 3u32, 3u32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_PANTHEON, view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui, ex_x + extra_h + 10.0f32, extras_y + 12.0f32, 17.0f32, 0u32, "PANTHEON", ui_paper(), view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, ex_x, extras_y, extra_w, extra_h, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_PANTHEON)
+	let rec_x = ex_x + extra_w + 12.0f32
+	ui_icon_button(mut shell, mut rw, atlas, rec_x, extras_y, extra_h, atlas.icone, 1u32, 2u32, 3u32, 3u32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_RECORD, view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui, rec_x + extra_h + 10.0f32, extras_y + 12.0f32, 17.0f32, 0u32, "RECORD", ui_paper(), view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, rec_x, extras_y, extra_w, extra_h, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_RECORD)
+
+	// Bottom-left: ? Come si gioca
+	let help_y = view_h - 48.0f32
+	let help_hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_HELP)
+	render.push_text_px(mut rw, atlas.font_ui, 34.0f32, help_y, 17.0f32, 0u32, "?  Come si gioca", if help_hovered { ui_bright() } else { ui_mute() }, view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, 28.0f32, help_y - 4.0f32, 200.0f32, 32.0f32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_HELP)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_BAR (matches docs/bar.webp)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_bar(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let clock = shell.ui_clock
+
+	// Full-bleed bar background
+	if atlas.has_art && atlas.bar > 0u32 {
+		draw_fullscreen_tex(mut rw, atlas.bar, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	} else {
+		rw.clear_color = gpu_api.ClearColor { r: 0.10f32, g: 0.06f32, b: 0.08f32, a: 1.0f32 }
+	}
+	// Warm radial spotlight
+	rw.push_poly_2d(-1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, -1.0f32, render.TEX_RADIAL_GLOW, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(1.0f32, 0.75f32, 0.40f32, 0.10f32), true)
+	// Floating embers/dust motes
+	draw_embers(mut shell, mut rw, view_w, view_h)
+
+	// --- Top bar ---
+	// <- MENU button
+	ui_button(mut shell, mut rw, atlas, 20.0f32, 16.0f32, 110.0f32, 36.0f32, "< MENU", brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_TITLE, render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.90f32), ui_paper(), view_w, view_h)
+	// Center title
+	let time_str = if p.endings_mask != 0u32 { "06:00" } else { "05:59" }
+	render.push_text_px(mut rw, atlas.font_display, view_w * 0.5f32, 18.0f32, 24.0f32, 1u32, "BAR SOSPESO", ui_gold(), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui, view_w * 0.5f32, 46.0f32, 14.0f32, 1u32, "${time_str} · MOKARINO", ui_mute(), view_w, view_h)
+	// Right: gold pill, mute, settings
+	ui_tool_button(mut shell, mut rw, atlas, view_w - 68.0f32, 16.0f32, 52.0f32, 36.0f32, "OPT", true, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SETTINGS, view_w, view_h)
+	let bar_mute_lbl = if p.sound_on { "VOL" } else { "OFF" }
+	ui_tool_button(mut shell, mut rw, atlas, view_w - 128.0f32, 16.0f32, 52.0f32, 36.0f32, bar_mute_lbl, p.sound_on, brainrot_sim.UI_ACT_TOGGLE_MUTE, 0u32, view_w, view_h)
+	let gold_txt = "${p.gold} +"
+	let gold_w = render.measure_text_px(atlas.font_display, gold_txt, 16.0f32) + 52.0f32
+	ui_gold_pill(mut shell, mut rw, atlas, view_w - 144.0f32 - gold_w, 16.0f32, gold_w, 36.0f32, atlas.icone, 1u32, 0u32, gold_txt, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SHOP, view_w, view_h)
+
+	// --- Objective ribbon banner ---
+	let rib_y = 72.0f32
+	let rib_w = 560.0f32
+	let rib_x = view_w * 0.5f32 - rib_w * 0.5f32
+	render.push_rounded_panel_px(mut rw, rib_x, rib_y, rib_w, 52.0f32, 10.0f32, 2.0f32, render.Color.rgba(0.035f32, 0.043f32, 0.090f32, 0.92f32), render.Color.rgba(1.0f32, 0.77f32, 0.23f32, 0.65f32), view_w, view_h)
+	// 3 relic slots
+	for ri in 0u32..3u32 {
+		let lit = (p.relics_mask & (1u32 << ri)) != 0u32
+		let rx = rib_x + 16.0f32 + ri.to_f32() * 40.0f32
+		let tint = if lit { render.Color.rgb(1.0f32, 1.0f32, 1.0f32) } else { render.Color.rgba(0.30f32, 0.30f32, 0.35f32, 0.50f32) }
+		if atlas.has_art && atlas.reliquie > 0u32 {
+			hud_tex(mut rw, atlas, atlas.reliquie, ri, 0u32, 3u32, 3u32, rx, rib_y + 10.0f32, 32.0f32, 32.0f32, tint, view_w, view_h)
+		}
+	}
+	// Dynamic objective title (matches W2 Bar Display States)
+	let obj_title = if p.pending_epilogue {
+		"EPILOGO DISPONIBILE"
+	} else if p.endings_mask != 0u32 {
+		"UN ALTRO GIRO"
+	} else if p.relics_mask == 0u32 {
+		"IL CAFFE SOSPESO"
+	} else {
+		"IL PROSSIMO INGREDIENTE"
+	}
+	render.push_text_px(mut rw, atlas.font_display, rib_x + 150.0f32, rib_y + 14.0f32, 18.0f32, 0u32, obj_title, ui_paper(), view_w, view_h)
+	// Clickable arrow -> SCREEN_JOURNEY
+	let arrow_x = rib_x + rib_w - 44.0f32
+	let arrow_hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_JOURNEY)
+	render.push_text_px(mut rw, atlas.font_display, arrow_x, rib_y + 12.0f32, 26.0f32, 1u32, ">", if arrow_hovered { ui_bright() } else { ui_gold() }, view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, rib_x, rib_y, rib_w, 52.0f32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_JOURNEY)
+
+	// --- Clickable floor area (pushed FIRST so hotspots on top win hit-testing) ---
+	brainrot_sim.shell_push_hit(mut shell, 0.0f32, 390.0f32, view_w, 200.0f32, brainrot_sim.UI_ACT_BAR_WALK_TO, 0u32)
+
+	// --- Walkable Moka hero sprite ---
+	let hero_px = shell.bar_hero_x / 100.0f32 * view_w
+	let hero_py = shell.bar_hero_y / 100.0f32 * view_h
+	// Ground shadow
+	let (shx, shy) = brainrot_sim.px_to_ndc(hero_px, hero_py + 4.0f32, view_w, view_h)
+	rw.push_circle_2d(shx, shy, 28.0f32 / (view_w * 0.5f32), 10.0f32 / (view_h * 0.5f32), render.Color.rgba(0.03f32, 0.02f32, 0.06f32, 0.55f32))
+	if atlas.has_art && atlas.brigata > 0u32 {
+		let walk_frame = if shell.bar_walk_t > 0.0f32 { (clock * 8.0f32).to_u32() % 3u32 } else { 0u32 }
+		hud_tex(mut rw, atlas, atlas.brigata, walk_frame, 0u32, 4u32, 4u32, hero_px - 40.0f32, hero_py - 80.0f32, 80.0f32, 80.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+
+	// --- 4 iconic circular hotspots ---
+	draw_bar_hotspot(mut shell, mut rw, atlas, 220.0f32, 300.0f32, "UTENSILI", atlas.utensili, p.weapon % 3u32, p.weapon / 3u32, 3u32, 2u32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_UTENSILS, 0i32, view_w, view_h)
+	draw_bar_hotspot(mut shell, mut rw, atlas, 300.0f32, 465.0f32, "BOTTEGA", atlas.icone, 1u32, 0u32, 3u32, 3u32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SHOP, 1i32, view_w, view_h)
+	draw_bar_hotspot(mut shell, mut rw, atlas, 1060.0f32, 300.0f32, "ATLANTE / DIARIO", atlas.reliquie, 1u32, 2u32, 3u32, 3u32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_JOURNEY, 2i32, view_w, view_h)
+	draw_bar_hotspot(mut shell, mut rw, atlas, 980.0f32, 465.0f32, "NONNA ADA", atlas.storie, 0u32, 0u32, 3u32, 2u32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_BREAKFAST, 3i32, view_w, view_h)
+
+	// --- Bottom footer bar ---
+	let foot_y = view_h - 72.0f32
+	// Equipped utensil chip
+	let chip_x = 20.0f32
+	render.push_rounded_panel_px(mut rw, chip_x, foot_y, 220.0f32, 52.0f32, 10.0f32, 1.5f32, render.Color.rgba(0.035f32, 0.043f32, 0.090f32, 0.92f32), render.Color.rgba(1.0f32, 0.77f32, 0.23f32, 0.45f32), view_w, view_h)
+	if atlas.has_art && atlas.utensili > 0u32 {
+		hud_tex(mut rw, atlas, atlas.utensili, p.weapon % 3u32, p.weapon / 3u32, 3u32, 2u32, chip_x + 6.0f32, foot_y + 6.0f32, 40.0f32, 40.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	render.push_text_px(mut rw, atlas.font_ui, chip_x + 54.0f32, foot_y + 8.0f32, 14.0f32, 0u32, brainrot_sim.utensil_name(p.weapon), ui_paper(), view_w, view_h)
+	if p.breakfast > 0u32 && atlas.has_art && atlas.colazione > 0u32 {
+		hud_tex(mut rw, atlas, atlas.colazione, (p.breakfast - 1u32) % 3u32, (p.breakfast - 1u32) / 3u32, 3u32, 3u32, chip_x + 54.0f32, foot_y + 26.0f32, 20.0f32, 20.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	brainrot_sim.shell_push_hit(mut shell, chip_x, foot_y, 220.0f32, 52.0f32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_UTENSILS)
+
+	// Primary gold CTA button
+	let cta_label = if p.pending_epilogue { "SERVI IL CAFFE" } else if p.spicy { "PARTI · PICCANTE" } else { "INIZIA LA RUN" }
+	let cta_w = 280.0f32
+	let cta_x = view_w * 0.5f32 - cta_w * 0.5f32
+	ui_button(mut shell, mut rw, atlas, cta_x, foot_y, cta_w, 52.0f32, cta_label, brainrot_sim.UI_ACT_DEPART, 0u32, ui_gold(), render.Color.rgb(0.10f32, 0.06f32, 0.02f32), view_w, view_h)
+
+	// Secondary crimson button: BRIGATA CO-OP
+	ui_button(mut shell, mut rw, atlas, cta_x + cta_w + 16.0f32, foot_y, 200.0f32, 52.0f32, "BRIGATA CO-OP", brainrot_sim.UI_ACT_COOP_QUICK, 0u32, ui_red(), ui_paper(), view_w, view_h)
+
+	// Secondary dark button: STORIA
+	ui_button(mut shell, mut rw, atlas, cta_x - 216.0f32, foot_y, 200.0f32, 52.0f32, "STORIA", brainrot_sim.UI_ACT_START_SCENE, 0u32, render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.92f32), ui_paper(), view_w, view_h)
+}
+
+/// Draws a circular bar hotspot with framed icon badge and gold label plate.
+priv fn draw_bar_hotspot(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, cx: f32, cy: f32, label: str, tex_id: u32, col: u32, row: u32, cols: u32, rows: u32, action: u32, param: u32, station_id: i32, view_w: f32, view_h: f32) {
+	let hovered = brainrot_sim.shell_is_hovered(shell, action, param)
+	let nearby = shell.bar_nearby_station == station_id
+	let show_prefix = hovered || nearby
+	let r = 36.0f32
+	// Outer ring
+	let (nx, ny) = brainrot_sim.px_to_ndc(cx, cy, view_w, view_h)
+	rw.push_circle_2d(nx, ny, (r + 4.0f32) / (view_w * 0.5f32), (r + 4.0f32) / (view_h * 0.5f32), render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.85f32))
+	rw.push_ring_thick_2d(nx, ny, r / (view_w * 0.5f32), r / (view_h * 0.5f32), 0.10f32, if hovered || nearby { ui_bright() } else { ui_gold() })
+	// Icon
+	if tex_id > 0u32 {
+		hud_tex(mut rw, atlas, tex_id, col, row, cols, rows, cx - r * 0.7f32, cy - r * 0.7f32, r * 1.4f32, r * 1.4f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	// Label plate below
+	let label_text = if show_prefix { "E · ${label}" } else { label }
+	let lw = render.measure_text_px(atlas.font_ui, label_text, 14.0f32) + 20.0f32
+	render.push_rounded_panel_px(mut rw, cx - lw * 0.5f32, cy + r + 6.0f32, lw, 24.0f32, 6.0f32, 1.0f32, render.Color.rgba(0.035f32, 0.043f32, 0.090f32, 0.92f32), render.Color.rgba(1.0f32, 0.77f32, 0.23f32, if show_prefix { 0.90f32 } else { 0.40f32 }), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui, cx, cy + r + 10.0f32, 14.0f32, 1u32, label_text, if show_prefix { ui_bright() } else { ui_paper() }, view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, cx - r - 4.0f32, cy - r - 4.0f32, (r + 4.0f32) * 2.0f32, (r + 4.0f32) * 2.0f32 + 34.0f32, action, param)
+}
+
+// ---------------------------------------------------------------------------
+// Main entry point: extract_shell_frame
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.extract_shell_frame(
+	mut shell: brainrot_sim.GameShell,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	view_w: f32,
+	view_h: f32,
+	terrain_rt_id: u32,
+	rt_w: f32,
+	rt_h: f32,
+	rt_span: f32,
+) {
+	shell.hit_rects.clear()
+	let screen = shell.screen
+
+	if screen == brainrot_sim.SCREEN_TITLE {
+		render_screen_title(mut shell, mut rw, atlas, view_w, view_h)
+	} else if screen == brainrot_sim.SCREEN_BAR {
+		render_screen_bar(mut shell, mut rw, atlas, view_w, view_h)
+	} else if screen == brainrot_sim.SCREEN_ARENA {
+		// Arena: call the cached isometric renderer, then register HUD hit rects.
+		brainrot_sim.extract_isometric_with_atlas_cached(
+			shell.world, mut rw, atlas, view_w, view_h, false, terrain_rt_id, rt_w, rt_h, rt_span,
+		)
+		render_screen_arena_hud(mut shell, mut rw, atlas, view_w, view_h)
+	} else if screen == brainrot_sim.SCREEN_PAUSE {
+		// Render arena behind, dimmed
+		brainrot_sim.extract_isometric_with_atlas_cached(
+			shell.world, mut rw, atlas, view_w, view_h, false, terrain_rt_id, rt_w, rt_h, rt_span,
+		)
+		draw_scrim(mut rw, 0.72f32, view_w, view_h)
+		render_screen_pause(mut shell, mut rw, atlas, view_w, view_h)
+	} else if screen == brainrot_sim.SCREEN_VICTORY || screen == brainrot_sim.SCREEN_DEFEAT {
+		brainrot_sim.extract_isometric_with_atlas_cached(
+			shell.world, mut rw, atlas, view_w, view_h, false, terrain_rt_id, rt_w, rt_h, rt_span,
+		)
+		draw_scrim(mut rw, 0.78f32, view_w, view_h)
+		render_screen_end(mut shell, mut rw, atlas, view_w, view_h, screen == brainrot_sim.SCREEN_VICTORY)
+	} else {
+		// All other screens: bar/title backdrop behind
+		render_screen_generic_backdrop(mut shell, mut rw, atlas, view_w, view_h)
+		if screen == brainrot_sim.SCREEN_PACT {
+			render_screen_pact(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_UTENSILS {
+			render_screen_utensils(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_SHOP {
+			render_screen_shop(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_BREAKFAST {
+			render_screen_breakfast(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_JOURNEY {
+			render_screen_journey(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_DIALOGUE {
+			render_screen_dialogue(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_SETTINGS {
+			render_screen_settings(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_PANTHEON {
+			render_screen_pantheon(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_RECORD {
+			render_screen_record(mut shell, mut rw, atlas, view_w, view_h)
+		} else if screen == brainrot_sim.SCREEN_HELP {
+			render_screen_help(mut shell, mut rw, atlas, view_w, view_h)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Generic backdrop for modal screens (dimmed bar or title art)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_generic_backdrop(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	if atlas.has_art && atlas.bar > 0u32 {
+		draw_fullscreen_tex(mut rw, atlas.bar, render.Color.rgba(0.55f32, 0.55f32, 0.60f32, 1.0f32), view_w, view_h)
+	} else {
+		rw.clear_color = gpu_api.ClearColor { r: 0.06f32, g: 0.04f32, b: 0.08f32, a: 1.0f32 }
+	}
+	draw_scrim(mut rw, 0.55f32, view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_ARENA HUD hit rects + gift/route overlays
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_arena_hud(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let w = shell.world
+	if w.run.len() == 0u64 { return () }
+
+	// Top-right Pause button (1222, 14, 44, 44) in logical 1280x720
+	// Scale from logical to actual view
+	let sx = view_w / 1280.0f32
+	let sy = view_h / 720.0f32
+	brainrot_sim.shell_push_hit(mut shell, 1222.0f32 * sx, 14.0f32 * sy, 44.0f32 * sx, 44.0f32 * sy, brainrot_sim.UI_ACT_ARENA_PAUSE, 0u32)
+
+	let phase = w.run.phase[0]
+	if phase == brainrot_sim.PHASE_GIFT {
+		render_arena_gift_overlay(mut shell, mut rw, atlas, view_w, view_h)
+	} else if phase == brainrot_sim.PHASE_ROUTE {
+		render_arena_route_overlay(mut shell, mut rw, atlas, view_w, view_h)
+	}
+}
+
+/// Gift/Boon 3-card overlay (matches docs/doni.webp).
+priv fn render_arena_gift_overlay(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let w = shell.world
+	let cx_top = view_w * 0.5f32
+	let sx = view_w / 1280.0f32
+	let sy = view_h / 720.0f32
+
+	// Dark scrim behind cards
+	draw_scrim(mut rw, 0.72f32, view_w, view_h)
+
+	let gift_title = if w.run.gift_is_talent[0] { "FORGIA DEL GUARDIANO" } else { "SCEGLI UN DONO" }
+	render.push_text_px(mut rw, atlas.font_display, cx_top, view_h * 0.5f32 - 200.0f32 * sy, 32.0f32 * sy, 1u32, gift_title, ui_gold(), view_w, view_h)
+
+	let card_w = 208.0f32 * sx
+	let card_h = 224.0f32 * sy
+	let card_y = view_h * 0.5f32 - 112.0f32 * sy
+	let spacing = 236.0f32 * sx
+
+	for ci in 0u32..3u32 {
+		let gift = if ci == 0u32 { w.run.gift_opt0[0] } else if ci == 1u32 { w.run.gift_opt1[0] } else { w.run.gift_opt2[0] }
+		let card_cx = cx_top + (ci.to_f32() - 1.0f32) * spacing
+		let card_x = card_cx - card_w * 0.5f32
+		let gift_col = brainrot_sim.boon_color(gift)
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_CHOOSE_GIFT, ci)
+
+		render.push_rounded_panel_px(mut rw, card_x, card_y, card_w, card_h, 12.0f32 * sx, 2.5f32, render.Color.rgba(0.045f32, 0.050f32, 0.105f32, 0.98f32), render.Color.rgba(gift_col.r, gift_col.g, gift_col.b, if hovered { 1.0f32 } else { 0.75f32 }), view_w, view_h)
+		render.push_rounded_rect_px(mut rw, card_x + 12.0f32 * sx, card_y + 12.0f32 * sy, card_w - 24.0f32 * sx, 5.0f32 * sy, 2.0f32, gift_col, view_w, view_h)
+
+		// God portrait from atlas.dei + sigil from atlas.doni
+		if atlas.has_art && atlas.dei > 0u32 {
+			hud_tex(mut rw, atlas, atlas.dei, gift % 4u32, gift / 4u32, 4u32, 3u32, card_cx - 45.0f32 * sx, card_y + 24.0f32 * sy, 90.0f32 * sx, 90.0f32 * sy, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+		if atlas.has_art && atlas.doni > 0u32 {
+			hud_tex(mut rw, atlas, atlas.doni, gift % 4u32, gift / 4u32, 4u32, 3u32, card_cx + 20.0f32 * sx, card_y + 80.0f32 * sy, 36.0f32 * sx, 36.0f32 * sy, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+
+		// Gift name
+		let gname = gift_display_name_pub(gift, w.run.gift_is_talent[0])
+		render.push_text_px(mut rw, atlas.font_display, card_cx, card_y + 128.0f32 * sy, 17.0f32 * sy, 1u32, gname, ui_paper(), view_w, view_h)
+
+		// Rank pips (3)
+		if !w.run.gift_is_talent[0] && w.heroes.len() > 0u64 {
+			let hv = match w.heroes.get(w.heroes.entities[0]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+			let cur_rank = brainrot_sim.hero_boon_rank(hv, gift)
+			for pip in 0u32..3u32 {
+				let pip_col = if pip < cur_rank { gift_col } else { render.Color.rgba(0.15f32, 0.15f32, 0.20f32, 0.80f32) }
+				let px = card_cx - 24.0f32 * sx + pip.to_f32() * 20.0f32 * sx
+				render.push_rounded_rect_px(mut rw, px, card_y + 152.0f32 * sy, 14.0f32 * sx, 8.0f32 * sy, 2.0f32, pip_col, view_w, view_h)
+			}
+			let next_rank = if cur_rank >= 3u32 { 3u32 } else { cur_rank + 1u32 }
+			render.push_text_px(mut rw, atlas.font_ui, card_cx, card_y + 166.0f32 * sy, 13.0f32 * sy, 1u32, "RANGO ${next_rank}", ui_gold(), view_w, view_h)
+		}
+
+		// Keycap badge [1]/[2]/[3]
+		let key_label = "${ci + 1u32}"
+		render.push_rounded_panel_px(mut rw, card_cx - 18.0f32 * sx, card_y + card_h - 36.0f32 * sy, 36.0f32 * sx, 28.0f32 * sy, 5.0f32, 1.0f32, gift_col, render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.35f32), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui_solid, card_cx, card_y + card_h - 33.0f32 * sy, 17.0f32 * sy, 1u32, key_label, render.Color.rgb(0.055f32, 0.050f32, 0.090f32), view_w, view_h)
+
+		brainrot_sim.shell_push_hit(mut shell, card_x, card_y, card_w, card_h, brainrot_sim.UI_ACT_CHOOSE_GIFT, ci)
+	}
+
+	// CAMBIA DONI (redraw) button
+	if !w.run.gift_is_talent[0] {
+		let redraws = if w.heroes.len() > 0u64 { w.heroes.redraws[0] } else { 0u32 }
+		let rw_label = "CAMBIA DONI (${redraws})"
+		let rw_w = 220.0f32 * sx
+		let rw_x = cx_top - rw_w * 0.5f32
+		let rw_y = card_y + card_h + 16.0f32 * sy
+		ui_button(mut shell, mut rw, atlas, rw_x, rw_y, rw_w, 40.0f32 * sy, rw_label, brainrot_sim.UI_ACT_REDRAW_GIFT, 0u32, render.Color.rgba(0.08f32, 0.06f32, 0.12f32, 0.95f32), ui_paper(), view_w, view_h)
+	}
+}
+
+/// Public wrapper for gift display name (avoids priv fn access issues).
+priv fn gift_display_name_pub(id: u32, talent: bool) -> str {
+	if talent {
+		return match id {
+			0u32 => "ARMA",
+			1u32 => "PATTO",
+			_ => "SUPPORTO",
+		}
+	}
+	match id {
+		0u32 => "TUNG SAHUR",
+		1u32 => "SATURNITA",
+		2u32 => "CROCODILO",
+		3u32 => "TRALALERO",
+		4u32 => "BALLERINA",
+		5u32 => "CHIMPANZINI",
+		6u32 => "ASSASSINO",
+		7u32 => "BARABOOM",
+		8u32 => "FRIGO CAMELO",
+		9u32 => "PATAPIM",
+		10u32 => "BOBRITO",
+		_ => "LIRILI",
+	}
+}
+
+/// Route choice overlay: floating gate placards.
+priv fn render_arena_route_overlay(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let w = shell.world
+	let cx_top = view_w * 0.5f32
+	let sx = view_w / 1280.0f32
+	let sy = view_h / 720.0f32
+
+	if !w.run.two_arches[0] {
+		// Single arch: just proceed
+		let pw = 280.0f32 * sx
+		render.push_rounded_panel_px(mut rw, cx_top - pw * 0.5f32, view_h - 160.0f32 * sy, pw, 48.0f32 * sy, 8.0f32, 2.0f32, render.Color.rgba(0.035f32, 0.043f32, 0.090f32, 0.95f32), render.Color.rgba(0.42f32, 0.96f32, 0.59f32, 0.85f32), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_display, cx_top, view_h - 148.0f32 * sy, 20.0f32 * sy, 1u32, "1  PROSEGUI", ui_paper(), view_w, view_h)
+		brainrot_sim.shell_push_hit(mut shell, cx_top - pw * 0.5f32, view_h - 160.0f32 * sy, pw, 48.0f32 * sy, brainrot_sim.UI_ACT_CHOOSE_ROUTE, 0u32)
+		return ()
+	}
+
+	// Two gate placards
+	for gi in 0u32..2u32 {
+		let gw = 260.0f32 * sx
+		let gh = 64.0f32 * sy
+		let gx = if gi == 0u32 { cx_top - gw - 20.0f32 * sx } else { cx_top + 20.0f32 * sx }
+		let gy = view_h - 170.0f32 * sy
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_CHOOSE_ROUTE, gi)
+		let elite = gi == 1u32 && w.run.elite_room[0]
+		let border_col = if elite { render.Color.rgba(1.0f32, 0.55f32, 0.20f32, 0.95f32) } else { render.Color.rgba(0.42f32, 0.96f32, 0.59f32, 0.85f32) }
+		render.push_rounded_panel_px(mut rw, gx, gy, gw, gh, 10.0f32, 2.5f32, render.Color.rgba(0.035f32, 0.043f32, 0.090f32, 0.95f32), render.Color.rgba(border_col.r, border_col.g, border_col.b, if hovered { 1.0f32 } else { border_col.a }), view_w, view_h)
+		let gate_label = if gi == 0u32 { "1  VIA SINISTRA" } else { "2  VIA DESTRA" }
+		render.push_text_px(mut rw, atlas.font_display, gx + gw * 0.5f32, gy + 8.0f32 * sy, 20.0f32 * sy, 1u32, gate_label, ui_paper(), view_w, view_h)
+		let tag = if elite { "ELITE · +1 TIMBRO" } else { "NORMALE" }
+		render.push_text_px(mut rw, atlas.font_ui, gx + gw * 0.5f32, gy + 36.0f32 * sy, 13.0f32 * sy, 1u32, tag, border_col, view_w, view_h)
+		brainrot_sim.shell_push_hit(mut shell, gx, gy, gw, gh, brainrot_sim.UI_ACT_CHOOSE_ROUTE, gi)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_PAUSE
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_pause(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let w = shell.world
+	let cx = view_w * 0.5f32
+	let panel_w = 420.0f32
+	let panel_h = 480.0f32
+	let px = cx - panel_w * 0.5f32
+	let py = view_h * 0.5f32 - panel_h * 0.5f32
+
+	render.push_rounded_panel_px(mut rw, px, py, panel_w, panel_h, 16.0f32, 2.5f32, ui_panel_bg(), ui_panel_border(), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, cx, py + 24.0f32, 36.0f32, 1u32, "IN PAUSA", ui_gold(), view_w, view_h)
+
+	if w.run.len() > 0u64 {
+		let stage = w.run.stage[0]
+		let realm = w.run.realm[0]
+		let elapsed = w.run.elapsed[0].to_u32()
+		let mins = elapsed / 60u32
+		let secs = elapsed % 60u32
+		let secs_str = if secs < 10u32 { "0${secs}" } else { "${secs}" }
+		render.push_text_px(mut rw, atlas.font_ui, cx, py + 70.0f32, 16.0f32, 1u32, "TAPPA ${stage} / 18 · ${brainrot_sim.realm_name(realm)}", ui_paper(), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui, cx, py + 92.0f32, 16.0f32, 1u32, "TEMPO ${mins}:${secs_str}", ui_mute(), view_w, view_h)
+	}
+
+	// Buttons
+	let btn_w = 340.0f32
+	let btn_h = 48.0f32
+	let btn_x = cx - btn_w * 0.5f32
+	let by = py + 130.0f32
+	ui_button(mut shell, mut rw, atlas, btn_x, by, btn_w, btn_h, "RIPRENDI", brainrot_sim.UI_ACT_PAUSE_RESUME, 0u32, ui_gold(), render.Color.rgb(0.10f32, 0.06f32, 0.02f32), view_w, view_h)
+	by = by + btn_h + 12.0f32
+	ui_button(mut shell, mut rw, atlas, btn_x, by, btn_w, btn_h, "OPZIONI & MIXER", brainrot_sim.UI_ACT_OPEN_PAUSE_SETTINGS, 0u32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.95f32), ui_paper(), view_w, view_h)
+	by = by + btn_h + 12.0f32
+	ui_button(mut shell, mut rw, atlas, btn_x, by, btn_w, btn_h, "ATLANTE", brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_JOURNEY, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.95f32), ui_paper(), view_w, view_h)
+	by = by + btn_h + 12.0f32
+	ui_button(mut shell, mut rw, atlas, btn_x, by, btn_w, btn_h, "RICOMINCIA", brainrot_sim.UI_ACT_RESTART_RUN, 0u32, render.Color.rgba(0.20f32, 0.08f32, 0.06f32, 0.95f32), ui_paper(), view_w, view_h)
+	by = by + btn_h + 12.0f32
+	ui_button(mut shell, mut rw, atlas, btn_x, by, btn_w, btn_h, "TORNA AL BAR", brainrot_sim.UI_ACT_ABANDON_TO_BAR, 0u32, render.Color.rgba(0.10f32, 0.06f32, 0.08f32, 0.95f32), ui_paper(), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_VICTORY / SCREEN_DEFEAT (matches docs/vittoria.webp)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_end(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32, victory: bool) {
+	let p = shell.profile
+	let w = shell.world
+	let cx = view_w * 0.5f32
+	let end_col = if victory { ui_gold() } else { ui_red() }
+
+	let panel_w = 560.0f32
+	let panel_h = 560.0f32
+	let px = cx - panel_w * 0.5f32
+	let py = view_h * 0.5f32 - panel_h * 0.5f32
+
+	render.push_rounded_panel_px(mut rw, px, py, panel_w, panel_h, 16.0f32, 3.0f32, ui_panel_bg(), end_col, view_w, view_h)
+
+	// Trophy / broken-moka icon
+	if atlas.has_art && atlas.icone > 0u32 {
+		let icon_cell = if victory { 7u32 } else { 0u32 }
+		hud_tex(mut rw, atlas, atlas.icone, icon_cell % 3u32, icon_cell / 3u32, 3u32, 3u32, cx - 48.0f32, py + 20.0f32, 96.0f32, 96.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+
+	let title = if victory { "INFERNO COMPLETATO" } else { "SPEDIZIONE FINITA" }
+	render.push_text_px(mut rw, atlas.font_display, cx, py + 130.0f32, 32.0f32, 1u32, title, end_col, view_w, view_h)
+	let sub = if victory { "Gli dei della cucina sono salvi" } else { "La cucina attende la prossima corsa" }
+	render.push_text_px(mut rw, atlas.font_ui, cx, py + 172.0f32, 16.0f32, 1u32, sub, ui_mute(), view_w, view_h)
+
+	// 2x2 stat boxes
+	if w.run.len() > 0u64 {
+		let stats: Vec<(str, str)> = [
+			("TAPPE", "${w.run.stage[0]}/18"),
+			("TEMPO", "${w.run.elapsed[0].to_u32()}s"),
+			("ELIMINAZIONI", "${w.run.party_kills[0]}"),
+			("DANNI", "${shell.run_damage_dealt}"),
+		]
+		for si in 0u32..4u32 {
+			let sx = px + 40.0f32 + (si % 2u32).to_f32() * 250.0f32
+			let sy = py + 210.0f32 + (si / 2u32).to_f32() * 70.0f32
+			render.push_rounded_panel_px(mut rw, sx, sy, 230.0f32, 58.0f32, 8.0f32, 1.5f32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.90f32), render.Color.rgba(1.0f32, 0.77f32, 0.23f32, 0.30f32), view_w, view_h)
+			render.push_text_px(mut rw, atlas.font_ui, sx + 115.0f32, sy + 8.0f32, 13.0f32, 1u32, stats[si].0, ui_mute(), view_w, view_h)
+			render.push_text_px(mut rw, atlas.font_display, sx + 115.0f32, sy + 26.0f32, 22.0f32, 1u32, stats[si].1, ui_paper(), view_w, view_h)
+		}
+	}
+
+	// Earnings
+	let earn_y = py + 360.0f32
+	render.push_text_px(mut rw, atlas.font_display, cx, earn_y, 22.0f32, 1u32, "+${shell.run_coins_earned} MONETE   +${shell.run_xp_earned} PE", ui_gold(), view_w, view_h)
+
+	// Buttons (3 cleanly spaced buttons inside 560px panel: 162 * 3 + 16 * 2 = 518px)
+	let btn_w = 162.0f32
+	let btn_h = 46.0f32
+	let btn_gap = 16.0f32
+	let bx0 = cx - (btn_w * 1.5f32 + btn_gap)
+	let by = py + panel_h - 68.0f32
+	ui_button(mut shell, mut rw, atlas, bx0, by, btn_w, btn_h, "TORNA AL BAR", brainrot_sim.UI_ACT_ABANDON_TO_BAR, 0u32, ui_gold(), render.Color.rgb(0.10f32, 0.06f32, 0.02f32), view_w, view_h)
+	ui_button(mut shell, mut rw, atlas, bx0 + btn_w + btn_gap, by, btn_w, btn_h, "RIPROVA", brainrot_sim.UI_ACT_RESTART_RUN, 0u32, render.Color.rgba(0.24f32, 0.09f32, 0.07f32, 0.95f32), ui_paper(), view_w, view_h)
+	ui_button(mut shell, mut rw, atlas, bx0 + (btn_w + btn_gap) * 2.0f32, by, btn_w, btn_h, "MENU", brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_TITLE, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.95f32), ui_paper(), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_PACT (matches docs/patto.webp)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_pact(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let cx = view_w * 0.5f32
+
+	// Dimmed colosseo backdrop
+	if atlas.has_art && atlas.colosseo > 0u32 {
+		draw_fullscreen_tex(mut rw, atlas.colosseo, render.Color.rgba(0.45f32, 0.40f32, 0.50f32, 1.0f32), view_w, view_h)
+	}
+	draw_scrim(mut rw, 0.60f32, view_w, view_h)
+
+	// Header
+	render.push_text_px(mut rw, atlas.font_ui, cx, 28.0f32, 16.0f32, 1u32, "PRIMA DELLA DISCESA", ui_mute(), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, cx, 50.0f32, 32.0f32, 1u32, "SCEGLI UN PATTO", ui_gold(), view_w, view_h)
+
+	// Quick utensil strip (packed tightly with no gaps for locked weapons)
+	let strip_y = 100.0f32
+	let strip_label = "UTENSILE:"
+	render.push_text_px(mut rw, atlas.font_ui, 60.0f32, strip_y + 14.0f32, 14.0f32, 0u32, strip_label, ui_mute(), view_w, view_h)
+	let strip_slot: u32 = 0u32
+	for ui in 0u32..6u32 {
+		if !brainrot_sim.utensil_unlocked(p, ui) { continue }
+		let ux = 156.0f32 + strip_slot.to_f32() * 58.0f32
+		strip_slot += 1u32
+		let selected = p.weapon == ui
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_SELECT_UTENSIL, ui)
+		let border = if selected { ui_bright() } else if hovered { ui_gold() } else { render.Color.rgba(1.0f32, 0.77f32, 0.23f32, 0.30f32) }
+		render.push_rounded_panel_px(mut rw, ux, strip_y, 48.0f32, 48.0f32, 8.0f32, 2.0f32, render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.92f32), border, view_w, view_h)
+		if atlas.has_art && atlas.utensili > 0u32 {
+			hud_tex(mut rw, atlas, atlas.utensili, ui % 3u32, ui / 3u32, 3u32, 2u32, ux + 4.0f32, strip_y + 4.0f32, 40.0f32, 40.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+		brainrot_sim.shell_push_hit(mut shell, ux, strip_y, 48.0f32, 48.0f32, brainrot_sim.UI_ACT_SELECT_UTENSIL, ui)
+	}
+
+	// 3 Pact cards side-by-side
+	let card_w = 340.0f32
+	let card_h = 440.0f32
+	let card_y = 170.0f32
+	let spacing = 36.0f32
+	let total_w = card_w * 3.0f32 + spacing * 2.0f32
+	let start_x = cx - total_w * 0.5f32
+
+	let pact_names: Vec<str> = ["TUNG TUNG TUNG SAHUR", "LA VACCA SATURNO SATURNITA", "BOMBARDIRO CROCODILO"]
+	let pact_roles: Vec<str> = ["CONTROLLO", "DIFESA", "ASSALTO"]
+	let pact_passives: Vec<str> = [
+		"Combo a 3 colpi potenzia onde e gong.",
+		"Scudo Eclissi assorbe e cura gli alleati.",
+		"Meteore di lava e eruzioni a grappolo.",
+	]
+	let pact_specials: Vec<str> = ["ESPRESSO · TRIPLO GONG", "ESPRESSO · ECLISSI", "ESPRESSO · ERUZIONE"]
+
+	for pi in 0u32..3u32 {
+		let px = start_x + pi.to_f32() * (card_w + spacing)
+		let pcol = brainrot_sim.pact_color(pi)
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_SELECT_PACT, pi)
+		let selected = p.pact == pi
+
+		let border_col = if hovered || selected { render.Color.rgba(pcol.r, pcol.g, pcol.b, 1.0f32) } else { render.Color.rgba(pcol.r, pcol.g, pcol.b, 0.55f32) }
+		render.push_rounded_panel_px(mut rw, px, card_y, card_w, card_h, 14.0f32, 3.0f32, render.Color.rgba(0.045f32, 0.050f32, 0.105f32, 0.97f32), border_col, view_w, view_h)
+		// Top accent
+		render.push_rounded_rect_px(mut rw, px + 16.0f32, card_y + 12.0f32, card_w - 32.0f32, 5.0f32, 2.0f32, pcol, view_w, view_h)
+
+		// Portrait from atlas.dei (4x3 grid, cells 0,1,2)
+		if atlas.has_art && atlas.dei > 0u32 {
+			hud_tex(mut rw, atlas, atlas.dei, pi, 0u32, 4u32, 3u32, px + card_w * 0.5f32 - 80.0f32, card_y + 30.0f32, 160.0f32, 160.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+		// Sigil badge from atlas.doni
+		if atlas.has_art && atlas.doni > 0u32 {
+			hud_tex(mut rw, atlas, atlas.doni, pi, 0u32, 4u32, 3u32, px + card_w - 64.0f32, card_y + 30.0f32, 48.0f32, 48.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+
+		// Name
+		render.push_text_px(mut rw, atlas.font_display, px + card_w * 0.5f32, card_y + 200.0f32, 18.0f32, 1u32, pact_names[pi], pcol, view_w, view_h)
+		// Role tag
+		render.push_rounded_panel_px(mut rw, px + card_w * 0.5f32 - 60.0f32, card_y + 228.0f32, 120.0f32, 24.0f32, 6.0f32, 1.0f32, render.Color.rgba(pcol.r * 0.3f32, pcol.g * 0.3f32, pcol.b * 0.3f32, 0.90f32), pcol, view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui, px + card_w * 0.5f32, card_y + 232.0f32, 13.0f32, 1u32, pact_roles[pi], ui_paper(), view_w, view_h)
+		// Passive description
+		render.push_text_px(mut rw, atlas.font_ui, px + card_w * 0.5f32, card_y + 266.0f32, 13.0f32, 1u32, pact_passives[pi], ui_mute(), view_w, view_h)
+		// Special
+		render.push_text_px(mut rw, atlas.font_display, px + card_w * 0.5f32, card_y + 300.0f32, 15.0f32, 1u32, pact_specials[pi], ui_gold(), view_w, view_h)
+
+		// Keycap badge [1]/[2]/[3]
+		let key_label = "${pi + 1u32}"
+		render.push_rounded_panel_px(mut rw, px + card_w * 0.5f32 - 20.0f32, card_y + card_h - 50.0f32, 40.0f32, 32.0f32, 6.0f32, 1.5f32, pcol, render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.40f32), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui_solid, px + card_w * 0.5f32, card_y + card_h - 45.0f32, 20.0f32, 1u32, key_label, render.Color.rgb(0.055f32, 0.050f32, 0.090f32), view_w, view_h)
+
+		brainrot_sim.shell_push_hit(mut shell, px, card_y, card_w, card_h, brainrot_sim.UI_ACT_SELECT_PACT, pi)
+	}
+
+	// Bottom: <- TORNA AL BAR
+	ui_button(mut shell, mut rw, atlas, 40.0f32, view_h - 60.0f32, 220.0f32, 44.0f32, "< TORNA AL BAR", brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_BAR, render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.92f32), ui_paper(), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_UTENSILS (matches docs/utensili.webp)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_utensils(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let cx = view_w * 0.5f32
+
+	// Dimmed bar backdrop
+	if atlas.has_art && atlas.bar > 0u32 {
+		draw_fullscreen_tex(mut rw, atlas.bar, render.Color.rgba(0.40f32, 0.40f32, 0.45f32, 1.0f32), view_w, view_h)
+	}
+	draw_scrim(mut rw, 0.65f32, view_w, view_h)
+
+	// Centered modal frame
+	let mx = 240.0f32
+	let my = 56.0f32
+	let mw = 800.0f32
+	let mh = 608.0f32
+	ui_modal_frame(mut shell, mut rw, atlas, mx, my, mw, mh, "UTENSILI", view_w, view_h)
+
+	// 3x2 grid of all 6 utensils
+	let grid_y = my + 70.0f32
+	let cell_w = 220.0f32
+	let cell_h = 150.0f32
+	let gap = 20.0f32
+	let grid_w = cell_w * 3.0f32 + gap * 2.0f32
+	let grid_x = cx - grid_w * 0.5f32
+
+	for ui in 0u32..6u32 {
+		let col = ui % 3u32
+		let row = ui / 3u32
+		let ux = grid_x + col.to_f32() * (cell_w + gap)
+		let uy = grid_y + row.to_f32() * (cell_h + gap)
+		let unlocked = brainrot_sim.utensil_unlocked(p, ui)
+		let equipped = p.weapon == ui
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_SELECT_UTENSIL, ui)
+		let ucol = brainrot_sim.utensil_color(ui)
+
+		let border = if equipped { render.Color.rgb(0.30f32, 0.95f32, 0.50f32) } else if hovered { ucol } else { render.Color.rgba(ucol.r, ucol.g, ucol.b, 0.35f32) }
+		let bg = if unlocked { render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.95f32) } else { render.Color.rgba(0.03f32, 0.03f32, 0.06f32, 0.95f32) }
+		render.push_rounded_panel_px(mut rw, ux, uy, cell_w, cell_h, 10.0f32, 2.0f32, bg, border, view_w, view_h)
+
+		// Utensil icon
+		if atlas.has_art && atlas.utensili > 0u32 {
+			let tint = if unlocked { render.Color.rgb(1.0f32, 1.0f32, 1.0f32) } else { render.Color.rgba(0.25f32, 0.25f32, 0.30f32, 0.60f32) }
+			hud_tex(mut rw, atlas, atlas.utensili, ui % 3u32, ui / 3u32, 3u32, 2u32, ux + cell_w * 0.5f32 - 48.0f32, uy + 12.0f32, 96.0f32, 96.0f32, tint, view_w, view_h)
+		}
+		// Name
+		let name_col = if unlocked { ui_paper() } else { ui_mute() }
+		render.push_text_px(mut rw, atlas.font_display, ux + cell_w * 0.5f32, uy + 112.0f32, 16.0f32, 1u32, brainrot_sim.utensil_name(ui), name_col, view_w, view_h)
+
+		// Lock badge or equipped checkmark
+		if !unlocked {
+			render.push_text_px(mut rw, atlas.font_ui, ux + cell_w - 24.0f32, uy + 8.0f32, 18.0f32, 1u32, "X", ui_red(), view_w, view_h)
+		} else if equipped {
+			render.push_text_px(mut rw, atlas.font_ui, ux + cell_w - 24.0f32, uy + 8.0f32, 18.0f32, 1u32, "OK", render.Color.rgb(0.30f32, 0.95f32, 0.50f32), view_w, view_h)
+		}
+
+		if unlocked {
+			brainrot_sim.shell_push_hit(mut shell, ux, uy, cell_w, cell_h, brainrot_sim.UI_ACT_SELECT_UTENSIL, ui)
+		}
+	}
+
+	// Detail card below grid
+	let detail_y = grid_y + cell_h * 2.0f32 + gap * 2.0f32 + 16.0f32
+	let spec = brainrot_sim.utensil_spec(p.weapon)
+	render.push_text_px(mut rw, atlas.font_ui, cx, detail_y, 14.0f32, 1u32, "COMBO BASE: ${spec.dmg1.to_i32()}/${spec.dmg2.to_i32()}/${spec.dmg3.to_i32()}  ·  PORTATA: ${spec.reach.to_i32()}", ui_gold(), view_w, view_h)
+
+	// COLAZIONE shortcut + IN USO button
+	let btn_y = my + mh - 60.0f32
+	ui_button(mut shell, mut rw, atlas, mx + 30.0f32, btn_y, 200.0f32, 44.0f32, "COLAZIONE", brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_BREAKFAST, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.95f32), ui_paper(), view_w, view_h)
+	ui_button(mut shell, mut rw, atlas, mx + mw - 250.0f32, btn_y, 220.0f32, 44.0f32, "IN USO · INDIETRO", brainrot_sim.UI_ACT_BACK, 0u32, ui_gold(), render.Color.rgb(0.10f32, 0.06f32, 0.02f32), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_SHOP (Bottega / Forge)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_shop(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let cx = view_w * 0.5f32
+
+	// Dimmed fucina backdrop
+	if atlas.has_art && atlas.fucina > 0u32 {
+		draw_fullscreen_tex(mut rw, atlas.fucina, render.Color.rgba(0.45f32, 0.40f32, 0.45f32, 1.0f32), view_w, view_h)
+	}
+	draw_scrim(mut rw, 0.62f32, view_w, view_h)
+
+	// Centered modal
+	let mx = 280.0f32
+	let my = 60.0f32
+	let mw = 720.0f32
+	let mh = 600.0f32
+	ui_modal_frame(mut shell, mut rw, atlas, mx, my, mw, mh, "BOTTEGA", view_w, view_h)
+
+	// Gold counter pill (top-right inside modal, spaced cleanly from X button)
+	let gold_txt = "${p.gold}"
+	ui_gold_pill(mut shell, mut rw, atlas, mx + mw - 196.0f32, my + 16.0f32, 128.0f32, 34.0f32, atlas.icone, 1u32, 0u32, gold_txt, brainrot_sim.UI_ACT_NONE, 0u32, view_w, view_h)
+
+	// 3 shopkeeper portraits
+	let shop_names: Vec<str> = ["GALLO CAMPANELLO", "BUFALUNA MOZZALUNA", "PELLICANO VULCANO"]
+	for si in 0u32..3u32 {
+		let sx = mx + 40.0f32 + si.to_f32() * 220.0f32
+		let sy = my + 70.0f32
+		if atlas.has_art && atlas.bottegai > 0u32 {
+			hud_tex(mut rw, atlas, atlas.bottegai, si, 0u32, 4u32, 3u32, sx, sy, 80.0f32, 80.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+		render.push_text_px(mut rw, atlas.font_ui, sx + 40.0f32, sy + 84.0f32, 11.0f32, 1u32, shop_names[si], ui_mute(), view_w, view_h)
+	}
+
+	// 3 upgrade rows
+	let upg_names: Vec<str> = ["CUORE DI MOKA (+8 PV)", "POSATE D'ORO (+5% DANNO)", "CAFFE CORTO (-0.4s CD)"]
+	let upg_icons: Vec<u32> = [2u32, 3u32, 5u32]
+	let upg_levels: Vec<u32> = [p.upg_hp, p.upg_dmg, p.upg_cd]
+	let row_y = my + 180.0f32
+
+	for ui in 0u32..3u32 {
+		let ry = row_y + ui.to_f32() * 90.0f32
+		let level = upg_levels[ui]
+		let maxed = level >= 5u32
+		let cost = if maxed { 0u32 } else { brainrot_sim.bottega_price(level) }
+		let can_buy = !maxed && p.gold >= cost
+
+		// Row background
+		render.push_rounded_panel_px(mut rw, mx + 30.0f32, ry, mw - 60.0f32, 78.0f32, 10.0f32, 1.5f32, render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.92f32), render.Color.rgba(1.0f32, 0.77f32, 0.23f32, 0.30f32), view_w, view_h)
+
+		// Icon
+		if atlas.has_art && atlas.icone > 0u32 {
+			hud_tex(mut rw, atlas, atlas.icone, upg_icons[ui] % 3u32, upg_icons[ui] / 3u32, 3u32, 3u32, mx + 44.0f32, ry + 14.0f32, 50.0f32, 50.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+		// Name
+		render.push_text_px(mut rw, atlas.font_display, mx + 110.0f32, ry + 12.0f32, 17.0f32, 0u32, upg_names[ui], ui_paper(), view_w, view_h)
+		// Rank pips (5)
+		for pip in 0u32..5u32 {
+			let pip_col = if pip < level { ui_gold() } else { render.Color.rgba(0.15f32, 0.15f32, 0.20f32, 0.80f32) }
+			render.push_rounded_rect_px(mut rw, mx + 110.0f32 + pip.to_f32() * 24.0f32, ry + 44.0f32, 18.0f32, 10.0f32, 2.0f32, pip_col, view_w, view_h)
+		}
+		// Buy button
+		let buy_label = if maxed { "MAX" } else { "${cost}" }
+		let buy_col = if maxed { render.Color.rgba(0.10f32, 0.10f32, 0.15f32, 0.90f32) } else if can_buy { ui_gold() } else { render.Color.rgba(0.20f32, 0.15f32, 0.10f32, 0.90f32) }
+		let buy_txt = if maxed { ui_mute() } else if can_buy { render.Color.rgb(0.10f32, 0.06f32, 0.02f32) } else { ui_mute() }
+		ui_button(mut shell, mut rw, atlas, mx + mw - 160.0f32, ry + 18.0f32, 120.0f32, 42.0f32, buy_label, brainrot_sim.UI_ACT_BUY_UPGRADE, ui, buy_col, buy_txt, view_w, view_h)
+	}
+
+	// Piccante / Spicy mode toggle card
+	let spicy_y = row_y + 3.0f32 * 90.0f32 + 12.0f32
+	render.push_rounded_panel_px(mut rw, mx + 30.0f32, spicy_y, mw - 60.0f32, 64.0f32, 10.0f32, 2.0f32, render.Color.rgba(0.12f32, 0.05f32, 0.05f32, 0.95f32), render.Color.rgba(1.0f32, 0.35f32, 0.25f32, 0.70f32), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, mx + 50.0f32, spicy_y + 10.0f32, 17.0f32, 0u32, "TURNO PICCANTE · +100% JACKPOT", ui_paper(), view_w, view_h)
+	// ON/OFF pill
+	let pill_label = if p.spicy { "ON" } else { "OFF" }
+	let pill_col = if p.spicy { ui_red() } else { render.Color.rgba(0.15f32, 0.15f32, 0.20f32, 0.90f32) }
+	ui_button(mut shell, mut rw, atlas, mx + mw - 130.0f32, spicy_y + 12.0f32, 80.0f32, 40.0f32, pill_label, brainrot_sim.UI_ACT_TOGGLE_SPICY, 0u32, pill_col, ui_paper(), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_BREAKFAST (matches docs/colazioni.webp)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_breakfast(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let cx = view_w * 0.5f32
+
+	// Dimmed bar backdrop
+	if atlas.has_art && atlas.bar > 0u32 {
+		draw_fullscreen_tex(mut rw, atlas.bar, render.Color.rgba(0.40f32, 0.40f32, 0.45f32, 1.0f32), view_w, view_h)
+	}
+	draw_scrim(mut rw, 0.65f32, view_w, view_h)
+
+	// Centered modal
+	let mx = 260.0f32
+	let my = 60.0f32
+	let mw = 760.0f32
+	let mh = 600.0f32
+	ui_modal_frame(mut shell, mut rw, atlas, mx, my, mw, mh, "COLAZIONE DI ADA", view_w, view_h)
+
+	// Nonna Ada circular portrait + quote
+	if atlas.has_art && atlas.storie > 0u32 {
+		let (nx, ny) = brainrot_sim.px_to_ndc(mx + 80.0f32, my + 100.0f32, view_w, view_h)
+		rw.push_circle_2d(nx, ny, 50.0f32 / (view_w * 0.5f32), 50.0f32 / (view_h * 0.5f32), render.Color.rgb(0.95f32, 0.75f32, 0.30f32))
+		hud_tex(mut rw, atlas, atlas.storie, 0u32, 0u32, 3u32, 2u32, mx + 36.0f32, my + 56.0f32, 88.0f32, 88.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	render.push_text_px(mut rw, atlas.font_ui, mx + 160.0f32, my + 70.0f32, 15.0f32, 0u32, "\"Mangia qualcosa, tesoro.", ui_paper(), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui, mx + 160.0f32, my + 92.0f32, 15.0f32, 0u32, "Lo stomaco vuoto non vince guerre.\"", ui_paper(), view_w, view_h)
+
+	// 3 breakfast cards
+	let bf_names: Vec<str> = ["CORNETTO DI ADA", "GRANITA AL LIMONE", "PEPERONCINO"]
+	let bf_gods: Vec<str> = ["Rhino Toasterino", "Penguino Cocosino", "Bombombini Gusini"]
+	let bf_effects: Vec<str> = ["Salvataggio morte a 25 PV", "-15% recupero scatto", "+40 danno Espresso"]
+	let card_w = 220.0f32
+	let card_h = 280.0f32
+	let card_y = my + 170.0f32
+	let gap = 20.0f32
+	let total_w = card_w * 3.0f32 + gap * 2.0f32
+	let start_x = cx - total_w * 0.5f32
+
+	for bi in 0u32..3u32 {
+		let bid = bi + 1u32
+		let bx = start_x + bi.to_f32() * (card_w + gap)
+		let unlocked = brainrot_sim.breakfast_unlocked(p, bid)
+		let equipped = p.breakfast == bid
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_SELECT_BREAKFAST, bid)
+
+		let border = if equipped { render.Color.rgb(0.30f32, 0.95f32, 0.50f32) } else if hovered && unlocked { ui_gold() } else { render.Color.rgba(1.0f32, 0.77f32, 0.23f32, 0.30f32) }
+		let bg = if unlocked { render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.95f32) } else { render.Color.rgba(0.03f32, 0.03f32, 0.06f32, 0.95f32) }
+		render.push_rounded_panel_px(mut rw, bx, card_y, card_w, card_h, 12.0f32, 2.0f32, bg, border, view_w, view_h)
+
+		// Breakfast icon from atlas.colazione (3x3 grid, cells 3,4,5)
+		if atlas.has_art && atlas.colazione > 0u32 {
+			let cell = bi + 3u32
+			let tint = if unlocked { render.Color.rgb(1.0f32, 1.0f32, 1.0f32) } else { render.Color.rgba(0.25f32, 0.25f32, 0.30f32, 0.60f32) }
+			hud_tex(mut rw, atlas, atlas.colazione, cell % 3u32, cell / 3u32, 3u32, 3u32, bx + card_w * 0.5f32 - 56.0f32, card_y + 16.0f32, 112.0f32, 112.0f32, tint, view_w, view_h)
+		}
+		render.push_text_px(mut rw, atlas.font_display, bx + card_w * 0.5f32, card_y + 140.0f32, 15.0f32, 1u32, bf_names[bi], if unlocked { ui_paper() } else { ui_mute() }, view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui, bx + card_w * 0.5f32, card_y + 164.0f32, 12.0f32, 1u32, bf_gods[bi], ui_gold(), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui, bx + card_w * 0.5f32, card_y + 190.0f32, 12.0f32, 1u32, bf_effects[bi], ui_mute(), view_w, view_h)
+
+		// State badge
+		if !unlocked {
+			render.push_text_px(mut rw, atlas.font_ui, bx + card_w * 0.5f32, card_y + 230.0f32, 14.0f32, 1u32, "BLOCCATO", ui_red(), view_w, view_h)
+		} else if equipped {
+			render.push_text_px(mut rw, atlas.font_ui, bx + card_w * 0.5f32, card_y + 230.0f32, 14.0f32, 1u32, "IN USO", render.Color.rgb(0.30f32, 0.95f32, 0.50f32), view_w, view_h)
+		}
+
+		if unlocked {
+			brainrot_sim.shell_push_hit(mut shell, bx, card_y, card_w, card_h, brainrot_sim.UI_ACT_SELECT_BREAKFAST, bid)
+		}
+	}
+
+	// Bottom row buttons
+	let btn_y = my + mh - 60.0f32
+	ui_button(mut shell, mut rw, atlas, mx + 30.0f32, btn_y, 240.0f32, 44.0f32, "RIASCOLTA PROLOGO", brainrot_sim.UI_ACT_START_SCENE, 0u32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.95f32), ui_paper(), view_w, view_h)
+	ui_button(mut shell, mut rw, atlas, mx + mw - 290.0f32, btn_y, 260.0f32, 44.0f32, "ESCI A STOMACO VUOTO", brainrot_sim.UI_ACT_SELECT_BREAKFAST, 0u32, render.Color.rgba(0.10f32, 0.06f32, 0.08f32, 0.95f32), ui_paper(), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_JOURNEY (matches docs/atlante.webp + 3-Realm 18-Stage Map)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_journey(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let cx = view_w * 0.5f32
+	let realm = shell.journey_realm
+
+	// Backdrop based on realm
+	let bg_tex = if realm == 0u32 { atlas.portico } else if realm == 1u32 { atlas.laguna } else { atlas.fucina }
+	if atlas.has_art && bg_tex > 0u32 {
+		draw_fullscreen_tex(mut rw, bg_tex, render.Color.rgba(0.40f32, 0.40f32, 0.48f32, 1.0f32), view_w, view_h)
+	}
+	draw_scrim(mut rw, 0.60f32, view_w, view_h)
+
+	// Header
+	render.push_text_px(mut rw, atlas.font_display, cx, 24.0f32, 28.0f32, 1u32, "VIAGGIO · ATLANTE DEI GIRONI", ui_gold(), view_w, view_h)
+	// X close button
+	let close_hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_BACK, 0u32)
+	render.push_rounded_panel_px(mut rw, view_w - 56.0f32, 20.0f32, 36.0f32, 36.0f32, 8.0f32, 1.5f32, render.Color.rgba(0.10f32, 0.06f32, 0.08f32, 0.92f32), render.Color.rgba(1.0f32, 0.40f32, 0.35f32, if close_hovered { 0.95f32 } else { 0.45f32 }), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, view_w - 38.0f32, 26.0f32, 22.0f32, 1u32, "X", ui_paper(), view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, view_w - 56.0f32, 20.0f32, 36.0f32, 36.0f32, brainrot_sim.UI_ACT_BACK, 0u32)
+
+	// 3 Realm selector tabs
+	let realm_names: Vec<str> = ["ROMA (1-6)", "VENEZIA (7-12)", "VESUVIO (13-18)"]
+	let tab_w = 200.0f32
+	let tab_y = 70.0f32
+	let tab_total = tab_w * 3.0f32 + 16.0f32 * 2.0f32
+	let tab_x = cx - tab_total * 0.5f32
+	for ri in 0u32..3u32 {
+		let tx = tab_x + ri.to_f32() * (tab_w + 16.0f32)
+		let active = realm == ri
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_JOURNEY_REALM, ri)
+		let bg = if active { ui_gold() } else if hovered { render.Color.rgba(0.15f32, 0.12f32, 0.08f32, 0.95f32) } else { render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.92f32) }
+		let txt = if active { render.Color.rgb(0.10f32, 0.06f32, 0.02f32) } else { ui_paper() }
+		render.push_rounded_panel_px(mut rw, tx, tab_y, tab_w, 40.0f32, 8.0f32, 2.0f32, bg, render.Color.rgba(1.0f32, 0.77f32, 0.23f32, if active { 0.95f32 } else { 0.35f32 }), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_display, tx + tab_w * 0.5f32, tab_y + 10.0f32, 16.0f32, 1u32, realm_names[ri], txt, view_w, view_h)
+		brainrot_sim.shell_push_hit(mut shell, tx, tab_y, tab_w, 40.0f32, brainrot_sim.UI_ACT_JOURNEY_REALM, ri)
+	}
+
+	// 6-node journey path for the active realm
+	let path_y = 200.0f32
+	let node_r = 36.0f32
+	let node_gap = 180.0f32
+	let path_total = node_gap * 5.0f32
+	let path_x = cx - path_total * 0.5f32
+	let realm_base = realm * 6u32
+
+	let step_names: Vec<str> = ["SCONTRO", "SIGILLI", "ORDINE", "SCORTA", "DOGANA", "GUARDIANO"]
+
+	// Connecting line segments
+	for ni in 0u32..5u32 {
+		let x0 = path_x + ni.to_f32() * node_gap + node_r
+		let x1 = path_x + (ni + 1u32).to_f32() * node_gap - node_r
+		let stage_a = realm_base + ni + 1u32
+		let cleared = (p.visited_mask & (1u32 << (stage_a - 1u32))) != 0u32
+		let line_col = if cleared { ui_gold() } else { render.Color.rgba(0.30f32, 0.30f32, 0.38f32, 0.60f32) }
+		let (l0x, l0y) = brainrot_sim.px_to_ndc(x0, path_y, view_w, view_h)
+		let (l1x, l1y) = brainrot_sim.px_to_ndc(x1, path_y, view_w, view_h)
+		rw.push_poly_2d(l0x, l0y - 0.008f32, l1x, l1y - 0.008f32, l1x, l1y + 0.008f32, l0x, l0y + 0.008f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, line_col, false)
+	}
+
+	// Stage nodes
+	for ni in 0u32..6u32 {
+		let stage = realm_base + ni + 1u32
+		let nx = path_x + ni.to_f32() * node_gap
+		let visited = (p.visited_mask & (1u32 << (stage - 1u32))) != 0u32
+		let is_current = p.best_stage == stage
+		let is_boss = ni >= 4u32
+		let selected = shell.journey_stage == stage
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_JOURNEY_STAGE, stage)
+
+		let node_col = if selected { ui_bright() } else if is_current { ui_gold() } else if visited { render.Color.rgb(0.85f32, 0.65f32, 0.25f32) } else if is_boss { ui_red() } else { render.Color.rgba(0.35f32, 0.35f32, 0.45f32, 0.90f32) }
+		let (cnx, cny) = brainrot_sim.px_to_ndc(nx, path_y, view_w, view_h)
+		rw.push_circle_2d(cnx, cny, (node_r + 4.0f32) / (view_w * 0.5f32), (node_r + 4.0f32) / (view_h * 0.5f32), render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.90f32))
+		rw.push_circle_2d(cnx, cny, node_r / (view_w * 0.5f32), node_r / (view_h * 0.5f32), node_col)
+		if hovered || selected {
+			rw.push_ring_thick_2d(cnx, cny, (node_r + 6.0f32) / (view_w * 0.5f32), (node_r + 6.0f32) / (view_h * 0.5f32), 0.08f32, ui_bright())
+		}
+		// Step number
+		render.push_text_px(mut rw, atlas.font_display, nx, path_y - 14.0f32, 22.0f32, 1u32, "${stage}", render.Color.rgb(0.05f32, 0.05f32, 0.10f32), view_w, view_h)
+		// Step name below
+		render.push_text_px(mut rw, atlas.font_ui, nx, path_y + node_r + 8.0f32, 12.0f32, 1u32, step_names[ni], ui_mute(), view_w, view_h)
+		// Boss crown
+		if is_boss {
+			render.push_text_px(mut rw, atlas.font_ui, nx, path_y - node_r - 20.0f32, 16.0f32, 1u32, "*", ui_gold(), view_w, view_h)
+		}
+		// Visited check
+		if visited {
+			render.push_text_px(mut rw, atlas.font_ui, nx + node_r - 8.0f32, path_y - node_r, 14.0f32, 1u32, "OK", render.Color.rgb(0.30f32, 0.95f32, 0.50f32), view_w, view_h)
+		}
+
+		brainrot_sim.shell_push_hit(mut shell, nx - node_r, path_y - node_r, node_r * 2.0f32, node_r * 2.0f32, brainrot_sim.UI_ACT_JOURNEY_STAGE, stage)
+	}
+
+	// Selected stage preview panel
+	let sel_stage = shell.journey_stage
+	let sel_realm = if sel_stage <= 6u32 { 0u32 } else if sel_stage <= 12u32 { 1u32 } else { 2u32 }
+	let sel_step = ((sel_stage - 1u32) % 6u32) + 1u32
+	let lay = brainrot_sim.stage_layout(sel_stage)
+	let panel_y = 340.0f32
+	let panel_w = 720.0f32
+	let panel_h = 220.0f32
+	let panel_x = cx - panel_w * 0.5f32
+
+	render.push_rounded_panel_px(mut rw, panel_x, panel_y, panel_w, panel_h, 14.0f32, 2.5f32, ui_panel_bg(), ui_panel_border(), view_w, view_h)
+
+	// Stage title + step
+	render.push_text_px(mut rw, atlas.font_display, panel_x + 24.0f32, panel_y + 16.0f32, 22.0f32, 0u32, lay.title, ui_gold(), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui, panel_x + 24.0f32, panel_y + 46.0f32, 15.0f32, 0u32, "TAPPA ${sel_stage} · ${brainrot_sim.step_name(sel_step)} · ${brainrot_sim.realm_name(sel_realm)}", ui_paper(), view_w, view_h)
+	// Receipt flavor
+	render.push_text_px(mut rw, atlas.font_ui, panel_x + 24.0f32, panel_y + 72.0f32, 13.0f32, 0u32, "BAR SOSPESO · SCONTRINO N. ${sel_stage}", ui_mute(), view_w, view_h)
+
+	// Boss/miniboss portrait for steps 5-6
+	if sel_step >= 5u32 && atlas.has_art {
+		if sel_step == 5u32 && atlas.dogana > 0u32 {
+			hud_tex(mut rw, atlas, atlas.dogana, sel_realm, 0u32, 3u32, 2u32, panel_x + panel_w - 140.0f32, panel_y + 16.0f32, 120.0f32, 80.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		} else if sel_step == 6u32 && atlas.demoni > 0u32 {
+			let boss_cell = 6u32 + sel_realm
+			hud_tex(mut rw, atlas, atlas.demoni, boss_cell % 3u32, boss_cell / 3u32, 3u32, 4u32, panel_x + panel_w - 140.0f32, panel_y + 16.0f32, 120.0f32, 120.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+	} else if atlas.has_art && atlas.archi > 0u32 {
+		hud_tex(mut rw, atlas, atlas.archi, sel_realm, 0u32, 3u32, 2u32, panel_x + panel_w - 120.0f32, panel_y + 20.0f32, 100.0f32, 100.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+
+	// Gold CTA button: PARTI DA TAPPA N
+	let cta_label = "PARTI DA TAPPA ${sel_stage}"
+	ui_button(mut shell, mut rw, atlas, panel_x + panel_w * 0.5f32 - 160.0f32, panel_y + panel_h - 60.0f32, 320.0f32, 48.0f32, cta_label, brainrot_sim.UI_ACT_JOURNEY_PLAY, 0u32, ui_gold(), render.Color.rgb(0.10f32, 0.06f32, 0.02f32), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_DIALOGUE (matches docs/dialogo.webp)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_dialogue(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let scene_id = shell.scene_id
+	let line_idx = shell.scene_line
+
+	// Full-bleed realm backdrop based on story_scene_realm(scene_id)
+	let srealm = brainrot_sim.story_scene_realm(scene_id)
+	let sbg = if srealm == 0u32 { atlas.portico } else if srealm == 1u32 { atlas.laguna } else if srealm == 2u32 { atlas.fucina } else { atlas.bar }
+	if atlas.has_art && sbg > 0u32 {
+		draw_fullscreen_tex(mut rw, sbg, render.Color.rgba(0.38f32, 0.36f32, 0.44f32, 1.0f32), view_w, view_h)
+	}
+	draw_scrim(mut rw, 0.55f32, view_w, view_h)
+
+	// Top header: kicker + title
+	let kicker = brainrot_sim.story_scene_kicker(scene_id)
+	let title = brainrot_sim.story_scene_title(scene_id)
+	render.push_text_px(mut rw, atlas.font_ui, 60.0f32, 24.0f32, 14.0f32, 0u32, kicker, ui_gold(), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, 60.0f32, 44.0f32, 26.0f32, 0u32, title, ui_paper(), view_w, view_h)
+
+	// Top-right SALTA button
+	ui_button(mut shell, mut rw, atlas, view_w - 140.0f32, 24.0f32, 110.0f32, 40.0f32, "SALTA >", brainrot_sim.UI_ACT_DIALOGUE_SKIP, 0u32, render.Color.rgba(0.08f32, 0.06f32, 0.10f32, 0.92f32), ui_mute(), view_w, view_h)
+
+	// Speaker info
+	let speaker = brainrot_sim.story_line_speaker(scene_id, line_idx)
+	let speaker_name = brainrot_sim.story_speaker_name(speaker)
+	let line_text = brainrot_sim.story_line_text(scene_id, line_idx)
+	let scene_len = brainrot_sim.story_scene_len(scene_id)
+
+	// Left comic close-up portrait (x=110..470, y=150..510) with gold border frame
+	let port_x = 110.0f32
+	let port_y = 150.0f32
+	let port_w = 360.0f32
+	let port_h = 360.0f32
+	render.push_rounded_panel_px(mut rw, port_x - 4.0f32, port_y - 4.0f32, port_w + 8.0f32, port_h + 8.0f32, 12.0f32, 3.0f32, render.Color.rgba(0.05f32, 0.04f32, 0.08f32, 0.95f32), ui_gold(), view_w, view_h)
+	if atlas.has_art {
+		if speaker < 6u32 && atlas.storie > 0u32 {
+			hud_tex(mut rw, atlas, atlas.storie, speaker % 3u32, speaker / 3u32, 3u32, 2u32, port_x, port_y, port_w, port_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		} else if speaker >= 6u32 && atlas.dei > 0u32 {
+			let god_idx = speaker - 6u32
+			hud_tex(mut rw, atlas, atlas.dei, god_idx % 4u32, god_idx / 4u32, 4u32, 3u32, port_x, port_y, port_w, port_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+	}
+
+	// Right speech box (x=510..1170, y=170..560)
+	let box_x = 510.0f32
+	let box_y = 170.0f32
+	let box_w = 660.0f32
+	let box_h = 390.0f32
+	// Dark indigo gradient background
+	render.push_rounded_panel_px(mut rw, box_x, box_y, box_w, box_h, 14.0f32, 2.0f32, render.Color.rgba(0.17f32, 0.15f32, 0.22f32, 0.97f32), render.Color.rgba(0.07f32, 0.06f32, 0.11f32, 0.98f32), view_w, view_h)
+	// 4px gold top bar
+	render.push_rounded_rect_px(mut rw, box_x + 14.0f32, box_y + 8.0f32, box_w - 28.0f32, 4.0f32, 2.0f32, ui_gold(), view_w, view_h)
+
+	// Speaker name in gold
+	render.push_text_px(mut rw, atlas.font_display, box_x + 28.0f32, box_y + 24.0f32, 24.0f32, 0u32, speaker_name, ui_gold(), view_w, view_h)
+
+	// Dialogue text (word-wrapped cleanly inside speech box)
+	let text_y = box_y + 72.0f32
+	let _ = render.push_text_wrapped_px(mut rw, atlas.font_ui, box_x + 28.0f32, text_y, box_w - 56.0f32, 22.0f32, 32.0f32, line_text, ui_paper(), view_w, view_h)
+
+	// Progress pips
+	let pip_y = box_y + box_h - 70.0f32
+	for li in 0u32..scene_len {
+		let pip_col = if li <= line_idx { ui_gold() } else { render.Color.rgba(0.25f32, 0.25f32, 0.32f32, 0.80f32) }
+		render.push_rounded_rect_px(mut rw, box_x + 28.0f32 + li.to_f32() * 20.0f32, pip_y, 14.0f32, 8.0f32, 2.0f32, pip_col, view_w, view_h)
+	}
+
+	// CONTINUA button
+	ui_button(mut shell, mut rw, atlas, box_x + box_w - 200.0f32, box_y + box_h - 60.0f32, 170.0f32, 44.0f32, "CONTINUA >", brainrot_sim.UI_ACT_DIALOGUE_NEXT, 0u32, ui_gold(), render.Color.rgb(0.10f32, 0.06f32, 0.02f32), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_SETTINGS (Audio Mixer)
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_settings(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let cx = view_w * 0.5f32
+
+	// Centered modal (expanded height so toggles and CHIUDI never collide)
+	let mx = 340.0f32
+	let my = 50.0f32
+	let mw = 600.0f32
+	let mh = 610.0f32
+	ui_modal_frame(mut shell, mut rw, atlas, mx, my, mw, mh, "IMPOSTAZIONI & MIXER", view_w, view_h)
+
+	// 4 interactive gold track sliders
+	let slider_names: Vec<str> = ["GENERALE", "VOCI", "MUSICA", "EFFETTI"]
+	let slider_vals: Vec<u32> = [p.vol_master, p.vol_speech, p.vol_music, p.vol_sfx]
+	let slider_y = my + 74.0f32
+
+	for si in 0u32..4u32 {
+		let sy = slider_y + si.to_f32() * 52.0f32
+		render.push_text_px(mut rw, atlas.font_ui, mx + 30.0f32, sy + 4.0f32, 15.0f32, 0u32, slider_names[si], ui_paper(), view_w, view_h)
+		// Track
+		let track_x = mx + 160.0f32
+		let track_w = 280.0f32
+		let track_y = sy + 8.0f32
+		render.push_rounded_rect_px(mut rw, track_x, track_y, track_w, 12.0f32, 6.0f32, render.Color.rgba(0.10f32, 0.10f32, 0.16f32, 0.95f32), view_w, view_h)
+		// Fill
+		let fill_w = track_w * slider_vals[si].to_f32() / 100.0f32
+		render.push_rounded_rect_px(mut rw, track_x, track_y, fill_w, 12.0f32, 6.0f32, ui_gold(), view_w, view_h)
+		// Thumb
+		let thumb_x = track_x + fill_w - 8.0f32
+		render.push_rounded_rect_px(mut rw, thumb_x, track_y - 4.0f32, 16.0f32, 20.0f32, 4.0f32, ui_bright(), view_w, view_h)
+		// Percentage
+		render.push_text_px(mut rw, atlas.font_display, track_x + track_w + 20.0f32, sy + 2.0f32, 16.0f32, 0u32, "${slider_vals[si]}%", ui_gold(), view_w, view_h)
+		// Hit rect for slider
+		brainrot_sim.shell_push_hit(mut shell, track_x - 8.0f32, track_y - 8.0f32, track_w + 16.0f32, 28.0f32, brainrot_sim.UI_ACT_SLIDER, si)
+	}
+
+	// 5 toggle pills (compact spacing, clear margin above CHIUDI)
+	let toggle_names: Vec<str> = ["AUDIO", "SOTTOTITOLI", "ATTACCO AUTO", "RIDUCI MOTO", "PICCANTE"]
+	let toggle_vals: Vec<bool> = [p.sound_on, p.captions, p.auto_attack, p.reduce_motion, p.spicy]
+	let toggle_y = slider_y + 4.0f32 * 52.0f32 + 16.0f32
+
+	for ti in 0u32..5u32 {
+		let ty = toggle_y + ti.to_f32() * 40.0f32
+		render.push_text_px(mut rw, atlas.font_ui, mx + 30.0f32, ty + 6.0f32, 15.0f32, 0u32, toggle_names[ti], ui_paper(), view_w, view_h)
+		let pill_label = if toggle_vals[ti] { "ON" } else { "OFF" }
+		let pill_col = if toggle_vals[ti] { ui_gold() } else { render.Color.rgba(0.15f32, 0.15f32, 0.20f32, 0.90f32) }
+		let pill_txt = if toggle_vals[ti] { render.Color.rgb(0.10f32, 0.06f32, 0.02f32) } else { ui_mute() }
+		ui_button(mut shell, mut rw, atlas, mx + mw - 110.0f32, ty, 80.0f32, 32.0f32, pill_label, brainrot_sim.UI_ACT_TOGGLE_OPT, ti, pill_col, pill_txt, view_w, view_h)
+	}
+
+	// CHIUDI button
+	ui_button(mut shell, mut rw, atlas, cx - 100.0f32, my + mh - 56.0f32, 200.0f32, 42.0f32, "CHIUDI", brainrot_sim.UI_ACT_BACK, 0u32, ui_gold(), render.Color.rgb(0.10f32, 0.06f32, 0.02f32), view_w, view_h)
+
+	// Footer
+	render.push_text_px(mut rw, atlas.font_ui, cx, my + mh + 10.0f32, 12.0f32, 1u32, "Brainrot Inferno · Il caffe sospeso · 3.1", ui_mute(), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_PANTHEON
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_pantheon(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let cx = view_w * 0.5f32
+
+	// Header
+	render.push_text_px(mut rw, atlas.font_display, cx, 24.0f32, 28.0f32, 1u32, "PANTHEON DEI CUSTODI", ui_gold(), view_w, view_h)
+	// X close
+	let close_hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_BACK, 0u32)
+	render.push_rounded_panel_px(mut rw, view_w - 56.0f32, 20.0f32, 36.0f32, 36.0f32, 8.0f32, 1.5f32, render.Color.rgba(0.10f32, 0.06f32, 0.08f32, 0.92f32), render.Color.rgba(1.0f32, 0.40f32, 0.35f32, if close_hovered { 0.95f32 } else { 0.45f32 }), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, view_w - 38.0f32, 26.0f32, 22.0f32, 1u32, "X", ui_paper(), view_w, view_h)
+	brainrot_sim.shell_push_hit(mut shell, view_w - 56.0f32, 20.0f32, 36.0f32, 36.0f32, brainrot_sim.UI_ACT_BACK, 0u32)
+
+	// 4x3 grid of all 12 Custodi
+	let god_names: Vec<str> = [
+		"TUNG SAHUR", "SATURNITA", "CROCODILO", "TRALALERO",
+		"BALLERINA", "CHIMPANZINI", "ASSASSINO", "BARABOOM",
+		"FRIGO CAMELO", "PATAPIM", "BOBRITO", "LIRILI",
+	]
+	let cell_w = 140.0f32
+	let cell_h = 140.0f32
+	let gap = 12.0f32
+	let grid_w = cell_w * 4.0f32 + gap * 3.0f32
+	let grid_x = 60.0f32
+	let grid_y = 80.0f32
+
+	for gi in 0u32..12u32 {
+		let col = gi % 4u32
+		let row = gi / 4u32
+		let gx = grid_x + col.to_f32() * (cell_w + gap)
+		let gy = grid_y + row.to_f32() * (cell_h + gap)
+		let found = (p.found_gods_mask & (1u32 << gi)) != 0u32
+		let selected = shell.selected_god == gi
+		let hovered = brainrot_sim.shell_is_hovered(shell, brainrot_sim.UI_ACT_SELECT_GOD, gi)
+		let gcol = brainrot_sim.boon_color(gi)
+
+		let border = if selected { ui_bright() } else if hovered { gcol } else { render.Color.rgba(gcol.r, gcol.g, gcol.b, 0.40f32) }
+		let bg = if found { render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.95f32) } else { render.Color.rgba(0.03f32, 0.03f32, 0.06f32, 0.95f32) }
+		render.push_rounded_panel_px(mut rw, gx, gy, cell_w, cell_h, 10.0f32, 2.0f32, bg, border, view_w, view_h)
+
+		if atlas.has_art && found {
+			if atlas.dei > 0u32 {
+				hud_tex(mut rw, atlas, atlas.dei, gi % 4u32, gi / 4u32, 4u32, 3u32, gx + 8.0f32, gy + 8.0f32, cell_w - 16.0f32, cell_h - 40.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+			}
+			if atlas.doni > 0u32 {
+				hud_tex(mut rw, atlas, atlas.doni, gi % 4u32, gi / 4u32, 4u32, 3u32, gx + cell_w - 36.0f32, gy + cell_h - 36.0f32, 28.0f32, 28.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+			}
+		}
+		let name_col = if found { ui_paper() } else { ui_mute() }
+		render.push_text_px(mut rw, atlas.font_ui, gx + cell_w * 0.5f32, gy + cell_h - 24.0f32, 11.0f32, 1u32, god_names[gi], name_col, view_w, view_h)
+
+		brainrot_sim.shell_push_hit(mut shell, gx, gy, cell_w, cell_h, brainrot_sim.UI_ACT_SELECT_GOD, gi)
+	}
+
+	// Detail card on the right for selected god
+	let sel = shell.selected_god
+	let detail_x = grid_x + grid_w + 30.0f32
+	let detail_y = grid_y
+	let detail_w = view_w - detail_x - 40.0f32
+	let detail_h = 400.0f32
+	if detail_w > 200.0f32 {
+		let gcol = brainrot_sim.boon_color(sel)
+		render.push_rounded_panel_px(mut rw, detail_x, detail_y, detail_w, detail_h, 14.0f32, 2.5f32, ui_panel_bg(), render.Color.rgba(gcol.r, gcol.g, gcol.b, 0.85f32), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_display, detail_x + detail_w * 0.5f32, detail_y + 20.0f32, 24.0f32, 1u32, god_names[sel], gcol, view_w, view_h)
+		if atlas.has_art && atlas.dei > 0u32 {
+			hud_tex(mut rw, atlas, atlas.dei, sel % 4u32, sel / 4u32, 4u32, 3u32, detail_x + detail_w * 0.5f32 - 80.0f32, detail_y + 60.0f32, 160.0f32, 160.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+		// Compagni & clienti preview strip (both sheets are 3x3 grids!)
+		if atlas.has_art && atlas.compagni > 0u32 {
+			render.push_text_px(mut rw, atlas.font_ui, detail_x + 20.0f32, detail_y + 240.0f32, 13.0f32, 0u32, "COMPAGNI:", ui_mute(), view_w, view_h)
+			for ci in 0u32..3u32 {
+				hud_tex(mut rw, atlas, atlas.compagni, ci, 0u32, 3u32, 3u32, detail_x + 20.0f32 + ci.to_f32() * 58.0f32, detail_y + 260.0f32, 50.0f32, 50.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+			}
+		}
+		if atlas.has_art && atlas.clienti > 0u32 {
+			render.push_text_px(mut rw, atlas.font_ui, detail_x + 20.0f32, detail_y + 320.0f32, 13.0f32, 0u32, "CLIENTI:", ui_mute(), view_w, view_h)
+			for ci in 0u32..3u32 {
+				hud_tex(mut rw, atlas, atlas.clienti, 1u32, ci, 3u32, 3u32, detail_x + 20.0f32 + ci.to_f32() * 58.0f32, detail_y + 340.0f32, 50.0f32, 50.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_RECORD
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_record(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let p = shell.profile
+	let cx = view_w * 0.5f32
+
+	let mx = 300.0f32
+	let my = 50.0f32
+	let mw = 680.0f32
+	let mh = 620.0f32
+	ui_modal_frame(mut shell, mut rw, atlas, mx, my, mw, mh, "RECORD DEL PROFILO", view_w, view_h)
+
+	// Stats grid (2 columns)
+	let lvl = brainrot_sim.profile_level(p)
+	let relics_cnt = (p.relics_mask & 1u32) + ((p.relics_mask >> 1u32) & 1u32) + ((p.relics_mask >> 2u32) & 1u32)
+	let endings_cnt = (p.endings_mask & 1u32) + ((p.endings_mask >> 1u32) & 1u32)
+	let stats: Vec<(str, str)> = [
+		("LIVELLO", "${lvl}"),
+		("XP", "${p.xp}"),
+		("ORO", "${p.gold}"),
+		("VITTORIE", "${p.wins}"),
+		("VITTORIE PICCANTI", "${p.spicy_wins}"),
+		("TENTATIVI", "${p.attempts}"),
+		("TAPPA MIGLIORE", "${p.best_stage}/18"),
+		("UCCISIONI TOTALI", "${p.total_kills}"),
+		("RELIQUIE", "${relics_cnt}/3"),
+		("FINALI", "${endings_cnt}/2"),
+	]
+	for si in 0u32..10u32 {
+		let col = si % 2u32
+		let row = si / 2u32
+		let sx = mx + 30.0f32 + col.to_f32() * 320.0f32
+		let sy = my + 70.0f32 + row.to_f32() * 42.0f32
+		render.push_text_px(mut rw, atlas.font_ui, sx, sy, 14.0f32, 0u32, stats[si].0, ui_mute(), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_display, sx + 280.0f32, sy, 16.0f32, 2u32, stats[si].1, ui_paper(), view_w, view_h)
+	}
+
+	// Ending Favor selector
+	let favor_y = my + 300.0f32
+	render.push_text_px(mut rw, atlas.font_display, mx + 30.0f32, favor_y, 18.0f32, 0u32, "FAVORE DEL FINALE", ui_gold(), view_w, view_h)
+	let favor1_label = if p.favor == 1u32 { "APRO IO +1 RIDISEGNO [ATTIVO]" } else { "APRO IO +1 RIDISEGNO" }
+	let favor2_label = if p.favor == 2u32 { "APRE LA BRIGATA +12 PV [ATTIVO]" } else { "APRE LA BRIGATA +12 PV" }
+	ui_button(mut shell, mut rw, atlas, mx + 30.0f32, favor_y + 30.0f32, 300.0f32, 40.0f32, favor1_label, brainrot_sim.UI_ACT_PICK_ENDING, 1u32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.95f32), ui_paper(), view_w, view_h)
+	ui_button(mut shell, mut rw, atlas, mx + 350.0f32, favor_y + 30.0f32, 300.0f32, 40.0f32, favor2_label, brainrot_sim.UI_ACT_PICK_ENDING, 2u32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.95f32), ui_paper(), view_w, view_h)
+
+	// Story chapter replay buttons
+	let scene_y = favor_y + 90.0f32
+	render.push_text_px(mut rw, atlas.font_display, mx + 30.0f32, scene_y, 18.0f32, 0u32, "RIGIOCA CAPITOLI", ui_gold(), view_w, view_h)
+	for sc in 0u32..4u32 {
+		let sx = mx + 30.0f32 + sc.to_f32() * 160.0f32
+		ui_button(mut shell, mut rw, atlas, sx, scene_y + 30.0f32, 140.0f32, 36.0f32, "CAP. ${sc + 1u32}", brainrot_sim.UI_ACT_START_SCENE, sc, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.95f32), ui_paper(), view_w, view_h)
+	}
+
+	// Reset profile button
+	ui_button(mut shell, mut rw, atlas, mx + mw - 220.0f32, my + mh - 56.0f32, 190.0f32, 40.0f32, "RESET PROFILO", brainrot_sim.UI_ACT_RESET_PROFILE, 0u32, render.Color.rgba(0.25f32, 0.08f32, 0.06f32, 0.95f32), ui_paper(), view_w, view_h)
+}
+
+// ---------------------------------------------------------------------------
+// SCREEN_HELP
+// ---------------------------------------------------------------------------
+
+priv fn render_screen_help(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, view_w: f32, view_h: f32) {
+	let cx = view_w * 0.5f32
+
+	let mx = 200.0f32
+	let my = 50.0f32
+	let mw = 880.0f32
+	let mh = 620.0f32
+	ui_modal_frame(mut shell, mut rw, atlas, mx, my, mw, mh, "COME SI GIOCA", view_w, view_h)
+
+	// Two-column controls guide
+	let col1_x = mx + 40.0f32
+	let col2_x = mx + mw * 0.5f32 + 20.0f32
+	let row_y = my + 80.0f32
+	let row_h = 36.0f32
+
+	let controls_left: Vec<(str, str)> = [
+		("WASD", "Muovi Moka"),
+		("Mouse", "Mira"),
+		("LMB / J", "Attacco combo"),
+		("Space / Shift", "Scatto"),
+		("RMB / K / E", "Espresso speciale"),
+	]
+	let controls_right: Vec<(str, str)> = [
+		("1 / 2 / 3", "Scegli dono / via"),
+		("R", "Ridisegna doni"),
+		("Esc", "Pausa"),
+		("Click pavimento", "Cammina nel Bar"),
+		("E", "Interagisci stazione"),
+	]
+
+	for ri in 0u32..5u32 {
+		let ry = row_y + ri.to_f32() * row_h
+		// Left column
+		render.push_rounded_panel_px(mut rw, col1_x, ry, 100.0f32, 28.0f32, 6.0f32, 1.0f32, render.Color.rgba(0.08f32, 0.08f32, 0.14f32, 0.95f32), render.Color.rgba(1.0f32, 0.77f32, 0.23f32, 0.40f32), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui_solid, col1_x + 50.0f32, ry + 5.0f32, 13.0f32, 1u32, controls_left[ri].0, ui_gold(), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui, col1_x + 115.0f32, ry + 5.0f32, 14.0f32, 0u32, controls_left[ri].1, ui_paper(), view_w, view_h)
+		// Right column
+		render.push_rounded_panel_px(mut rw, col2_x, ry, 100.0f32, 28.0f32, 6.0f32, 1.0f32, render.Color.rgba(0.08f32, 0.08f32, 0.14f32, 0.95f32), render.Color.rgba(1.0f32, 0.77f32, 0.23f32, 0.40f32), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui_solid, col2_x + 50.0f32, ry + 5.0f32, 13.0f32, 1u32, controls_right[ri].0, ui_gold(), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_ui, col2_x + 115.0f32, ry + 5.0f32, 14.0f32, 0u32, controls_right[ri].1, ui_paper(), view_w, view_h)
+	}
+
+	// Gameplay tips
+	let tips_y = row_y + 5.0f32 * row_h + 20.0f32
+	render.push_text_px(mut rw, atlas.font_display, mx + 40.0f32, tips_y, 18.0f32, 0u32, "CONSIGLI", ui_gold(), view_w, view_h)
+	let tips: Vec<str> = [
+		"Combina 3 colpi per il combo completo e massimizzare il danno.",
+		"Usa lo scatto per schivare gli attacchi telegrafati dei nemici.",
+		"Attiva l'Espresso quando la barra e' carica per il colpo speciale.",
+		"Nel Bar, clicca le stazioni per gestire utensili, bottega e atlante.",
+	]
+	for ti in 0u32..4u32 {
+		render.push_text_px(mut rw, atlas.font_ui, mx + 40.0f32, tips_y + 30.0f32 + ti.to_f32() * 24.0f32, 14.0f32, 0u32, "- ${tips[ti]}", ui_mute(), view_w, view_h)
+	}
+
+	// Icon illustrations from atlas.icone
+	if atlas.has_art && atlas.icone > 0u32 {
+		for ii in 0u32..6u32 {
+			hud_tex(mut rw, atlas, atlas.icone, ii % 3u32, ii / 3u32, 3u32, 3u32, mx + mw - 200.0f32 + (ii % 3u32).to_f32() * 56.0f32, tips_y + (ii / 3u32).to_f32() * 56.0f32, 48.0f32, 48.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+	}
+
+	// CHIUDI button
+	ui_button(mut shell, mut rw, atlas, cx - 100.0f32, my + mh - 56.0f32, 200.0f32, 44.0f32, "CHIUDI", brainrot_sim.UI_ACT_BACK, 0u32, ui_gold(), render.Color.rgb(0.10f32, 0.06f32, 0.02f32), view_w, view_h)
+}

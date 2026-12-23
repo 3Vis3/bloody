@@ -1,0 +1,115 @@
+namespace platform_native;
+
+pub extern service GamepadShim {
+	fn init() -> u64 = "bpn_pad_init"
+	fn shutdown(mgr: u64) = "bpn_pad_shutdown"
+	fn poll(mgr: u64) = "bpn_pad_poll"
+	fn connected(mgr: u64, slot: u32) -> u32 = "bpn_pad_connected"
+	fn buttons(mgr: u64, slot: u32) -> u32 = "bpn_pad_buttons"
+	fn axis(mgr: u64, slot: u32, axis_idx: u32) -> f32 = "bpn_pad_axis"
+	fn rumble(mgr: u64, slot: u32, low_freq: f32, high_freq: f32, duration_ms: u32) -> u32 = "bpn_pad_rumble"
+	fn inject_evdev(mgr: u64, slot: u32, connected: u32, ev_type: u32, ev_code: u32, ev_value: i32) = "bpn_pad_inject_evdev"
+}
+
+/// Live OS controller manager supporting up to 4 hot-pluggable gamepads and rumble.
+@derive(Copy, std.Eq, std.Show)
+pub struct platform_native.GamepadManager {
+	pub raw: u64
+}
+
+pub fn platform_native.gamepad_init() -> platform_native.GamepadManager needs { platform_native.GamepadShim } {
+	platform_native.GamepadManager { raw: platform_native.GamepadShim.init() }
+}
+
+pub fn platform_native.gamepad_shutdown(mgr: platform_native.GamepadManager) needs { platform_native.GamepadShim } {
+	if mgr.raw != 0u64 {
+		platform_native.GamepadShim.shutdown(mgr.raw)
+	}
+}
+
+pub fn platform_native.gamepad_poll(mgr: platform_native.GamepadManager) needs { platform_native.GamepadShim } {
+	if mgr.raw != 0u64 {
+		platform_native.GamepadShim.poll(mgr.raw)
+	}
+}
+
+pub fn platform_native.gamepad_state(mgr: platform_native.GamepadManager, slot: u32) -> input.GamepadState needs { platform_native.GamepadShim } {
+	if mgr.raw == 0u64 || slot >= 4u32 {
+		return input.GamepadState.disconnected()
+	}
+	if platform_native.GamepadShim.connected(mgr.raw, slot) == 0u32 {
+		return input.GamepadState.disconnected()
+	}
+	input.GamepadState {
+		connected: true,
+		buttons: platform_native.GamepadShim.buttons(mgr.raw, slot),
+		lx: platform_native.GamepadShim.axis(mgr.raw, slot, 0u32),
+		ly: platform_native.GamepadShim.axis(mgr.raw, slot, 1u32),
+		rx: platform_native.GamepadShim.axis(mgr.raw, slot, 2u32),
+		ry: platform_native.GamepadShim.axis(mgr.raw, slot, 3u32),
+		lt: platform_native.GamepadShim.axis(mgr.raw, slot, 4u32),
+		rt: platform_native.GamepadShim.axis(mgr.raw, slot, 5u32),
+	}
+}
+
+pub fn platform_native.gamepad_connected_count(mgr: platform_native.GamepadManager) -> u32 needs { platform_native.GamepadShim } {
+	let n = 0u32
+	for s in 0u32..4u32 {
+		if platform_native.gamepad_state(mgr, s).connected { n += 1u32 }
+	}
+	n
+}
+
+pub fn platform_native.gamepad_rumble(mgr: platform_native.GamepadManager, slot: u32, low_freq: f32, high_freq: f32, duration_ms: u32) -> bool needs { platform_native.GamepadShim } {
+	if mgr.raw == 0u64 || slot >= 4u32 { return false }
+	platform_native.GamepadShim.rumble(mgr.raw, slot, low_freq, high_freq, duration_ms) != 0u32
+}
+
+/// Merges a gamepad's deadzone-filtered left stick and D-pad into `f.axis_x`/`f.axis_y`
+/// (`invert_y: true` maps stick-up `-1` to positive `+1` Y, matching `platform_native.poll_input`).
+pub fn platform_native.merge_gamepad_axes(mut f: input.InputFrame, pad: input.GamepadState, deadzone: f32, invert_y: bool) {
+	if !pad.connected { return () }
+	let (sx, sy) = input.GamepadState.left_stick(pad, deadzone)
+	let dx = sx
+	let dy = if invert_y { -sy } else { sy }
+	if pad.has_button(input.PAD_DPAD_LEFT) { dx = -1.0f32 }
+	if pad.has_button(input.PAD_DPAD_RIGHT) { dx = 1.0f32 }
+	if pad.has_button(input.PAD_DPAD_UP) { dy = if invert_y { 1.0f32 } else { -1.0f32 } }
+	if pad.has_button(input.PAD_DPAD_DOWN) { dy = if invert_y { -1.0f32 } else { 1.0f32 } }
+	if dx * dx + dy * dy > 0.01f32 {
+		f.axis_x = if dx < -1.0f32 { -1.0f32 } else if dx > 1.0f32 { 1.0f32 } else { dx }
+		f.axis_y = if dy < -1.0f32 { -1.0f32 } else if dy > 1.0f32 { 1.0f32 } else { dy }
+	}
+}
+
+test "platform_native evdev gamepad button, stick, trigger, hat mapping and rumble" {
+	provide { platform_native.GamepadShim } {
+		let mgr = platform_native.gamepad_init()
+		defer platform_native.gamepad_shutdown(mgr)
+		platform_native.gamepad_poll(mgr)
+
+		// Inject synthetic Linux EV_KEY (1) + EV_ABS (3) events on slot 0
+		platform_native.GamepadShim.inject_evdev(mgr.raw, 0u32, 1u32, 1u32, 304u32, 1i32) // BTN_SOUTH
+		platform_native.GamepadShim.inject_evdev(mgr.raw, 0u32, 1u32, 1u32, 311u32, 1i32) // BTN_TR (RB)
+		platform_native.GamepadShim.inject_evdev(mgr.raw, 0u32, 1u32, 3u32, 0u32, 32767i32) // ABS_X = +1
+		platform_native.GamepadShim.inject_evdev(mgr.raw, 0u32, 1u32, 3u32, 1u32, -32768i32) // ABS_Y = -1 (up)
+		platform_native.GamepadShim.inject_evdev(mgr.raw, 0u32, 1u32, 3u32, 5u32, 255i32) // ABS_RZ (RT) = 1.0
+		platform_native.GamepadShim.inject_evdev(mgr.raw, 0u32, 1u32, 3u32, 16u32, -1i32) // ABS_HAT0X = left
+
+		let st = platform_native.gamepad_state(mgr, 0u32)
+		assert(st.connected)
+		assert(st.has_button(input.PAD_SOUTH))
+		assert(st.has_button(input.PAD_RB))
+		assert(st.has_button(input.PAD_DPAD_LEFT))
+		assert(st.lx > 0.99f32)
+		assert(st.ly < -0.99f32)
+		assert(st.rt > 0.99f32)
+
+		// Rumble on synthetic disconnected fd safely returns false without trapping
+		assert(!platform_native.gamepad_rumble(mgr, 0u32, 0.5f32, 0.5f32, 100u32))
+
+		// Disconnect clears state cleanly
+		platform_native.GamepadShim.inject_evdev(mgr.raw, 0u32, 0u32, 0u32, 0u32, 0i32)
+		assert(!platform_native.gamepad_state(mgr, 0u32).connected)
+	}
+}

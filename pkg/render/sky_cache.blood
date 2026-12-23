@@ -1,0 +1,601 @@
+namespace render;
+
+// ---------------------------------------------------------------------------
+// Persistent Linear SkyGpuCache: zero per-frame shader compiles, pipeline
+// creations, uniform buffer creations, and vertex/depth reallocations after
+// warmup. All GPU resources live in the cache and are reused across frames.
+// ---------------------------------------------------------------------------
+
+pub linear struct render.SkyGpuCache {
+	pub shader_sky: gpu_api.Shader
+	pub shader_3d: gpu_api.Shader
+	pub shader_hud: gpu_api.Shader
+	pub pipe_sky_off: gpu_api.Pipeline
+	pub pipe_3d_alpha_off: gpu_api.Pipeline
+	pub pipe_3d_add_off: gpu_api.Pipeline
+	pub pipe_hud_alpha_off: gpu_api.Pipeline
+	pub pipe_hud_add_off: gpu_api.Pipeline
+	pub pipe_sky_surf: gpu_api.Pipeline
+	pub pipe_3d_alpha_surf: gpu_api.Pipeline
+	pub pipe_3d_add_surf: gpu_api.Pipeline
+	pub pipe_hud_alpha_surf: gpu_api.Pipeline
+	pub pipe_hud_add_surf: gpu_api.Pipeline
+	pub u_sky_buf: gpu_api.Buffer
+	pub bg_sky: gpu_api.BindGroup
+	pub u_3d_buf: gpu_api.Buffer
+	pub bg_3d: gpu_api.BindGroup
+	pub depth_holder: Vec<gpu_api.Texture>
+	pub depth_w: u32
+	pub depth_h: u32
+	pub vbuf_3d_holder: Vec<gpu_api.Buffer>
+	pub vbuf_3d_cap: u64
+	pub vbuf_2d_holder: Vec<gpu_api.Buffer>
+	pub vbuf_2d_cap: u64
+	pub hud_tex_ids: Vec<u32>
+	pub hud_textures: Vec<gpu_api.Texture>
+	pub hud_bgs: Vec<gpu_api.BindGroup>
+	pub surf_fmt: gpu_api.TextureFormat
+}
+
+priv fn sky_vertex_layout_3d() -> gpu_api.VertexLayoutDesc {
+	gpu_api.VertexLayoutDesc {
+		stride: 48u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x3 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 12u32, format: .Float32x3 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 24u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 40u32, format: .Float32x2 },
+		],
+	}
+}
+
+priv fn sky_vertex_layout_2d() -> gpu_api.VertexLayoutDesc {
+	gpu_api.VertexLayoutDesc {
+		stride: 40u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
+		],
+	}
+}
+
+pub fn render.SkyGpuCache.init() -> render.SkyGpuCache needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let caps = gpu_api.Gpu.capabilities()
+	let sc_fmt = caps.swapchain_format
+
+	let shader_sky = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SKY_DOME_WGSL)?
+	errdefer gpu_api.Gpu.destroy_shader(move shader_sky)
+	let shader_3d = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_COLOR_3D_WGSL)?
+	errdefer gpu_api.Gpu.destroy_shader(move shader_3d)
+	let shader_hud = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
+	errdefer gpu_api.Gpu.destroy_shader(move shader_hud)
+
+	let vlayout_3d = sky_vertex_layout_3d()
+	let vlayout_2d = sky_vertex_layout_2d()
+
+	// Offscreen pipelines (.Rgba8Unorm)
+	let pipe_sky_off = gpu_api.Gpu.create_render_pipeline(
+		shader_sky, "vs_sky", "fs_sky",
+		gpu_api.RenderPipelineDesc {
+			color_format: .Rgba8Unorm, depth_format: .None, cull_back: false, additive: false, vertex_layout: .None,
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_sky_off)
+
+	let pipe_3d_alpha_off = gpu_api.Gpu.create_render_pipeline(
+		shader_3d, "vs_color3d", "fs_color3d",
+		gpu_api.RenderPipelineDesc {
+			color_format: .Rgba8Unorm, depth_format: .Some(.Depth32Float), cull_back: false, additive: false, vertex_layout: .Some(vlayout_3d.clone()),
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_alpha_off)
+
+	let pipe_3d_add_off = gpu_api.Gpu.create_render_pipeline(
+		shader_3d, "vs_color3d", "fs_color3d",
+		gpu_api.RenderPipelineDesc {
+			color_format: .Rgba8Unorm, depth_format: .Some(.Depth32Float), cull_back: false, additive: true, vertex_layout: .Some(vlayout_3d.clone()),
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_add_off)
+
+	let pipe_hud_alpha_off = gpu_api.Gpu.create_render_pipeline(
+		shader_hud, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc {
+			color_format: .Rgba8Unorm, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout_2d.clone()),
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_alpha_off)
+
+	let pipe_hud_add_off = gpu_api.Gpu.create_render_pipeline(
+		shader_hud, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc {
+			color_format: .Rgba8Unorm, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout_2d.clone()),
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_add_off)
+
+	// Swapchain pipelines (surf_fmt)
+	let pipe_sky_surf = gpu_api.Gpu.create_render_pipeline(
+		shader_sky, "vs_sky", "fs_sky",
+		gpu_api.RenderPipelineDesc {
+			color_format: sc_fmt, depth_format: .None, cull_back: false, additive: false, vertex_layout: .None,
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_sky_surf)
+
+	let pipe_3d_alpha_surf = gpu_api.Gpu.create_render_pipeline(
+		shader_3d, "vs_color3d", "fs_color3d",
+		gpu_api.RenderPipelineDesc {
+			color_format: sc_fmt, depth_format: .Some(.Depth32Float), cull_back: false, additive: false, vertex_layout: .Some(vlayout_3d.clone()),
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_alpha_surf)
+
+	let pipe_3d_add_surf = gpu_api.Gpu.create_render_pipeline(
+		shader_3d, "vs_color3d", "fs_color3d",
+		gpu_api.RenderPipelineDesc {
+			color_format: sc_fmt, depth_format: .Some(.Depth32Float), cull_back: false, additive: true, vertex_layout: .Some(vlayout_3d),
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_add_surf)
+
+	let pipe_hud_alpha_surf = gpu_api.Gpu.create_render_pipeline(
+		shader_hud, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc {
+			color_format: sc_fmt, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout_2d.clone()),
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_alpha_surf)
+
+	let pipe_hud_add_surf = gpu_api.Gpu.create_render_pipeline(
+		shader_hud, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc {
+			color_format: sc_fmt, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout_2d),
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_add_surf)
+
+	// Persistent uniform buffers & bind groups
+	let u_sky_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 192u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+	errdefer gpu_api.Gpu.destroy_buffer(move u_sky_buf)
+
+	let bgb_sky = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_sky, 0u32, u_sky_buf, 0u64, 192u64)
+	let bg_sky = gpu_api.Gpu.build_bind_group(move bgb_sky)
+	errdefer gpu_api.Gpu.destroy_bind_group(move bg_sky)
+
+	let u_3d_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 176u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+	errdefer gpu_api.Gpu.destroy_buffer(move u_3d_buf)
+
+	let bgb_3d = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_3d, 0u32, u_3d_buf, 0u64, 176u64)
+	let bg_3d = gpu_api.Gpu.build_bind_group(move bgb_3d)
+	errdefer gpu_api.Gpu.destroy_bind_group(move bg_3d)
+
+	render.SkyGpuCache {
+		shader_sky: move shader_sky,
+		shader_3d: move shader_3d,
+		shader_hud: move shader_hud,
+		pipe_sky_off: move pipe_sky_off,
+		pipe_3d_alpha_off: move pipe_3d_alpha_off,
+		pipe_3d_add_off: move pipe_3d_add_off,
+		pipe_hud_alpha_off: move pipe_hud_alpha_off,
+		pipe_hud_add_off: move pipe_hud_add_off,
+		pipe_sky_surf: move pipe_sky_surf,
+		pipe_3d_alpha_surf: move pipe_3d_alpha_surf,
+		pipe_3d_add_surf: move pipe_3d_add_surf,
+		pipe_hud_alpha_surf: move pipe_hud_alpha_surf,
+		pipe_hud_add_surf: move pipe_hud_add_surf,
+		u_sky_buf: move u_sky_buf,
+		bg_sky: move bg_sky,
+		u_3d_buf: move u_3d_buf,
+		bg_3d: move bg_3d,
+		depth_holder: Vec.new_linear<gpu_api.Texture>(),
+		depth_w: 0u32,
+		depth_h: 0u32,
+		vbuf_3d_holder: Vec.new_linear<gpu_api.Buffer>(),
+		vbuf_3d_cap: 0u64,
+		vbuf_2d_holder: Vec.new_linear<gpu_api.Buffer>(),
+		vbuf_2d_cap: 0u64,
+		hud_tex_ids: [],
+		hud_textures: Vec.new_linear<gpu_api.Texture>(),
+		hud_bgs: Vec.new_linear<gpu_api.BindGroup>(),
+		surf_fmt: sc_fmt,
+	}
+}
+
+pub fn render.SkyGpuCache.destroy(move cache: render.SkyGpuCache) needs { gpu_api.Gpu } {
+	let render.SkyGpuCache {
+		shader_sky,
+		shader_3d,
+		shader_hud,
+		pipe_sky_off,
+		pipe_3d_alpha_off,
+		pipe_3d_add_off,
+		pipe_hud_alpha_off,
+		pipe_hud_add_off,
+		pipe_sky_surf,
+		pipe_3d_alpha_surf,
+		pipe_3d_add_surf,
+		pipe_hud_alpha_surf,
+		pipe_hud_add_surf,
+		u_sky_buf,
+		bg_sky,
+		u_3d_buf,
+		bg_3d,
+		depth_holder,
+		vbuf_3d_holder,
+		vbuf_2d_holder,
+		hud_textures,
+		hud_bgs,
+		..
+	} = cache
+	hud_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	hud_textures.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	vbuf_2d_holder.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	vbuf_3d_holder.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	depth_holder.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	gpu_api.Gpu.destroy_bind_group(move bg_3d)
+	gpu_api.Gpu.destroy_buffer(move u_3d_buf)
+	gpu_api.Gpu.destroy_bind_group(move bg_sky)
+	gpu_api.Gpu.destroy_buffer(move u_sky_buf)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_add_surf)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_alpha_surf)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_add_surf)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_alpha_surf)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_sky_surf)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_add_off)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_alpha_off)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_add_off)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_alpha_off)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_sky_off)
+	gpu_api.Gpu.destroy_shader(move shader_hud)
+	gpu_api.Gpu.destroy_shader(move shader_3d)
+	gpu_api.Gpu.destroy_shader(move shader_sky)
+}
+
+// ---------------------------------------------------------------------------
+// Cache maintenance helpers (use std.mem.replace for linear field swaps)
+// ---------------------------------------------------------------------------
+
+priv fn sky_cache_ensure_depth(mut cache: render.SkyGpuCache, width: u32, height: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.depth_holder.len() > 0u64 && cache.depth_w >= width && cache.depth_h >= height {
+		return ()
+	}
+	// Create new texture first so failure leaves the old one intact
+	let new_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width, height: height, format: .Depth32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	let old = std.mem.replace(mut cache.depth_holder, Vec.new_linear<gpu_api.Texture>())
+	old.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	cache.depth_holder.push_linear(move new_tex)
+	cache.depth_w = width
+	cache.depth_h = height
+}
+
+priv fn sky_cache_ensure_vbuf_3d(mut cache: render.SkyGpuCache, needed: u64) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.vbuf_3d_holder.len() > 0u64 && cache.vbuf_3d_cap >= needed {
+		return ()
+	}
+	let new_cap = if cache.vbuf_3d_cap == 0u64 { needed } else { cache.vbuf_3d_cap * 2u64 }
+	let cap = if new_cap < needed { needed } else { new_cap }
+	let new_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: cap, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	let old = std.mem.replace(mut cache.vbuf_3d_holder, Vec.new_linear<gpu_api.Buffer>())
+	old.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	cache.vbuf_3d_holder.push_linear(move new_buf)
+	cache.vbuf_3d_cap = cap
+}
+
+priv fn sky_cache_ensure_vbuf_2d(mut cache: render.SkyGpuCache, needed: u64) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.vbuf_2d_holder.len() > 0u64 && cache.vbuf_2d_cap >= needed {
+		return ()
+	}
+	let new_cap = if cache.vbuf_2d_cap == 0u64 { needed } else { cache.vbuf_2d_cap * 2u64 }
+	let cap = if new_cap < needed { needed } else { new_cap }
+	let new_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: cap, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	let old = std.mem.replace(mut cache.vbuf_2d_holder, Vec.new_linear<gpu_api.Buffer>())
+	old.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	cache.vbuf_2d_holder.push_linear(move new_buf)
+	cache.vbuf_2d_cap = cap
+}
+
+priv fn sky_cache_hud_slot(mut cache: render.SkyGpuCache, rw: render.RenderWorld, tid: u32) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	for i in 0..cache.hud_tex_ids.len() {
+		if cache.hud_tex_ids[i] == tid {
+			return i
+		}
+	}
+	let td = render.sky_resolve_texture_data(rw, tid)
+	let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: td.width, height: td.height, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+	})?
+	gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
+	let bgb = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
+	gpu_api.Gpu.bind_sampler(mut bgb, 1u32, tid != render.TEX_FONT)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)
+	let slot = cache.hud_tex_ids.len()
+	cache.hud_tex_ids.push(tid)
+	cache.hud_textures.push_linear(move gtex)
+	cache.hud_bgs.push_linear(move bg)
+	slot
+}
+
+// ---------------------------------------------------------------------------
+// Cached scene encoding: reuses all persistent GPU resources from the cache
+// ---------------------------------------------------------------------------
+
+priv fn sky_encode_scene_cached(
+	mut cache: render.SkyGpuCache,
+	scene: render.SkyScene,
+	color_target: gpu_api.TargetRef,
+	is_surface: bool,
+	width: u32,
+	height: u32,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
+
+	// Pack all CPU-side data first
+	let u_sky_bytes = render.sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
+	let u_3d_bytes = render.sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
+	let op_bytes = render.sky_pack_verts(scene.opaque.verts)
+	let tr_bytes = render.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
+	let ad_bytes = render.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
+	let op_vcount = scene.opaque.verts.len().to_u32()
+	let tr_vcount = (scene.translucent.verts.len() / 3u64 * 3u64).to_u32()
+	let ad_vcount = (scene.additive.verts.len() / 3u64 * 3u64).to_u32()
+	let total_3d_bytes = op_bytes.len() + tr_bytes.len() + ad_bytes.len()
+	let (vbytes_2d, _) = render.build_2d_vertex_bytes(scene.hud.quads_2d)
+
+	// Ensure persistent resources have capacity
+	render.sky_cache_ensure_depth(mut cache, width, height)?
+	let vb3d_needed = if total_3d_bytes > 0u64 { total_3d_bytes } else { 48u64 }
+	render.sky_cache_ensure_vbuf_3d(mut cache, vb3d_needed)?
+	let vb2d_needed = if vbytes_2d.len() > 0u64 { vbytes_2d.len() } else { 40u64 }
+	render.sky_cache_ensure_vbuf_2d(mut cache, vb2d_needed)?
+
+	// Build HUD run list and ensure textures are cached
+	let run_tex_slot: Vec<u64> = []
+	let run_additive: Vec<bool> = []
+	let run_first_v: Vec<u32> = []
+	let run_vcount: Vec<u32> = []
+
+	for i in 0..scene.hud.quads_2d.len() {
+		let q = scene.hud.quads_2d[i]
+		let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
+		let slot = render.sky_cache_hud_slot(mut cache, scene.hud, tid)?
+		let n_runs = run_tex_slot.len()
+		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
+			run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
+		} else {
+			run_tex_slot.push(slot)
+			run_additive.push(q.additive)
+			run_first_v.push((i * 6u64).to_u32())
+			run_vcount.push(6u32)
+		}
+	}
+
+	// Write uniform data to persistent buffers
+	gpu_api.Gpu.write_buffer(mut cache.u_sky_buf, 0u64, u_sky_bytes.view_of())
+	gpu_api.Gpu.write_buffer(mut cache.u_3d_buf, 0u64, u_3d_bytes.view_of())
+
+	// Write vertex data to persistent buffers
+	if !op_bytes.is_empty() {
+		gpu_api.Gpu.write_buffer(mut cache.vbuf_3d_holder[0u64], 0u64, op_bytes.view_of())
+	}
+	if !tr_bytes.is_empty() {
+		gpu_api.Gpu.write_buffer(mut cache.vbuf_3d_holder[0u64], op_bytes.len(), tr_bytes.view_of())
+	}
+	if !ad_bytes.is_empty() {
+		gpu_api.Gpu.write_buffer(mut cache.vbuf_3d_holder[0u64], op_bytes.len() + tr_bytes.len(), ad_bytes.view_of())
+	}
+	if !vbytes_2d.is_empty() {
+		gpu_api.Gpu.write_buffer(mut cache.vbuf_2d_holder[0u64], 0u64, vbytes_2d.view_of())
+	}
+
+	// Pass 1: Procedural Sky Dome
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass_sky = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: color_target,
+			depth: .None,
+			load: .Clear,
+			store: .Store,
+			clear: gpu_api.ClearColor { r: scene.sky.horizon_r, g: scene.sky.horizon_g, b: scene.sky.horizon_b, a: 1.0f32 },
+		},
+	)
+	if is_surface {
+		gpu_api.Gpu.set_render_pipeline(mut pass_sky, cache.pipe_sky_surf)
+	} else {
+		gpu_api.Gpu.set_render_pipeline(mut pass_sky, cache.pipe_sky_off)
+	}
+	gpu_api.Gpu.set_render_bind_group(mut pass_sky, 0u32, cache.bg_sky)
+	gpu_api.Gpu.draw(mut pass_sky, 3u32, 1u32, 0u32, 0u32)
+	let enc2 = gpu_api.Gpu.end_render(move pass_sky)
+
+	// Pass 2 + 3: Single Depth-Tested 3D Pass
+	let enc3 = if total_3d_bytes > 0u64 {
+		let depth_target = cache.depth_holder[0u64].target()
+		let pass_3d = gpu_api.Gpu.begin_render(
+			move enc2,
+			gpu_api.RenderPassDesc {
+				color: color_target,
+				depth: .Some(gpu_api.DepthAttachment { target: depth_target, load: .Clear, store: .Store, clear: 1.0f32 }),
+				load: .Load,
+				store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		let vbuf_3d_cap = cache.vbuf_3d_cap
+		gpu_api.Gpu.set_vertex_buffer(mut pass_3d, 0u32, cache.vbuf_3d_holder[0u64], 0u64, vbuf_3d_cap)
+		if op_vcount > 0u32 {
+			if is_surface {
+				gpu_api.Gpu.set_render_pipeline(mut pass_3d, cache.pipe_3d_alpha_surf)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass_3d, cache.pipe_3d_alpha_off)
+			}
+			gpu_api.Gpu.set_render_bind_group(mut pass_3d, 0u32, cache.bg_3d)
+			gpu_api.Gpu.draw(mut pass_3d, op_vcount, 1u32, 0u32, 0u32)
+		}
+		if tr_vcount > 0u32 {
+			if is_surface {
+				gpu_api.Gpu.set_render_pipeline(mut pass_3d, cache.pipe_3d_alpha_surf)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass_3d, cache.pipe_3d_alpha_off)
+			}
+			gpu_api.Gpu.set_render_bind_group(mut pass_3d, 0u32, cache.bg_3d)
+			gpu_api.Gpu.draw(mut pass_3d, tr_vcount, 1u32, op_vcount, 0u32)
+		}
+		if ad_vcount > 0u32 {
+			if is_surface {
+				gpu_api.Gpu.set_render_pipeline(mut pass_3d, cache.pipe_3d_add_surf)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass_3d, cache.pipe_3d_add_off)
+			}
+			gpu_api.Gpu.set_render_bind_group(mut pass_3d, 0u32, cache.bg_3d)
+			gpu_api.Gpu.draw(mut pass_3d, ad_vcount, 1u32, op_vcount + tr_vcount, 0u32)
+		}
+		gpu_api.Gpu.end_render(move pass_3d)
+	} else {
+		move enc2
+	}
+
+	// Pass 4: 2D HUD Overlay
+	let enc4 = if !run_tex_slot.is_empty() {
+		let pass_hud = gpu_api.Gpu.begin_render(
+			move enc3,
+			gpu_api.RenderPassDesc {
+				color: color_target,
+				depth: .None,
+				load: .Load,
+				store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		let vbuf_2d_cap = cache.vbuf_2d_cap
+		gpu_api.Gpu.set_vertex_buffer(mut pass_hud, 0u32, cache.vbuf_2d_holder[0u64], 0u64, vbuf_2d_cap)
+		for r_i in 0..run_tex_slot.len() {
+			if run_additive[r_i] {
+				if is_surface {
+					gpu_api.Gpu.set_render_pipeline(mut pass_hud, cache.pipe_hud_add_surf)
+				} else {
+					gpu_api.Gpu.set_render_pipeline(mut pass_hud, cache.pipe_hud_add_off)
+				}
+			} else {
+				if is_surface {
+					gpu_api.Gpu.set_render_pipeline(mut pass_hud, cache.pipe_hud_alpha_surf)
+				} else {
+					gpu_api.Gpu.set_render_pipeline(mut pass_hud, cache.pipe_hud_alpha_off)
+				}
+			}
+			gpu_api.Gpu.set_render_bind_group(mut pass_hud, 0u32, cache.hud_bgs[run_tex_slot[r_i]])
+			gpu_api.Gpu.draw(mut pass_hud, run_vcount[r_i], 1u32, run_first_v[r_i], 0u32)
+		}
+		gpu_api.Gpu.end_render(move pass_hud)
+	} else {
+		move enc3
+	}
+	let cmd = gpu_api.Gpu.finish(move enc4)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+/// Renders a complete SkyScene offscreen to RGBA8 using persistent cached GPU resources.
+pub fn render.render_sky_scene_offscreen_cached(
+	mut cache: render.SkyGpuCache,
+	scene: render.SkyScene,
+	width: u32,
+	height: u32,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bpr = render.sky_align_bpr(width)
+	let buf_size = bpr.to_u64() * height.to_u64()
+
+	let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width, height: height, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move color_tex)
+
+	let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: buf_size, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move readback)
+
+	render.sky_encode_scene_cached(mut cache, scene, color_tex.target(), false, width, height)?
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	gpu_api.Gpu.copy_tex_to_buf(mut enc, color_tex, readback, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	let ticket = gpu_api.Gpu.request_readback(readback, 0u64, buf_size)?
+	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
+	for _ in 0..buf_size { padded.push(0u8) }
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
+	let _ = gpu_api.readback_finish(move poll)
+	render.sky_strip_row_padding(padded, width, height, bpr)
+}
+
+/// Renders a complete SkyScene directly onto the live OS window swapchain using persistent cached resources.
+pub fn render.render_sky_scene_to_surface_cached(
+	mut cache: render.SkyGpuCache,
+	scene: render.SkyScene,
+	width: u32,
+	height: u32,
+) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+	defer gpu_api.Gpu.present_swapchain_texture(move sc)
+	render.sky_encode_scene_cached(mut cache, scene, sc.target(), true, width, height)?
+}
+
+/// Renders a grid of independent SkyScene panels into a single RGBA8 contact sheet using the persistent cache.
+pub fn render.render_sky_grid_offscreen_cached(
+	mut cache: render.SkyGpuCache,
+	scenes: Vec<render.SkyScene>,
+	cols: u32,
+	rows: u32,
+	width: u32,
+	height: u32,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let c = if cols == 0u32 { 1u32 } else { cols }
+	let r = if rows == 0u32 { 1u32 } else { rows }
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	for _ in 0..(width.to_u64() * height.to_u64()) {
+		out.push(24u8); out.push(22u8); out.push(36u8); out.push(255u8)
+	}
+	let gap: u32 = 2u32
+	let cell_w = (width - gap * (c + 1u32)) / c
+	let cell_h = (height - gap * (r + 1u32)) / r
+	if cell_w == 0u32 || cell_h == 0u32 { return out }
+
+	for idx in 0..scenes.len() {
+		let col = (idx.to_u32()) % c
+		let row = (idx.to_u32()) / c
+		if row >= r { break }
+		let panel = render.render_sky_scene_offscreen_cached(mut cache, scenes[idx], cell_w, cell_h)?
+		let ox = gap + col * (cell_w + gap)
+		let oy = gap + row * (cell_h + gap)
+		for py in 0..cell_h {
+			let dst_row = ((oy + py).to_u64() * width.to_u64() + ox.to_u64()) * 4u64
+			let src_row = (py.to_u64() * cell_w.to_u64()) * 4u64
+			for px in 0..(cell_w.to_u64() * 4u64) {
+				out[dst_row + px] = panel[src_row + px]
+			}
+		}
+	}
+	out
+}

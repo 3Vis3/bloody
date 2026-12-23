@@ -5,8 +5,10 @@ Bloody is a zero-unsafe, agent-first game engine written in [Blood](https://bloo
 | Skybreak (3D Quick Build Workshop) | Skybreak (Cinder Crown) |
 | :---: | :---: |
 | ![Skybreak Quick Build Workshop on Bloody Vulkan](docs/images/skybreak-quickbuild.webp) | ![Skybreak Cinder Crown on Bloody Vulkan](docs/images/skybreak-cindercrown.webp) |
-| **Brainrot Inferno (Chiuse di mezzanotte)** | **Hardware GGX PBR, PCF Shadows, and HDR Bloom** |
-| ![Brainrot Inferno Chiuse di mezzanotte on Bloody Vulkan](docs/images/brainrot-chiuse.webp) | ![Bloody GGX PBR, PCF directional shadows, point lights, and ACES HDR bloom](docs/images/pbr-shadows.webp) |
+| **Brainrot Inferno (Chiuse di mezzanotte)** | **Bloody Studio (live TCP attach to Skybreak 3D)** |
+| ![Brainrot Inferno Chiuse di mezzanotte on Bloody Vulkan](docs/images/brainrot-chiuse.webp) | ![Bloody Studio attached over TCP JSON-RPC to Skybreak 3D](docs/images/studio-skybreak.webp) |
+| **Hardware GGX PBR, PCF Shadows, and HDR Bloom** | **Bloody Studio (PBR 3D Sandbox)** |
+| ![Bloody GGX PBR, PCF directional shadows, point lights, and ACES HDR bloom](docs/images/pbr-shadows.webp) | ![Bloody Studio PBR 3D Sandbox with XYZ transform gizmo](docs/images/studio-pbr.webp) |
 
 ## Core design
 
@@ -14,7 +16,7 @@ Bloody is a zero-unsafe, agent-first game engine written in [Blood](https://bloo
 - **Whole-world value semantics and determinism.** Every `World` clones, compares with NaN-normalizing `ecs.CanonicalEq`, snapshots to JSON or `bind.Pack`, and runs the same code under `Serial`, `Tasks.Deterministic`, and `PoolTasks`.
 - **Linear GPU typestates and swappable layers.** `service Gpu` enforces leak-free resource lifetimes across 14 `linear` handle types, with `Gpu.Sim` for headless tests, `Gpu.Native` over `wgpu-native` v29 (Vulkan and Metal), and a zero-import `Gpu.Wasm` pull ABI for `wasm32-unknown-unknown`.
 - **64-bit large-world coordinates.** `spatial.WorldPos` stores `f64` coordinates and projects camera-relative `f32` matrices during render extraction.
-- **Unified agent and editor transactions.** Coding agents over JSON-RPC 2.0 (`pkg/agent`) and the built-in graphical and terminal editor (`pkg/editor`) share one transaction log with row-level undo and redo.
+- **Unified agent, editor, and module extension protocol.** Coding agents over JSON-RPC 2.0 (`pkg/agent`), the in-process editor (`pkg/editor`), and Bloody Studio (`pkg/studio`) share one transaction log with row-level undo and redo. Any `caps: []` engine module can emit `agent.StudioExtension` descriptors (telemetry metrics, clickable commands, and normalized viewport debug overlays) discovered over `studio.extensions` and executed over `studio.ext_invoke` with zero UI or GPU dependencies in the module.
 - **Formal checks in `blood test`.** Core invariants in `pkg/ecs`, `pkg/assets`, `pkg/net`, and `pkg/world_stream` run `verify.spec` finite model checks alongside unit tests and `@budget(max_heap_allocs: 0)` checks.
 
 ## Package layout
@@ -53,9 +55,9 @@ All 31 packages live under `pkg/` and follow a strict split between the lean cor
 
 ### Platform backends and tooling
 
-- **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 Vulkan/Metal, swapchains, compute, readback), `pkg/platform_native` (X11 windows, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice ALSA synth and sampled PCM/DSP mixer), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer` over OS sockets).
-- **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge and WebGPU host script), `pkg/wasm_smoke`.
-- **Agent and editor tooling**: `pkg/agent`, `pkg/agent_native`, `pkg/inspect_cli`, `pkg/editor`, `pkg/test_runner`.
+- **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 Vulkan/Metal, swapchains, compute, readback), `pkg/platform_native` (X11 windows, Linux `evdev` 4-controller hot-plug and `FF_RUMBLE` haptics, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice ALSA synth and sampled PCM/DSP mixer), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer` over OS sockets).
+- **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge, WebGPU host executor, browser `navigator.getGamepads()` and dual-rumble bridge), `pkg/wasm_smoke`.
+- **Agent and editor tooling**: `pkg/agent` (JSON-RPC 2.0 protocol, row-level undo/redo, and declarative `StudioExtension` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server and client with extension routing), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D/3D viewport transform gizmos), `pkg/studio` (standalone game-agnostic desktop Studio built on Blood's native `ui` and `ui.kit` packages, with scrollable docks, editable inspector fields, GPU `v.image` viewport, vector `ui.canvas` gizmos and overlays, and live TCP module extension discovery), `pkg/test_runner`.
 
 ## Example games
 
@@ -72,7 +74,7 @@ For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The native
 
 Prerequisites: Blood `v0.0.19` on `PATH`, Clang 16+, `lld` (`ld.lld` and `wasm-ld`), and `wgpu-native` v29 in `/usr/local` for native GPU builds.
 
-1. Check all packages and run the full test suite (`114` tests across `pkg/` and `games/`):
+1. Check all packages and run the full test suite (`146` tests across `pkg/` and `games/`):
 
 ```sh
 blood check
@@ -105,6 +107,17 @@ node games/skybreak_wasm/host.mjs /tmp/skybreak.wasm
 
 blood build brainrot_wasm --target wasm32-unknown-unknown --emit cdylib -o /tmp/brainrot.wasm
 node games/brainrot_wasm/host.mjs /tmp/brainrot.wasm
+```
+
+5. Launch Bloody Studio standalone or attach it over live TCP JSON-RPC to a running game:
+
+```sh
+blood build studio.main -o /tmp/bloody_studio
+/tmp/bloody_studio demo /tmp/studio_pbr.png
+
+# Attach Bloody Studio to a live Skybreak 3D process over 127.0.0.1:7777
+/tmp/skybreak_native serve-rpc 7777 &
+/tmp/bloody_studio attach 7777
 ```
 
 ## Documentation

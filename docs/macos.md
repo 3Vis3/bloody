@@ -26,8 +26,10 @@ target/brainrot play
 
 Keep the repository root as the working directory so Brainrot can find its sprites. Click the window to focus it if you launch it from a background terminal. Use Escape or close the window to quit. When the entire window is covered, the demos pause until it becomes visible.
 
-* Skybreak: WASD moves, left and right turn, Space jumps, Shift sprints, K glides and E interacts. Q toggles building. R rotates the preview. Click or press Return to place it. Keys 1, 2 and 3 select islands.
+* Skybreak: WASD moves, Space jumps or glides, Shift sprints and E interacts. M toggles mouse capture. Escape releases the pointer before it quits. B toggles building. Q cycles pieces, R rotates the preview and a click places it. Keys 1 through 4 select islands.
 * Brainrot Inferno: WASD or the arrows move. J, F or left click attacks. K, E or right click uses espresso. Space or Shift dashes.
+
+The native macOS window supports keyboard and mouse input. The gamepad backend currently reads physical controllers only on Linux.
 
 ## Verify the port
 

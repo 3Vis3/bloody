@@ -1,0 +1,193 @@
+namespace agent;
+
+// ---------------------------------------------------------------------------
+// Declarative Studio Extension Protocol (`caps: []`, zero UI/GPU deps)
+// Any pluggable engine module (`pkg/physics3d`, `pkg/world_stream`, `pkg/gas`,
+// or user game modules) describes its Studio panels, toolbar/inspector actions,
+// live telemetry metrics, and viewport debug overlays as plain JSON-serializable
+// data. Bloody Studio AND coding agents discover and invoke them identically
+// over JSON-RPC (`studio.extensions` and `studio.ext_invoke`).
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.ExtCommand {
+	pub id: str
+	pub label: str
+	pub params_json: str = "{}"
+	pub accent: str = "blue"
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.ExtMetric {
+	pub label: str
+	pub value: str
+	pub status: str = "info"
+}
+
+/// Normalized viewport overlay primitive (`0..1` inside the Studio viewport rect).
+/// `kind`: `"box"`, `"ring"`, `"line"`, or `"badge"`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.ExtOverlay {
+	pub kind: str
+	pub x0: f32
+	pub y0: f32
+	pub x1: f32
+	pub y1: f32
+	pub label: str = ""
+	pub r: f32 = 0.28f32
+	pub g: f32 = 0.85f32
+	pub b: f32 = 0.98f32
+	pub a: f32 = 0.85f32
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.StudioExtension {
+	pub id: str
+	pub name: str
+	pub version: str = "0.1"
+	pub dock: str = "inspector"
+	pub commands: Vec<agent.ExtCommand> = []
+	pub metrics: Vec<agent.ExtMetric> = []
+	pub overlays: Vec<agent.ExtOverlay> = []
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.ExtInvokeParams {
+	pub ext_id: str
+	pub command_id: str
+	pub params_json: str = "{}"
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.ExtInvocation {
+	pub ext_id: str
+	pub command_id: str
+	pub params_json: str
+	pub tick: u64
+}
+
+/// Mutable registry of active module extensions hosted by an engine process.
+pub struct agent.ExtensionRegistry {
+	pub extensions: Vec<agent.StudioExtension>
+	pub pending: Vec<agent.ExtInvocation>
+}
+
+pub fn agent.ExtensionRegistry.new() -> agent.ExtensionRegistry {
+	agent.ExtensionRegistry { extensions: [], pending: [] }
+}
+
+/// Registers a new module extension or replaces an existing extension with the same `id`.
+pub fn agent.ExtensionRegistry.upsert(mut reg: agent.ExtensionRegistry, move ext: agent.StudioExtension) {
+	for i in 0..reg.extensions.len() {
+		if reg.extensions[i].id == ext.id {
+			reg.extensions[i] = move ext
+			return ()
+		}
+	}
+	reg.extensions.push(move ext)
+}
+
+/// Drains all commands invoked by Bloody Studio or coding agents since the previous tick.
+pub fn agent.ExtensionRegistry.drain_invocations(mut reg: agent.ExtensionRegistry) -> Vec<agent.ExtInvocation> {
+	let out = reg.pending.clone()
+	reg.pending.clear()
+	out
+}
+
+/// Handles `studio.extensions` and `studio.ext_invoke` JSON-RPC requests.
+pub fn agent.ExtensionRegistry.handle_rpc(
+	mut reg: agent.ExtensionRegistry,
+	req: agent.RpcRequest,
+	tick: u64,
+) -> Option<agent.RpcResponse> {
+	if req.method == "studio.extensions" {
+		return .Some(agent.RpcResponse {
+			jsonrpc: "2.0",
+			id: req.id,
+			ok: true,
+			result_json: std.json.encode(reg.extensions),
+			error: "",
+		})
+	}
+	if req.method == "studio.ext_invoke" {
+		let p = try { std.json.decode<agent.ExtInvokeParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return .Some(agent.RpcResponse {
+				jsonrpc: "2.0",
+				id: req.id,
+				ok: false,
+				result_json: "",
+				error: "bad_ext_invoke_params",
+			}),
+		}
+		let found = false
+		for i in 0..reg.extensions.len() {
+			if reg.extensions[i].id == p.ext_id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return .Some(agent.RpcResponse {
+				jsonrpc: "2.0",
+				id: req.id,
+				ok: false,
+				result_json: "",
+				error: "unknown_extension:${p.ext_id}",
+			})
+		}
+		reg.pending.push(agent.ExtInvocation {
+			ext_id: p.ext_id.clone(),
+			command_id: p.command_id.clone(),
+			params_json: p.params_json.clone(),
+			tick: tick,
+		})
+		return .Some(agent.RpcResponse {
+			jsonrpc: "2.0",
+			id: req.id,
+			ok: true,
+			result_json: "{\"queued\":true,\"ext_id\":\"${p.ext_id}\",\"command_id\":\"${p.command_id}\"}",
+			error: "",
+		})
+	}
+	.None
+}
+
+test "agent StudioExtension registry upsert, JSON-RPC discovery, and command invocation" {
+	let reg = agent.ExtensionRegistry.new()
+	reg.upsert(agent.StudioExtension {
+		id: "bloody.physics3d",
+		name: "Physics 3D",
+		version: "0.1",
+		dock: "inspector",
+		commands: [agent.ExtCommand { id: "toggle_bvh", label: "TOGGLE BVH", accent: "amber" }],
+		metrics: [agent.ExtMetric { label: "bodies", value: "120", status: "ok" }],
+		overlays: [agent.ExtOverlay { kind: "box", x0: 0.2f32, y0: 0.2f32, x1: 0.6f32, y1: 0.7f32, label: "BVH" }],
+	})
+	assert(reg.extensions.len() == 1u64)
+
+	// Upsert updates in place by id
+	reg.upsert(agent.StudioExtension {
+		id: "bloody.physics3d",
+		name: "Physics 3D",
+		version: "0.1",
+		dock: "inspector",
+		commands: [agent.ExtCommand { id: "toggle_bvh", label: "TOGGLE BVH", accent: "amber" }],
+		metrics: [agent.ExtMetric { label: "bodies", value: "128", status: "ok" }],
+		overlays: [],
+	})
+	assert(reg.extensions.len() == 1u64)
+
+	let list_req = agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.extensions", params_json: "{}" }
+	let .Some(list_resp) = reg.handle_rpc(list_req, 5u64) else { assert(false); return () }
+	assert(list_resp.ok)
+	let decoded = std.json.decode<Vec<agent.StudioExtension>>(list_resp.result_json)?
+	assert(decoded.len() == 1u64 && decoded[0].metrics[0].value == "128")
+
+	let inv_p = std.json.encode(agent.ExtInvokeParams { ext_id: "bloody.physics3d", command_id: "toggle_bvh", params_json: "{}" })
+	let inv_req = agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.ext_invoke", params_json: inv_p }
+	let .Some(inv_resp) = reg.handle_rpc(inv_req, 6u64) else { assert(false); return () }
+	assert(inv_resp.ok)
+	let drained = reg.drain_invocations()
+	assert(drained.len() == 1u64 && drained[0].command_id == "toggle_bvh" && drained[0].tick == 6u64)
+	assert(reg.drain_invocations().is_empty())
+}

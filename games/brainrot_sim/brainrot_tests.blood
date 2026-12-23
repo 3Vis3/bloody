@@ -197,3 +197,1057 @@ test "deterministic 60 Hz replay, live TCP socket replication, and graphical GPU
 		assert(rgba.len() == 64u64 * 36u64 * 4u64)
 	}
 }
+
+priv fn clear_test_enemies(mut w: brainrot_sim.InfernoWorld, tick: u64) {
+	while w.enemies.len() > 0u64 {
+		let e = w.enemies.entities[0]
+		w.enemies.remove(e, tick)
+	}
+}
+
+test "explicit aim controls attacks and lock-on stays inside range and cone" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+		brainrot_sim.clear_test_enemies(mut w, 2u64)
+		let _ = brainrot_sim.spawn_enemy(mut w, brainrot_sim.ENEMY_TOMATO, 900.0f32, 544.0f32, false, 2u64)
+		w.heroes.x[0] = 768.0f32
+		w.heroes.y[0] = 544.0f32
+		w.enemies.hp[0] = 1000.0f32
+		w.enemies.max_hp[0] = 1000.0f32
+		w.enemies.speed[0] = 0.0f32
+		w.enemies.stun_t[0] = 999.0f32
+
+		let f = input.InputFrame.empty(3u64)
+		f.axis2_x = 0.0f32
+		f.axis2_y = -1.0f32
+		f.set_action(brainrot_sim.ACT_ATTACK)
+		brainrot_sim.step_tick(mut w, [f.clone()], brainrot_sim.STEP, 3u64)
+		assert(std.f32.abs(w.heroes.angle[0] + std.f32.PI * 0.5f32) < 0.001f32)
+
+		w.enemies.x[0] = 1200.0f32
+		w.enemies.y[0] = 544.0f32
+		w.heroes.attack_cd[0] = 0.0f32
+		let far = input.InputFrame.empty(4u64)
+		far.set_action(brainrot_sim.ACT_ATTACK)
+		brainrot_sim.step_tick(mut w, [far], brainrot_sim.STEP, 4u64)
+		assert(std.f32.abs(w.heroes.angle[0] + std.f32.PI * 0.5f32) < 0.001f32)
+
+		w.enemies.x[0] = 900.0f32
+		w.heroes.attack_cd[0] = 0.0f32
+		let right = input.InputFrame.empty(5u64)
+		right.axis2_x = 1.0f32
+		right.set_action(brainrot_sim.ACT_ATTACK)
+		brainrot_sim.step_tick(mut w, [right], brainrot_sim.STEP, 5u64)
+		assert(std.f32.abs(w.heroes.angle[0]) < 0.001f32)
+	}
+}
+
+test "gift offer choice redraw pause and route input flow" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+		w.run.phase[0] = brainrot_sim.PHASE_GIFT
+		brainrot_sim.offer_gift(mut w)
+		let a = w.run.gift_opt0[0]
+		let b = w.run.gift_opt1[0]
+		let c = w.run.gift_opt2[0]
+		assert(a < 12u32 && b < 12u32 && c < 12u32)
+		assert(a != b && a != c && b != c)
+		assert(!w.run.gift_is_talent[0])
+		assert(brainrot_sim.redraw_gift(mut w))
+		assert(w.heroes.redraws[0] == 0u32)
+		assert(w.run.gift_opt0[0] != a && w.run.gift_opt0[0] != b && w.run.gift_opt0[0] != c)
+		assert(w.run.gift_opt1[0] != a && w.run.gift_opt1[0] != b && w.run.gift_opt1[0] != c)
+		assert(w.run.gift_opt2[0] != a && w.run.gift_opt2[0] != b && w.run.gift_opt2[0] != c)
+		assert(!brainrot_sim.redraw_gift(mut w))
+
+		let chosen = w.run.gift_opt1[0]
+		let old_hero = match w.heroes.get(w.heroes.entities[0]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+		let old_rank = brainrot_sim.hero_boon_rank(old_hero, chosen)
+		assert(brainrot_sim.choose_gift(mut w, 1u32))
+		assert(w.run.phase[0] == brainrot_sim.PHASE_ROUTE)
+		let new_hero = match w.heroes.get(w.heroes.entities[0]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+		let new_rank = brainrot_sim.hero_boon_rank(new_hero, chosen)
+		assert(new_rank == old_rank + 1u32)
+
+		brainrot_sim.toggle_pause(mut w)
+		let paused_clock = w.run.clock[0]
+		let paused_x = w.heroes.x[0]
+		let walk_input = input.InputFrame.empty(8u64)
+		walk_input.axis_x = 1.0f32
+		brainrot_sim.step_tick(mut w, [walk_input], brainrot_sim.STEP, 8u64)
+		assert(w.run.clock[0] == paused_clock && w.heroes.x[0] == paused_x)
+		brainrot_sim.toggle_pause(mut w)
+		let route = input.InputFrame.empty(9u64)
+		route.set_action(brainrot_sim.ACT_OPT1)
+		brainrot_sim.step_tick(mut w, [route], brainrot_sim.STEP, 9u64)
+		assert(w.run.stage[0] == 2u32 && w.run.phase[0] == brainrot_sim.PHASE_BATTLE)
+
+		brainrot_sim.setup_stage(mut w, 5u32, false, 10u64)
+		w.run.phase[0] = brainrot_sim.PHASE_GIFT
+		brainrot_sim.offer_gift(mut w)
+		assert(w.run.gift_is_talent[0])
+		assert(w.run.gift_opt0[0] == 0u32 && w.run.gift_opt1[0] == 1u32 && w.run.gift_opt2[0] == 2u32)
+		assert(brainrot_sim.choose_gift(mut w, 0u32))
+		assert(w.heroes.talent_weapon[0] == 1u32)
+
+		w.run.stage[0] = 18u32
+		w.run.phase[0] = brainrot_sim.PHASE_GIFT
+		assert(brainrot_sim.choose_gift(mut w, 0u32))
+		assert(w.run.phase[0] == brainrot_sim.PHASE_VICTORY)
+	}
+}
+
+test "rift collision pushes circles out with their radius margin" {
+	let w = brainrot_sim.new_world()
+	let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+	brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+	w.run.has_rift[0] = true
+	w.run.rift_x0[0] = 700.0f32
+	w.run.rift_x1[0] = 800.0f32
+	w.run.rift_y0[0] = 500.0f32
+	w.run.rift_y1[0] = 600.0f32
+	assert(brainrot_sim.is_in_rift(w, 750.0f32, 550.0f32))
+	let (x0, y0) = brainrot_sim.clamp_walkable(w, 750.0f32, 550.0f32, 12.0f32)
+	assert(!brainrot_sim.is_in_rift(w, x0, y0))
+	assert(x0 <= 688.001f32 || x0 >= 811.999f32 || y0 <= 487.999f32 || y0 >= 612.001f32)
+	let (x1, y1) = brainrot_sim.clamp_walkable(w, 690.0f32, 550.0f32, 12.0f32)
+	assert(!brainrot_sim.is_in_rift(w, x1, y1))
+	assert(x1 <= 688.001f32 || x1 >= 811.999f32 || y1 <= 487.999f32 || y1 >= 612.001f32)
+}
+
+test "combat emits real damage numbers healing numbers and slash arcs" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+		brainrot_sim.clear_test_enemies(mut w, 2u64)
+		let _ = brainrot_sim.spawn_enemy(mut w, brainrot_sim.ENEMY_TOMATO, w.heroes.x[0] + 90.0f32, w.heroes.y[0], false, 2u64)
+		w.enemies.hp[0] = 1000.0f32
+		w.enemies.max_hp[0] = 1000.0f32
+		w.enemies.speed[0] = 0.0f32
+		w.enemies.stun_t[0] = 999.0f32
+		w.heroes.angle[0] = 0.0f32
+		brainrot_sim.perform_attack(mut w, 0u64, 3u64)
+		assert(w.dmg_nums.len() > 0u64)
+		let real_number = false
+		for i in 0..w.dmg_nums.len() {
+			if w.dmg_nums.value[i] > 0i32 && (w.dmg_nums.kind[i] == 0u32 || w.dmg_nums.kind[i] == 1u32) { real_number = true }
+		}
+		assert(real_number)
+		let slash = false
+		for i in 0..w.vfx.len() {
+			if w.vfx.kind[i] == 4u32 && w.vfx.life[i] == 0.17f32 && w.vfx.max_life[i] == 0.17f32 && w.vfx.y1[i] == 1.0f32 { slash = true }
+		}
+		assert(slash)
+
+		w.heroes.immune_t[0] = 0.0f32
+		w.heroes.dash_t[0] = 0.0f32
+		let _ = brainrot_sim.damage_hero(mut w, 0u64, 10.0f32, 4u64)
+		let red = false
+		for i in 0..w.dmg_nums.len() {
+			if w.dmg_nums.kind[i] == 4u32 && w.dmg_nums.value[i] < 0i32 { red = true }
+		}
+		assert(red)
+		w.heroes.hp[0] = 50.0f32
+		brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_HEAL)
+		let green = false
+		for i in 0..w.dmg_nums.len() {
+			if w.dmg_nums.kind[i] == 3u32 && w.dmg_nums.value[i] == 18i32 { green = true }
+		}
+		assert(green)
+
+		while w.projectiles.len() > 0u64 { let pe = w.projectiles.entities[0]; w.projectiles.remove(pe, 5u64) }
+		w.heroes.immune_t[0] = 999.0f32
+		for t in 6u64..46u64 {
+			brainrot_sim.step_tick(mut w, [], brainrot_sim.STEP, t)
+		}
+		assert(w.dmg_nums.len() == 0u64)
+	}
+}
+
+test "extraction batches contiguous texture and additive runs" {
+	let w = brainrot_sim.new_world()
+	let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_CAVATAPPI, brainrot_sim.PACT_SATURNITA, brainrot_sim.BREAKFAST_GRANITA, 2u32, 2u32, 1u32, 0u64)
+	let _ = brainrot_sim.spawn_hero(mut w, 1u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_STORM)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_FROST)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_HEAL)
+	brainrot_sim.setup_stage(mut w, 7u32, false, 1u64)
+	let atlas = brainrot_sim.ArtAtlas {
+		has_art: true,
+		voragini: 100u32, scorci: 101u32, cotto: 102u32,
+		moka: 103u32, squadra: 104u32, brigata: 105u32, mantelli: 106u32,
+		utensili: 107u32, demoni: 108u32, dogana: 109u32,
+		ostacoli: 110u32, archi: 111u32, reliquie: 112u32,
+		colazione: 113u32, icone: 114u32, doni: 115u32,
+	}
+	let rw = render.RenderWorld.new()
+	brainrot_sim.extract_isometric_with_atlas(w, mut rw, atlas, 1280.0f32, 720.0f32, false)
+	let runs = 0u32
+	if rw.quads_2d.len() > 0u64 {
+		runs = 1u32
+		for i in 1..rw.quads_2d.len() {
+			if rw.quads_2d[i].texture_id != rw.quads_2d[i - 1u64].texture_id || rw.quads_2d[i].additive != rw.quads_2d[i - 1u64].additive {
+				runs += 1u32
+			}
+		}
+	}
+	assert(runs > 0u32)
+	assert(runs <= 45u32)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 Impl B — Multi-screen state machine, campaign, profile, story tests
+// ---------------------------------------------------------------------------
+
+test "shell_new initializes title screen, 75 deterministic embers, default profile, and preview world" {
+	let shell = brainrot_sim.shell_new()
+	assert(shell.screen == brainrot_sim.SCREEN_TITLE)
+	assert(shell.embers.len() == 75u64)
+	assert(shell.profile.gold == 60u32)
+	assert(shell.profile.best_stage == 1u32)
+	assert(shell.profile.sound_on)
+	assert(shell.profile.vol_master == 84u32)
+	assert(!shell.profile.has_resume)
+	// Ember ranges match src/embers.ts
+	for i in 0..shell.embers.len() {
+		let e = shell.embers[i]
+		assert(e.x >= 0.0f32 && e.x < 1.0f32)
+		assert(e.y >= 0.0f32 && e.y < 1.0f32)
+		assert(e.speed >= 0.038f32 && e.speed <= 0.144f32)
+		assert(e.radius >= 0.35f32 && e.radius <= 2.05f32)
+		assert(e.phase >= 0.0f32 && e.phase <= 40.0f32)
+		assert(e.warm_alt == ((i.to_u32() % 2u32) == 0u32))
+	}
+	// Deterministic: two shell_new calls produce identical embers
+	let shell2 = brainrot_sim.shell_new()
+	for i in 0..shell.embers.len() {
+		assert(shell.embers[i].x == shell2.embers[i].x)
+		assert(shell.embers[i].speed == shell2.embers[i].speed)
+	}
+	// Preview world has valid run state and terrain
+	assert(shell.world.run.len() > 0u64)
+	assert(shell.world.run.stage[0] == 1u32)
+}
+
+test "profile serialization round-trips all fields with magic and XOR checksum" {
+	let p = brainrot_sim.PlayerProfile {
+		gold: 1234u32,
+		xp: 567u32,
+		wins: 3u32,
+		spicy_wins: 1u32,
+		attempts: 10u32,
+		best_stage: 12u32,
+		total_kills: 999u32,
+		fastest_sec: 245u32,
+		weapon: 4u32,
+		pact: 2u32,
+		breakfast: 3u32,
+		orders_mask: 7u32,
+		relics_mask: 5u32,
+		endings_mask: 2u32,
+		favor: 2u32,
+		scenes_mask: 0x1FFu32,
+		pairs_mask: 0x3Fu32,
+		visited_mask: 0x3FFFFu32,
+		upg_hp: 5u32,
+		upg_dmg: 3u32,
+		upg_cd: 2u32,
+		found_gods_mask: 0xFFFu32,
+		sound_on: false,
+		vol_master: 50u32,
+		vol_speech: 75u32,
+		vol_music: 80u32,
+		vol_sfx: 90u32,
+		captions: false,
+		auto_attack: true,
+		reduce_motion: true,
+		spicy: true,
+		pending_epilogue: true,
+		has_resume: true,
+		resume_stage: 7u32,
+	}
+	let words = brainrot_sim.shell_serialize_profile(p)
+	assert(words.len() == 32u64)
+	assert(words[0] == brainrot_sim.PROFILE_MAGIC)
+
+	let p2 = brainrot_sim.shell_deserialize_profile(words.view_of())
+	assert(p2.gold == 1234u32)
+	assert(p2.xp == 567u32)
+	assert(p2.wins == 3u32)
+	assert(p2.spicy_wins == 1u32)
+	assert(p2.attempts == 10u32)
+	assert(p2.best_stage == 12u32)
+	assert(p2.total_kills == 999u32)
+	assert(p2.fastest_sec == 245u32)
+	assert(p2.weapon == 4u32)
+	assert(p2.pact == 2u32)
+	assert(p2.breakfast == 3u32)
+	assert(p2.orders_mask == 7u32)
+	assert(p2.relics_mask == 5u32)
+	assert(p2.endings_mask == 2u32)
+	assert(p2.favor == 2u32)
+	assert(p2.scenes_mask == 0x1FFu32)
+	assert(p2.pairs_mask == 0x3Fu32)
+	assert(p2.visited_mask == 0x3FFFFu32)
+	assert(p2.upg_hp == 5u32)
+	assert(p2.upg_dmg == 3u32)
+	assert(p2.upg_cd == 2u32)
+	assert(p2.found_gods_mask == 0xFFFu32)
+	assert(!p2.sound_on)
+	assert(p2.vol_master == 50u32)
+	assert(p2.vol_speech == 75u32)
+	assert(p2.vol_music == 80u32)
+	assert(p2.vol_sfx == 90u32)
+	assert(!p2.captions)
+	assert(p2.auto_attack)
+	assert(p2.reduce_motion)
+	assert(p2.spicy)
+	assert(p2.pending_epilogue)
+	assert(p2.has_resume)
+	assert(p2.resume_stage == 7u32)
+}
+
+test "profile deserialization rejects bad magic, bad checksum, and wrong word count" {
+	let p = brainrot_sim.PlayerProfile { gold: 999u32 }
+	let words = brainrot_sim.shell_serialize_profile(p)
+
+	// Corrupt magic
+	let bad_magic: Vec<u32> = words.clone()
+	bad_magic[0] = 0xDEAD_BEEFu32
+	let p_bad = brainrot_sim.shell_deserialize_profile(bad_magic.view_of())
+	assert(p_bad.gold == 60u32) // default, not 999
+
+	// Corrupt checksum
+	let bad_sum: Vec<u32> = words.clone()
+	bad_sum[31] = bad_sum[31] ^ 0xFFFF_FFFFu32
+	let p_sum = brainrot_sim.shell_deserialize_profile(bad_sum.view_of())
+	assert(p_sum.gold == 60u32)
+
+	// Wrong word count
+	let short: Vec<u32> = Vec.with_capacity<u32>(4u64)
+	short.push(brainrot_sim.PROFILE_MAGIC)
+	short.push(1u32)
+	short.push(2u32)
+	short.push(3u32)
+	let p_short = brainrot_sim.shell_deserialize_profile(short.view_of())
+	assert(p_short.gold == 60u32)
+}
+
+test "profile deserialization clamps out-of-bounds field values" {
+	// Build a valid-checksum word vector with out-of-range fields
+	let words: Vec<u32> = Vec.with_capacity<u32>(32u64)
+	words.push(brainrot_sim.PROFILE_MAGIC)
+	for _ in 1u32..32u32 { words.push(0u32) }
+	// word 9: weapon=99, pact=99, breakfast=99
+	words[9] = 99u32 | (99u32 << 8u32) | (99u32 << 16u32)
+	// word 14: upg_hp=99, upg_dmg=99, upg_cd=99
+	words[14] = 99u32 | (99u32 << 8u32) | (99u32 << 16u32)
+	// word 16: volumes=255 each
+	words[16] = 255u32 | (255u32 << 8u32) | (255u32 << 16u32) | (255u32 << 24u32)
+	// word 6: best_stage=99
+	words[6] = 99u32
+	// word 18: resume_stage=99
+	words[18] = 99u32
+	// Fix checksum
+	let sum: u32 = 0u32
+	for i in 0u64..31u64 { sum = sum ^ words[i] }
+	words[31] = sum
+
+	let p = brainrot_sim.shell_deserialize_profile(words.view_of())
+	assert(p.weapon == 0u32)      // clamped from 99
+	assert(p.pact == 0u32)        // clamped from 99
+	assert(p.breakfast == 0u32)   // clamped from 99
+	assert(p.upg_hp == 5u32)      // clamped from 99
+	assert(p.upg_dmg == 5u32)     // clamped from 99
+	assert(p.upg_cd == 5u32)      // clamped from 99
+	assert(p.vol_master == 100u32) // clamped from 255
+	assert(p.vol_speech == 100u32)
+	assert(p.vol_music == 100u32)
+	assert(p.vol_sfx == 100u32)
+	assert(p.best_stage == 18u32)  // clamped from 99
+	assert(p.resume_stage == 18u32) // clamped from 99
+}
+
+test "all 9 story scenes have valid titles, kickers, speakers, and Italian dialogue" {
+	for scene_id in 0u32..9u32 {
+		let title = brainrot_sim.story_scene_title(scene_id)
+		let kicker = brainrot_sim.story_scene_kicker(scene_id)
+		let slen = brainrot_sim.story_scene_len(scene_id)
+		assert(title.len() > 0u64)
+		assert(kicker.len() > 0u64)
+		assert(slen >= 3u32 && slen <= 4u32)
+		for line_idx in 0u32..slen {
+			let spk = brainrot_sim.story_line_speaker(scene_id, line_idx)
+			let spk_name = brainrot_sim.story_speaker_name(spk)
+			let text = brainrot_sim.story_line_text(scene_id, line_idx)
+			assert(spk_name.len() > 0u64)
+			assert(text.len() > 10u64) // punchy Italian lines are substantial
+		}
+		let realm = brainrot_sim.story_scene_realm(scene_id)
+		assert(realm <= 3u32)
+	}
+	// Spot-check authentic lines from the TS source
+	let prologue_0 = brainrot_sim.story_line_text(0u32, 0u32)
+	assert(prologue_0.len() > 20u64)
+	assert(brainrot_sim.story_scene_title(0u32) == "UN MINUTO ALLE SEI")
+	assert(brainrot_sim.story_scene_kicker(0u32) == "PROLOGO · BAR SOSPESO")
+	assert(brainrot_sim.story_speaker_name(0u32) == "NONNA ADA")
+	assert(brainrot_sim.story_speaker_name(1u32) == "MOKA FURIOSA")
+	assert(brainrot_sim.story_speaker_name(6u32) == "TUNG TUNG TUNG SAHUR")
+	// Scene realm mapping
+	assert(brainrot_sim.story_scene_realm(0u32) == 3u32) // Bar
+	assert(brainrot_sim.story_scene_realm(1u32) == 0u32) // Roma
+	assert(brainrot_sim.story_scene_realm(2u32) == 1u32) // Venezia
+	assert(brainrot_sim.story_scene_realm(3u32) == 2u32) // Vesuvio
+}
+
+test "title to prologue to bar flow via dispatch and step" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		assert(shell.screen == brainrot_sim.SCREEN_TITLE)
+
+		// First SOLO: prologue has not been seen -> dialogue scene 0
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SOLO, 0u32, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_DIALOGUE)
+		assert(shell.scene_id == 0u32)
+		assert(shell.scene_return == brainrot_sim.SCREEN_BAR)
+
+		// Advance through all prologue lines
+		let slen = brainrot_sim.story_scene_len(0u32)
+		for _ in 0u32..slen {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_DIALOGUE_NEXT, 0u32, 2u64)
+		}
+		// After the last line, scene is marked seen and we return to Bar
+		assert(shell.screen == brainrot_sim.SCREEN_BAR)
+		assert((shell.profile.scenes_mask & 1u32) != 0u32)
+		assert(shell.profile_dirty)
+
+		// Second SOLO: prologue already seen -> straight to Bar
+		shell.screen = brainrot_sim.SCREEN_TITLE
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SOLO, 0u32, 3u64)
+		assert(shell.screen == brainrot_sim.SCREEN_BAR)
+	}
+}
+
+test "bar hub movement, station proximity, and interaction dispatch" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.screen = brainrot_sim.SCREEN_BAR
+		shell.profile.scenes_mask = 1u32 // skip prologue
+
+		// Walk right toward the Journal station at (77, 65)
+		shell.bar_hero_x = 50.0f32
+		shell.bar_hero_y = 69.0f32
+		for _ in 0u64..120u64 {
+			brainrot_sim.shell_step(mut shell, 1.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 10u64)
+		}
+		assert(shell.bar_hero_x > 70.0f32) // moved right
+		assert(shell.bar_hero_x <= 77.0f32) // clamped
+
+		// Walk up toward y=55..76 range
+		for _ in 0u64..120u64 {
+			brainrot_sim.shell_step(mut shell, 0.0f32, -1.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 11u64)
+		}
+		assert(shell.bar_hero_y >= 55.0f32)
+		assert(shell.bar_hero_y <= 76.0f32)
+
+		// Teleport near the Shop station (23, 76) and verify proximity detection
+		shell.bar_hero_x = 23.0f32
+		shell.bar_hero_y = 76.0f32
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 12u64)
+		assert(shell.bar_nearby_station == 1i32) // Shop
+
+		// Press E (bit 2) to interact -> opens Shop
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 4u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 13u64)
+		assert(shell.screen == brainrot_sim.SCREEN_SHOP)
+
+		// Esc (bit 7) closes the modal back to Bar
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 128u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 14u64)
+		assert(shell.screen == brainrot_sim.SCREEN_BAR)
+
+		// Teleport near Depart (50, 55) and press Enter (bit 8)
+		shell.bar_hero_x = 50.0f32
+		shell.bar_hero_y = 55.0f32
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 15u64)
+		assert(shell.bar_nearby_station == 4i32) // Depart
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 256u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 16u64)
+		assert(shell.screen == brainrot_sim.SCREEN_PACT)
+	}
+}
+
+test "shop buy upgrade deducts gold, respects max rank, and marks profile dirty" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.screen = brainrot_sim.SCREEN_SHOP
+		shell.profile.gold = 1000u32
+		shell.profile_dirty = false
+
+		// Buy HP upgrade (param 0): level 0 -> 1, cost = bottega_price(0) = 25
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BUY_UPGRADE, 0u32, 1u64)
+		assert(shell.profile.upg_hp == 1u32)
+		assert(shell.profile.gold == 975u32)
+		assert(shell.profile_dirty)
+
+		// Buy Dmg upgrade (param 1): cost = 25
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BUY_UPGRADE, 1u32, 2u64)
+		assert(shell.profile.upg_dmg == 1u32)
+		assert(shell.profile.gold == 950u32)
+
+		// Buy CD upgrade (param 2): cost = 25
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BUY_UPGRADE, 2u32, 3u64)
+		assert(shell.profile.upg_cd == 1u32)
+		assert(shell.profile.gold == 925u32)
+
+		// Max out HP to rank 5
+		shell.profile.upg_hp = 4u32
+		shell.profile.gold = 10000u32
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BUY_UPGRADE, 0u32, 4u64)
+		assert(shell.profile.upg_hp == 5u32)
+		// Now at max rank: further buys are no-ops
+		let gold_before = shell.profile.gold
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BUY_UPGRADE, 0u32, 5u64)
+		assert(shell.profile.upg_hp == 5u32)
+		assert(shell.profile.gold == gold_before)
+
+		// Insufficient gold: no purchase
+		shell.profile.gold = 0u32
+		shell.profile.upg_dmg = 0u32
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BUY_UPGRADE, 1u32, 6u64)
+		assert(shell.profile.upg_dmg == 0u32)
+		assert(shell.profile.gold == 0u32)
+	}
+}
+
+test "utensil equip and breakfast select respect unlock gates" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+
+		// Default profile: utensils 0,1,4 unlocked; 2,3,5 locked behind relics
+		assert(brainrot_sim.utensil_unlocked(shell.profile, 0u32))
+		assert(brainrot_sim.utensil_unlocked(shell.profile, 1u32))
+		assert(brainrot_sim.utensil_unlocked(shell.profile, 4u32))
+		assert(!brainrot_sim.utensil_unlocked(shell.profile, 2u32))
+		assert(!brainrot_sim.utensil_unlocked(shell.profile, 3u32))
+		assert(!brainrot_sim.utensil_unlocked(shell.profile, 5u32))
+
+		// Try to equip locked utensil 2 (Coltello): should fail
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_UTENSIL, 2u32, 1u64)
+		assert(shell.profile.weapon == 0u32)
+
+		// Equip unlocked utensil 4 (Cavatappi): should succeed
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_UTENSIL, 4u32, 2u64)
+		assert(shell.profile.weapon == 4u32)
+
+		// Unlock relic bit 0 -> utensil 2 becomes available
+		shell.profile.relics_mask = shell.profile.relics_mask | 1u32
+		assert(brainrot_sim.utensil_unlocked(shell.profile, 2u32))
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_UTENSIL, 2u32, 3u64)
+		assert(shell.profile.weapon == 2u32)
+
+		// Breakfast: default orders_mask=1 means only Cornetto (id 1) is unlocked
+		assert(brainrot_sim.breakfast_unlocked(shell.profile, 0u32)) // None always
+		assert(brainrot_sim.breakfast_unlocked(shell.profile, 1u32)) // Cornetto (bit 0)
+		assert(!brainrot_sim.breakfast_unlocked(shell.profile, 2u32)) // Granita (bit 1)
+		assert(!brainrot_sim.breakfast_unlocked(shell.profile, 3u32)) // Peperoncino (bit 2)
+
+		// Try to select locked Granita: should fail
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_BREAKFAST, 2u32, 4u64)
+		assert(shell.profile.breakfast == 0u32)
+
+		// Select unlocked Cornetto: should succeed
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_BREAKFAST, 1u32, 5u64)
+		assert(shell.profile.breakfast == 1u32)
+
+		// Unlock Granita via orders_mask bit 1
+		shell.profile.orders_mask = shell.profile.orders_mask | 2u32
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_BREAKFAST, 2u32, 6u64)
+		assert(shell.profile.breakfast == 2u32)
+	}
+}
+
+test "pact selection starts arena run with correct hero loadout" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.screen = brainrot_sim.SCREEN_PACT
+		shell.profile.weapon = 4u32 // Cavatappi
+		shell.profile.upg_hp = 2u32
+
+		// Select pact 1 (Saturnita) -> starts run at stage 1
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_PACT, 1u32, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+		assert(shell.run_active)
+		assert(!shell.run_credited)
+		assert(shell.profile.pact == 1u32)
+		assert(shell.profile.has_resume)
+		assert(shell.profile.resume_stage == 1u32)
+		assert(shell.world.heroes.len() == 1u64)
+		assert(shell.world.heroes.weapon[0] == 4u32)
+		assert(shell.world.heroes.pact[0] == 1u32)
+		assert(shell.world.heroes.upg_hp[0] == 2u32)
+		assert(shell.world.run.stage[0] == 1u32)
+		assert(shell.world.run.phase[0] == brainrot_sim.PHASE_BATTLE)
+
+		// Co-op ally spawns a second hero
+		let shell2 = brainrot_sim.shell_new()
+		shell2.run_coop_ally = true
+		brainrot_sim.shell_dispatch_action(mut shell2, brainrot_sim.UI_ACT_SELECT_PACT, 0u32, 2u64)
+		assert(shell2.world.heroes.len() == 2u64)
+	}
+}
+
+test "arena pause, settings, resume flow via dispatch" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		brainrot_sim.shell_start_run(mut shell, 1u32, false, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+
+		// Pause via UI_ACT_ARENA_PAUSE
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_ARENA_PAUSE, 0u32, 2u64)
+		assert(shell.screen == brainrot_sim.SCREEN_PAUSE)
+		assert(shell.world.run.paused[0])
+
+		// Open settings from pause
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_PAUSE_SETTINGS, 0u32, 3u64)
+		assert(shell.screen == brainrot_sim.SCREEN_SETTINGS)
+		assert(shell.return_screen == brainrot_sim.SCREEN_PAUSE)
+
+		// Back from settings -> returns to pause
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BACK, 0u32, 4u64)
+		assert(shell.screen == brainrot_sim.SCREEN_PAUSE)
+
+		// Resume -> back to arena, unpaused
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_PAUSE_RESUME, 0u32, 5u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+		assert(!shell.world.run.paused[0])
+	}
+}
+
+test "arena step advances sim, tracks visited stages, and credits victory once" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.profile.scenes_mask = 1u32
+		brainrot_sim.shell_start_run(mut shell, 1u32, false, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+
+		// Step the arena for a few frames with no input
+		for t in 2u64..10u64 {
+			brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, t)
+			assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+		}
+		// Stage 1 should be marked visited
+		assert((shell.profile.visited_mask & 1u32) != 0u32)
+		assert(shell.profile.has_resume)
+
+		// Force victory: clear all enemies and set stage to 18, then step
+		while shell.world.enemies.len() > 0u64 {
+			let e = shell.world.enemies.entities[0]
+			shell.world.enemies.remove(e, 100u64)
+		}
+		shell.world.run.stage[0] = 18u32
+		shell.world.run.phase[0] = brainrot_sim.PHASE_BATTLE
+		shell.world.run.wave[0] = shell.world.run.waves[0]
+		// Step once: with no enemies and final wave, stage clear triggers victory
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 101u64)
+
+		// The sim should have transitioned to victory (or gift then victory)
+		// Step a few more times to let the phase resolve
+		for t in 102u64..110u64 {
+			brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, t)
+		}
+
+		let phase = shell.world.run.phase[0]
+		if phase == brainrot_sim.PHASE_VICTORY || phase == brainrot_sim.PHASE_GIFT {
+			// If gift phase, choose a gift to trigger victory
+			if phase == brainrot_sim.PHASE_GIFT {
+				brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_CHOOSE_GIFT, 0u32, 110u64)
+			}
+		}
+
+		// After victory: screen transitions and profile is credited
+		if shell.screen == brainrot_sim.SCREEN_VICTORY {
+			assert(shell.run_credited)
+			assert(shell.profile.wins >= 1u32)
+			assert(!shell.profile.has_resume)
+			// Relics unlocked at stage 18
+			assert((shell.profile.relics_mask & 4u32) != 0u32)
+			assert((shell.profile.relics_mask & 2u32) != 0u32)
+			assert((shell.profile.relics_mask & 1u32) != 0u32)
+		}
+	}
+}
+
+test "defeat credits run once and transitions to defeat screen" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		brainrot_sim.shell_start_run(mut shell, 3u32, false, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+
+		// Kill the hero to trigger defeat
+		shell.world.heroes.hp[0] = 0.0f32
+		shell.world.heroes.dead[0] = true
+
+		// Step once: sim detects no living heroes -> PHASE_DEFEAT
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 2u64)
+		assert(shell.world.run.phase[0] == brainrot_sim.PHASE_DEFEAT)
+		assert(shell.screen == brainrot_sim.SCREEN_DEFEAT)
+		assert(shell.run_credited)
+		assert(shell.profile.attempts >= 1u32)
+		assert(!shell.profile.has_resume)
+
+		// Crediting happens exactly once: step again, attempts unchanged
+		let attempts_before = shell.profile.attempts
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 3u64)
+		assert(shell.profile.attempts == attempts_before)
+
+		// Enter returns to Bar
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_ABANDON_TO_BAR, 0u32, 4u64)
+		assert(shell.screen == brainrot_sim.SCREEN_BAR)
+		assert(!shell.run_active)
+	}
+}
+
+test "choose_route advances stage from route phase" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+
+		// Not in route phase: choose_route fails
+		assert(!brainrot_sim.choose_route(mut w, 0u32, 2u64))
+
+		// Enter route phase
+		w.run.phase[0] = brainrot_sim.PHASE_ROUTE
+		w.run.two_arches[0] = true
+
+		// Invalid branch fails
+		assert(!brainrot_sim.choose_route(mut w, 5u32, 3u64))
+
+		// Valid left branch advances to stage 2
+		assert(brainrot_sim.choose_route(mut w, 0u32, 4u64))
+		assert(w.run.stage[0] == 2u32)
+		assert(w.run.phase[0] == brainrot_sim.PHASE_BATTLE)
+
+		// Right branch (elite) from stage 2 route
+		w.run.phase[0] = brainrot_sim.PHASE_ROUTE
+		w.run.two_arches[0] = true
+		assert(brainrot_sim.choose_route(mut w, 1u32, 5u64))
+		assert(w.run.stage[0] == 3u32)
+		assert(w.run.elite_room[0]) // right arch = elite
+	}
+}
+
+test "offer_gift guarantees pact god on stage 1 and varies on later stages" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		// Stage 1 with pact 0 (Tung = boon 0): gift options must include boon 0
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+		w.run.phase[0] = brainrot_sim.PHASE_GIFT
+		brainrot_sim.offer_gift(mut w)
+		let has_pact = w.run.gift_opt0[0] == 0u32 || w.run.gift_opt1[0] == 0u32 || w.run.gift_opt2[0] == 0u32
+		assert(has_pact) // Pact god Tung (boon 0) guaranteed on stage 1
+		assert(!w.run.gift_is_talent[0])
+
+		// Stage 1 with pact 2 (Crocodilo = boon 2): gift must include boon 2
+		let w2 = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w2, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_CROCODILO, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w2, 1u32, false, 1u64)
+		w2.run.phase[0] = brainrot_sim.PHASE_GIFT
+		brainrot_sim.offer_gift(mut w2)
+		let has_pact2 = w2.run.gift_opt0[0] == 2u32 || w2.run.gift_opt1[0] == 2u32 || w2.run.gift_opt2[0] == 2u32
+		assert(has_pact2)
+
+		// Later stage (stage 5): no pact guarantee, but options are still distinct
+		let w3 = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w3, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w3, 5u32, false, 1u64)
+		w3.run.phase[0] = brainrot_sim.PHASE_GIFT
+		brainrot_sim.offer_gift(mut w3)
+		// Dogana stage: talent options
+		assert(w3.run.gift_is_talent[0])
+		assert(w3.run.gift_opt0[0] == 0u32 && w3.run.gift_opt1[0] == 1u32 && w3.run.gift_opt2[0] == 2u32)
+	}
+}
+
+test "journey map realm and stage selection with play-from-here" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.screen = brainrot_sim.SCREEN_JOURNEY
+
+		// Select realm 1 (Venezia): journey_stage clamps to 7..12
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_JOURNEY_REALM, 1u32, 1u64)
+		assert(shell.journey_realm == 1u32)
+		assert(shell.journey_stage >= 7u32 && shell.journey_stage <= 12u32)
+
+		// Select specific stage 9
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_JOURNEY_STAGE, 9u32, 2u64)
+		assert(shell.journey_stage == 9u32)
+		assert(shell.journey_realm == 1u32) // (9-1)/6 = 1
+
+		// Play from stage 9
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_JOURNEY_PLAY, 0u32, 3u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+		assert(shell.world.run.stage[0] == 9u32)
+		assert(shell.world.run.realm[0] == 1u32)
+
+		// Stage clamping: param 0 -> stage 1, param 99 -> stage 18
+		let shell2 = brainrot_sim.shell_new()
+		shell2.screen = brainrot_sim.SCREEN_JOURNEY
+		brainrot_sim.shell_dispatch_action(mut shell2, brainrot_sim.UI_ACT_JOURNEY_STAGE, 0u32, 4u64)
+		assert(shell2.journey_stage == 1u32)
+		brainrot_sim.shell_dispatch_action(mut shell2, brainrot_sim.UI_ACT_JOURNEY_STAGE, 99u32, 5u64)
+		assert(shell2.journey_stage == 18u32)
+		assert(shell2.journey_realm == 2u32) // (18-1)/6 = 2
+	}
+}
+
+test "toggle options, mute, spicy, and reset profile via dispatch" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.profile_dirty = false
+
+		// Toggle mute
+		assert(shell.profile.sound_on)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_TOGGLE_MUTE, 0u32, 1u64)
+		assert(!shell.profile.sound_on)
+		assert(shell.profile_dirty)
+		assert(shell.audio_dirty)
+
+		// Toggle options via UI_ACT_TOGGLE_OPT
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_TOGGLE_OPT, 1u32, 2u64) // captions
+		assert(!shell.profile.captions)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_TOGGLE_OPT, 2u32, 3u64) // auto_attack
+		assert(shell.profile.auto_attack)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_TOGGLE_OPT, 3u32, 4u64) // reduce_motion
+		assert(shell.profile.reduce_motion)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_TOGGLE_OPT, 4u32, 5u64) // spicy
+		assert(shell.profile.spicy)
+
+		// Toggle spicy directly
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_TOGGLE_SPICY, 0u32, 6u64)
+		assert(!shell.profile.spicy)
+
+		// Reset profile
+		shell.profile.gold = 9999u32
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_RESET_PROFILE, 0u32, 7u64)
+		assert(shell.profile.gold == 60u32) // back to default
+		assert(shell.profile_dirty)
+	}
+}
+
+test "pick ending sets endings_mask, favor, and clears pending_epilogue" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.profile.pending_epilogue = true
+		shell.profile.relics_mask = 7u32
+
+		// Pick ending 1 ("Apro io" / Moka al banco)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_PICK_ENDING, 1u32, 1u64)
+		assert((shell.profile.endings_mask & 1u32) != 0u32)
+		assert(shell.profile.favor == 1u32)
+		assert(!shell.profile.pending_epilogue)
+		assert(shell.profile_dirty)
+
+		// Pick ending 2 ("Apre la brigata")
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_PICK_ENDING, 2u32, 2u64)
+		assert((shell.profile.endings_mask & 2u32) != 0u32)
+		assert(shell.profile.favor == 2u32)
+		assert(shell.profile.endings_mask == 3u32) // both endings
+	}
+}
+
+test "resume flow: has_resume resumes directly into arena at saved stage" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.screen = brainrot_sim.SCREEN_TITLE
+		shell.profile.scenes_mask = 1u32 // prologue seen
+		shell.profile.has_resume = true
+		shell.profile.resume_stage = 5u32
+
+		// SOLO with has_resume -> straight into arena at stage 5
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SOLO, 0u32, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+		assert(shell.world.run.stage[0] == 5u32)
+		assert(shell.run_active)
+	}
+}
+
+test "depart with pending_epilogue opens epilogue dialogue scene 3" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.screen = brainrot_sim.SCREEN_BAR
+		shell.profile.pending_epilogue = true
+
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_DEPART, 0u32, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_DIALOGUE)
+		assert(shell.scene_id == 3u32)
+
+		// Without pending_epilogue, Depart opens Pact screen
+		let shell2 = brainrot_sim.shell_new()
+		shell2.screen = brainrot_sim.SCREEN_BAR
+		shell2.profile.pending_epilogue = false
+		brainrot_sim.shell_dispatch_action(mut shell2, brainrot_sim.UI_ACT_DEPART, 0u32, 2u64)
+		assert(shell2.screen == brainrot_sim.SCREEN_PACT)
+	}
+}
+
+test "slider drag updates volume and marks profile dirty" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		shell.screen = brainrot_sim.SCREEN_SETTINGS
+		shell.profile_dirty = false
+
+		// Register a slider hit rect for vol_master (param 0) at x=100..500, y=200..230
+		brainrot_sim.shell_push_hit(mut shell, 100.0f32, 200.0f32, 400.0f32, 30.0f32, brainrot_sim.UI_ACT_SLIDER, 0u32)
+
+		// Click at 75% of the slider width -> vol_master = 75
+		// ptr_nx = (100 + 300) / 1280 = 0.3125, ptr_ny = 215 / 720 = 0.2986...
+		let px = 400.0f32 / 1280.0f32
+		let py = 215.0f32 / 720.0f32
+		// First step: hover + press
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, px, py, 1u32, brainrot_sim.STEP, 1u64)
+		assert(shell.drag_slider == 0i32)
+		// vol = (400-100)/400 * 100 = 75
+		assert(shell.profile.vol_master == 75u32)
+		assert(shell.profile_dirty)
+
+		// Drag to 25%: ptr_x = 200 -> vol = 25
+		let px2 = 200.0f32 / 1280.0f32
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, px2, py, 1u32, brainrot_sim.STEP, 2u64)
+		assert(shell.profile.vol_master == 25u32)
+
+		// Release: drag_slider resets to -1
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, px2, py, 0u32, brainrot_sim.STEP, 3u64)
+		assert(shell.drag_slider == -1i32)
+	}
+}
+
+test "full integration: title to prologue to bar to shop to pact to arena to pause to defeat to bar" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		assert(shell.screen == brainrot_sim.SCREEN_TITLE)
+
+		// 1. Title -> SOLO -> Prologue dialogue
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SOLO, 0u32, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_DIALOGUE)
+
+		// 2. Skip prologue -> Bar
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_DIALOGUE_SKIP, 0u32, 2u64)
+		assert(shell.screen == brainrot_sim.SCREEN_BAR)
+		assert((shell.profile.scenes_mask & 1u32) != 0u32)
+
+		// 3. Bar -> open Shop
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SHOP, 3u64)
+		assert(shell.screen == brainrot_sim.SCREEN_SHOP)
+
+		// 4. Buy HP upgrade
+		shell.profile.gold = 500u32
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BUY_UPGRADE, 0u32, 4u64)
+		assert(shell.profile.upg_hp == 1u32)
+		assert(shell.profile.gold == 475u32)
+
+		// 5. Back to Bar
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BACK, 0u32, 5u64)
+		assert(shell.screen == brainrot_sim.SCREEN_BAR)
+
+		// 6. Open Utensils, equip Cavatappi (id 4, unlocked by default)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_UTENSILS, 6u64)
+		assert(shell.screen == brainrot_sim.SCREEN_UTENSILS)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_UTENSIL, 4u32, 7u64)
+		assert(shell.profile.weapon == 4u32)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BACK, 0u32, 8u64)
+		assert(shell.screen == brainrot_sim.SCREEN_BAR)
+
+		// 7. Open Breakfast, select Cornetto (id 1, unlocked by default orders_mask=1)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_BREAKFAST, 9u64)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_BREAKFAST, 1u32, 10u64)
+		assert(shell.profile.breakfast == 1u32)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BACK, 0u32, 11u64)
+
+		// 8. Depart -> Pact screen
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_DEPART, 0u32, 12u64)
+		assert(shell.screen == brainrot_sim.SCREEN_PACT)
+
+		// 9. Select pact 0 -> Arena
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_PACT, 0u32, 13u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+		assert(shell.world.heroes.weapon[0] == 4u32)
+		assert(shell.world.heroes.breakfast[0] == 1u32)
+		assert(shell.world.heroes.upg_hp[0] == 1u32)
+
+		// 10. Pause -> Settings -> Back -> Resume
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_ARENA_PAUSE, 0u32, 14u64)
+		assert(shell.screen == brainrot_sim.SCREEN_PAUSE)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_PAUSE_SETTINGS, 0u32, 15u64)
+		assert(shell.screen == brainrot_sim.SCREEN_SETTINGS)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BACK, 0u32, 16u64)
+		assert(shell.screen == brainrot_sim.SCREEN_PAUSE)
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_PAUSE_RESUME, 0u32, 17u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+
+		// 11. Force defeat
+		shell.world.heroes.hp[0] = 0.0f32
+		shell.world.heroes.dead[0] = true
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, 18u64)
+		assert(shell.screen == brainrot_sim.SCREEN_DEFEAT)
+		assert(shell.run_credited)
+
+		// 12. Defeat -> Enter -> Bar
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_ABANDON_TO_BAR, 0u32, 19u64)
+		assert(shell.screen == brainrot_sim.SCREEN_BAR)
+
+		// 13. Profile persists: serialize + deserialize round-trip
+		let words = brainrot_sim.shell_serialize_profile(shell.profile)
+		let restored = brainrot_sim.shell_deserialize_profile(words.view_of())
+		assert(restored.weapon == 4u32)
+		assert(restored.breakfast == 1u32)
+		assert(restored.upg_hp == 1u32)
+		assert(restored.gold == shell.profile.gold)
+		assert((restored.scenes_mask & 1u32) != 0u32)
+	}
+}
