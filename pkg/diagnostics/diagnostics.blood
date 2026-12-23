@@ -138,6 +138,130 @@ pub fn diagnostics.Profiler.latest_frame(p: diagnostics.Profiler) -> Option<diag
 	.Some(p.frames[last])
 }
 
+priv fn escape_json_str(s: str) -> str {
+	let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+	for i in 0u64..s.len() {
+		let b = s.byte(i)
+		if b == 34u8 {
+			out.push_str("\\\"")
+		} else if b == 92u8 {
+			out.push_str("\\\\")
+		} else if b == 10u8 {
+			out.push_str("\\n")
+		} else if b == 13u8 {
+			out.push_str("\\r")
+		} else if b == 9u8 {
+			out.push_str("\\t")
+		} else {
+			out.push_byte(b)
+		}
+	}
+	try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Exports recorded `FrameMetrics` and `ScopeSample` entries in Chrome Trace Event Format
+/// (`{"traceEvents":[...]}`) compatible with `chrome://tracing` and Perfetto.
+pub fn diagnostics.Profiler.export_chrome_trace_json(p: diagnostics.Profiler) -> str {
+	let out = std.bytes.Bytes.with_capacity(512u64)
+	out.push_str("{\"traceEvents\":[")
+	let first = true
+
+	// Emit frame spans in chronological ring order on thread 1, tracking start timestamps by tick.
+	let fn_count = p.frames.len()
+	let frame_start = if fn_count < p.window_size { 0u64 } else { p.write_idx }
+	let tick_ts = Map.new<u64, u64>()
+	let cur_ts: u64 = 0u64
+	for offset in 0u64..fn_count {
+		let idx = (frame_start + offset) % fn_count
+		let fm = p.frames[idx]
+		tick_ts.insert(fm.tick, cur_ts)
+		if !first { out.push_str(",") }
+		first = false
+		let dur = if fm.frame_us == 0u64 { 1u64 } else { fm.frame_us }
+		out.push_str("{\"name\":\"frame_${fm.tick}\",\"cat\":\"frame\",\"ph\":\"X\",\"pid\":1,\"tid\":1,\"ts\":${cur_ts},\"dur\":${dur},\"args\":{\"tick\":${fm.tick},\"draw_batches\":${fm.draw_batches},\"total_instances\":${fm.total_instances},\"total_triangles\":${fm.total_triangles},\"entity_count\":${fm.entity_count},\"table_count\":${fm.table_count},\"est_bytes\":${fm.est_bytes}}}")
+		cur_ts += dur
+	}
+
+	// Emit scope spans in chronological ring order on thread 2, aligned to their frame tick timestamp.
+	let sc_count = p.scopes.len()
+	let scope_start = if sc_count < p.max_scopes { 0u64 } else { p.scope_write_idx }
+	let scope_offsets = Map.new<u64, u64>()
+	let fallback_ts: u64 = 0u64
+	for offset in 0u64..sc_count {
+		let idx = (scope_start + offset) % sc_count
+		let sc = p.scopes[idx]
+		let base_ts = match tick_ts.lookup(sc.tick) {
+			.Some(t) => t,
+			.None => fallback_ts,
+		}
+		let sub_off = scope_offsets.lookup(sc.tick) ?? 0u64
+		let ts = base_ts + sub_off
+		let dur = if sc.duration_us == 0u64 { 1u64 } else { sc.duration_us }
+		scope_offsets.insert(sc.tick, sub_off + dur)
+		if tick_ts.lookup(sc.tick).is_none() {
+			fallback_ts += dur
+		}
+		if !first { out.push_str(",") }
+		first = false
+		let ename = escape_json_str(sc.name)
+		out.push_str("{\"name\":\"${ename}\",\"cat\":\"scope\",\"ph\":\"X\",\"pid\":1,\"tid\":2,\"ts\":${ts},\"dur\":${dur},\"args\":{\"tick\":${sc.tick}}}")
+	}
+
+	out.push_str("]}")
+	try { out.to_str()? } catch { std.Malformed { .. } => "{\"traceEvents\":[]}" }
+}
+
+priv fn est_bytes_per_row(storage: str, override_bytes: u64) -> u64 {
+	if override_bytes > 0u64 {
+		return override_bytes
+	}
+	if storage == "relation" {
+		16u64
+	} else if storage == "sparse" {
+		48u64
+	} else if storage == "dense" {
+		40u64
+	} else {
+		36u64
+	}
+}
+
+/// Per-frame ECS memory estimator that uses `table_info` row counts without serializing tables via `pack_table`.
+pub fn diagnostics.Profiler.estimate_world_memory_by_rows<W: ecs.Reflect>(
+	w: W,
+	avg_row_bytes: u64,
+) -> diagnostics.WorldMemoryReport {
+	let schema = ecs.Reflect.world_schema(w)
+	let entity_count = ecs.Reflect.live_entities(w).len()
+	let tcount = ecs.Reflect.table_count(w)
+	let table_stats: Vec<diagnostics.TableMemoryStat> = Vec.with_capacity<diagnostics.TableMemoryStat>(tcount)
+	let total_bytes: u64 = entity_count * 16u64
+	for i in 0u64..tcount {
+		if ecs.Reflect.table_info(w, i) is .Some(info) {
+			let bpr = est_bytes_per_row(info.storage, avg_row_bytes)
+			let tbytes = info.row_count * bpr
+			total_bytes += tbytes
+			table_stats.push(diagnostics.TableMemoryStat {
+				name: info.name,
+				storage: info.storage,
+				row_count: info.row_count,
+				est_bytes: tbytes,
+			})
+		}
+	}
+	diagnostics.WorldMemoryReport {
+		world_name: schema.name,
+		entity_count: entity_count,
+		table_count: tcount,
+		est_bytes: total_bytes,
+		tables: table_stats,
+	}
+}
+
+pub fn diagnostics.estimate_world_memory_by_rows<W: ecs.Reflect>(w: W) -> diagnostics.WorldMemoryReport {
+	diagnostics.Profiler.estimate_world_memory_by_rows(w, 0u64)
+}
+
 /// Inspects an ECS world via `ecs.Reflect` and estimates live entity and per-table memory footprint.
 pub fn diagnostics.Profiler.inspect_world_memory<W: ecs.Reflect>(w: W) -> diagnostics.WorldMemoryReport {
 	let schema = ecs.Reflect.world_schema(w)
@@ -185,6 +309,7 @@ pub struct diagnostics.DebugGizmos {
 	pub line_radius: f32 = 0.025f32
 	pub emissive: f32 = 1.4f32
 	pub segments_drawn: u64 = 0u64
+	pub overlay: bool = false
 }
 
 pub fn diagnostics.DebugGizmos.new() -> diagnostics.DebugGizmos {
@@ -193,7 +318,16 @@ pub fn diagnostics.DebugGizmos.new() -> diagnostics.DebugGizmos {
 
 pub fn diagnostics.DebugGizmos.with_style(line_radius: f32, emissive: f32) -> diagnostics.DebugGizmos {
 	let r = if line_radius < 0.001f32 { 0.001f32 } else { line_radius }
-	diagnostics.DebugGizmos { line_radius: r, emissive: emissive, segments_drawn: 0u64 }
+	diagnostics.DebugGizmos { line_radius: r, emissive: emissive, segments_drawn: 0u64, overlay: false }
+}
+
+pub fn diagnostics.DebugGizmos.with_overlay(line_radius: f32, emissive: f32, overlay: bool) -> diagnostics.DebugGizmos {
+	let r = if line_radius < 0.001f32 { 0.001f32 } else { line_radius }
+	diagnostics.DebugGizmos { line_radius: r, emissive: emissive, segments_drawn: 0u64, overlay: overlay }
+}
+
+pub fn diagnostics.DebugGizmos.set_overlay(mut g: diagnostics.DebugGizmos, overlay: bool) {
+	g.overlay = overlay
 }
 
 pub fn diagnostics.DebugGizmos.draw_line(
@@ -203,7 +337,12 @@ pub fn diagnostics.DebugGizmos.draw_line(
 	b: spatial.Vec3,
 	color: render.Color,
 ) {
-	mesh.push_wire_edge(a, b, g.line_radius, color, g.emissive)
+	// Overlay gizmos get a subtle emissive boost and depth-bias lift flag for top-pass rendering.
+	let em = if g.overlay { g.emissive * 1.25f32 } else { g.emissive }
+	let bias = if g.overlay { 0.002f32 } else { 0.0f32 }
+	let pa = if g.overlay { spatial.Vec3.new(a.x, a.y + bias, a.z) } else { a }
+	let pb = if g.overlay { spatial.Vec3.new(b.x, b.y + bias, b.z) } else { b }
+	mesh.push_wire_edge(pa, pb, g.line_radius, color, em)
 	g.segments_drawn += 1u64
 }
 
@@ -370,4 +509,648 @@ pub fn diagnostics.DebugGizmos.draw_frustum(
 	g.draw_line(mut mesh, ntr, ftr, color)
 	g.draw_line(mut mesh, nbr, fbr, color)
 	g.draw_line(mut mesh, nbl, fbl, color)
+}
+
+priv fn ortho_basis(n: spatial.Vec3) -> (spatial.Vec3, spatial.Vec3, spatial.Vec3) {
+	let up_n = n.normalize()
+	let axis = if up_n.len() <= 0.0001f32 { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) } else { up_n }
+	let ref_v = if std.f32.abs(axis.y) < 0.9f32 {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	}
+	let u = axis.cross(ref_v).normalize()
+	let v = axis.cross(u).normalize()
+	(axis, u, v)
+}
+
+/// Draws a 3D directional arrow from `start` to `end` with a 4-barb head.
+pub fn diagnostics.DebugGizmos.draw_arrow(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render_sky.ColorMesh,
+	start: spatial.Vec3,
+	end: spatial.Vec3,
+	color: render.Color,
+) {
+	let delta = end.sub(start)
+	let length = delta.len()
+	if length <= 0.0001f32 {
+		return ()
+	}
+	let (dir, u, v) = ortho_basis(delta)
+	g.draw_line(mut mesh, start, end, color)
+	let head = std.f32.min(length * 0.25f32, 0.45f32)
+	let wing = head * 0.45f32
+	let base = end.sub(dir.scale(head))
+	g.draw_line(mut mesh, end, base.add(u.scale(wing)), color)
+	g.draw_line(mut mesh, end, base.sub(u.scale(wing)), color)
+	g.draw_line(mut mesh, end, base.add(v.scale(wing)), color)
+	g.draw_line(mut mesh, end, base.sub(v.scale(wing)), color)
+}
+
+/// Draws a 3D wireframe circle centered at `center` in the plane orthogonal to `normal`.
+pub fn diagnostics.DebugGizmos.draw_circle(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render_sky.ColorMesh,
+	center: spatial.Vec3,
+	normal: spatial.Vec3,
+	radius: f32,
+	segments: u32,
+	color: render.Color,
+) {
+	let n = if segments < 6u32 { 6u32 } else { segments }
+	let r = if radius < 0.001f32 { 0.001f32 } else { radius }
+	let (_axis, u, v) = ortho_basis(normal)
+	for i in 0u32..n {
+		let a0 = (i.to_f32() / n.to_f32()) * std.f32.TAU
+		let a1 = ((i + 1u32).to_f32() / n.to_f32()) * std.f32.TAU
+		let p0 = center.add(u.scale(std.f32.cos(a0) * r)).add(v.scale(std.f32.sin(a0) * r))
+		let p1 = center.add(u.scale(std.f32.cos(a1) * r)).add(v.scale(std.f32.sin(a1) * r))
+		g.draw_line(mut mesh, p0, p1, color)
+	}
+}
+
+/// Draws an XZ wireframe ground grid centered at `center` spanning `[-half_extent, +half_extent]`.
+pub fn diagnostics.DebugGizmos.draw_grid(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render_sky.ColorMesh,
+	center: spatial.Vec3,
+	half_extent: f32,
+	divisions: u32,
+	color: render.Color,
+) {
+	let divs = if divisions < 1u32 { 1u32 } else { divisions }
+	let he = if half_extent < 0.01f32 { 1.0f32 } else { half_extent }
+	let step = (he * 2.0f32) / divs.to_f32()
+	for i in 0u32..=divs {
+		let off = -he + i.to_f32() * step
+		// Line parallel to Z
+		g.draw_line(
+			mut mesh,
+			spatial.Vec3.new(center.x + off, center.y, center.z - he),
+			spatial.Vec3.new(center.x + off, center.y, center.z + he),
+			color,
+		)
+		// Line parallel to X
+		g.draw_line(
+			mut mesh,
+			spatial.Vec3.new(center.x - he, center.y, center.z + off),
+			spatial.Vec3.new(center.x + he, center.y, center.z + off),
+			color,
+		)
+	}
+}
+
+/// Draws a 3D wireframe capsule between hemisphere centers `p0` and `p1` with `radius`.
+pub fn diagnostics.DebugGizmos.draw_capsule(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render_sky.ColorMesh,
+	p0: spatial.Vec3,
+	p1: spatial.Vec3,
+	radius: f32,
+	segments: u32,
+	color: render.Color,
+) {
+	let n = if segments < 8u32 { 8u32 } else { segments }
+	let r = if radius < 0.001f32 { 0.001f32 } else { radius }
+	let delta = p1.sub(p0)
+	let (axis, u, v) = if delta.len() > 0.0001f32 {
+		ortho_basis(delta)
+	} else {
+		ortho_basis(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+	}
+	// End rings
+	g.draw_circle(mut mesh, p0, axis, r, n, color)
+	g.draw_circle(mut mesh, p1, axis, r, n, color)
+	// Four longitudinal struts
+	g.draw_line(mut mesh, p0.add(u.scale(r)), p1.add(u.scale(r)), color)
+	g.draw_line(mut mesh, p0.sub(u.scale(r)), p1.sub(u.scale(r)), color)
+	g.draw_line(mut mesh, p0.add(v.scale(r)), p1.add(v.scale(r)), color)
+	g.draw_line(mut mesh, p0.sub(v.scale(r)), p1.sub(v.scale(r)), color)
+	// Hemisphere cap arcs
+	let half_n = if n / 2u32 < 4u32 { 4u32 } else { n / 2u32 }
+	for i in 0u32..half_n {
+		let a0 = (i.to_f32() / half_n.to_f32()) * std.f32.PI
+		let a1 = ((i + 1u32).to_f32() / half_n.to_f32()) * std.f32.PI
+		let c0 = std.f32.cos(a0) * r
+		let s0 = std.f32.sin(a0) * r
+		let c1 = std.f32.cos(a1) * r
+		let s1 = std.f32.sin(a1) * r
+		// Top cap along u and v
+		g.draw_line(mut mesh, p1.add(u.scale(c0)).add(axis.scale(s0)), p1.add(u.scale(c1)).add(axis.scale(s1)), color)
+		g.draw_line(mut mesh, p1.add(v.scale(c0)).add(axis.scale(s0)), p1.add(v.scale(c1)).add(axis.scale(s1)), color)
+		// Bottom cap along u and v
+		g.draw_line(mut mesh, p0.add(u.scale(c0)).sub(axis.scale(s0)), p0.add(u.scale(c1)).sub(axis.scale(s1)), color)
+		g.draw_line(mut mesh, p0.add(v.scale(c0)).sub(axis.scale(s0)), p0.add(v.scale(c1)).sub(axis.scale(s1)), color)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 3. 2D Debug Gizmos Emitting Into `render.RenderWorld`
+// ---------------------------------------------------------------------------
+
+/// Emits 2D debug lines, rects, circles, arrows, and crosshairs directly into `render.RenderWorld`.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct diagnostics.DebugGizmos2D {
+	pub line_width: f32 = 0.008f32
+	pub segments_drawn: u64 = 0u64
+}
+
+pub fn diagnostics.DebugGizmos2D.new() -> diagnostics.DebugGizmos2D {
+	diagnostics.DebugGizmos2D {}
+}
+
+pub fn diagnostics.DebugGizmos2D.with_width(line_width: f32) -> diagnostics.DebugGizmos2D {
+	let w = if line_width < 0.001f32 { 0.001f32 } else { line_width }
+	diagnostics.DebugGizmos2D { line_width: w, segments_drawn: 0u64 }
+}
+
+pub fn diagnostics.DebugGizmos2D.draw_line(
+	mut g: diagnostics.DebugGizmos2D,
+	mut rw: render.RenderWorld,
+	a: spatial.Vec2,
+	b: spatial.Vec2,
+	color: render.Color,
+) {
+	let dx = b.x - a.x
+	let dy = b.y - a.y
+	let len = std.f32.sqrt(dx * dx + dy * dy)
+	if len <= 0.00001f32 {
+		return ()
+	}
+	let hw = g.line_width * 0.5f32
+	let nx = (-dy / len) * hw
+	let ny = (dx / len) * hw
+	rw.push_poly_2d(
+		a.x + nx, a.y + ny,
+		b.x + nx, b.y + ny,
+		b.x - nx, b.y - ny,
+		a.x - nx, a.y - ny,
+		render.TEX_WHITE,
+		0.0f32, 0.0f32, 1.0f32, 1.0f32,
+		color,
+		false,
+	)
+	g.segments_drawn += 1u64
+}
+
+pub fn diagnostics.DebugGizmos2D.draw_rect(
+	mut g: diagnostics.DebugGizmos2D,
+	mut rw: render.RenderWorld,
+	center: spatial.Vec2,
+	half_extents: spatial.Vec2,
+	color: render.Color,
+) {
+	let x0 = center.x - half_extents.x
+	let y0 = center.y - half_extents.y
+	let x1 = center.x + half_extents.x
+	let y1 = center.y + half_extents.y
+	let p00 = spatial.Vec2.new(x0, y0)
+	let p10 = spatial.Vec2.new(x1, y0)
+	let p11 = spatial.Vec2.new(x1, y1)
+	let p01 = spatial.Vec2.new(x0, y1)
+	g.draw_line(mut rw, p00, p10, color)
+	g.draw_line(mut rw, p10, p11, color)
+	g.draw_line(mut rw, p11, p01, color)
+	g.draw_line(mut rw, p01, p00, color)
+}
+
+pub fn diagnostics.DebugGizmos2D.draw_circle(
+	mut g: diagnostics.DebugGizmos2D,
+	mut rw: render.RenderWorld,
+	center: spatial.Vec2,
+	radius: f32,
+	segments: u32,
+	color: render.Color,
+) {
+	let n = if segments < 6u32 { 6u32 } else { segments }
+	let r = if radius < 0.001f32 { 0.001f32 } else { radius }
+	for i in 0u32..n {
+		let a0 = (i.to_f32() / n.to_f32()) * std.f32.TAU
+		let a1 = ((i + 1u32).to_f32() / n.to_f32()) * std.f32.TAU
+		let p0 = spatial.Vec2.new(center.x + std.f32.cos(a0) * r, center.y + std.f32.sin(a0) * r)
+		let p1 = spatial.Vec2.new(center.x + std.f32.cos(a1) * r, center.y + std.f32.sin(a1) * r)
+		g.draw_line(mut rw, p0, p1, color)
+	}
+}
+
+pub fn diagnostics.DebugGizmos2D.draw_arrow(
+	mut g: diagnostics.DebugGizmos2D,
+	mut rw: render.RenderWorld,
+	start: spatial.Vec2,
+	end: spatial.Vec2,
+	color: render.Color,
+) {
+	let delta = end.sub(start)
+	let len = delta.len()
+	if len <= 0.00001f32 {
+		return ()
+	}
+	g.draw_line(mut rw, start, end, color)
+	let ux = delta.x / len
+	let uy = delta.y / len
+	let px = -uy
+	let py = ux
+	let head = std.f32.min(len * 0.28f32, 0.12f32)
+	let wing = head * 0.55f32
+	let bx = end.x - ux * head
+	let by = end.y - uy * head
+	g.draw_line(mut rw, end, spatial.Vec2.new(bx + px * wing, by + py * wing), color)
+	g.draw_line(mut rw, end, spatial.Vec2.new(bx - px * wing, by - py * wing), color)
+}
+
+pub fn diagnostics.DebugGizmos2D.draw_crosshair(
+	mut g: diagnostics.DebugGizmos2D,
+	mut rw: render.RenderWorld,
+	center: spatial.Vec2,
+	size: f32,
+	color: render.Color,
+) {
+	let h = if size < 0.002f32 { 0.02f32 } else { size * 0.5f32 }
+	g.draw_line(mut rw, spatial.Vec2.new(center.x - h, center.y), spatial.Vec2.new(center.x + h, center.y), color)
+	g.draw_line(mut rw, spatial.Vec2.new(center.x, center.y - h), spatial.Vec2.new(center.x, center.y + h), color)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Structured Logger with Module-Prefix Filter Rules & Ring Buffer Export
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum diagnostics.LogLevel {
+	Trace
+	Debug
+	Info
+	Warn
+	Error
+}
+
+pub fn diagnostics.LogLevel.rank(lvl: diagnostics.LogLevel) -> u8 {
+	match lvl {
+		.Trace => 0u8,
+		.Debug => 1u8,
+		.Info => 2u8,
+		.Warn => 3u8,
+		.Error => 4u8,
+	}
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+	let out = std.bytes.Bytes.with_capacity(s.len())
+	for i in 0u64..s.len() {
+		let b = s.byte(i)
+		if b >= 65u8 && b <= 90u8 {
+			out.push_byte(b + 32u8)
+		} else {
+			out.push_byte(b)
+		}
+	}
+	try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn diagnostics.LogLevel.parse(s: str) -> Option<diagnostics.LogLevel> {
+	let low = to_ascii_lower(s.trim())
+	if low == "trace" {
+		.Some(.Trace)
+	} else if low == "debug" {
+		.Some(.Debug)
+	} else if low == "info" {
+		.Some(.Info)
+	} else if low == "warn" || low == "warning" {
+		.Some(.Warn)
+	} else if low == "error" || low == "err" {
+		.Some(.Error)
+	} else {
+		.None
+	}
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct diagnostics.LogRule {
+	pub module_prefix: str
+	pub level: diagnostics.LogLevel
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct diagnostics.LogEntry {
+	pub seq: u64
+	pub tick: u64
+	pub level: diagnostics.LogLevel
+	pub module: str
+	pub message: str
+}
+
+/// Ring-buffered structured logger supporting `RUST_LOG`-style filter directives
+/// such as `"render=debug,net=trace,info"`.
+pub struct diagnostics.Logger {
+	pub default_level: diagnostics.LogLevel
+	pub rules: Vec<diagnostics.LogRule>
+	pub max_entries: u64
+	pub entries: Vec<diagnostics.LogEntry>
+	pub write_idx: u64
+	pub total_logged: u64
+}
+
+pub fn diagnostics.Logger.new(max_entries: u64) -> diagnostics.Logger {
+	let cap = if max_entries == 0u64 { 256u64 } else { max_entries }
+	diagnostics.Logger {
+		default_level: .Info,
+		rules: [],
+		max_entries: cap,
+		entries: [],
+		write_idx: 0u64,
+		total_logged: 0u64,
+	}
+}
+
+/// Applies a comma-separated filter spec (e.g. `"render=debug,net=trace,info"`).
+pub fn diagnostics.Logger.set_filter(mut log: diagnostics.Logger, spec: str) {
+	log.rules.clear()
+	let parts = spec.split(",")
+	for i in 0u64..parts.len() {
+		let tok = parts[i].trim()
+		if tok.is_empty() { continue }
+		let eq_pos = try { tok.find("=")? } catch { std.NotFound => tok.len() }
+		if eq_pos < tok.len() {
+			let prefix = tok[0u64..eq_pos].trim()
+			let lvl_str = tok[(eq_pos + 1u64)..tok.len()].trim()
+			if !prefix.is_empty() {
+				if diagnostics.LogLevel.parse(lvl_str) is .Some(lvl) {
+					log.rules.push(diagnostics.LogRule { module_prefix: prefix, level: lvl })
+				}
+			}
+		} else {
+			if diagnostics.LogLevel.parse(tok) is .Some(lvl) {
+				log.default_level = lvl
+			}
+		}
+	}
+}
+
+pub fn diagnostics.Logger.from_filter(spec: str, max_entries: u64) -> diagnostics.Logger {
+	let log = diagnostics.Logger.new(max_entries)
+	log.set_filter(spec)
+	log
+}
+
+priv fn module_matches_prefix(module: str, prefix: str) -> bool {
+	if module == prefix {
+		return true
+	}
+	if !module.starts_with(prefix) {
+		return false
+	}
+	let next_b = module.byte(prefix.len())
+	next_b == 46u8 || next_b == 58u8 || next_b == 47u8 // '.', ':', '/'
+}
+
+pub fn diagnostics.Logger.effective_level(log: diagnostics.Logger, module: str) -> diagnostics.LogLevel {
+	let best_len: u64 = 0u64
+	let best_lvl = log.default_level
+	let matched = false
+	for i in 0u64..log.rules.len() {
+		let r = log.rules[i]
+		if module_matches_prefix(module, r.module_prefix) {
+			if !matched || r.module_prefix.len() >= best_len {
+				best_len = r.module_prefix.len()
+				best_lvl = r.level
+				matched = true
+			}
+		}
+	}
+	best_lvl
+}
+
+pub fn diagnostics.Logger.is_enabled(log: diagnostics.Logger, module: str, level: diagnostics.LogLevel) -> bool {
+	let min_lvl = log.effective_level(module)
+	level.rank() >= min_lvl.rank()
+}
+
+pub fn diagnostics.Logger.log(
+	mut log: diagnostics.Logger,
+	tick: u64,
+	level: diagnostics.LogLevel,
+	module: str,
+	message: str,
+) -> bool {
+	if !log.is_enabled(module, level) {
+		return false
+	}
+	log.total_logged += 1u64
+	let entry = diagnostics.LogEntry {
+		seq: log.total_logged,
+		tick: tick,
+		level: level,
+		module: module.clone(),
+		message: message.clone(),
+	}
+	if log.entries.len() < log.max_entries {
+		log.entries.push(move entry)
+	} else {
+		log.entries[log.write_idx] = move entry
+	}
+	log.write_idx = (log.write_idx + 1u64) % log.max_entries
+	true
+}
+
+pub fn diagnostics.Logger.trace(mut log: diagnostics.Logger, tick: u64, module: str, message: str) -> bool {
+	log.log(tick, .Trace, module, message)
+}
+
+pub fn diagnostics.Logger.debug(mut log: diagnostics.Logger, tick: u64, module: str, message: str) -> bool {
+	log.log(tick, .Debug, module, message)
+}
+
+pub fn diagnostics.Logger.info(mut log: diagnostics.Logger, tick: u64, module: str, message: str) -> bool {
+	log.log(tick, .Info, module, message)
+}
+
+pub fn diagnostics.Logger.warn(mut log: diagnostics.Logger, tick: u64, module: str, message: str) -> bool {
+	log.log(tick, .Warn, module, message)
+}
+
+pub fn diagnostics.Logger.error(mut log: diagnostics.Logger, tick: u64, module: str, message: str) -> bool {
+	log.log(tick, .Error, module, message)
+}
+
+/// Exports ring-buffered log entries in chronological order (oldest to newest).
+pub fn diagnostics.Logger.export_entries(log: diagnostics.Logger) -> Vec<diagnostics.LogEntry> {
+	let n = log.entries.len()
+	let out: Vec<diagnostics.LogEntry> = Vec.with_capacity<diagnostics.LogEntry>(n)
+	if n == 0u64 {
+		return out
+	}
+	let start = if n < log.max_entries { 0u64 } else { log.write_idx }
+	for offset in 0u64..n {
+		let idx = (start + offset) % n
+		out.push(log.entries[idx].clone())
+	}
+	out
+}
+
+pub fn diagnostics.Logger.export_json(log: diagnostics.Logger) -> str {
+	std.json.encode(log.export_entries())
+}
+
+// ---------------------------------------------------------------------------
+// 5. DiagnosticsStore (Named Rolling Metrics with Avg / Min / Max / P95)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct diagnostics.MetricStats {
+	pub count: u64
+	pub latest: f64
+	pub avg: f64
+	pub min: f64
+	pub max: f64
+	pub p95: f64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct diagnostics.MetricSeries {
+	pub name: str
+	pub capacity: u64
+	pub samples: Vec<f64>
+	pub write_idx: u64
+	pub total_samples: u64
+}
+
+/// Stores named rolling numeric metrics (`fps`, `frame_time_ms`, `entity_count`,
+/// `table_count`, `asset_count`, and custom counters) with avg/min/max/p95 statistics.
+pub struct diagnostics.DiagnosticsStore {
+	pub default_capacity: u64
+	pub series: Map<str, diagnostics.MetricSeries>
+	pub order: Vec<str>
+}
+
+pub fn diagnostics.DiagnosticsStore.new(default_capacity: u64) -> diagnostics.DiagnosticsStore {
+	let cap = if default_capacity == 0u64 { 120u64 } else { default_capacity }
+	diagnostics.DiagnosticsStore {
+		default_capacity: cap,
+		series: Map.new<str, diagnostics.MetricSeries>(),
+		order: [],
+	}
+}
+
+pub fn diagnostics.DiagnosticsStore.record(mut store: diagnostics.DiagnosticsStore, name: str, value: f64) {
+	let s = match store.series.lookup(name) {
+		.Some(existing) => existing,
+		.None => {
+			store.order.push(name.clone())
+			diagnostics.MetricSeries {
+				name: name.clone(),
+				capacity: store.default_capacity,
+				samples: Vec.with_capacity<f64>(store.default_capacity),
+				write_idx: 0u64,
+				total_samples: 0u64,
+			}
+		}
+	}
+	if s.samples.len() < s.capacity {
+		s.samples.push(value)
+	} else {
+		s.samples[s.write_idx] = value
+	}
+	s.write_idx = (s.write_idx + 1u64) % s.capacity
+	s.total_samples += 1u64
+	store.series.insert(name.clone(), move s)
+}
+
+pub fn diagnostics.DiagnosticsStore.increment(mut store: diagnostics.DiagnosticsStore, name: str, delta: f64) {
+	let prev = store.latest(name) ?? 0.0
+	store.record(name, prev + delta)
+}
+
+/// Records standard engine diagnostics (`fps`, `frame_time_ms`, `entity_count`, `table_count`, `asset_count`, `est_bytes`).
+pub fn diagnostics.DiagnosticsStore.record_frame_metrics(
+	mut store: diagnostics.DiagnosticsStore,
+	metrics: diagnostics.FrameMetrics,
+	asset_count: u64,
+) {
+	let frame_ms = metrics.frame_us.to_f64() / 1000.0
+	let fps = if metrics.frame_us > 0u64 { 1_000_000.0 / metrics.frame_us.to_f64() } else { 0.0 }
+	store.record("fps", fps)
+	store.record("frame_time_ms", frame_ms)
+	store.record("entity_count", metrics.entity_count.to_f64())
+	store.record("table_count", metrics.table_count.to_f64())
+	store.record("asset_count", asset_count.to_f64())
+	store.record("est_bytes", metrics.est_bytes.to_f64())
+}
+
+pub fn diagnostics.DiagnosticsStore.latest(store: diagnostics.DiagnosticsStore, name: str) -> Option<f64> {
+	let .Some(s) = store.series.lookup(name) else {
+		return .None
+	}
+	let n = s.samples.len()
+	if n == 0u64 {
+		return .None
+	}
+	let last = if s.write_idx == 0u64 { n - 1u64 } else { s.write_idx - 1u64 }
+	.Some(s.samples[last])
+}
+
+priv fn sort_f64_insertion(mut vals: Vec<f64>) {
+	let n = vals.len()
+	for i in 1u64..n {
+		let key = vals[i]
+		let j = i
+		while j > 0u64 && vals[j - 1u64] > key {
+			vals[j] = vals[j - 1u64]
+			j -= 1u64
+		}
+		vals[j] = key
+	}
+}
+
+pub fn diagnostics.DiagnosticsStore.stats(store: diagnostics.DiagnosticsStore, name: str) -> Option<diagnostics.MetricStats> {
+	let .Some(s) = store.series.lookup(name) else {
+		return .None
+	}
+	let n = s.samples.len()
+	if n == 0u64 {
+		return .None
+	}
+	let last_idx = if s.write_idx == 0u64 { n - 1u64 } else { s.write_idx - 1u64 }
+	let latest = s.samples[last_idx]
+	let sum = 0.0
+	let lo = s.samples[0]
+	let hi = s.samples[0]
+	let sorted: Vec<f64> = Vec.with_capacity<f64>(n)
+	for i in 0u64..n {
+		let v = s.samples[i]
+		sum += v
+		if v < lo { lo = v }
+		if v > hi { hi = v }
+		sorted.push(v)
+	}
+	sort_f64_insertion(mut sorted)
+	let rank = ((n - 1u64) * 95u64 + 99u64) / 100u64
+	let idx = if rank >= n { n - 1u64 } else { rank }
+	.Some(diagnostics.MetricStats {
+		count: n,
+		latest: latest,
+		avg: sum / n.to_f64(),
+		min: lo,
+		max: hi,
+		p95: sorted[idx],
+	})
+}
+
+pub fn diagnostics.DiagnosticsStore.avg(store: diagnostics.DiagnosticsStore, name: str) -> f64 {
+	match store.stats(name) { .Some(st) => st.avg, .None => 0.0 }
+}
+
+pub fn diagnostics.DiagnosticsStore.min(store: diagnostics.DiagnosticsStore, name: str) -> f64 {
+	match store.stats(name) { .Some(st) => st.min, .None => 0.0 }
+}
+
+pub fn diagnostics.DiagnosticsStore.max(store: diagnostics.DiagnosticsStore, name: str) -> f64 {
+	match store.stats(name) { .Some(st) => st.max, .None => 0.0 }
+}
+
+pub fn diagnostics.DiagnosticsStore.p95(store: diagnostics.DiagnosticsStore, name: str) -> f64 {
+	match store.stats(name) { .Some(st) => st.p95, .None => 0.0 }
+}
+
+pub fn diagnostics.DiagnosticsStore.metric_names(store: diagnostics.DiagnosticsStore) -> Vec<str> {
+	store.order.clone()
 }

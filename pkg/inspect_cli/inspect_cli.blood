@@ -17,6 +17,10 @@ pub fn inspect_cli.build_request(cmd: str, arg1: str) -> Option<str> {
 		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.undo" }))
 	} else if cmd == "redo" {
 		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.redo" }))
+	} else if cmd == "hierarchy" {
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.hierarchy" }))
+	} else if cmd == "viewport" {
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.viewport_frame" }))
 	} else {
 		.None
 	}
@@ -25,7 +29,7 @@ pub fn inspect_cli.build_request(cmd: str, arg1: str) -> Option<str> {
 priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
 	let args = std.os.args()
 	if args.is_empty() {
-		std.sys.Stdio.write_out("usage: inspect_cli <schema|entities|snapshot|spawn|step [N]|undo|redo|inspect-trace <path>>\n")?
+		std.sys.Stdio.write_out("usage: inspect_cli <schema|entities|snapshot|spawn|step [N]|undo|redo|hierarchy|viewport|inspect-trace <path>>\n")?
 		return 0u8
 	}
 	let cmd = args[0]

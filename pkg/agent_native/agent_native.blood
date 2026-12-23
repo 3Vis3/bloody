@@ -24,20 +24,71 @@ pub fn agent_native.process_rpc_lines<W: ecs.Reflect>(
 	responses
 }
 
-/// Serves newline-delimited JSON-RPC over stdin/stdout for live coding-agent inspection.
+/// Processes newline-delimited JSON-RPC interactively over stdin/stdout, flushing each response
+/// as soon as a complete request line arrives without waiting for EOF.
+pub fn agent_native.serve_stdio_interactive<W: ecs.Reflect>(
+	mut session: agent.AgentSession,
+	mut w: W,
+	mut tick: u64,
+	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+	let buf = std.bytes.Bytes.with_capacity(1024u64)
+	while true {
+		let got = std.sys.Stdio.read_in(mut buf)?
+		// Drain every complete newline-delimited request immediately
+		while true {
+			let v = buf.view_of()
+			let nl_pos: i64 = -1i64
+			for k in 0u64..v.len() {
+				if v[k] == 10u8 {
+					nl_pos = k.to_i64()
+					break
+				}
+			}
+			if nl_pos < 0i64 { break }
+			let nl = nl_pos.to_u64()
+			let line_bytes = std.bytes.Bytes.with_capacity(nl)
+			for k in 0u64..nl {
+				if v[k] != 13u8 { line_bytes.push_byte(v[k]) }
+			}
+			let rem = std.bytes.Bytes.with_capacity(v.len() - nl - 1u64)
+			for k in (nl + 1u64)..v.len() { rem.push_byte(v[k]) }
+			buf = rem
+
+			let line_opt: Option<str> = try { Option.Some(line_bytes.to_str()?) } catch { std.Malformed { .. } => Option.None }
+			let trimmed = match line_opt { .Some(s) => s.trim(), .None => "" }
+			if !trimmed.is_empty() {
+				let out = agent.dispatch_rpc(mut session, mut w, trimmed, tick)
+				if out.control is .Some(ctrl) {
+					on_control(mut w, move ctrl, mut tick)
+				}
+				std.sys.Stdio.write_out("${out.response_json}\n")?
+			}
+		}
+		if got == 0u64 { break }
+	}
+	// Process any trailing line without a final newline at EOF
+	if buf.len() > 0u64 {
+		let tail_opt: Option<str> = try { Option.Some(buf.to_str()?) } catch { std.Malformed { .. } => Option.None }
+		let trimmed = match tail_opt { .Some(s) => s.trim(), .None => "" }
+		if !trimmed.is_empty() {
+			let out = agent.dispatch_rpc(mut session, mut w, trimmed, tick)
+			if out.control is .Some(ctrl) {
+				on_control(mut w, move ctrl, mut tick)
+			}
+			std.sys.Stdio.write_out("${out.response_json}\n")?
+		}
+	}
+}
+
+/// Serves newline-delimited JSON-RPC over stdin/stdout line-by-line for live coding-agent inspection.
 pub fn agent_native.serve_stdio<W: ecs.Reflect>(
 	mut session: agent.AgentSession,
 	mut w: W,
 	mut tick: u64,
 	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
-	let buf = std.bytes.Bytes.new()
-	while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
-	let text = try { buf.to_str()? } catch { std.Malformed { .. } => "{}" }
-	let resps = agent_native.process_rpc_lines(mut session, mut w, text, mut tick, on_control)
-	for i in 0..resps.len() {
-		std.sys.Stdio.write_out("${resps[i]}\n")?
-	}
+	agent_native.serve_stdio_interactive(mut session, mut w, mut tick, on_control)?
 }
 
 @derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
@@ -64,4 +115,28 @@ test "agent_native processes batched JSON-RPC lines with control callbacks" {
 	assert(resps.len() == 2u64)
 	assert(tick == 3u64)
 	assert(w.entities.live_count == 1u64)
+}
+
+test "agent_native serve_stdio_interactive processes newline-delimited RPC interactively over Stdio.Capture" {
+	provide { std.sys.Stdio.Capture } {
+		let w = PingWorld { entities: ecs.Entities.new(), pings: ecs.Dense.new<PingComp>() }
+		let session = agent.AgentSession.new()
+		let tick: u64 = 0u64
+		let req1 = std.json.encode(agent.RpcRequest { id: 1u64, method: "world.spawn" })
+		let req2 = std.json.encode(agent.RpcRequest { id: 2u64, method: "sim.step", params_json: "{\"ticks\":4}" })
+		std.sys.Stdio.Capture.feed_text("${req1}\n${req2}\n")
+		agent_native.serve_stdio_interactive(mut session, mut w, mut tick) { mut _w, move ctrl, mut t =>
+			match ctrl {
+				agent.ControlAction.Step { ticks } => { t = t + ticks }
+				agent.ControlAction.InjectInput { .. } => {}
+			}
+		}?
+		assert(tick == 4u64)
+		assert(w.entities.live_count == 1u64)
+		let out = std.sys.Stdio.Capture.stdout_text()?
+		let lines = out.trim().lines()
+		assert(lines.len() == 2u64)
+		assert(std.json.decode<agent.RpcResponse>(lines[0])?.ok)
+		assert(std.json.decode<agent.RpcResponse>(lines[1])?.ok)
+	}
 }

@@ -7,6 +7,8 @@ pub enum agent.Transaction {
 	Despawn { pub entity: ecs.Entity }
 	SetComponent { pub table_idx: u64, pub entity: ecs.Entity, pub json: str }
 	SetComponentByName { pub table_name: str, pub entity: ecs.Entity, pub json: str }
+	RemoveComponent { pub table_idx: u64, pub entity: ecs.Entity }
+	RemoveComponentByName { pub table_name: str, pub entity: ecs.Entity }
 	RestoreSnapshot { pub snapshot_json: str }
 	LoadScene { pub scene_json: str }
 }
@@ -20,12 +22,22 @@ pub enum agent.ControlAction {
 
 @derive(std.Eq, std.Show, std.Json)
 pub enum agent.HistoryEntry {
+	UndoSpawn {
+		pub label: str
+		pub entity: ecs.Entity
+	}
 	RowDelta {
 		pub label: str
 		pub table_idx: u64
 		pub entity: ecs.Entity
 		pub prev_json: Option<str>
 		pub next_json: str
+	}
+	RowRemoved {
+		pub label: str
+		pub table_idx: u64
+		pub entity: ecs.Entity
+		pub prev_json: str
 	}
 	FullSnapshot {
 		pub label: str
@@ -58,6 +70,45 @@ pub struct agent.TxResult {
 	pub message: str = ""
 }
 
+/// Removes a single entity row from table `table_idx` using `ecs.Reflect` without touching other rows.
+pub fn agent.remove_component_row<W: ecs.Reflect>(
+	mut w: W,
+	table_idx: u64,
+	entity: ecs.Entity,
+	tick: u64,
+) -> bool {
+	if !ecs.Reflect.has_entity(w, table_idx, entity) {
+		return false
+	}
+	let .Some(info) = ecs.Reflect.table_info(w, table_idx) else {
+		return false
+	}
+	if info.storage == "relation" {
+		return ecs.Reflect.set_json(mut w, table_idx, entity, "[]", tick)
+	}
+	let packed = ecs.Reflect.pack_table(w, table_idx)
+	let .Some(pt) = ecs.packed_table_decode(packed.view_of()) else {
+		return false
+	}
+	let ents: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(pt.entities.len())
+	let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(pt.blobs.len())
+	let removed = false
+	for i in 0u64..pt.entities.len() {
+		if pt.entities[i] == entity {
+			removed = true
+		} else {
+			ents.push(pt.entities[i])
+			blobs.push(pt.blobs[i].clone())
+		}
+	}
+	if !removed {
+		return false
+	}
+	let next_epoch = if tick > pt.epoch { tick } else { pt.epoch + 1u64 }
+	let repacked = ecs.packed_table_encode(next_epoch, ents, blobs)
+	ecs.Reflect.unpack_table(mut w, table_idx, repacked.view_of(), tick)
+}
+
 pub fn agent.apply_transaction<W: ecs.Reflect>(
 	mut session: agent.AgentSession,
 	mut w: W,
@@ -65,32 +116,26 @@ pub fn agent.apply_transaction<W: ecs.Reflect>(
 	tick: u64,
 ) -> agent.TxResult {
 	match tx {
+		agent.Transaction.Spawn => {
+			let e = ecs.Reflect.spawn_entity(mut w)
+			session.undo_stack.push(agent.HistoryEntry.UndoSpawn {
+				label: "spawned",
+				entity: e,
+			})
+			session.redo_stack.clear()
+			session.tx_count += 1u64
+			return agent.TxResult { ok: true, spawned: .Some(e), message: "spawned" }
+		}
 		agent.Transaction.SetComponent { table_idx, entity, json } => {
 			let prev = ecs.Reflect.get_json(w, table_idx, entity)
-			if prev.is_some() {
-				let ok = ecs.Reflect.set_json(mut w, table_idx, entity, json, tick)
-				if ok {
-					session.undo_stack.push(agent.HistoryEntry.RowDelta {
-						label: "updated",
-						table_idx: table_idx,
-						entity: entity,
-						prev_json: prev,
-						next_json: json.clone(),
-					})
-					session.redo_stack.clear()
-					session.tx_count += 1u64
-				}
-				return agent.TxResult { ok: ok, spawned: .None, message: if ok { "updated" } else { "invalid_table_or_json" } }
-			}
-			// Inserting a row that did not exist before: capture pre-insert snapshot for clean undo
-			let before = ecs.Reflect.snapshot_json(w)
 			let ok = ecs.Reflect.set_json(mut w, table_idx, entity, json, tick)
 			if ok {
-				let after = ecs.Reflect.snapshot_json(w)
-				session.undo_stack.push(agent.HistoryEntry.FullSnapshot {
-					label: "inserted",
-					before_json: before,
-					after_json: after,
+				session.undo_stack.push(agent.HistoryEntry.RowDelta {
+					label: if prev.is_some() { "updated" } else { "inserted" },
+					table_idx: table_idx,
+					entity: entity,
+					prev_json: prev,
+					next_json: json.clone(),
 				})
 				session.redo_stack.clear()
 				session.tx_count += 1u64
@@ -108,14 +153,38 @@ pub fn agent.apply_transaction<W: ecs.Reflect>(
 				tick,
 			)
 		}
+		agent.Transaction.RemoveComponent { table_idx, entity } => {
+			let .Some(prev) = ecs.Reflect.get_json(w, table_idx, entity) else {
+				return agent.TxResult { ok: false, spawned: .None, message: "not_found" }
+			}
+			let ok = agent.remove_component_row(mut w, table_idx, entity, tick)
+			if ok {
+				session.undo_stack.push(agent.HistoryEntry.RowRemoved {
+					label: "removed",
+					table_idx: table_idx,
+					entity: entity,
+					prev_json: prev,
+				})
+				session.redo_stack.clear()
+				session.tx_count += 1u64
+			}
+			return agent.TxResult { ok: ok, spawned: .None, message: if ok { "removed" } else { "remove_failed" } }
+		}
+		agent.Transaction.RemoveComponentByName { table_name, entity } => {
+			let .Some(table_idx) = ecs.find_table_by_name(w, table_name) else {
+				return agent.TxResult { ok: false, spawned: .None, message: "unknown_table:${table_name}" }
+			}
+			return agent.apply_transaction(
+				mut session,
+				mut w,
+				agent.Transaction.RemoveComponent { table_idx: table_idx, entity: entity },
+				tick,
+			)
+		}
 		_ => {}
 	}
 	let before = ecs.Reflect.snapshot_json(w)
 	let res = match tx {
-		agent.Transaction.Spawn => {
-			let e = ecs.Reflect.spawn_entity(mut w)
-			agent.TxResult { ok: true, spawned: .Some(e), message: "spawned" }
-		}
 		agent.Transaction.Despawn { entity } => {
 			let ok = ecs.Reflect.despawn_entity(mut w, entity, tick)
 			agent.TxResult { ok: ok, spawned: .None, message: if ok { "despawned" } else { "not_found" } }
@@ -146,10 +215,12 @@ pub fn agent.apply_transaction<W: ecs.Reflect>(
 pub fn agent.undo<W: ecs.Reflect>(mut session: agent.AgentSession, mut w: W, tick: u64) -> bool {
 	let entry = session.undo_stack.pop() catch { std.NotFound { .. } => return false }
 	let ok = match entry {
+		agent.HistoryEntry.UndoSpawn { entity, .. } => ecs.Reflect.despawn_entity(mut w, entity, tick),
 		agent.HistoryEntry.RowDelta { table_idx, entity, prev_json, .. } => match prev_json {
 			.Some(pj) => ecs.Reflect.set_json(mut w, table_idx, entity, pj, tick),
-			.None => false,
+			.None => agent.remove_component_row(mut w, table_idx, entity, tick),
 		},
+		agent.HistoryEntry.RowRemoved { table_idx, entity, prev_json, .. } => ecs.Reflect.set_json(mut w, table_idx, entity, prev_json, tick),
 		agent.HistoryEntry.FullSnapshot { before_json, .. } => ecs.Reflect.restore_json(mut w, before_json, tick),
 	}
 	if ok {
@@ -160,12 +231,19 @@ pub fn agent.undo<W: ecs.Reflect>(mut session: agent.AgentSession, mut w: W, tic
 
 pub fn agent.redo<W: ecs.Reflect>(mut session: agent.AgentSession, mut w: W, tick: u64) -> bool {
 	let entry = session.redo_stack.pop() catch { std.NotFound { .. } => return false }
+	let next_entry = entry.clone()
 	let ok = match entry {
+		agent.HistoryEntry.UndoSpawn { label, .. } => {
+			let new_e = ecs.Reflect.spawn_entity(mut w)
+			next_entry = agent.HistoryEntry.UndoSpawn { label: label, entity: new_e }
+			true
+		}
 		agent.HistoryEntry.RowDelta { table_idx, entity, next_json, .. } => ecs.Reflect.set_json(mut w, table_idx, entity, next_json, tick),
+		agent.HistoryEntry.RowRemoved { table_idx, entity, .. } => agent.remove_component_row(mut w, table_idx, entity, tick),
 		agent.HistoryEntry.FullSnapshot { after_json, .. } => ecs.Reflect.restore_json(mut w, after_json, tick),
 	}
 	if ok {
-		session.undo_stack.push(entry)
+		session.undo_stack.push(next_entry)
 	}
 	ok
 }
@@ -180,6 +258,7 @@ pub struct agent.RpcRequest {
 	pub id: u64 = 1u64
 	pub method: str
 	pub params_json: str = "{}"
+	pub auth_token: str = ""
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -189,6 +268,58 @@ pub struct agent.RpcResponse {
 	pub ok: bool
 	pub result_json: str = ""
 	pub error: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.RemoveComponentParams {
+	pub table_name: str
+	pub entity: ecs.Entity
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.HierarchyLink {
+	pub child: ecs.Entity
+	pub parent: ecs.Entity
+	pub relation: str = "child_of"
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.ApplyTransformParams {
+	pub entity: ecs.Entity
+	pub table_name: str = ""
+	pub mode: str = "translate"
+	pub dx: f32 = 0.0f32
+	pub dy: f32 = 0.0f32
+	pub dz: f32 = 0.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct agent.PickEntityParams {
+	pub ox: f32 = 0.0f32
+	pub oy: f32 = 0.0f32
+	pub oz: f32 = 0.0f32
+	pub dx: f32 = 0.0f32
+	pub dy: f32 = 0.0f32
+	pub dz: f32 = -1.0f32
+	pub max_dist: f32 = 1000.0f32
+	pub default_radius: f32 = 0.75f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct agent.PickEntityResult {
+	pub hit: bool = false
+	pub entity: Option<ecs.Entity> = .None
+	pub distance: f32 = 0.0f32
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.ViewportFrameResult {
+	pub has_frame: bool = false
+	pub format: str = ""
+	pub width: u32 = 0u32
+	pub height: u32 = 0u32
+	pub seq: u64 = 0u64
+	pub data_b64: str = ""
 }
 
 @derive(Copy, std.Eq, std.Show, std.Json)
@@ -256,6 +387,259 @@ priv fn make_err_resp(id: u64, err: str) -> str {
 		result_json: "",
 		error: err.clone(),
 	})
+}
+
+/// Finds the top-level JSON field value slice `[val_start, val_end)` for `"key"` inside an object `{...}`.
+priv fn json_find_top_value_span(raw: str, key: str) -> Option<(u64, u64)> {
+	let n = raw.len()
+	let i: u64 = 0u64
+	while i < n && raw.byte(i) != 123u8 { i += 1u64 } // '{'
+	if i >= n { return .None }
+	i += 1u64
+	let depth: u64 = 0u64
+	while i < n {
+		while i < n && (raw.byte(i) == 32u8 || raw.byte(i) == 9u8 || raw.byte(i) == 10u8 || raw.byte(i) == 13u8 || raw.byte(i) == 44u8) {
+			i += 1u64
+		}
+		if i >= n || raw.byte(i) == 125u8 { break } // '}'
+		if raw.byte(i) != 34u8 { return .None } // '"'
+		i += 1u64
+		let kstart = i
+		while i < n && raw.byte(i) != 34u8 {
+			if raw.byte(i) == 92u8 && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+		}
+		if i >= n { return .None }
+		let kend = i
+		let kname = raw[kstart..kend].clone()
+		i += 1u64
+		while i < n && raw.byte(i) != 58u8 { i += 1u64 } // ':'
+		if i >= n { return .None }
+		i += 1u64
+		while i < n && (raw.byte(i) == 32u8 || raw.byte(i) == 9u8 || raw.byte(i) == 10u8 || raw.byte(i) == 13u8) {
+			i += 1u64
+		}
+		let vstart = i
+		let in_str = false
+		depth = 0u64
+		while i < n {
+			let b = raw.byte(i)
+			if in_str {
+				if b == 92u8 && i + 1u64 < n { i += 2u64; continue }
+				if b == 34u8 { in_str = false }
+				i += 1u64
+			} else {
+				if b == 34u8 {
+					in_str = true
+					i += 1u64
+				} else if b == 123u8 || b == 91u8 {
+					depth += 1u64
+					i += 1u64
+				} else if b == 125u8 || b == 93u8 {
+					if depth == 0u64 { break }
+					depth -= 1u64
+					i += 1u64
+				} else if b == 44u8 && depth == 0u64 {
+					break
+				} else {
+					i += 1u64
+				}
+			}
+		}
+		let vend = i
+		while vend > vstart && (raw.byte(vend - 1u64) == 32u8 || raw.byte(vend - 1u64) == 9u8 || raw.byte(vend - 1u64) == 10u8 || raw.byte(vend - 1u64) == 13u8) {
+			vend -= 1u64
+		}
+		if kname == key {
+			return .Some((vstart, vend))
+		}
+	}
+	.None
+}
+
+priv fn json_get_f32(raw: str, key: str) -> Option<f32> {
+	let .Some((s, e)) = json_find_top_value_span(raw, key) else { return .None }
+	let slice = raw[s..e].clone()
+	try { .Some(std.json.decode<f32>(slice)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_patch_f32(raw: str, key: str, delta: f32) -> Option<str> {
+	let .Some((s, e)) = json_find_top_value_span(raw, key) else { return .None }
+	let slice = raw[s..e].clone()
+	let cur = try { std.json.decode<f32>(slice)? } catch { std.json.Bad { .. } => return .None }
+	let next_v = cur + delta
+	let enc = std.json.encode(next_v)
+	.Some("${raw[0u64..s]}${enc}${raw[e..raw.len()]}")
+}
+
+priv fn json_patch_f32_mul(raw: str, key: str, delta: f32) -> Option<str> {
+	let .Some((s, e)) = json_find_top_value_span(raw, key) else { return .None }
+	let slice = raw[s..e].clone()
+	let cur = try { std.json.decode<f32>(slice)? } catch { std.json.Bad { .. } => return .None }
+	let next_v = std.f32.max(0.05f32, cur + delta)
+	let enc = std.json.encode(next_v)
+	.Some("${raw[0u64..s]}${enc}${raw[e..raw.len()]}")
+}
+
+/// Extracts parent/child `ChildOf` links across relation tables in any `W: ecs.Reflect` world.
+pub fn agent.extract_hierarchy<W: ecs.Reflect>(w: W) -> Vec<agent.HierarchyLink> {
+	let out: Vec<agent.HierarchyLink> = []
+	let n = ecs.Reflect.table_count(w)
+	let ents = ecs.Reflect.live_entities(w)
+	for ti in 0u64..n {
+		let .Some(info) = ecs.Reflect.table_info(w, ti) else { continue }
+		if info.storage != "relation" && !info.name.contains("child") && !info.name.contains("parent") {
+			continue
+		}
+		for ei in 0u64..ents.len() {
+			let child = ents[ei]
+			let .Some(j) = ecs.Reflect.get_json(w, ti, child) else { continue }
+			if ecs.json_decode_val<Vec<ecs.Entity>>(j) is .Some(parents) {
+				for pi in 0u64..parents.len() {
+					out.push(agent.HierarchyLink { child: child, parent: parents[pi], relation: info.name.clone() })
+				}
+			} else if ecs.json_decode_val<ecs.Entity>(j) is .Some(parent) {
+				out.push(agent.HierarchyLink { child: child, parent: parent, relation: info.name.clone() })
+			}
+		}
+	}
+	out
+}
+
+/// Applies a translate, rotate, or scale transform delta to an entity's transform/position table
+/// through an undoable `SetComponentByName` transaction.
+pub fn agent.apply_transform_delta<W: ecs.Reflect>(
+	mut session: agent.AgentSession,
+	mut w: W,
+	p: agent.ApplyTransformParams,
+	tick: u64,
+) -> agent.TxResult {
+	let tcount = ecs.Reflect.table_count(w)
+	let target_name = p.table_name.clone()
+	let cur_json = ""
+	if !target_name.is_empty() {
+		let .Some(tidx) = ecs.find_table_by_name(w, target_name) else {
+			return agent.TxResult { ok: false, spawned: .None, message: "unknown_table:${target_name}" }
+		}
+		let .Some(j) = ecs.Reflect.get_json(w, tidx, p.entity) else {
+			return agent.TxResult { ok: false, spawned: .None, message: "not_found" }
+		}
+		cur_json = j
+	} else {
+		for ti in 0u64..tcount {
+			let .Some(info) = ecs.Reflect.table_info(w, ti) else { continue }
+			let .Some(j) = ecs.Reflect.get_json(w, ti, p.entity) else { continue }
+			if json_get_f32(j, "px").is_some() || json_get_f32(j, "x").is_some() || info.name.contains("transform") || info.name.contains("pos") {
+				target_name = info.name
+				cur_json = j
+				break
+			}
+		}
+	}
+	if target_name.is_empty() || cur_json.is_empty() {
+		return agent.TxResult { ok: false, spawned: .None, message: "no_transform_component" }
+	}
+	let patched = cur_json.clone()
+	let changed = false
+	if p.mode == "scale" {
+		if json_patch_f32_mul(patched, "sx", p.dx) is .Some(s1) { patched = s1; changed = true }
+		if json_patch_f32_mul(patched, "sy", p.dy) is .Some(s2) { patched = s2; changed = true }
+		if json_patch_f32_mul(patched, "sz", p.dz) is .Some(s3) { patched = s3; changed = true }
+		if !changed {
+			let uniform = if p.dx != 0.0f32 { p.dx } else if p.dy != 0.0f32 { p.dy } else { p.dz }
+			if json_patch_f32_mul(patched, "scale", uniform) is .Some(s4) { patched = s4; changed = true }
+		}
+	} else if p.mode == "rotate" {
+		if json_patch_f32(patched, "yaw", p.dy) is .Some(r1) { patched = r1; changed = true }
+		if json_patch_f32(patched, "pitch", p.dx) is .Some(r2) { patched = r2; changed = true }
+		if json_patch_f32(patched, "roll", p.dz) is .Some(r3) { patched = r3; changed = true }
+		if !changed {
+			if json_patch_f32(patched, "rx", p.dx) is .Some(r4) { patched = r4; changed = true }
+			if json_patch_f32(patched, "ry", p.dy) is .Some(r5) { patched = r5; changed = true }
+			if json_patch_f32(patched, "rz", p.dz) is .Some(r6) { patched = r6; changed = true }
+		}
+		if !changed {
+			if json_patch_f32(patched, "rot", p.dy + p.dx) is .Some(r7) { patched = r7; changed = true }
+		}
+	} else {
+		if json_patch_f32(patched, "px", p.dx) is .Some(t1) { patched = t1; changed = true }
+		if json_patch_f32(patched, "py", p.dy) is .Some(t2) { patched = t2; changed = true }
+		if json_patch_f32(patched, "pz", p.dz) is .Some(t3) { patched = t3; changed = true }
+		if !changed {
+			if json_patch_f32(patched, "x", p.dx) is .Some(t4) { patched = t4; changed = true }
+			if json_patch_f32(patched, "y", p.dy) is .Some(t5) { patched = t5; changed = true }
+			if json_patch_f32(patched, "z", p.dz) is .Some(t6) { patched = t6; changed = true }
+		}
+	}
+	if !changed {
+		return agent.TxResult { ok: false, spawned: .None, message: "no_matching_transform_fields" }
+	}
+	agent.apply_transaction(
+		mut session,
+		mut w,
+		agent.Transaction.SetComponentByName { table_name: target_name, entity: p.entity, json: patched },
+		tick,
+	)
+}
+
+/// Raycasts against live entities in `w` using their reflected transform/position fields (`px/py/pz` or `x/y/z`).
+pub fn agent.pick_entity_world<W: ecs.Reflect>(w: W, p: agent.PickEntityParams) -> agent.PickEntityResult {
+	let dir = spatial.Vec3.new(p.dx, p.dy, p.dz).normalize()
+	if dir.len() <= 0.0001f32 {
+		return agent.PickEntityResult {}
+	}
+	let origin = spatial.Vec3.new(p.ox, p.oy, p.oz)
+	let ents = ecs.Reflect.live_entities(w)
+	let tcount = ecs.Reflect.table_count(w)
+	let best_t = p.max_dist
+	let best_e: Option<ecs.Entity> = .None
+
+	for ei in 0u64..ents.len() {
+		let e = ents[ei]
+		let found_pos = false
+		let cx = 0.0f32
+		let cy = 0.0f32
+		let cz = 0.0f32
+		let rad = if p.default_radius > 0.05f32 { p.default_radius } else { 0.75f32 }
+		for ti in 0u64..tcount {
+			let .Some(j) = ecs.Reflect.get_json(w, ti, e) else { continue }
+			if json_get_f32(j, "px") is .Some(px) {
+				cx = px
+				cy = json_get_f32(j, "py") ?? 0.0f32
+				cz = json_get_f32(j, "pz") ?? 0.0f32
+				if json_get_f32(j, "scale") is .Some(sc) && sc > 0.05f32 { rad = sc * 0.75f32 }
+				if json_get_f32(j, "radius") is .Some(r) && r > 0.05f32 { rad = r }
+				found_pos = true
+				break
+			} else if json_get_f32(j, "x") is .Some(x) {
+				cx = x
+				cy = json_get_f32(j, "y") ?? 0.0f32
+				cz = json_get_f32(j, "z") ?? 0.0f32
+				if json_get_f32(j, "radius") is .Some(r) && r > 0.05f32 { rad = r }
+				found_pos = true
+				break
+			}
+		}
+		if !found_pos { continue }
+		// Ray-sphere intersection against bounding sphere at (cx, cy, cz) with radius `rad`
+		let oc = spatial.Vec3.new(cx - origin.x, cy - origin.y, cz - origin.z)
+		let tca = oc.dot(dir)
+		if tca < 0.0f32 { continue }
+		let d2 = oc.dot(oc) - tca * tca
+		let r2 = rad * rad
+		if d2 <= r2 {
+			let thc = std.f32.sqrt(r2 - d2)
+			let t_hit = if tca - thc >= 0.0f32 { tca - thc } else { tca + thc }
+			if t_hit >= 0.0f32 && t_hit < best_t {
+				best_t = t_hit
+				best_e = .Some(e)
+			}
+		}
+	}
+
+	match best_e {
+		.Some(e) => agent.PickEntityResult { hit: true, entity: .Some(e), distance: best_t },
+		.None => agent.PickEntityResult { hit: false, entity: .None, distance: 0.0f32 },
+	}
 }
 
 /// Dispatches one JSON-RPC line against any `W: ecs.Reflect` world.
@@ -384,6 +768,36 @@ pub fn agent.dispatch_rpc<W: ecs.Reflect>(
 			control: .Some(agent.ControlAction.InjectInput { frame: f }),
 		}
 	}
+	if req.method == "studio.hierarchy" {
+		let links = agent.extract_hierarchy(w)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(links)), control: .None }
+	}
+	if req.method == "studio.remove_component" {
+		let p = try { std.json.decode<agent.RemoveComponentParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		let res = agent.apply_transaction(
+			mut session,
+			mut w,
+			agent.Transaction.RemoveComponentByName { table_name: p.table_name, entity: p.entity },
+			tick,
+		)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+	}
+	if req.method == "studio.apply_transform" {
+		let p = try { std.json.decode<agent.ApplyTransformParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		let res = agent.apply_transform_delta(mut session, mut w, p, tick)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+	}
+	if req.method == "studio.pick_entity" {
+		let p = try { std.json.decode<agent.PickEntityParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		let hit = agent.pick_entity_world(w, p)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(hit)), control: .None }
+	}
 	agent.RpcDispatchOut {
 		response_json: make_err_resp(req.id, "unknown_method:${req.method}"),
 		control: .None,
@@ -455,4 +869,81 @@ test "agent transactions, undo/redo, and JSON-RPC dispatch over ecs.Reflect" {
 		5u64,
 	)
 	assert(r3.control == .Some(agent.ControlAction.Step { ticks: 5u64 }))
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct AgentXform {
+	pub px: f32
+	pub py: f32
+	pub pz: f32
+	pub scale: f32
+}
+
+@derive(ecs.World)
+priv struct StudioRpcTestWorld {
+	pub entities: ecs.Entities
+	pub transforms: ecs.Sparse<AgentXform>
+	pub child_of: ecs.Relation<ecs.ChildOf>
+}
+
+test "agent lightweight UndoSpawn, studio.hierarchy, studio.apply_transform, studio.pick_entity, and studio.remove_component" {
+	let w = StudioRpcTestWorld {
+		entities: ecs.Entities.new(),
+		transforms: ecs.Sparse.new<AgentXform>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+	}
+	let session = agent.AgentSession.new()
+
+	// 1. Spawn records lightweight UndoSpawn instead of FullSnapshot
+	let res_p = agent.apply_transaction(mut session, mut w, agent.Transaction.Spawn, 1u64)
+	let .Some(parent) = res_p.spawned else { assert(false); return () }
+	assert(session.undo_stack.len() == 1u64)
+	match session.undo_stack[0] {
+		agent.HistoryEntry.UndoSpawn { entity, .. } => assert(entity == parent),
+		_ => assert(false),
+	}
+	// Undo & redo UndoSpawn
+	assert(agent.undo(mut session, mut w, 2u64))
+	assert(!w.entities.is_alive(parent))
+	assert(agent.redo(mut session, mut w, 3u64))
+	let live = ecs.Reflect.live_entities(w)
+	assert(live.len() == 1u64)
+	let p_ent = live[0]
+
+	let res_c = agent.apply_transaction(mut session, mut w, agent.Transaction.Spawn, 4u64)
+	let .Some(child) = res_c.spawned else { assert(false); return () }
+	w.transforms.insert(p_ent, AgentXform { px: 0.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }, 4u64)
+	w.transforms.insert(child, AgentXform { px: 4.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }, 4u64)
+	let _ = w.child_of.add(child, p_ent, 4u64)
+
+	// 2. studio.hierarchy returns ChildOf link
+	let h_out = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 10u64, method: "studio.hierarchy" }), 5u64)
+	let h_resp = std.json.decode<agent.RpcResponse>(h_out.response_json)?
+	assert(h_resp.ok)
+	let links = std.json.decode<Vec<agent.HierarchyLink>>(h_resp.result_json)?
+	assert(links.len() == 1u64 && links[0].child == child && links[0].parent == p_ent)
+
+	// 3. studio.pick_entity hits p_ent along -Z ray
+	let pick_p = std.json.encode(agent.PickEntityParams { ox: 0.0f32, oy: 0.0f32, oz: 0.0f32, dx: 0.0f32, dy: 0.0f32, dz: -1.0f32 })
+	let pick_out = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 11u64, method: "studio.pick_entity", params_json: pick_p }), 5u64)
+	let pick_resp = std.json.decode<agent.RpcResponse>(pick_out.response_json)?
+	assert(pick_resp.ok)
+	let hit = std.json.decode<agent.PickEntityResult>(pick_resp.result_json)?
+	assert(hit.hit && hit.entity == .Some(p_ent) && hit.distance > 3.5f32 && hit.distance < 5.0f32)
+
+	// 4. studio.apply_transform translates p_ent and is undoable
+	let tr_p = std.json.encode(agent.ApplyTransformParams { entity: p_ent, mode: "translate", dx: 2.5f32, dy: -1.0f32, dz: 0.5f32 })
+	let tr_out = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 12u64, method: "studio.apply_transform", params_json: tr_p }), 6u64)
+	assert(std.json.decode<agent.RpcResponse>(tr_out.response_json)?.ok)
+	assert(w.transforms.get_cloned(p_ent) == .Some(AgentXform { px: 2.5f32, py: -1.0f32, pz: -4.5f32, scale: 1.0f32 }))
+	assert(agent.undo(mut session, mut w, 7u64))
+	assert(w.transforms.get_cloned(p_ent) == .Some(AgentXform { px: 0.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }))
+
+	// 5. studio.remove_component removes component and undo restores it
+	let rm_p = std.json.encode(agent.RemoveComponentParams { table_name: "transforms", entity: child })
+	let rm_out = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 13u64, method: "studio.remove_component", params_json: rm_p }), 8u64)
+	assert(std.json.decode<agent.RpcResponse>(rm_out.response_json)?.ok)
+	assert(w.transforms.get_cloned(child).is_none())
+	assert(agent.undo(mut session, mut w, 9u64))
+	assert(w.transforms.get_cloned(child) == .Some(AgentXform { px: 4.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }))
 }

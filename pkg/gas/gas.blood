@@ -11,6 +11,18 @@ pub const gas.PHASE_WINDUP: u32 = 1u32
 pub const gas.PHASE_ACTIVE: u32 = 2u32
 pub const gas.PHASE_RECOVERY: u32 = 3u32
 
+// Effect stacking policies
+pub const gas.STACK_NONE: u32 = 0u32
+pub const gas.STACK_REFRESH: u32 = 1u32
+pub const gas.STACK_ADD_STACK: u32 = 2u32
+
+// Gameplay cue event kinds
+pub const gas.CUE_WINDUP: u32 = 1u32
+pub const gas.CUE_ACTIVE: u32 = 2u32
+pub const gas.CUE_RECOVERY: u32 = 3u32
+pub const gas.CUE_COMPLETED: u32 = 4u32
+pub const gas.CUE_CANCELLED: u32 = 5u32
+
 // Sentinel indicating no granted tag
 pub const gas.TAG_NONE: u32 = 0u32
 
@@ -218,8 +230,8 @@ pub struct gas.Attribute {
 	pub max_val: f32 = 1000000.0f32
 }
 
-/// Active gameplay effect modifying an entity's attribute, optionally granting a hierarchical tag
-/// and carrying a client prediction key for deterministic rollback.
+/// Active gameplay effect modifying an entity's attribute, optionally granting a hierarchical tag,
+/// supporting instant application, periodic DoT/HoT pulses, stacking policies, and client prediction rollback.
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct gas.ActiveEffect {
 	pub target: ecs.Entity
@@ -230,6 +242,12 @@ pub struct gas.ActiveEffect {
 	pub grants_tag: u32 = 0u32
 	pub prediction_key: u64 = 0u64
 	pub stacks: u32 = 1u32
+	pub effect_id: u32 = 0u32
+	pub instant: bool = false
+	pub period_s: f32 = 0.0f32
+	pub period_accum_s: f32 = 0.0f32
+	pub stack_policy: u32 = 0u32
+	pub max_stacks: u32 = 1u32
 }
 
 /// Columnar ability execution slot tracking phase, phase timer, cooldown, and prediction key.
@@ -242,7 +260,7 @@ pub struct gas.AbilitySlot {
 	pub prediction_key: u64 = 0u64
 }
 
-/// Static timing and tag-gating configuration for a gameplay ability.
+/// Static timing, tag-gating, resource-cost, and cue configuration for a gameplay ability.
 @derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct gas.AbilitySpec {
 	pub ability_id: u32
@@ -252,6 +270,219 @@ pub struct gas.AbilitySpec {
 	pub cooldown_s: f32 = 1.0f32
 	pub required_tags: gas.TagSet = gas.TagSet { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
 	pub blocked_tags: gas.TagSet = gas.TagSet { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+	pub cost_attr_id: u32 = 0u32
+	pub cost_amount: f32 = 0.0f32
+	pub ability_tags: gas.TagSet = gas.TagSet { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+	pub cue_windup_id: u32 = 0u32
+	pub cue_active_id: u32 = 0u32
+	pub cue_recovery_id: u32 = 0u32
+	pub cue_cancel_id: u32 = 0u32
+}
+
+/// Emitted whenever an ability transitions lifecycle phases or is cancelled.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct gas.GameplayCueEvent {
+	pub entity: ecs.Entity
+	pub ability_id: u32
+	pub slot_idx: u32
+	pub from_phase: u32
+	pub to_phase: u32
+	pub cue_kind: u32
+	pub cue_id: u32
+	pub tick: u64
+}
+
+// ---------------------------------------------------------------------------
+// Keyed Multi-Attribute Bank & Multi-Slot Ability Loadout
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct gas.AttrKey {
+	pub entity: ecs.Entity
+	pub attr_id: u32
+}
+
+/// Stores multiple attributes per entity keyed by `(Entity, attr_id)` in deterministic insertion order.
+pub struct gas.AttributeBank {
+	pub entries: Map<gas.AttrKey, gas.Attribute>
+	pub order: Vec<gas.AttrKey>
+}
+
+pub fn gas.AttributeBank.new() -> gas.AttributeBank {
+	gas.AttributeBank {
+		entries: Map.new<gas.AttrKey, gas.Attribute>(),
+		order: [],
+	}
+}
+
+pub fn gas.AttributeBank.set(mut bank: gas.AttributeBank, e: ecs.Entity, attr: gas.Attribute) {
+	let key = gas.AttrKey { entity: e, attr_id: attr.attr_id }
+	if bank.entries.lookup(key).is_none() {
+		bank.order.push(key)
+	}
+	bank.entries.insert(key, attr)
+}
+
+pub fn gas.AttributeBank.get(bank: gas.AttributeBank, e: ecs.Entity, attr_id: u32) -> Option<gas.Attribute> {
+	bank.entries.lookup(gas.AttrKey { entity: e, attr_id: attr_id })
+}
+
+pub fn gas.AttributeBank.get_current(bank: gas.AttributeBank, e: ecs.Entity, attr_id: u32) -> Option<f32> {
+	match bank.get(e, attr_id) {
+		.Some(a) => .Some(a.current),
+		.None => .None,
+	}
+}
+
+pub fn gas.AttributeBank.set_base(mut bank: gas.AttributeBank, e: ecs.Entity, attr_id: u32, new_base: f32) -> bool {
+	let key = gas.AttrKey { entity: e, attr_id: attr_id }
+	let .Some(a) = bank.entries.lookup(key) else { return false }
+	let clamped = std.f32.clamp(new_base, a.min_val, a.max_val)
+	bank.entries.insert(key, gas.Attribute {
+		attr_id: a.attr_id,
+		base: clamped,
+		current: clamped,
+		min_val: a.min_val,
+		max_val: a.max_val,
+	})
+	true
+}
+
+pub fn gas.AttributeBank.modify_base(mut bank: gas.AttributeBank, e: ecs.Entity, attr_id: u32, op: u32, magnitude: f32, stacks: u32) -> bool {
+	let key = gas.AttrKey { entity: e, attr_id: attr_id }
+	let .Some(a) = bank.entries.lookup(key) else { return false }
+	let st = if stacks == 0u32 { 1u32 } else { stacks }
+	let raw = if op == gas.OP_ADD {
+		a.base + magnitude * st.to_f32()
+	} else if op == gas.OP_MUL {
+		let prod = a.base
+		for _ in 0u32..st { prod = prod * magnitude }
+		prod
+	} else if op == gas.OP_OVERRIDE {
+		magnitude
+	} else {
+		a.base
+	}
+	let clamped = std.f32.clamp(raw, a.min_val, a.max_val)
+	bank.entries.insert(key, gas.Attribute {
+		attr_id: a.attr_id,
+		base: clamped,
+		current: clamped,
+		min_val: a.min_val,
+		max_val: a.max_val,
+	})
+	true
+}
+
+pub fn gas.AttributeBank.keys_for_entity(bank: gas.AttributeBank, e: ecs.Entity) -> Vec<u32> {
+	let out: Vec<u32> = []
+	for i in 0u64..bank.order.len() {
+		if bank.order[i].entity == e {
+			out.push(bank.order[i].attr_id)
+		}
+	}
+	out
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct gas.SlotKey {
+	pub entity: ecs.Entity
+	pub slot_idx: u32
+}
+
+/// Stores multiple ability slots per entity keyed by `(Entity, slot_idx)`.
+pub struct gas.AbilityLoadout {
+	pub slots: Map<gas.SlotKey, gas.AbilitySlot>
+	pub order: Vec<gas.SlotKey>
+}
+
+pub fn gas.AbilityLoadout.new() -> gas.AbilityLoadout {
+	gas.AbilityLoadout {
+		slots: Map.new<gas.SlotKey, gas.AbilitySlot>(),
+		order: [],
+	}
+}
+
+pub fn gas.AbilityLoadout.set_slot(mut lo: gas.AbilityLoadout, e: ecs.Entity, slot_idx: u32, slot: gas.AbilitySlot) {
+	let key = gas.SlotKey { entity: e, slot_idx: slot_idx }
+	if lo.slots.lookup(key).is_none() {
+		lo.order.push(key)
+	}
+	lo.slots.insert(key, slot)
+}
+
+pub fn gas.AbilityLoadout.get_slot(lo: gas.AbilityLoadout, e: ecs.Entity, slot_idx: u32) -> Option<gas.AbilitySlot> {
+	lo.slots.lookup(gas.SlotKey { entity: e, slot_idx: slot_idx })
+}
+
+pub fn gas.AbilityLoadout.slots_for_entity(lo: gas.AbilityLoadout, e: ecs.Entity) -> Vec<u32> {
+	let out: Vec<u32> = []
+	for i in 0u64..lo.order.len() {
+		if lo.order[i].entity == e {
+			out.push(lo.order[i].slot_idx)
+		}
+	}
+	out
+}
+
+/// Applies an effect to `effects` respecting its stacking policy (`STACK_NONE`, `STACK_REFRESH`, `STACK_ADD_STACK`).
+/// Returns the resulting stack count of the applied effect.
+pub fn gas.apply_effect(mut effects: Vec<gas.ActiveEffect>, ef: gas.ActiveEffect) -> u32 {
+	let eff_stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
+	let cap = if ef.max_stacks == 0u32 { 1u32 } else { ef.max_stacks }
+	if ef.stack_policy == gas.STACK_REFRESH || ef.stack_policy == gas.STACK_ADD_STACK {
+		for i in 0u64..effects.len() {
+			let cur = effects[i]
+			let same_id = if ef.effect_id != 0u32 {
+				cur.effect_id == ef.effect_id
+			} else {
+				cur.attr_id == ef.attr_id && cur.op == ef.op && cur.grants_tag == ef.grants_tag
+			}
+			if cur.target == ef.target && same_id {
+				let next_stacks = if ef.stack_policy == gas.STACK_ADD_STACK {
+					let sum = cur.stacks + eff_stacks
+					if sum > cap { cap } else { sum }
+				} else {
+					cur.stacks
+				}
+				effects[i] = gas.ActiveEffect {
+					target: cur.target,
+					attr_id: cur.attr_id,
+					op: cur.op,
+					magnitude: ef.magnitude,
+					remaining_s: ef.remaining_s,
+					grants_tag: ef.grants_tag,
+					prediction_key: ef.prediction_key,
+					stacks: next_stacks,
+					effect_id: cur.effect_id,
+					instant: cur.instant,
+					period_s: ef.period_s,
+					period_accum_s: cur.period_accum_s,
+					stack_policy: ef.stack_policy,
+					max_stacks: cap,
+				}
+				return next_stacks
+			}
+		}
+	}
+	let initial_stacks = if ef.stack_policy == gas.STACK_ADD_STACK && eff_stacks > cap { cap } else { eff_stacks }
+	effects.push(gas.ActiveEffect {
+		target: ef.target,
+		attr_id: ef.attr_id,
+		op: ef.op,
+		magnitude: ef.magnitude,
+		remaining_s: ef.remaining_s,
+		grants_tag: ef.grants_tag,
+		prediction_key: ef.prediction_key,
+		stacks: initial_stacks,
+		effect_id: ef.effect_id,
+		instant: ef.instant,
+		period_s: ef.period_s,
+		period_accum_s: ef.period_accum_s,
+		stack_policy: ef.stack_policy,
+		max_stacks: cap,
+	})
+	initial_stacks
 }
 
 /// Attempts to activate an ability slot if idle, off cooldown, and passing tag requirements/blocks.
@@ -320,22 +551,303 @@ pub fn gas.step_ability_slot(
 	slots.phase[row]
 }
 
-/// Deterministically advances effect durations, expires elapsed effects, rebuilds entity tag sets,
-/// and recomputes clamped `Attribute.current` values (`(base + add) * mul`, or last `override`).
-pub fn gas.step_effects_and_recompute(
+priv fn cue_for_phase(spec: gas.AbilitySpec, to_phase: u32) -> (u32, u32) {
+	if to_phase == gas.PHASE_WINDUP {
+		(gas.CUE_WINDUP, spec.cue_windup_id)
+	} else if to_phase == gas.PHASE_ACTIVE {
+		(gas.CUE_ACTIVE, spec.cue_active_id)
+	} else if to_phase == gas.PHASE_RECOVERY {
+		(gas.CUE_RECOVERY, spec.cue_recovery_id)
+	} else {
+		(gas.CUE_COMPLETED, 0u32)
+	}
+}
+
+/// Advances a columnar ability slot and appends `GameplayCueEvent` on phase transitions.
+pub fn gas.step_ability_slot_with_cues(
+	mut slots: gas.AbilitySlot.Columns,
+	e: ecs.Entity,
+	spec: gas.AbilitySpec,
+	dt: f32,
+	tick: u64,
+	mut cues: Vec<gas.GameplayCueEvent>,
+) -> u32 {
+	let .Some(row) = slots.row_of(e) else {
+		return gas.PHASE_IDLE
+	}
+	let prev = slots.phase[row]
+	let next = gas.step_ability_slot(mut slots, e, spec, dt, tick)
+	if next != prev {
+		let (kind, cid) = cue_for_phase(spec, next)
+		cues.push(gas.GameplayCueEvent {
+			entity: e,
+			ability_id: spec.ability_id,
+			slot_idx: 0u32,
+			from_phase: prev,
+			to_phase: next,
+			cue_kind: kind,
+			cue_id: cid,
+			tick: tick,
+		})
+	}
+	next
+}
+
+/// Attempts to activate an ability in a multi-slot `AbilityLoadout`, checking tags, cooldown,
+/// and attribute resource cost in `AttributeBank`, and emitting an initial `GameplayCueEvent`.
+pub fn gas.try_activate_loadout_ability(
+	mut loadout: gas.AbilityLoadout,
+	mut bank: gas.AttributeBank,
+	e: ecs.Entity,
+	slot_idx: u32,
+	spec: gas.AbilitySpec,
+	actor_tags: gas.TagSet,
+	prediction_key: u64,
+	tick: u64,
+	mut cues: Vec<gas.GameplayCueEvent>,
+) -> bool {
+	let key = gas.SlotKey { entity: e, slot_idx: slot_idx }
+	let cur = loadout.slots.lookup(key) ?? gas.AbilitySlot { ability_id: spec.ability_id }
+	if cur.phase != gas.PHASE_IDLE || cur.cooldown_t > 0.0f32 {
+		return false
+	}
+	if !actor_tags.has_all(spec.required_tags) || actor_tags.has_any(spec.blocked_tags) {
+		return false
+	}
+	if spec.cost_attr_id != 0u32 && spec.cost_amount > 0.0f32 {
+		let .Some(res_attr) = bank.get(e, spec.cost_attr_id) else {
+			return false
+		}
+		if res_attr.current < spec.cost_amount {
+			return false
+		}
+		let next_base = std.f32.clamp(res_attr.base - spec.cost_amount, res_attr.min_val, res_attr.max_val)
+		let next_cur = std.f32.clamp(res_attr.current - spec.cost_amount, res_attr.min_val, res_attr.max_val)
+		bank.set(e, gas.Attribute {
+			attr_id: res_attr.attr_id,
+			base: next_base,
+			current: next_cur,
+			min_val: res_attr.min_val,
+			max_val: res_attr.max_val,
+		})
+	}
+	let next_phase = if spec.windup_s > 0.0f32 { gas.PHASE_WINDUP } else { gas.PHASE_ACTIVE }
+	let next_t = if spec.windup_s > 0.0f32 { spec.windup_s } else { spec.active_s }
+	loadout.set_slot(e, slot_idx, gas.AbilitySlot {
+		ability_id: spec.ability_id,
+		phase: next_phase,
+		phase_t: next_t,
+		cooldown_t: spec.cooldown_s,
+		prediction_key: prediction_key,
+	})
+	let (kind, cid) = cue_for_phase(spec, next_phase)
+	cues.push(gas.GameplayCueEvent {
+		entity: e,
+		ability_id: spec.ability_id,
+		slot_idx: slot_idx,
+		from_phase: gas.PHASE_IDLE,
+		to_phase: next_phase,
+		cue_kind: kind,
+		cue_id: cid,
+		tick: tick,
+	})
+	true
+}
+
+/// Advances one slot in `AbilityLoadout`, emitting `GameplayCueEvent` on phase transitions.
+pub fn gas.step_loadout_ability(
+	mut loadout: gas.AbilityLoadout,
+	e: ecs.Entity,
+	slot_idx: u32,
+	spec: gas.AbilitySpec,
+	dt: f32,
+	tick: u64,
+	mut cues: Vec<gas.GameplayCueEvent>,
+) -> u32 {
+	let key = gas.SlotKey { entity: e, slot_idx: slot_idx }
+	let .Some(slot) = loadout.slots.lookup(key) else {
+		return gas.PHASE_IDLE
+	}
+	let next_cd = if slot.cooldown_t > 0.0f32 {
+		let c = slot.cooldown_t - dt
+		if c > 0.0f32 { c } else { 0.0f32 }
+	} else {
+		0.0f32
+	}
+	let prev_phase = slot.phase
+	let next_phase = prev_phase
+	let next_t = slot.phase_t
+	let next_pred = slot.prediction_key
+	if prev_phase != gas.PHASE_IDLE {
+		let rem = slot.phase_t - dt
+		if rem > 0.0f32 {
+			next_t = rem
+		} else if prev_phase == gas.PHASE_WINDUP {
+			next_phase = gas.PHASE_ACTIVE
+			next_t = spec.active_s
+		} else if prev_phase == gas.PHASE_ACTIVE {
+			next_phase = gas.PHASE_RECOVERY
+			next_t = spec.recovery_s
+		} else {
+			next_phase = gas.PHASE_IDLE
+			next_t = 0.0f32
+			next_pred = 0u64
+		}
+	}
+	loadout.set_slot(e, slot_idx, gas.AbilitySlot {
+		ability_id: slot.ability_id,
+		phase: next_phase,
+		phase_t: next_t,
+		cooldown_t: next_cd,
+		prediction_key: next_pred,
+	})
+	if next_phase != prev_phase {
+		let (kind, cid) = cue_for_phase(spec, next_phase)
+		cues.push(gas.GameplayCueEvent {
+			entity: e,
+			ability_id: slot.ability_id,
+			slot_idx: slot_idx,
+			from_phase: prev_phase,
+			to_phase: next_phase,
+			cue_kind: kind,
+			cue_id: cid,
+			tick: tick,
+		})
+	}
+	next_phase
+}
+
+/// Cancels all active abilities on `e` whose `spec.ability_tags` intersect `cancel_tag_mask`,
+/// emitting `CUE_CANCELLED` events and returning the number of cancelled slots.
+pub fn gas.cancel_abilities_with_tag(
+	mut loadout: gas.AbilityLoadout,
+	e: ecs.Entity,
+	specs: Map<u32, gas.AbilitySpec>,
+	cancel_tag_mask: gas.TagSet,
+	tick: u64,
+	mut cues: Vec<gas.GameplayCueEvent>,
+) -> u64 {
+	let cancelled: u64 = 0u64
+	let slot_ids = loadout.slots_for_entity(e)
+	for i in 0u64..slot_ids.len() {
+		let sid = slot_ids[i]
+		let .Some(slot) = loadout.get_slot(e, sid) else { continue }
+		if slot.phase == gas.PHASE_IDLE { continue }
+		let .Some(spec) = specs.lookup(slot.ability_id) else { continue }
+		if spec.ability_tags.has_any(cancel_tag_mask) {
+			let prev = slot.phase
+			loadout.set_slot(e, sid, gas.AbilitySlot {
+				ability_id: slot.ability_id,
+				phase: gas.PHASE_IDLE,
+				phase_t: 0.0f32,
+				cooldown_t: slot.cooldown_t,
+				prediction_key: 0u64,
+			})
+			cues.push(gas.GameplayCueEvent {
+				entity: e,
+				ability_id: slot.ability_id,
+				slot_idx: sid,
+				from_phase: prev,
+				to_phase: gas.PHASE_IDLE,
+				cue_kind: gas.CUE_CANCELLED,
+				cue_id: spec.cue_cancel_id,
+				tick: tick,
+			})
+			cancelled += 1u64
+		}
+	}
+	cancelled
+}
+
+priv fn apply_base_mod_columns(mut attrs: gas.Attribute.Columns, ef: gas.ActiveEffect) {
+	let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
+	for row in 0u64..attrs.len() {
+		if attrs.entities[row] == ef.target && attrs.attr_id[row] == ef.attr_id {
+			let raw = if ef.op == gas.OP_ADD {
+				attrs.base[row] + ef.magnitude * stacks.to_f32()
+			} else if ef.op == gas.OP_MUL {
+				let prod = attrs.base[row]
+				for _ in 0u32..stacks { prod = prod * ef.magnitude }
+				prod
+			} else if ef.op == gas.OP_OVERRIDE {
+				ef.magnitude
+			} else {
+				attrs.base[row]
+			}
+			attrs.base[row] = std.f32.clamp(raw, attrs.min_val[row], attrs.max_val[row])
+		}
+	}
+}
+
+priv fn rebuild_entity_tags(
+	base_tags: Map<u64, gas.TagSet>,
+	effects: Vec<gas.ActiveEffect>,
+	reg: gas.TagRegistry,
+	mut entity_tags: Map<ecs.Entity, gas.TagSet>,
+) {
+	entity_tags = Map.new<ecs.Entity, gas.TagSet>()
+	let bkeys = base_tags.keys()
+	for i in 0u64..bkeys.len() {
+		let k = bkeys[i]
+		if base_tags.lookup(k) is .Some(bt) {
+			let e = ecs.Entity.from_u64(k)
+			entity_tags.insert(e, bt)
+		}
+	}
+	for i in 0u64..effects.len() {
+		let ef = effects[i]
+		if ef.grants_tag != gas.TAG_NONE {
+			let ts = entity_tags.lookup(ef.target) ?? gas.TagSet.empty()
+			reg.add_tag_id(mut ts, ef.grants_tag)
+			entity_tags.insert(ef.target, ts)
+		}
+	}
+}
+
+/// Deterministically advances effect durations (including instant and periodic DoT/HoT pulses),
+/// preserves permanent `base_tags`, rebuilds entity tag sets, and recomputes clamped `Attribute.current`.
+pub fn gas.step_effects_with_base_tags(
 	mut attrs: gas.Attribute.Columns,
 	mut effects: Vec<gas.ActiveEffect>,
 	reg: gas.TagRegistry,
+	base_tags: Map<u64, gas.TagSet>,
 	mut entity_tags: Map<ecs.Entity, gas.TagSet>,
 	dt: f32,
 	tick: u64,
 ) {
-	// 1. Tick durations and compact surviving effects in deterministic order
+	// 1. Apply instant effects, pulse periodic effects, and compact surviving effects in deterministic order
 	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
-	for i in 0..effects.len() {
+	for i in 0u64..effects.len() {
 		let ef = effects[i]
+		if ef.instant {
+			apply_base_mod_columns(mut attrs, ef)
+			continue
+		}
+		let accum = ef.period_accum_s
+		if ef.period_s > 0.0f32 && dt > 0.0f32 {
+			accum = accum + dt
+			while accum >= ef.period_s {
+				accum = accum - ef.period_s
+				apply_base_mod_columns(mut attrs, ef)
+			}
+		}
 		if ef.remaining_s < 0.0f32 {
-			kept.push(ef)
+			kept.push(gas.ActiveEffect {
+				target: ef.target,
+				attr_id: ef.attr_id,
+				op: ef.op,
+				magnitude: ef.magnitude,
+				remaining_s: ef.remaining_s,
+				grants_tag: ef.grants_tag,
+				prediction_key: ef.prediction_key,
+				stacks: ef.stacks,
+				effect_id: ef.effect_id,
+				instant: false,
+				period_s: ef.period_s,
+				period_accum_s: accum,
+				stack_policy: ef.stack_policy,
+				max_stacks: ef.max_stacks,
+			})
 		} else {
 			let next_rem = ef.remaining_s - dt
 			if next_rem > 0.0f32 {
@@ -348,25 +860,23 @@ pub fn gas.step_effects_and_recompute(
 					grants_tag: ef.grants_tag,
 					prediction_key: ef.prediction_key,
 					stacks: ef.stacks,
+					effect_id: ef.effect_id,
+					instant: false,
+					period_s: ef.period_s,
+					period_accum_s: accum,
+					stack_policy: ef.stack_policy,
+					max_stacks: ef.max_stacks,
 				})
 			}
 		}
 	}
 	effects = move kept
 
-	// 2. Rebuild dynamic granted tag sets per entity with full parent-tag inheritance
-	entity_tags = Map.new<ecs.Entity, gas.TagSet>()
-	for i in 0..effects.len() {
-		let ef = effects[i]
-		if ef.grants_tag != gas.TAG_NONE {
-			let ts = entity_tags.lookup(ef.target) ?? gas.TagSet.empty()
-			reg.add_tag_id(mut ts, ef.grants_tag)
-			entity_tags.insert(ef.target, ts)
-		}
-	}
+	// 2. Rebuild entity tag sets from permanent base_tags + active effect tags
+	rebuild_entity_tags(base_tags, effects, reg, mut entity_tags)
 
-	// 3. Recompute each attribute row deterministically
-	for row in 0..attrs.len() {
+	// 3. Recompute each attribute row deterministically (periodic effects mutate base directly)
+	for row in 0u64..attrs.len() {
 		let e = attrs.entities[row]
 		let aid = attrs.attr_id[row]
 		let add_sum = 0.0f32
@@ -374,14 +884,14 @@ pub fn gas.step_effects_and_recompute(
 		let has_override = false
 		let override_val = 0.0f32
 
-		for j in 0..effects.len() {
+		for j in 0u64..effects.len() {
 			let ef = effects[j]
-			if ef.target == e && ef.attr_id == aid {
+			if ef.period_s <= 0.0f32 && ef.target == e && ef.attr_id == aid {
 				let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
 				if ef.op == gas.OP_ADD {
 					add_sum = add_sum + ef.magnitude * stacks.to_f32()
 				} else if ef.op == gas.OP_MUL {
-					for _ in 0..stacks {
+					for _ in 0u32..stacks {
 						mul_prod = mul_prod * ef.magnitude
 					}
 				} else if ef.op == gas.OP_OVERRIDE {
@@ -399,6 +909,123 @@ pub fn gas.step_effects_and_recompute(
 		attrs.current[row] = std.f32.clamp(raw, attrs.min_val[row], attrs.max_val[row])
 	}
 	attrs.mark_changed(tick)
+}
+
+/// Deterministically advances effect durations, expires elapsed effects, rebuilds entity tag sets,
+/// and recomputes clamped `Attribute.current` values (`(base + add) * mul`, or last `override`).
+pub fn gas.step_effects_and_recompute(
+	mut attrs: gas.Attribute.Columns,
+	mut effects: Vec<gas.ActiveEffect>,
+	reg: gas.TagRegistry,
+	mut entity_tags: Map<ecs.Entity, gas.TagSet>,
+	dt: f32,
+	tick: u64,
+) {
+	let empty_base = Map.new<u64, gas.TagSet>()
+	gas.step_effects_with_base_tags(mut attrs, mut effects, reg, empty_base, mut entity_tags, dt, tick)
+}
+
+/// Steps instant, periodic (DoT/HoT), and duration effects over a multi-attribute `AttributeBank`
+/// while preserving permanent `base_tags`.
+pub fn gas.step_bank_effects(
+	mut bank: gas.AttributeBank,
+	mut effects: Vec<gas.ActiveEffect>,
+	reg: gas.TagRegistry,
+	base_tags: Map<u64, gas.TagSet>,
+	mut entity_tags: Map<ecs.Entity, gas.TagSet>,
+	dt: f32,
+) {
+	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
+	for i in 0u64..effects.len() {
+		let ef = effects[i]
+		if ef.instant {
+			let _ = bank.modify_base(ef.target, ef.attr_id, ef.op, ef.magnitude, ef.stacks)
+			continue
+		}
+		let accum = ef.period_accum_s
+		if ef.period_s > 0.0f32 && dt > 0.0f32 {
+			accum = accum + dt
+			while accum >= ef.period_s {
+				accum = accum - ef.period_s
+				let _ = bank.modify_base(ef.target, ef.attr_id, ef.op, ef.magnitude, ef.stacks)
+			}
+		}
+		if ef.remaining_s < 0.0f32 {
+			kept.push(gas.ActiveEffect {
+				target: ef.target,
+				attr_id: ef.attr_id,
+				op: ef.op,
+				magnitude: ef.magnitude,
+				remaining_s: ef.remaining_s,
+				grants_tag: ef.grants_tag,
+				prediction_key: ef.prediction_key,
+				stacks: ef.stacks,
+				effect_id: ef.effect_id,
+				instant: false,
+				period_s: ef.period_s,
+				period_accum_s: accum,
+				stack_policy: ef.stack_policy,
+				max_stacks: ef.max_stacks,
+			})
+		} else {
+			let next_rem = ef.remaining_s - dt
+			if next_rem > 0.0f32 {
+				kept.push(gas.ActiveEffect {
+					target: ef.target,
+					attr_id: ef.attr_id,
+					op: ef.op,
+					magnitude: ef.magnitude,
+					remaining_s: next_rem,
+					grants_tag: ef.grants_tag,
+					prediction_key: ef.prediction_key,
+					stacks: ef.stacks,
+					effect_id: ef.effect_id,
+					instant: false,
+					period_s: ef.period_s,
+					period_accum_s: accum,
+					stack_policy: ef.stack_policy,
+					max_stacks: ef.max_stacks,
+				})
+			}
+		}
+	}
+	effects = move kept
+
+	rebuild_entity_tags(base_tags, effects, reg, mut entity_tags)
+
+	for i in 0u64..bank.order.len() {
+		let key = bank.order[i]
+		let .Some(attr) = bank.entries.lookup(key) else { continue }
+		let add_sum = 0.0f32
+		let mul_prod = 1.0f32
+		let has_override = false
+		let override_val = 0.0f32
+		for j in 0u64..effects.len() {
+			let ef = effects[j]
+			if ef.period_s <= 0.0f32 && ef.target == key.entity && ef.attr_id == key.attr_id {
+				let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
+				if ef.op == gas.OP_ADD {
+					add_sum = add_sum + ef.magnitude * stacks.to_f32()
+				} else if ef.op == gas.OP_MUL {
+					for _ in 0u32..stacks {
+						mul_prod = mul_prod * ef.magnitude
+					}
+				} else if ef.op == gas.OP_OVERRIDE {
+					has_override = true
+					override_val = ef.magnitude
+				}
+			}
+		}
+		let raw = if has_override { override_val } else { (attr.base + add_sum) * mul_prod }
+		let cur = std.f32.clamp(raw, attr.min_val, attr.max_val)
+		bank.entries.insert(key, gas.Attribute {
+			attr_id: attr.attr_id,
+			base: attr.base,
+			current: cur,
+			min_val: attr.min_val,
+			max_val: attr.max_val,
+		})
+	}
 }
 
 /// Removes all active effects tagged with `key`, returning the number of rolled-back effects.

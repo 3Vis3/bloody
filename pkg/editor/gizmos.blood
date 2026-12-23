@@ -109,6 +109,73 @@ pub fn editor.draw_viewport_gizmo(
 	let col_z = if hi_z { render.Color.rgb(1.0f32, 0.90f32, 0.35f32) } else { render.Color.rgb(0.26f32, 0.62f32, 0.98f32) }
 	let col_c = if hi_c { render.Color.rgb(1.0f32, 0.96f32, 0.62f32) } else { render.Color.rgb(0.94f32, 0.96f32, 1.0f32) }
 
+	if g.mode == editor.GizmoMode.Rotate {
+		let r = len * 0.85f32
+		let segs: u32 = 36u32
+		// Z rotation ring (screen-plane circle)
+		if g.is_3d {
+			for i in 0u32..segs {
+				let a0 = (i.to_f32() / segs.to_f32()) * std.f32.TAU
+				let a1 = ((i + 1u32).to_f32() / segs.to_f32()) * std.f32.TAU
+				push_gizmo_segment(
+					mut rw,
+					ox + std.f32.cos(a0) * r, oy + std.f32.sin(a0) * r,
+					ox + std.f32.cos(a1) * r, oy + std.f32.sin(a1) * r,
+					if hi_z { 4.2f32 } else { 3.0f32 },
+					col_z,
+					view_w,
+					view_h,
+				)
+			}
+			// Y rotation ring (horizontal ellipse)
+			for i in 0u32..segs {
+				let a0 = (i.to_f32() / segs.to_f32()) * std.f32.TAU
+				let a1 = ((i + 1u32).to_f32() / segs.to_f32()) * std.f32.TAU
+				push_gizmo_segment(
+					mut rw,
+					ox + std.f32.cos(a0) * r, oy + std.f32.sin(a0) * r * 0.38f32,
+					ox + std.f32.cos(a1) * r, oy + std.f32.sin(a1) * r * 0.38f32,
+					if hi_y { 4.2f32 } else { 3.0f32 },
+					col_y,
+					view_w,
+					view_h,
+				)
+			}
+			// X rotation ring (vertical ellipse)
+			for i in 0u32..segs {
+				let a0 = (i.to_f32() / segs.to_f32()) * std.f32.TAU
+				let a1 = ((i + 1u32).to_f32() / segs.to_f32()) * std.f32.TAU
+				push_gizmo_segment(
+					mut rw,
+					ox + std.f32.cos(a0) * r * 0.38f32, oy + std.f32.sin(a0) * r,
+					ox + std.f32.cos(a1) * r * 0.38f32, oy + std.f32.sin(a1) * r,
+					if hi_x { 4.2f32 } else { 3.0f32 },
+					col_x,
+					view_w,
+					view_h,
+				)
+			}
+		} else {
+			for i in 0u32..segs {
+				let a0 = (i.to_f32() / segs.to_f32()) * std.f32.TAU
+				let a1 = ((i + 1u32).to_f32() / segs.to_f32()) * std.f32.TAU
+				push_gizmo_segment(
+					mut rw,
+					ox + std.f32.cos(a0) * r, oy + std.f32.sin(a0) * r,
+					ox + std.f32.cos(a1) * r, oy + std.f32.sin(a1) * r,
+					if hi_z { 4.2f32 } else { 3.0f32 },
+					col_z,
+					view_w,
+					view_h,
+				)
+			}
+		}
+		let (cnx, cny) = gizmo_px_to_ndc(ox, oy, view_w, view_h)
+		rw.push_circle_2d(cnx, cny, 8.5f32 / (view_w * 0.5f32), 8.5f32 / (view_h * 0.5f32), shadow)
+		rw.push_circle_2d(cnx, cny, 6.5f32 / (view_w * 0.5f32), 6.5f32 / (view_h * 0.5f32), col_c)
+		return ()
+	}
+
 	// Subtle translucent planar quad (XY plane handle)
 	let (q0x, q0y) = gizmo_px_to_ndc(ox, oy, view_w, view_h)
 	let (q1x, q1y) = gizmo_px_to_ndc(ox + 24.0f32, oy, view_w, view_h)
@@ -152,11 +219,42 @@ priv fn dist_point_to_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) 
 	std.f32.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy))
 }
 
-/// Hit-tests pointer pixel `(px, py)` against the viewport gizmo handles.
+priv fn dist_point_to_ellipse(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+	let best = 1_000_000.0f32
+	let segs: u32 = 36u32
+	for i in 0u32..segs {
+		let a0 = (i.to_f32() / segs.to_f32()) * std.f32.TAU
+		let a1 = ((i + 1u32).to_f32() / segs.to_f32()) * std.f32.TAU
+		let d = dist_point_to_seg(
+			px, py,
+			cx + std.f32.cos(a0) * rx, cy + std.f32.sin(a0) * ry,
+			cx + std.f32.cos(a1) * rx, cy + std.f32.sin(a1) * ry,
+		)
+		if d < best { best = d }
+	}
+	best
+}
+
+/// Hit-tests pointer pixel `(px, py)` against the viewport gizmo handles (including 3-axis Rotate rings).
 pub fn editor.hit_test_viewport_gizmo(g: editor.ViewportGizmo, px: f32, py: f32) -> u32 {
 	let ox = g.origin_x; let oy = g.origin_y
 	let dc = std.f32.sqrt((px - ox) * (px - ox) + (py - oy) * (py - oy))
 	if dc <= 12.0f32 { return editor.GIZMO_AXIS_CENTER }
+	if g.mode == editor.GizmoMode.Rotate {
+		let r = g.axis_len * 0.85f32
+		let thresh = 10.0f32
+		if g.is_3d {
+			let dx = dist_point_to_ellipse(px, py, ox, oy, r * 0.38f32, r)
+			let dy = dist_point_to_ellipse(px, py, ox, oy, r, r * 0.38f32)
+			let dz = std.f32.abs(dc - r)
+			if dx <= thresh && dx <= dy && dx <= dz { return editor.GIZMO_AXIS_X }
+			if dy <= thresh && dy <= dx && dy <= dz { return editor.GIZMO_AXIS_Y }
+			if dz <= thresh { return editor.GIZMO_AXIS_Z }
+		} else {
+			if std.f32.abs(dc - r) <= thresh { return editor.GIZMO_AXIS_Z }
+		}
+		return editor.GIZMO_AXIS_NONE
+	}
 	let len = g.axis_len + 14.0f32
 	if dist_point_to_seg(px, py, ox, oy, ox + len, oy) <= 11.0f32 { return editor.GIZMO_AXIS_X }
 	if dist_point_to_seg(px, py, ox, oy, ox, oy - len) <= 11.0f32 { return editor.GIZMO_AXIS_Y }
@@ -178,6 +276,192 @@ pub fn editor.gizmo_drag_delta(axis: u32, dx_px: f32, dy_px: f32, units_per_px: 
 	(0.0f32, 0.0f32, 0.0f32)
 }
 
+// ---------------------------------------------------------------------------
+// 3D Camera Ray Projection, Ray-Axis / Ray-Plane Gizmo Drag, & AABB Entity Picking
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct editor.Ray3D {
+	pub origin: spatial.Vec3
+	pub dir: spatial.Vec3
+}
+
+/// Constructs a camera-relative 3D ray through NDC `(ndc_x, ndc_y)` in `[-1, 1]` from `Camera3D`.
+pub fn editor.screen_ray_from_camera(cam: render.Camera3D, aspect: f32, ndc_x: f32, ndc_y: f32) -> editor.Ray3D {
+	let fwd = cam.target.sub(cam.eye).normalize()
+	let right = fwd.cross(cam.up).normalize()
+	let up = right.cross(fwd).normalize()
+	let asp = if aspect < 0.05f32 { 1.0f32 } else { aspect }
+	let half_fov = std.f32.clamp(cam.fov_y_rad * 0.5f32, 0.05f32, 1.45f32)
+	let tan_half = std.f32.tan(half_fov)
+	let dir = fwd
+		.add(right.scale(ndc_x * tan_half * asp))
+		.add(up.scale(ndc_y * tan_half))
+		.normalize()
+	editor.Ray3D { origin: cam.eye, dir: dir }
+}
+
+priv fn ray_plane_intersect(ray: editor.Ray3D, plane_pt: spatial.Vec3, plane_n: spatial.Vec3) -> Option<spatial.Vec3> {
+	let denom = ray.dir.dot(plane_n)
+	if std.f32.abs(denom) < 0.00001f32 {
+		return .None
+	}
+	let t = plane_pt.sub(ray.origin).dot(plane_n) / denom
+	if t < 0.0f32 {
+		return .None
+	}
+	.Some(ray.origin.add(ray.dir.scale(t)))
+}
+
+priv fn closest_param_on_axis(ray: editor.Ray3D, axis_origin: spatial.Vec3, axis_dir: spatial.Vec3) -> Option<f32> {
+	// Closest point on line L(s) = axis_origin + s * axis_dir to ray R(t) = ray.origin + t * ray.dir
+	let w0 = axis_origin.sub(ray.origin)
+	let a = axis_dir.dot(axis_dir)
+	let b = axis_dir.dot(ray.dir)
+	let c = ray.dir.dot(ray.dir)
+	let d = axis_dir.dot(w0)
+	let e = ray.dir.dot(w0)
+	let denom = a * c - b * b
+	if std.f32.abs(denom) < 0.00001f32 {
+		return .None
+	}
+	let s = (b * e - c * d) / denom
+	.Some(s)
+}
+
+/// Projects two camera NDC pointer coordinates onto a 3D gizmo axis line (X/Y/Z) or camera-facing plane (CENTER)
+/// to produce an exact world-space 3D drag delta.
+pub fn editor.gizmo_drag_delta_3d(
+	cam: render.Camera3D,
+	aspect: f32,
+	gizmo_pos: spatial.Vec3,
+	axis: u32,
+	prev_ndc_x: f32,
+	prev_ndc_y: f32,
+	cur_ndc_x: f32,
+	cur_ndc_y: f32,
+) -> spatial.Vec3 {
+	let r0 = editor.screen_ray_from_camera(cam, aspect, prev_ndc_x, prev_ndc_y)
+	let r1 = editor.screen_ray_from_camera(cam, aspect, cur_ndc_x, cur_ndc_y)
+	if axis == editor.GIZMO_AXIS_CENTER {
+		let plane_n = cam.target.sub(cam.eye).normalize()
+		let .Some(p0) = ray_plane_intersect(r0, gizmo_pos, plane_n) else {
+			return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		}
+		let .Some(p1) = ray_plane_intersect(r1, gizmo_pos, plane_n) else {
+			return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		}
+		return p1.sub(p0)
+	}
+	let axis_dir = if axis == editor.GIZMO_AXIS_X {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	} else if axis == editor.GIZMO_AXIS_Y {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else if axis == editor.GIZMO_AXIS_Z {
+		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+	} else {
+		return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let .Some(s0) = closest_param_on_axis(r0, gizmo_pos, axis_dir) else {
+		return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let .Some(s1) = closest_param_on_axis(r1, gizmo_pos, axis_dir) else {
+		return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	axis_dir.scale(s1 - s0)
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct editor.PickCandidate {
+	pub entity: ecs.Entity
+	pub bounds: spatial.Aabb3D
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct editor.PickHit {
+	pub entity: ecs.Entity
+	pub distance: f32
+	pub point: spatial.Vec3
+}
+
+/// Ray-AABB slab intersection in camera-relative coordinates returning entry distance `t >= 0`.
+pub fn editor.ray_aabb_intersect(
+	ray: editor.Ray3D,
+	bounds: spatial.Aabb3D,
+	origin: spatial.WorldPos,
+) -> Option<f32> {
+	let bmin = spatial.WorldPos.new(bounds.min_x, bounds.min_y, bounds.min_z).to_camera_relative(origin)
+	let bmax = spatial.WorldPos.new(bounds.max_x, bounds.max_y, bounds.max_z).to_camera_relative(origin)
+	let tmin = 0.0f32
+	let tmax = 1_000_000.0f32
+
+	// X slab
+	if std.f32.abs(ray.dir.x) < 0.000001f32 {
+		if ray.origin.x < bmin.x || ray.origin.x > bmax.x { return .None }
+	} else {
+		let inv = 1.0f32 / ray.dir.x
+		let t1 = (bmin.x - ray.origin.x) * inv
+		let t2 = (bmax.x - ray.origin.x) * inv
+		let lo = std.f32.min(t1, t2)
+		let hi = std.f32.max(t1, t2)
+		tmin = std.f32.max(tmin, lo)
+		tmax = std.f32.min(tmax, hi)
+		if tmin > tmax { return .None }
+	}
+	// Y slab
+	if std.f32.abs(ray.dir.y) < 0.000001f32 {
+		if ray.origin.y < bmin.y || ray.origin.y > bmax.y { return .None }
+	} else {
+		let inv = 1.0f32 / ray.dir.y
+		let t1 = (bmin.y - ray.origin.y) * inv
+		let t2 = (bmax.y - ray.origin.y) * inv
+		let lo = std.f32.min(t1, t2)
+		let hi = std.f32.max(t1, t2)
+		tmin = std.f32.max(tmin, lo)
+		tmax = std.f32.min(tmax, hi)
+		if tmin > tmax { return .None }
+	}
+	// Z slab
+	if std.f32.abs(ray.dir.z) < 0.000001f32 {
+		if ray.origin.z < bmin.z || ray.origin.z > bmax.z { return .None }
+	} else {
+		let inv = 1.0f32 / ray.dir.z
+		let t1 = (bmin.z - ray.origin.z) * inv
+		let t2 = (bmax.z - ray.origin.z) * inv
+		let lo = std.f32.min(t1, t2)
+		let hi = std.f32.max(t1, t2)
+		tmin = std.f32.max(tmin, lo)
+		tmax = std.f32.min(tmax, hi)
+		if tmin > tmax { return .None }
+	}
+	if tmax < 0.0f32 { return .None }
+	.Some(tmin)
+}
+
+/// Raycasts `ray` against AABB `candidates` (relative to `origin`) and returns the closest hit entity.
+pub fn editor.pick_entity_ray(
+	ray: editor.Ray3D,
+	candidates: Vec<editor.PickCandidate>,
+	origin: spatial.WorldPos,
+) -> Option<editor.PickHit> {
+	let best: Option<editor.PickHit> = .None
+	let best_dist = 1_000_000.0f32
+	for i in 0u64..candidates.len() {
+		let c = candidates[i]
+		if editor.ray_aabb_intersect(ray, c.bounds, origin) is .Some(t) {
+			if t < best_dist {
+				best_dist = t
+				best = .Some(editor.PickHit {
+					entity: c.entity,
+					distance: t,
+					point: ray.origin.add(ray.dir.scale(t)),
+				})
+			}
+		}
+	}
+	best
+}
+
 test "editor viewport gizmo draw, hit-test, and axis drag delta" {
 	let g = editor.ViewportGizmo { origin_x: 500.0f32, origin_y: 300.0f32, axis_len: 70.0f32, mode: .Translate, hovered_axis: editor.GIZMO_AXIS_X, active_axis: 0u32, is_3d: true }
 	assert(editor.hit_test_viewport_gizmo(g, 502.0f32, 298.0f32) == editor.GIZMO_AXIS_CENTER)
@@ -194,4 +478,44 @@ test "editor viewport gizmo draw, hit-test, and axis drag delta" {
 	let rw = render.RenderWorld.new()
 	editor.draw_viewport_gizmo(mut rw, g, render.FontAtlas.fallback(), 1280.0f32, 720.0f32)
 	assert(rw.quads_2d.len() > 8u64)
+}
+
+test "editor GizmoMode.Rotate rings, 3D ray-axis drag projection, and AABB pick_entity_ray" {
+	let gr = editor.ViewportGizmo { origin_x: 400.0f32, origin_y: 240.0f32, axis_len: 70.0f32, mode: .Rotate, hovered_axis: editor.GIZMO_AXIS_Y, active_axis: 0u32, is_3d: true }
+	let rw = render.RenderWorld.new()
+	editor.draw_viewport_gizmo(mut rw, gr, render.FontAtlas.fallback(), 1280.0f32, 720.0f32)
+	// 3 rings * 36 segments + center disc > 100 quads
+	assert(rw.quads_2d.len() > 100u64)
+
+	// Hit-test outer Z ring at 45 degrees where X/Y ellipses don't intersect
+	let r = 70.0f32 * 0.85f32
+	assert(editor.hit_test_viewport_gizmo(gr, 400.0f32 + r * 0.707f32, 240.0f32 + r * 0.707f32) == editor.GIZMO_AXIS_Z)
+	// Hit-test Y ring (horizontal ellipse bottom point at x=400, y=240+r*0.38)
+	assert(editor.hit_test_viewport_gizmo(gr, 400.0f32, 240.0f32 + r * 0.38f32) == editor.GIZMO_AXIS_Y)
+	// Hit-test X ring (vertical ellipse right point at x=400+r*0.38, y=240)
+	assert(editor.hit_test_viewport_gizmo(gr, 400.0f32 + r * 0.38f32, 240.0f32) == editor.GIZMO_AXIS_X)
+
+	// 3D camera ray-axis drag along X moves strictly +X when dragging right in NDC
+	let cam = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 10.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 1.0f32,
+		z_near: 0.1f32,
+		z_far: 100.0f32,
+	}
+	let d3 = editor.gizmo_drag_delta_3d(cam, 1.5f32, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), editor.GIZMO_AXIS_X, 0.0f32, 0.0f32, 0.25f32, 0.0f32)
+	assert(d3.x > 0.5f32 && std.f32.abs(d3.y) < 0.001f32 && std.f32.abs(d3.z) < 0.001f32)
+
+	// AABB raycast picking returns closer entity along center ray
+	let e_near = ecs.Entity { index: 1u32, gen: 1u32 }
+	let e_far = ecs.Entity { index: 2u32, gen: 1u32 }
+	let cands: Vec<editor.PickCandidate> = [
+		editor.PickCandidate { entity: e_far, bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, -4.0), 1.0, 1.0, 1.0) },
+		editor.PickCandidate { entity: e_near, bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, 2.0), 1.0, 1.0, 1.0) },
+	]
+	let ray = editor.screen_ray_from_camera(cam, 1.5f32, 0.0f32, 0.0f32)
+	let .Some(hit) = editor.pick_entity_ray(ray, cands, cam.origin) else { assert(false); return () }
+	assert(hit.entity == e_near && std.f32.abs(hit.distance - 7.0f32) < 0.05f32)
 }

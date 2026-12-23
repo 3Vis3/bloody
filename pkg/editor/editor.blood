@@ -5,6 +5,7 @@ namespace editor;
 pub enum editor.GizmoMode {
 	Select
 	Translate
+	Rotate
 	Scale
 }
 
@@ -194,6 +195,7 @@ priv fn gizmo_label(g: editor.GizmoMode) -> str {
 	match g {
 		.Select => "SELECT",
 		.Translate => "TRANSLATE",
+		.Rotate => "ROTATE",
 		.Scale => "SCALE",
 	}
 }

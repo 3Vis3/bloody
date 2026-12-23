@@ -30,6 +30,7 @@ pub struct agent_native.EntityRowJson {
 /// Non-blocking TCP JSON-RPC server embedded in a running game loop.
 pub linear struct agent_native.RpcServer {
 	pub listener: std.os.Fd
+	pub listen_addr: str
 	pub port: u16
 	pub peers: Vec<std.os.Fd>
 	pub recv_bufs: Vec<std.bytes.Bytes>
@@ -37,17 +38,36 @@ pub linear struct agent_native.RpcServer {
 	pub paused: bool
 	pub requests_served: u64
 	pub extensions: agent.ExtensionRegistry
+	pub bearer_token: str
+	pub viewport_format: str
+	pub viewport_w: u32
+	pub viewport_h: u32
+	pub viewport_seq: u64
+	pub viewport_data_b64: str
 }
 
-/// Binds a non-blocking TCP JSON-RPC listener on `127.0.0.1:port` (`0` = OS-assigned port).
-pub fn agent_native.RpcServer.bind_loopback(port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net } fails { std.sys.IoError } {
-	let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+priv fn parse_rpc_ipv4(host: str) -> std.sys.Ipv4Addr {
+	let h = host.trim()
+	if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
+		return std.sys.Ipv4Addr.LOCALHOST
+	}
+	if h == "0.0.0.0" || h == "*" {
+		return std.sys.Ipv4Addr.UNSPECIFIED
+	}
+	try { std.sys.Ipv4Addr.parse(h)? } catch { std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST }
+}
+
+/// Binds a non-blocking TCP JSON-RPC listener on `listen_addr:port` (e.g. `"127.0.0.1"` or `"0.0.0.0"`, `0` = ephemeral port).
+pub fn agent_native.RpcServer.bind(listen_addr: str, port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net } fails { std.sys.IoError } {
+	let ip = parse_rpc_ipv4(listen_addr)
+	let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
 	let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 })?
 	errdefer std.sys.Net.close_quiet(move listener)
 	std.sys.Net.set_nonblocking(listener, true)?
 	let bound = std.sys.Net.local_port(listener)?
 	agent_native.RpcServer {
 		listener: move listener,
+		listen_addr: ip.text(),
 		port: bound,
 		peers: Vec.new_linear<std.os.Fd>(),
 		recv_bufs: [],
@@ -55,7 +75,58 @@ pub fn agent_native.RpcServer.bind_loopback(port: u16, app_title: str) -> agent_
 		paused: false,
 		requests_served: 0u64,
 		extensions: agent.ExtensionRegistry.new(),
+		bearer_token: "",
+		viewport_format: "",
+		viewport_w: 0u32,
+		viewport_h: 0u32,
+		viewport_seq: 0u64,
+		viewport_data_b64: "",
 	}
+}
+
+/// Binds a non-blocking TCP JSON-RPC listener on `127.0.0.1:port` (`0` = OS-assigned port).
+pub fn agent_native.RpcServer.bind_loopback(port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net } fails { std.sys.IoError } {
+	agent_native.RpcServer.bind("127.0.0.1", port, app_title)?
+}
+
+/// Configures an optional bearer token required on incoming JSON-RPC requests (`""` disables auth).
+pub fn agent_native.RpcServer.set_bearer_token(mut srv: agent_native.RpcServer, token: str) {
+	srv.bearer_token = token.clone()
+}
+
+/// Publishes the latest PNG viewport frame bytes so Bloody Studio can pull live frames over `studio.viewport_frame`.
+pub fn agent_native.RpcServer.set_viewport_png(mut srv: agent_native.RpcServer, png_bytes: [u8]) {
+	let w: u32 = 0u32
+	let h: u32 = 0u32
+	if png_bytes.len() >= 24u64
+		&& png_bytes[0] == 137u8
+		&& png_bytes[1] == 80u8
+		&& png_bytes[2] == 78u8
+		&& png_bytes[3] == 71u8
+	{
+		w = (png_bytes[16].to_u32() << 24u32)
+			| (png_bytes[17].to_u32() << 16u32)
+			| (png_bytes[18].to_u32() << 8u32)
+			| png_bytes[19].to_u32()
+		h = (png_bytes[20].to_u32() << 24u32)
+			| (png_bytes[21].to_u32() << 16u32)
+			| (png_bytes[22].to_u32() << 8u32)
+			| png_bytes[23].to_u32()
+	}
+	srv.viewport_format = "png"
+	srv.viewport_w = w
+	srv.viewport_h = h
+	srv.viewport_data_b64 = std.enc.base64_str(png_bytes, std.enc.Base64.Standard)
+	srv.viewport_seq += 1u64
+}
+
+/// Publishes raw RGBA8 viewport pixels so Bloody Studio can pull live frames over `studio.viewport_frame`.
+pub fn agent_native.RpcServer.set_viewport_rgba(mut srv: agent_native.RpcServer, rgba: [u8], width: u32, height: u32) {
+	srv.viewport_format = "rgba"
+	srv.viewport_w = width
+	srv.viewport_h = height
+	srv.viewport_data_b64 = std.enc.base64_str(rgba, std.enc.Base64.Standard)
+	srv.viewport_seq += 1u64
 }
 
 /// Registers or updates a pluggable module's Studio extension on this live RPC server.
@@ -76,8 +147,24 @@ pub fn agent_native.RpcServer.close(move srv: agent_native.RpcServer) needs { st
 	std.sys.Net.close_quiet(move listener)
 }
 
+priv fn bearer_matches(expected: str, supplied: str) -> bool {
+	if expected.is_empty() {
+		return true
+	}
+	let trimmed = supplied.trim()
+	if trimmed == expected {
+		return true
+	}
+	if trimmed.starts_with("Bearer ") && trimmed[7u64..trimmed.len()].trim() == expected {
+		return true
+	}
+	false
+}
+
 priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 	srv_title: str,
+	bearer_token: str,
+	vp_frame: agent.ViewportFrameResult,
 	mut paused: bool,
 	mut extensions: agent.ExtensionRegistry,
 	frame_us: u64,
@@ -97,9 +184,23 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 		}
 	}
 
+	if !bearer_matches(bearer_token, req.auth_token) {
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: false, result_json: "", error: "unauthorized" }),
+			control: .None,
+		}
+	}
+
 	if extensions.handle_rpc(req, tick) is .Some(ext_resp) {
 		return agent.RpcDispatchOut {
 			response_json: std.json.encode(ext_resp),
+			control: .None,
+		}
+	}
+
+	if req.method == "studio.viewport_frame" {
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(vp_frame), error: "" }),
 			control: .None,
 		}
 	}
@@ -227,7 +328,26 @@ pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
 				let trimmed = match line_opt { .Some(s) => s.trim(), .None => "{}" }
 				if !trimmed.is_empty() {
 					let p_flag = srv.paused
-					let out = dispatch_studio_or_agent(srv.app_title, mut p_flag, mut srv.extensions, frame_us, mut session, mut w, trimmed, tick)
+					let vp_res = agent.ViewportFrameResult {
+						has_frame: !srv.viewport_data_b64.is_empty(),
+						format: srv.viewport_format.clone(),
+						width: srv.viewport_w,
+						height: srv.viewport_h,
+						seq: srv.viewport_seq,
+						data_b64: srv.viewport_data_b64.clone(),
+					}
+					let out = dispatch_studio_or_agent(
+						srv.app_title,
+						srv.bearer_token,
+						vp_res,
+						mut p_flag,
+						mut srv.extensions,
+						frame_us,
+						mut session,
+						mut w,
+						trimmed,
+						tick,
+					)
 					srv.paused = p_flag
 					if out.control is .Some(ctrl) {
 						on_control(mut w, move ctrl, mut tick)
@@ -290,16 +410,26 @@ pub linear struct agent_native.RpcClient {
 	pub fd: std.os.Fd
 	pub next_id: u64
 	pub recv_buf: std.bytes.Bytes
+	pub bearer_token: str
 }
 
-pub fn agent_native.RpcClient.connect_loopback(port: u16) -> agent_native.RpcClient needs { std.sys.Net } fails { std.sys.IoError } {
-	let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+pub fn agent_native.RpcClient.connect(host: str, port: u16) -> agent_native.RpcClient needs { std.sys.Net } fails { std.sys.IoError } {
+	let addr = std.sys.SocketAddr.V4 { ip: parse_rpc_ipv4(host), port: port }
 	let fd = std.sys.Net.connect(addr, .None)?
 	agent_native.RpcClient {
 		fd: move fd,
 		next_id: 1u64,
 		recv_buf: std.bytes.Bytes.with_capacity(1024u64),
+		bearer_token: "",
 	}
+}
+
+pub fn agent_native.RpcClient.connect_loopback(port: u16) -> agent_native.RpcClient needs { std.sys.Net } fails { std.sys.IoError } {
+	agent_native.RpcClient.connect("127.0.0.1", port)?
+}
+
+pub fn agent_native.RpcClient.set_bearer_token(mut cli: agent_native.RpcClient, token: str) {
+	cli.bearer_token = token.clone()
 }
 
 pub fn agent_native.RpcClient.close(move cli: agent_native.RpcClient) needs { std.sys.Net } {
@@ -311,7 +441,13 @@ pub fn agent_native.RpcClient.close(move cli: agent_native.RpcClient) needs { st
 pub fn agent_native.RpcClient.call(mut cli: agent_native.RpcClient, method: str, params_json: str) -> Option<agent.RpcResponse> needs { std.sys.Net } {
 	let id = cli.next_id
 	cli.next_id += 1u64
-	let req = std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: id, method: method.clone(), params_json: params_json.clone() })
+	let req = std.json.encode(agent.RpcRequest {
+		jsonrpc: "2.0",
+		id: id,
+		method: method.clone(),
+		params_json: params_json.clone(),
+		auth_token: cli.bearer_token.clone(),
+	})
 	let wire = "${req}\n"
 	let sent = try { std.sys.Net.send(cli.fd, wire)?; true } catch { std.sys.IoError { .. } => false }
 	if !sent { return .None }
@@ -414,6 +550,39 @@ pub fn agent_native.RpcClient.invoke_extension(mut cli: agent_native.RpcClient, 
 	resp.ok
 }
 
+pub fn agent_native.RpcClient.fetch_viewport_frame(mut cli: agent_native.RpcClient) -> Option<agent.ViewportFrameResult> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.viewport_frame", "{}") else { return .None }
+	if !resp.ok { return .None }
+	try { .Some(std.json.decode<agent.ViewportFrameResult>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn agent_native.RpcClient.fetch_hierarchy(mut cli: agent_native.RpcClient) -> Vec<agent.HierarchyLink> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.hierarchy", "{}") else { return [] }
+	if !resp.ok { return [] }
+	try { std.json.decode<Vec<agent.HierarchyLink>>(resp.result_json)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn agent_native.RpcClient.remove_component(mut cli: agent_native.RpcClient, table_name: str, e: ecs.Entity) -> bool needs { std.sys.Net } {
+	let params = std.json.encode(agent.RemoveComponentParams { table_name: table_name.clone(), entity: e })
+	let .Some(resp) = cli.call("studio.remove_component", params) else { return false }
+	if !resp.ok { return false }
+	let tx = try { std.json.decode<agent.TxResult>(resp.result_json)? } catch { std.json.Bad { .. } => return false }
+	tx.ok
+}
+
+pub fn agent_native.RpcClient.apply_transform(mut cli: agent_native.RpcClient, p: agent.ApplyTransformParams) -> bool needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.apply_transform", std.json.encode(p)) else { return false }
+	if !resp.ok { return false }
+	let tx = try { std.json.decode<agent.TxResult>(resp.result_json)? } catch { std.json.Bad { .. } => return false }
+	tx.ok
+}
+
+pub fn agent_native.RpcClient.pick_entity(mut cli: agent_native.RpcClient, p: agent.PickEntityParams) -> Option<agent.PickEntityResult> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.pick_entity", std.json.encode(p)) else { return .None }
+	if !resp.ok { return .None }
+	try { .Some(std.json.decode<agent.PickEntityResult>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
+}
+
 @derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
 priv struct StudioTestComp {
 	pub x: i32
@@ -483,5 +652,55 @@ test "agent_native live non-blocking TCP JSON-RPC server and client attach" {
 		assert(srv.requests_served == 4u64)
 		assert(tick == 15u64)
 		assert(ecs.Reflect.get_json(w, 0u64, e0) == .Some("{\"x\":42,\"y\":99}"))
+	}
+}
+
+test "agent_native RpcServer supports configurable bind address, bearer token auth, and studio.viewport_frame streaming" {
+	provide { std.sys.Net.Live } {
+		let srv = agent_native.RpcServer.bind("0.0.0.0", 0u16, "SecureGame")?
+		defer agent_native.RpcServer.close(move srv)
+		assert(srv.listen_addr == "0.0.0.0")
+		srv.set_bearer_token("secret-token-42")
+		// Fake PNG header (8-byte magic + 8-byte IHDR chunk header + 4-byte w=320 + 4-byte h=180)
+		let fake_png: Vec<u8> = [
+			137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+			0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+			0u8, 0u8, 1u8, 64u8, 0u8, 0u8, 0u8, 180u8,
+		]
+		srv.set_viewport_png(fake_png.view_of())
+
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let session = agent.AgentSession.new()
+		let tick: u64 = 1u64
+		let cli = agent_native.RpcClient.connect("127.0.0.1", srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		// 1. Unauthorized request (missing token) is rejected
+		let bad_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.viewport_frame" })}\n"
+		std.sys.Net.send(cli.fd, bad_req)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut session, mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 1u64 { break }
+		}
+		let b1 = std.bytes.Bytes.new()
+		let _ = std.sys.Net.recv(cli.fd, mut b1)?
+		let r1 = std.json.decode<agent.RpcResponse>(b1.to_str()?.trim())?
+		assert(!r1.ok && r1.error == "unauthorized")
+
+		// 2. Authorized request with matching bearer token returns base64-encoded PNG frame
+		let ok_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.viewport_frame", auth_token: "Bearer secret-token-42" })}\n"
+		std.sys.Net.send(cli.fd, ok_req)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut session, mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 2u64 { break }
+		}
+		let b2 = std.bytes.Bytes.new()
+		let _ = std.sys.Net.recv(cli.fd, mut b2)?
+		let r2 = std.json.decode<agent.RpcResponse>(b2.to_str()?.trim())?
+		assert(r2.ok)
+		let frame = std.json.decode<agent.ViewportFrameResult>(r2.result_json)?
+		assert(frame.has_frame && frame.format == "png" && frame.width == 320u32 && frame.height == 180u32 && frame.seq == 1u64)
+		let decoded = std.enc.base64_decode_vec(frame.data_b64, std.enc.Base64.Standard)?
+		assert(decoded == fake_png)
 	}
 }

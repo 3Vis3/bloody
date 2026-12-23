@@ -54,24 +54,64 @@ priv fn sync_from_remote(mut cli: agent_native.RpcClient, mut st: studio.State) 
 		st.schema = sc
 	}
 	st.entities = cli.fetch_entities()
+	st.hierarchy = cli.fetch_hierarchy()
 	if st.selected_idx >= st.entities.len() && !st.entities.is_empty() {
 		st.selected_idx = 0u64
 	}
 	if st.selected_idx < st.entities.len() {
 		st.inspector_rows = cli.inspect_entity(st.entities[st.selected_idx])
+		if st.selected_comp_idx >= st.inspector_rows.len() {
+			st.selected_comp_idx = 0u64
+		}
 		if !st.inspector_rows.is_empty() {
-			st.edit_json_draft = st.inspector_rows[0].json_value.clone()
+			st.edit_json_draft = st.inspector_rows[st.selected_comp_idx].json_value.clone()
 		} else {
 			st.edit_json_draft = ""
 		}
 	} else {
 		st.inspector_rows = []
+		st.selected_comp_idx = 0u64
 		st.edit_json_draft = ""
 	}
 	st.extensions = cli.fetch_extensions()
 	if st.selected_ext_idx >= st.extensions.len() && !st.extensions.is_empty() {
 		st.selected_ext_idx = 0u64
 	}
+}
+
+priv fn fetch_live_viewport_rgba(
+	mut cli: agent_native.RpcClient,
+	mut st: studio.State,
+) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Net, platform_native.WindowShim } {
+	let .Some(vf) = cli.fetch_viewport_frame() else { return .None }
+	if !vf.has_frame || vf.data_b64.is_empty() || vf.seq == st.viewport_seq {
+		return .None
+	}
+	let raw = try {
+		std.enc.base64_decode_vec(vf.data_b64, std.enc.Base64.Standard)?
+	} catch {
+		std.Malformed { .. } => return .None,
+	}
+	if vf.format == "png" {
+		if platform_native.decode_image_rgba8(raw.view_of()) is .Some(td) {
+			let w = td.width.to_u64()
+			let h = td.height.to_u64()
+			st.viewport_seq = vf.seq
+			st.viewport_label = "Live RPC ${w}x${h} #${vf.seq}"
+			return .Some((move td.rgba, w, h))
+		}
+		return .None
+	}
+	if vf.format == "rgba" && vf.width > 0u32 && vf.height > 0u32 {
+		let w = vf.width.to_u64()
+		let h = vf.height.to_u64()
+		if raw.len() >= w * h * 4u64 {
+			st.viewport_seq = vf.seq
+			st.viewport_label = "Live RPC ${w}x${h} #${vf.seq}"
+			return .Some((move raw, w, h))
+		}
+	}
+	.None
 }
 
 priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State, move msg: studio.Msg) needs { std.sys.Net } {
@@ -92,6 +132,7 @@ priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State,
 		}
 		studio.Msg.SetGizmoSelect => { st.gizmo.mode = .Select }
 		studio.Msg.SetGizmoTranslate => { st.gizmo.mode = .Translate }
+		studio.Msg.SetGizmoRotate => { st.gizmo.mode = .Rotate }
 		studio.Msg.SetGizmoScale => { st.gizmo.mode = .Scale }
 		studio.Msg.SpawnEntity => {
 			st.console_lines.push("-> world.spawn")
@@ -123,7 +164,24 @@ priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State,
 		}
 		studio.Msg.SelectEntity { idx } => {
 			st.selected_idx = idx
+			st.selected_comp_idx = 0u64
 			sync_from_remote(mut cli, mut st)
+		}
+		studio.Msg.SelectComponent { idx } => {
+			if idx < st.inspector_rows.len() {
+				st.selected_comp_idx = idx
+				st.edit_json_draft = st.inspector_rows[idx].json_value.clone()
+			}
+		}
+		studio.Msg.RemoveComponent { idx } => {
+			if st.selected_idx < st.entities.len() && idx < st.inspector_rows.len() {
+				let e = st.entities[st.selected_idx]
+				let tname = st.inspector_rows[idx].table_name.clone()
+				st.console_lines.push("-> studio.remove_component ${tname} #${e.index}")
+				let ok = cli.remove_component(tname, e)
+				st.console_lines.push("<- ok=${ok}")
+				sync_from_remote(mut cli, mut st)
+			}
 		}
 		studio.Msg.SelectExtension { idx } => {
 			st.selected_ext_idx = idx
@@ -147,8 +205,9 @@ priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State,
 		}
 		studio.Msg.ApplyInspectorPatch => {
 			if st.selected_idx < st.entities.len() && !st.inspector_rows.is_empty() {
+				let ci = if st.selected_comp_idx < st.inspector_rows.len() { st.selected_comp_idx } else { 0u64 }
 				let e = st.entities[st.selected_idx]
-				let tname = st.inspector_rows[0].table_name.clone()
+				let tname = st.inspector_rows[ci].table_name.clone()
 				let p = std.json.encode(agent.SetByNameParams {
 					table_name: tname.clone(),
 					entity: e,
@@ -161,11 +220,50 @@ priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State,
 				sync_from_remote(mut cli, mut st)
 			}
 		}
-		studio.Msg.GizmoPick { axis } => {
+		studio.Msg.GizmoPick { axis, x, y } => {
 			st.gizmo.active_axis = axis
 			st.gizmo.hovered_axis = axis
+			st.gizmo_dragging = true
+			st.gizmo_last_x = x
+			st.gizmo_last_y = y
 			let aname = if axis == editor.GIZMO_AXIS_X { "X" } else if axis == editor.GIZMO_AXIS_Y { "Y" } else if axis == editor.GIZMO_AXIS_Z { "Z" } else { "CENTER" }
 			st.console_lines.push("-> gizmo.pick axis=${aname}")
+		}
+		studio.Msg.GizmoDrag { x, y } => {
+			if st.gizmo_dragging && st.gizmo.active_axis != editor.GIZMO_AXIS_NONE {
+				let dx_px = x - st.gizmo_last_x
+				let dy_px = y - st.gizmo_last_y
+				st.gizmo_last_x = x
+				st.gizmo_last_y = y
+				if std.f32.abs(dx_px) > 0.25f32 || std.f32.abs(dy_px) > 0.25f32 {
+					let (dx, dy, dz) = editor.gizmo_drag_delta(st.gizmo.active_axis, dx_px, dy_px, 0.02f32)
+					if st.selected_idx < st.entities.len() {
+						let e = st.entities[st.selected_idx]
+						let mode_str = match st.gizmo.mode {
+							editor.GizmoMode.Scale => "scale",
+							editor.GizmoMode.Rotate => "rotate",
+							_ => "translate",
+						}
+						let ok = cli.apply_transform(agent.ApplyTransformParams {
+							entity: e,
+							mode: mode_str,
+							dx: dx,
+							dy: dy,
+							dz: dz,
+						})
+						if ok {
+							sync_from_remote(mut cli, mut st)
+						}
+					}
+				}
+			}
+		}
+		studio.Msg.GizmoRelease => {
+			st.gizmo_dragging = false
+			st.gizmo.active_axis = editor.GIZMO_AXIS_NONE
+		}
+		studio.Msg.SelectBottomTab { tab } => {
+			st.bottom_tab = tab
 		}
 		studio.Msg.SyncTick => {
 			sync_from_remote(mut cli, mut st)
@@ -224,31 +322,23 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							sync_from_remote(mut cli, mut st)
 							st.console_lines.push("-> world.schema & studio.inspect_entity")
 							st.console_lines.push("<- ${st.entities.len()} entities, ${st.schema.tables.len()} tables (${st.app_title})")
-
-							// Execute one live non-destructive step + module extension command over TCP
-							let _ = cli.step(1u64)
-							sync_from_remote(mut cli, mut st)
-							st.console_lines.push("-> sim.step {ticks:1}  <- tick=${st.tick}")
 							if !st.extensions.is_empty() {
 								st.console_lines.push("<- discovered ${st.extensions.len()} module extensions")
-								if !st.extensions[0].commands.is_empty() {
-									let eid = st.extensions[0].id.clone()
-									let cid = st.extensions[0].commands[0].id.clone()
-									let ok_ext = cli.invoke_extension(eid, cid, "{}")
-									st.console_lines.push("-> studio.ext_invoke ${eid}.${cid}  <- ok=${ok_ext}")
-									sync_from_remote(mut cli, mut st)
-								}
 							}
 
 							let vp_bytes: Vec<u8> = []
 							let vp_w: u64 = 0u64
 							let vp_h: u64 = 0u64
-							if !vp_path.is_empty() {
+							if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
+								vp_bytes = move live_rgba
+								vp_w = lw
+								vp_h = lh
+							} else if !vp_path.is_empty() {
 								if platform_native.load_image_file(vp_path) is .Some(td) {
 									vp_w = td.width.to_u64()
 									vp_h = td.height.to_u64()
 									vp_bytes = move td.rgba
-									st.viewport_label = "Live frame ${vp_w}x${vp_h}"
+									st.viewport_label = "Static frame ${vp_w}x${vp_h}"
 								}
 							}
 
@@ -280,6 +370,11 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 											handle_remote_msg(mut cli, mut st, queued[qi].clone())
 										}
 										frame_i += 1u64
+										if (frame_i % 6u64) == 0u64 {
+											if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
+												st.viewport_image = win.replace_image(st.viewport_image, live_rgba.view_of(), lw, lh)
+											}
+										}
 										if (frame_i % 30u64) == 0u64 {
 											sync_from_remote(mut cli, mut st)
 										}

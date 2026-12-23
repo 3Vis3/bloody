@@ -110,3 +110,102 @@ test "debug gizmos emit glowing wireframe triangles into render_sky.ColorMesh" {
 	assert(giz.segments_drawn == 67u64)
 	assert(mesh.tri_count() == giz.segments_drawn * tris_after_line)
 }
+
+test "logger parses module-prefix filter rules and exports ring buffer in chronological order" {
+	let log = diagnostics.Logger.from_filter("render=debug,net=trace,info", 3u64)
+	assert(!log.debug(1u64, "physics", "ignored debug"))
+	assert(log.info(1u64, "physics", "world ready"))
+	assert(log.debug(2u64, "render.pbr", "compiled pipeline"))
+	assert(!log.trace(2u64, "render.pbr", "ignored trace"))
+	assert(log.trace(3u64, "net.udp", "sent packet 1"))
+	assert(log.warn(4u64, "audio", "underrun"))
+
+	// Ring capacity is 3: seq 1 ("world ready") evicted, retaining seq 2, 3, 4 in order.
+	let exported = log.export_entries()
+	assert(exported.len() == 3u64)
+	assert(exported[0].seq == 2u64 && exported[0].module == "render.pbr" && exported[0].level == .Debug)
+	assert(exported[1].seq == 3u64 && exported[1].module == "net.udp" && exported[1].level == .Trace)
+	assert(exported[2].seq == 4u64 && exported[2].module == "audio" && exported[2].level == .Warn)
+	let js = log.export_json()
+	assert(js.contains("render.pbr") && js.contains("underrun"))
+}
+
+test "diagnostics store tracks named rolling metrics with avg, min, max, and p95" {
+	let store = diagnostics.DiagnosticsStore.new(20u64)
+	for i in 1u64..=19u64 {
+		store.record("frame_time_ms", 10.0 + i.to_f64() * 0.5)
+	}
+	store.record("frame_time_ms", 42.0)
+	store.increment("custom_spawns", 3.0)
+	store.increment("custom_spawns", 2.0)
+	store.record_frame_metrics(diagnostics.FrameMetrics {
+		tick: 20u64,
+		frame_us: 16000u64,
+		entity_count: 50u64,
+		table_count: 4u64,
+		est_bytes: 8192u64,
+	}, 12u64)
+
+	let .Some(st) = store.stats("frame_time_ms") else { assert(false); return () }
+	assert(st.count == 20u64)
+	assert(st.min >= 10.4 && st.min <= 11.1)
+	assert(st.max == 42.0)
+	assert(st.p95 == 42.0)
+	assert(store.latest("custom_spawns") == .Some(5.0))
+	assert(store.latest("asset_count") == .Some(12.0))
+	assert(store.latest("entity_count") == .Some(50.0))
+	assert(store.latest("fps") is .Some(fps) && fps > 60.0 && fps < 65.0)
+}
+
+test "profiler exports Chrome Trace JSON and fast memory estimator avoids pack_table" {
+	let prof = diagnostics.Profiler.new(8u64)
+	prof.record_frame(diagnostics.FrameMetrics { tick: 1u64, frame_us: 16000u64, entity_count: 5u64, table_count: 1u64 })
+	prof.record_frame(diagnostics.FrameMetrics { tick: 2u64, frame_us: 15000u64, entity_count: 5u64, table_count: 1u64 })
+	prof.record_scope("render\"pass", 4200u64, 1u64)
+	prof.record_scope("physics", 3100u64, 2u64)
+
+	let trace = prof.export_chrome_trace_json()
+	assert(trace.starts_with("{\"traceEvents\":["))
+	assert(trace.ends_with("]}"))
+	assert(trace.contains("\"name\":\"frame_1\""))
+	assert(trace.contains("\"name\":\"frame_2\""))
+	assert(trace.contains("\"name\":\"render\\\"pass\""))
+	assert(trace.contains("\"name\":\"physics\""))
+	assert(trace.contains("\"ph\":\"X\""))
+
+	let w = make_diag_world()
+	for i in 0u32..12u32 {
+		let e = ecs.Reflect.spawn_entity(mut w)
+		w.actors.insert(e, diagnostics.DiagActor { x: i.to_f32(), y: 1.0f32, hp: 50u32 }, 1u64)
+	}
+	let row_rep = diagnostics.estimate_world_memory_by_rows(w)
+	assert(row_rep.entity_count == 12u64 && row_rep.table_count == 1u64)
+	assert(row_rep.tables.len() == 1u64 && row_rep.tables[0].row_count == 12u64)
+	assert(row_rep.est_bytes == 12u64 * 16u64 + 12u64 * 36u64)
+}
+
+test "extended 3D gizmos (arrow, circle, grid, capsule, overlay) and 2D gizmos emit geometry" {
+	let mesh = render_sky.ColorMesh.new()
+	let g3 = diagnostics.DebugGizmos.with_overlay(0.03f32, 1.5f32, true)
+	assert(g3.overlay)
+	let col = render.Color.rgb(0.9f32, 0.7f32, 0.2f32)
+	g3.draw_arrow(mut mesh, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 2.0f32, 0.0f32), col)
+	assert(g3.segments_drawn == 5u64)
+	g3.draw_circle(mut mesh, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1.0f32, 12u32, col)
+	assert(g3.segments_drawn == 17u64)
+	g3.draw_grid(mut mesh, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), 4.0f32, 4u32, col)
+	assert(g3.segments_drawn == 27u64)
+	g3.draw_capsule(mut mesh, spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32), spatial.Vec3.new(0.0f32, 1.5f32, 0.0f32), 0.4f32, 8u32, col)
+	assert(g3.segments_drawn > 50u64)
+	assert(mesh.tri_count() > 0u64)
+
+	let rw = render.RenderWorld.new()
+	let g2 = diagnostics.DebugGizmos2D.with_width(0.01f32)
+	g2.draw_line(mut rw, spatial.Vec2.new(-0.5f32, 0.0f32), spatial.Vec2.new(0.5f32, 0.0f32), col)
+	g2.draw_rect(mut rw, spatial.Vec2.new(0.0f32, 0.0f32), spatial.Vec2.new(0.3f32, 0.2f32), col)
+	g2.draw_circle(mut rw, spatial.Vec2.new(0.1f32, 0.1f32), 0.15f32, 12u32, col)
+	g2.draw_arrow(mut rw, spatial.Vec2.new(-0.2f32, -0.2f32), spatial.Vec2.new(0.2f32, 0.2f32), col)
+	g2.draw_crosshair(mut rw, spatial.Vec2.new(0.0f32, 0.0f32), 0.1f32, col)
+	assert(g2.segments_drawn == 1u64 + 4u64 + 12u64 + 3u64 + 2u64)
+	assert(rw.quads_2d.len() == g2.segments_drawn)
+}
