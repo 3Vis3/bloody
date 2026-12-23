@@ -1,0 +1,758 @@
+namespace assets;
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit Tests for DDS/KTX2, BCn Decompression, Baseline JPEG,
+// FLAC Lossless, OGG/Vorbis/Opus, MP3 Frame Parser, QOA, and Audio Auto-Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn test_push_u32_le(mut out: Vec<u8>, v: u32) {
+	out.push((v & 255u32).to_u8())
+	out.push(((v >> 8u32) & 255u32).to_u8())
+	out.push(((v >> 16u32) & 255u32).to_u8())
+	out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn test_push_u64_le(mut out: Vec<u8>, v: u64) {
+	test_push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+	test_push_u32_le(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn test_build_dds_header(
+	width: u32,
+	height: u32,
+	mip_count: u32,
+	fourcc: u32,
+	caps2: u32,
+) -> Vec<u8> {
+	let out: Vec<u8> = Vec.with_capacity<u8>(128u64)
+	test_push_u32_le(mut out, 0x20534444u32) // "DDS "
+	test_push_u32_le(mut out, 124u32) // dwSize
+	test_push_u32_le(mut out, 0x000A1007u32) // flags
+	test_push_u32_le(mut out, height)
+	test_push_u32_le(mut out, width)
+	test_push_u32_le(mut out, 0u32) // pitchOrLinearSize
+	test_push_u32_le(mut out, 0u32) // depth
+	test_push_u32_le(mut out, mip_count)
+	for _ in 0..11u32 {
+		test_push_u32_le(mut out, 0u32)
+	}
+	// DDS_PIXELFORMAT
+	test_push_u32_le(mut out, 32u32)
+	test_push_u32_le(mut out, 4u32) // DDPF_FOURCC
+	test_push_u32_le(mut out, fourcc)
+	for _ in 0..5u32 {
+		test_push_u32_le(mut out, 0u32)
+	}
+	// Caps
+	test_push_u32_le(mut out, 0x401008u32)
+	test_push_u32_le(mut out, caps2)
+	test_push_u32_le(mut out, 0u32)
+	test_push_u32_le(mut out, 0u32)
+	test_push_u32_le(mut out, 0u32)
+	out
+}
+
+test "dds dx9 dxt1/dxt5 mips and dx10 bc7 cubemap decoding" {
+	// 1. DX9 DXT1 encode + decode round-trip (4x4 = 1 block = 8 bytes)
+	let bc1_block: Vec<u8> = [0x00u8, 0xF8u8, 0x1Fu8, 0x00u8, 0xE4u8, 0xE4u8, 0xE4u8, 0xE4u8]
+	let dds_bc1 = assets.encode_dds_bc1(4u32, 4u32, bc1_block.view_of())
+	let .Some(tex1) = assets.decode_dds(dds_bc1.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(tex1.width == 4u32 && tex1.height == 4u32)
+	assert(tex1.format == assets.CompressedFormat.Bc1RgbaUnorm)
+	assert(!tex1.is_cubemap && tex1.array_layers == 1u32)
+	assert(tex1.mips.len() == 1u64)
+	assert(tex1.mips[0].row_pitch == 8u32 && tex1.mips[0].data.len() == 8u64)
+	assert(tex1.mips[0].data[1] == 0xF8u8 && tex1.mips[0].data[4] == 0xE4u8)
+
+	// 2. DX9 DXT5 (BC3) multi-mip 8x8 -> 4x4 -> 2x2 -> 1x1 (4 mips: 64 + 16 + 16 + 16 = 112 bytes)
+	let dds_dxt5 = test_build_dds_header(8u32, 8u32, 4u32, 0x35545844u32, 0u32)
+	for i in 0..64u64 { dds_dxt5.push(0x10u8 + (i & 15u64).to_u8()) }
+	for _ in 0..16u64 { dds_dxt5.push(0x22u8) }
+	for _ in 0..16u64 { dds_dxt5.push(0x33u8) }
+	for _ in 0..16u64 { dds_dxt5.push(0x44u8) }
+	let .Some(tex5) = assets.decode_dds(dds_dxt5.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(tex5.format == assets.CompressedFormat.Bc3RgbaUnorm)
+	assert(tex5.mips.len() == 4u64)
+	assert(tex5.mips[0].width == 8u32 && tex5.mips[0].height == 8u32 && tex5.mips[0].row_pitch == 32u32 && tex5.mips[0].data.len() == 64u64)
+	assert(tex5.mips[1].width == 4u32 && tex5.mips[1].data.len() == 16u64 && tex5.mips[1].data[0] == 0x22u8)
+	assert(tex5.mips[2].width == 2u32 && tex5.mips[2].data.len() == 16u64 && tex5.mips[2].data[0] == 0x33u8)
+	assert(tex5.mips[3].width == 1u32 && tex5.mips[3].data.len() == 16u64 && tex5.mips[3].data[0] == 0x44u8)
+
+	// 3. DX10 BC7 cubemap (6 faces, 2 mips: 8x8 = 64B + 4x4 = 16B per face => 80B * 6 = 480B)
+	let dds_bc7 = test_build_dds_header(8u32, 8u32, 2u32, 0x30315844u32, 0xFE00u32)
+	// DX10 extended header (20 bytes)
+	test_push_u32_le(mut dds_bc7, 98u32) // DXGI_FORMAT_BC7_UNORM
+	test_push_u32_le(mut dds_bc7, 3u32) // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+	test_push_u32_le(mut dds_bc7, 4u32) // DDS_RESOURCE_MISC_TEXTURECUBE
+	test_push_u32_le(mut dds_bc7, 1u32) // arraySize = 1 cubemap
+	test_push_u32_le(mut dds_bc7, 0u32) // miscFlags2
+	for face in 0..6u8 {
+		for _ in 0..64u64 { dds_bc7.push(0xA0u8 + face) } // mip 0
+		for _ in 0..16u64 { dds_bc7.push(0xB0u8 + face) } // mip 1
+	}
+	let .Some(tex7) = assets.decode_dds(dds_bc7.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(tex7.format == assets.CompressedFormat.Bc7RgbaUnorm)
+	assert(tex7.is_cubemap && tex7.array_layers == 6u32)
+	assert(tex7.mips.len() == 2u64)
+	assert(tex7.mips[0].data.len() == 384u64)
+	assert(tex7.mips[0].data[0] == 0xA0u8 && tex7.mips[0].data[64u64 * 5u64] == 0xA5u8)
+	assert(tex7.mips[1].data.len() == 96u64)
+	assert(tex7.mips[1].data[0] == 0xB0u8 && tex7.mips[1].data[16u64 * 5u64] == 0xB5u8)
+
+	// Invalid magic returns None
+	let bad: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+	assert(assets.decode_dds(bad.view_of()).is_none())
+}
+
+test "software bc1 bc3 bc4 bc5 decompression accuracy" {
+	// BC1 4-color opaque mode: c0 = 0xF800 (pure red 255,0,0), c1 = 0x001F (pure blue 0,0,255)
+	// Row 0 indices: 0, 1, 2, 3 -> byte 0xE4 (0b11_10_01_00)
+	let bc1_opaque_blk: Vec<u8> = [0x00u8, 0xF8u8, 0x1Fu8, 0x00u8, 0xE4u8, 0x00u8, 0x00u8, 0x00u8]
+	let dds_o = assets.encode_dds_bc1(4u32, 4u32, bc1_opaque_blk.view_of())
+	let .Some(ctex_o) = assets.decode_dds(dds_o.view_of()) else {
+		assert(false)
+		return ()
+	}
+	let .Some(img_o) = assets.decompress_bcn_to_rgba8(ctex_o, 0u64) else {
+		assert(false)
+		return ()
+	}
+	assert(img_o.width == 4u32 && img_o.height == 4u32 && img_o.rgba.len() == 64u64)
+	// px 0: red
+	assert(img_o.rgba[0] == 255u8 && img_o.rgba[1] == 0u8 && img_o.rgba[2] == 0u8 && img_o.rgba[3] == 255u8)
+	// px 1: blue
+	assert(img_o.rgba[4] == 0u8 && img_o.rgba[5] == 0u8 && img_o.rgba[6] == 255u8 && img_o.rgba[7] == 255u8)
+	// px 2: (2*red + blue)/3 = (170, 0, 85)
+	assert(img_o.rgba[8] == 170u8 && img_o.rgba[9] == 0u8 && img_o.rgba[10] == 85u8 && img_o.rgba[11] == 255u8)
+	// px 3: (red + 2*blue)/3 = (85, 0, 170)
+	assert(img_o.rgba[12] == 85u8 && img_o.rgba[13] == 0u8 && img_o.rgba[14] == 170u8 && img_o.rgba[15] == 255u8)
+
+	// BC1 1-bit alpha mode: c0 = 0x001F <= c1 = 0xF800 -> idx 2 = midpoint, idx 3 = transparent (0,0,0,0)
+	let bc1_alpha_blk: Vec<u8> = [0x1Fu8, 0x00u8, 0x00u8, 0xF8u8, 0xE4u8, 0x00u8, 0x00u8, 0x00u8]
+	let dds_a = assets.encode_dds_bc1(4u32, 4u32, bc1_alpha_blk.view_of())
+	let .Some(ctex_a) = assets.decode_dds(dds_a.view_of()) else {
+		assert(false)
+		return ()
+	}
+	let .Some(img_a) = assets.decompress_bcn_to_rgba8(ctex_a, 0u64) else {
+		assert(false)
+		return ()
+	}
+	assert(img_a.rgba[8] == 127u8 && img_a.rgba[10] == 127u8 && img_a.rgba[11] == 255u8)
+	assert(img_a.rgba[12] == 0u8 && img_a.rgba[13] == 0u8 && img_a.rgba[14] == 0u8 && img_a.rgba[15] == 0u8)
+
+	// BC3 (DXT5): alpha block a0=240, a1=30 (a0 > a1 => 6 interpolated values: 210, 180, 150, 120, 90, 60)
+	// Pixel indices (3 bits each): px0=0 (240), px1=1 (30), px2=2 (210), px3=7 (60)
+	// Bits = 0 | (1 << 3) | (2 << 6) | (7 << 9) = 0 + 8 + 128 + 3584 = 3720 = 0x0E88
+	let bc3_blk: Vec<u8> = [
+		240u8, 30u8, 0x88u8, 0x0Eu8, 0u8, 0u8, 0u8, 0u8, // alpha block
+		0xE0u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, // color block: c0=0x07E0 (pure green)
+	]
+	let bc3_tex = assets.CompressedTextureData {
+		width: 4u32,
+		height: 4u32,
+		array_layers: 1u32,
+		is_cubemap: false,
+		format: assets.CompressedFormat.Bc3RgbaUnorm,
+		mips: [assets.CompressedMipLevel { width: 4u32, height: 4u32, row_pitch: 16u32, data: bc3_blk }],
+	}
+	let .Some(img3) = assets.decompress_bcn_to_rgba8(bc3_tex, 0u64) else {
+		assert(false)
+		return ()
+	}
+	assert(img3.rgba[0] == 0u8 && img3.rgba[1] == 255u8 && img3.rgba[2] == 0u8 && img3.rgba[3] == 240u8)
+	assert(img3.rgba[7] == 30u8)
+	assert(img3.rgba[11] == 210u8)
+	assert(img3.rgba[15] == 60u8)
+
+	// BC4 (a0=20 <= a1=220: idx 6 -> 0, idx 7 -> 255, idx 2 -> (4*20+220+2)/5 = 60)
+	// px0=0(20), px1=2(60), px2=6(0), px3=7(255) -> bits = 0 | (2<<3) | (6<<6) | (7<<9) = 16+384+3584 = 3984 = 0x0F90
+	let bc4_blk: Vec<u8> = [20u8, 220u8, 0x90u8, 0x0Fu8, 0u8, 0u8, 0u8, 0u8]
+	let bc4_tex = assets.CompressedTextureData {
+		width: 4u32,
+		height: 4u32,
+		array_layers: 1u32,
+		is_cubemap: false,
+		format: assets.CompressedFormat.Bc4RUnorm,
+		mips: [assets.CompressedMipLevel { width: 4u32, height: 4u32, row_pitch: 8u32, data: bc4_blk }],
+	}
+	let .Some(img4) = assets.decompress_bcn_to_rgba8(bc4_tex, 0u64) else {
+		assert(false)
+		return ()
+	}
+	assert(img4.rgba[0] == 20u8 && img4.rgba[4] == 60u8 && img4.rgba[8] == 0u8 && img4.rgba[12] == 255u8)
+
+	// BC5 normal map: px0 has (R=128, G=128) -> flat normal -> B=255; px1 has (R=255, G=128) -> nx=1, ny=0 -> B=128
+	let bc5_blk: Vec<u8> = [
+		128u8, 255u8, 0x08u8, 0u8, 0u8, 0u8, 0u8, 0u8, // R: px0=idx0(128), px1=idx1(255)
+		128u8, 128u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, // G: all 128
+	]
+	let bc5_tex = assets.CompressedTextureData {
+		width: 4u32,
+		height: 4u32,
+		array_layers: 1u32,
+		is_cubemap: false,
+		format: assets.CompressedFormat.Bc5RgUnorm,
+		mips: [assets.CompressedMipLevel { width: 4u32, height: 4u32, row_pitch: 16u32, data: bc5_blk }],
+	}
+	let .Some(img5) = assets.decompress_bcn_to_rgba8(bc5_tex, 0u64) else {
+		assert(false)
+		return ()
+	}
+	assert(img5.rgba[0] == 128u8 && img5.rgba[1] == 128u8 && img5.rgba[2] == 255u8 && img5.rgba[3] == 255u8)
+	assert(img5.rgba[4] == 255u8 && img5.rgba[5] == 128u8 && img5.rgba[6] == 128u8 && img5.rgba[7] == 255u8)
+}
+
+test "ktx2 bc7 astc rgba16f decoding and supercompression rejection" {
+	let bc7_data: Vec<u8> = []
+	for i in 0..64u64 { bc7_data.push((i * 3u64 & 255u64).to_u8()) }
+	let ktx_bc7 = assets.encode_ktx2_minimal(8u32, 8u32, 145u32, bc7_data.view_of())
+	let .Some(t7) = assets.decode_ktx2(ktx_bc7.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(t7.width == 8u32 && t7.height == 8u32)
+	assert(t7.format == assets.CompressedFormat.Bc7RgbaUnorm)
+	assert(t7.mips.len() == 1u64 && t7.mips[0].data.len() == 64u64 && t7.mips[0].row_pitch == 32u32)
+	assert(t7.mips[0].data[10] == 30u8)
+
+	// ASTC 4x4 (vkFormat = 157)
+	let astc_data: Vec<u8> = []
+	for i in 0..16u64 { astc_data.push(0x50u8 + i.to_u8()) }
+	let ktx_astc = assets.encode_ktx2_minimal(4u32, 4u32, 157u32, astc_data.view_of())
+	let .Some(t_astc) = assets.decode_ktx2(ktx_astc.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(t_astc.format == assets.CompressedFormat.Astc4x4Unorm)
+	assert(t_astc.mips[0].data.len() == 16u64 && t_astc.mips[0].data[15] == 0x5Fu8)
+
+	// RGBA16F (vkFormat = 97): 2x2 = 4 pixels * 8 bytes = 32 bytes
+	let f16_data: Vec<u8> = []
+	for i in 0..32u64 { f16_data.push(i.to_u8()) }
+	let ktx_f16 = assets.encode_ktx2_minimal(2u32, 2u32, 97u32, f16_data.view_of())
+	let .Some(t_f16) = assets.decode_ktx2(ktx_f16.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(t_f16.format == assets.CompressedFormat.Rgba16Float)
+	assert(t_f16.mips[0].row_pitch == 16u32 && t_f16.mips[0].data.len() == 32u64)
+
+	// Supercompression scheme != 0 (e.g. Zstandard = 2) must return None gracefully
+	let patched = ktx_bc7.clone()
+	patched[44u64] = 2u8
+	assert(assets.decode_ktx2(patched.view_of()).is_none())
+
+	// Multi-mip KTX2 cubemap (2 levels, 6 faces, BC1 vkFormat=133)
+	let ktx_mm: Vec<u8> = []
+	let magic: [u8; 12] = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+	for i in 0..12u64 { ktx_mm.push(magic[i]) }
+	test_push_u32_le(mut ktx_mm, 133u32) // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+	test_push_u32_le(mut ktx_mm, 1u32) // typeSize
+	test_push_u32_le(mut ktx_mm, 8u32) // width
+	test_push_u32_le(mut ktx_mm, 8u32) // height
+	test_push_u32_le(mut ktx_mm, 0u32) // depth
+	test_push_u32_le(mut ktx_mm, 0u32) // layerCount (0 => 1)
+	test_push_u32_le(mut ktx_mm, 6u32) // faceCount = 6 (cubemap)
+	test_push_u32_le(mut ktx_mm, 2u32) // levelCount = 2
+	test_push_u32_le(mut ktx_mm, 0u32) // supercompressionScheme = 0
+	for _ in 0..8u32 { test_push_u32_le(mut ktx_mm, 0u32) } // dfd/kvd/sgd
+	// Level index: 2 entries * 24 bytes = 48 bytes -> payload starts at offset 80 + 48 = 128
+	// Mip 0: 8x8 BC1 = 4 blocks * 8B = 32B/face * 6 faces = 192B (at offset 128)
+	// Mip 1: 4x4 BC1 = 1 block * 8B = 8B/face * 6 faces = 48B (at offset 320)
+	test_push_u64_le(mut ktx_mm, 128u64)
+	test_push_u64_le(mut ktx_mm, 192u64)
+	test_push_u64_le(mut ktx_mm, 192u64)
+	test_push_u64_le(mut ktx_mm, 320u64)
+	test_push_u64_le(mut ktx_mm, 48u64)
+	test_push_u64_le(mut ktx_mm, 48u64)
+	for _ in 0..192u64 { ktx_mm.push(0x77u8) }
+	for _ in 0..48u64 { ktx_mm.push(0x88u8) }
+	let .Some(t_mm) = assets.decode_ktx2(ktx_mm.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(t_mm.is_cubemap && t_mm.array_layers == 6u32 && t_mm.mips.len() == 2u64)
+	assert(t_mm.mips[0].width == 8u32 && t_mm.mips[0].data.len() == 192u64 && t_mm.mips[0].data[0] == 0x77u8)
+	assert(t_mm.mips[1].width == 4u32 && t_mm.mips[1].data.len() == 48u64 && t_mm.mips[1].data[0] == 0x88u8)
+}
+
+test "baseline jpeg round-trip decoding for 4:4:4, 4:2:0 with DRI, and grayscale" {
+	// 1. 16x16 smooth color gradient (4:4:4)
+	let w = 16u32
+	let h = 16u32
+	let rgba = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+	for y in 0..h {
+		for x in 0..w {
+			rgba.push((30u32 + x * 13u32).to_u8())
+			rgba.push((40u32 + y * 12u32).to_u8())
+			rgba.push((220u32 - x * 10u32).to_u8())
+			rgba.push(255u8)
+		}
+	}
+	let jpg_444 = assets.encode_jpeg_baseline_test(w, h, rgba.view_of())
+	assert(jpg_444.len() > 200u64)
+	let .Some(dec_444) = assets.decode_jpeg_rgba8(jpg_444.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec_444.width == w && dec_444.height == h && dec_444.rgba.len() == rgba.len())
+	let max_err_444: i32 = 0i32
+	for i in 0..(w.to_u64() * h.to_u64()) {
+		let o = i * 4u64
+		assert(dec_444.rgba[o + 3u64] == 255u8)
+		for ch in 0..3u64 {
+			let d = dec_444.rgba[o + ch].to_i32() - rgba[o + ch].to_i32()
+			let ad = if d < 0i32 { -d } else { d }
+			if ad > max_err_444 { max_err_444 = ad }
+		}
+	}
+	assert(max_err_444 <= 12i32)
+
+	// 2. 24x16 non-multiple-of-16 image encoded as 4:2:0 with restart interval DRI = 1
+	let w2 = 24u32
+	let h2 = 16u32
+	let rgba2 = Vec.with_capacity<u8>((w2 * h2 * 4u32).to_u64())
+	for y in 0..h2 {
+		for x in 0..w2 {
+			// 8x8 colored tiles so 4:2:0 chroma boundaries stay clean
+			let r = if x < 12u32 { 210u8 } else { 50u8 }
+			let g = if y < 8u32 { 190u8 } else { 60u8 }
+			let b = 120u8
+			rgba2.push(r)
+			rgba2.push(g)
+			rgba2.push(b)
+			rgba2.push(255u8)
+		}
+	}
+	let jpg_420 = assets.encode_jpeg_with_subsampling(w2, h2, rgba2.view_of(), assets.JpegSubsampling.Yuv420, 1u16)
+	let .Some(dec_420) = assets.decode_jpeg_rgba8(jpg_420.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec_420.width == w2 && dec_420.height == h2)
+	// Check interior centers of each quadrant
+	let p_tl = (3u64 * w2.to_u64() + 4u64) * 4u64
+	assert(dec_420.rgba[p_tl] > 195u8 && dec_420.rgba[p_tl + 1u64] > 175u8)
+	let p_br = (12u64 * w2.to_u64() + 18u64) * 4u64
+	assert(dec_420.rgba[p_br] < 65u8 && dec_420.rgba[p_br + 1u64] < 75u8)
+
+	// 3. 16x16 Grayscale checkerboard blocks (8x8 bright/dark)
+	let gray_rgba = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+	for y in 0..16u32 {
+		for x in 0..16u32 {
+			let v: u8 = if (((x / 8u32) + (y / 8u32)) & 1u32) == 0u32 { 220u8 } else { 36u8 }
+			gray_rgba.push(v)
+			gray_rgba.push(v)
+			gray_rgba.push(v)
+			gray_rgba.push(255u8)
+		}
+	}
+	let jpg_gray = assets.encode_jpeg_with_subsampling(16u32, 16u32, gray_rgba.view_of(), assets.JpegSubsampling.Grayscale, 0u16)
+	let .Some(dec_gray) = assets.decode_jpeg_rgba8(jpg_gray.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec_gray.width == 16u32 && dec_gray.height == 16u32)
+	for i in 0..256u64 {
+		let o = i * 4u64
+		assert(dec_gray.rgba[o] == dec_gray.rgba[o + 1u64] && dec_gray.rgba[o] == dec_gray.rgba[o + 2u64])
+		let d = dec_gray.rgba[o].to_i32() - gray_rgba[o].to_i32()
+		let ad = if d < 0i32 { -d } else { d }
+		assert(ad <= 10i32)
+	}
+
+	// Reject invalid JPEG
+	let bad_jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xC2u8, 0x00u8, 0x08u8, 8u8, 0u8, 8u8, 0u8, 8u8, 1u8]
+	assert(assets.decode_jpeg_rgba8(bad_jpg.view_of()).is_none())
+}
+
+test "flac verbatim, constant, fixed predictor, and mid-side stereo bit-identical round-trip" {
+	// 1. Stereo harmonic + ramp PCM
+	let pcm_stereo: Vec<i16> = []
+	for i in 0..256i32 {
+		let t = i.to_f32() / 256.0f32
+		let l = std.f32.round(std.f32.sin(t * std.f32.TAU * 3.0f32) * 20000.0f32).to_i32()
+		let r = std.f32.round(std.f32.cos(t * std.f32.TAU * 5.0f32) * 18000.0f32).to_i32() + (i - 128i32) * 25i32
+		pcm_stereo.push(l.to_i16())
+		pcm_stereo.push(r.to_i16())
+	}
+
+	// Verbatim round-trip
+	let flac_v = assets.encode_flac_verbatim_16(48000u32, 2u16, pcm_stereo.view_of())
+	let .Some(dec_v) = assets.decode_flac_pcm(flac_v.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec_v.sample_rate == 48000u32 && dec_v.channels == 2u16 && dec_v.samples.len() == pcm_stereo.len())
+	for i in 0..pcm_stereo.len() {
+		let got_i16 = std.f32.round(dec_v.samples[i] * 32768.0f32).to_i32()
+		assert(got_i16 == pcm_stereo[i].to_i32())
+	}
+
+	// Fixed predictor (order 2) independent stereo round-trip + compression check
+	let flac_f2 = assets.encode_flac_fixed_16(48000u32, 2u16, pcm_stereo.view_of(), 2u8, false)
+	assert(flac_f2.len() < flac_v.len())
+	let .Some(dec_f2) = assets.decode_flac_pcm(flac_f2.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec_f2.samples.len() == pcm_stereo.len())
+	for i in 0..pcm_stereo.len() {
+		let got_i16 = std.f32.round(dec_f2.samples[i] * 32768.0f32).to_i32()
+		assert(got_i16 == pcm_stereo[i].to_i32())
+	}
+
+	// Mid-side stereo round-trip (correlated L/R signal with slight difference)
+	let pcm_ms: Vec<i16> = []
+	for i in 0..128i32 {
+		let base = (i * 173i32) - 11000i32
+		let l = base + ((i & 7i32) - 3i32) * 19i32
+		let r = base - ((i & 5i32) - 2i32) * 13i32
+		pcm_ms.push(l.to_i16())
+		pcm_ms.push(r.to_i16())
+	}
+	let flac_ms = assets.encode_flac_fixed_16(44100u32, 2u16, pcm_ms.view_of(), 2u8, true)
+	let .Some(dec_ms) = assets.decode_flac_pcm(flac_ms.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec_ms.sample_rate == 44100u32 && dec_ms.channels == 2u16 && dec_ms.samples.len() == pcm_ms.len())
+	for i in 0..pcm_ms.len() {
+		let got_i16 = std.f32.round(dec_ms.samples[i] * 32768.0f32).to_i32()
+		assert(got_i16 == pcm_ms[i].to_i32())
+	}
+
+	// CONSTANT subframe (all samples identical) + PADDING metadata block injection
+	let pcm_const: Vec<i16> = []
+	for _ in 0..64u64 { pcm_const.push(-4321i16) }
+	let flac_c = assets.encode_flac_fixed_16(22050u32, 1u16, pcm_const.view_of(), 1u8, false)
+	// Inject a 6-byte PADDING block after STREAMINFO (clear last-metadata flag on STREAMINFO)
+	let flac_padded: Vec<u8> = Vec.with_capacity<u8>(flac_c.len() + 10u64)
+	for i in 0..42u64 {
+		let b = if i == 4u64 { flac_c[i] & 0x7Fu8 } else { flac_c[i] }
+		flac_padded.push(b)
+	}
+	flac_padded.push(0x81u8) // is_last = 1, type = 1 (PADDING)
+	flac_padded.push(0u8)
+	flac_padded.push(0u8)
+	flac_padded.push(6u8)
+	for _ in 0..6u64 { flac_padded.push(0u8) }
+	for i in 42u64..flac_c.len() { flac_padded.push(flac_c[i]) }
+	let .Some(dec_c) = assets.decode_flac_pcm(flac_padded.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec_c.sample_rate == 22050u32 && dec_c.channels == 1u16 && dec_c.samples.len() == 64u64)
+	for i in 0..64u64 {
+		assert(std.f32.round(dec_c.samples[i] * 32768.0f32).to_i32() == -4321i32)
+	}
+
+	// Corrupted frame CRC must be rejected
+	let bad_crc = flac_v.clone()
+	let last_idx = bad_crc.len() - 1u64
+	bad_crc[last_idx] = bad_crc[last_idx] ^ 0xFFu8
+	assert(assets.decode_flac_pcm(bad_crc.view_of()).is_none())
+}
+
+priv fn test_flac_crc8(data: [u8], start: u64, end: u64) -> u8 {
+	let crc: u32 = 0u32
+	for i in start..end {
+		crc = crc ^ data[i].to_u32()
+		for _ in 0..8u32 {
+			if (crc & 0x80u32) != 0u32 {
+				crc = ((crc << 1u32) ^ 0x07u32) & 0xFFu32
+			} else {
+				crc = (crc << 1u32) & 0xFFu32
+			}
+		}
+	}
+	crc.to_u8()
+}
+
+priv fn test_flac_crc16(data: [u8], start: u64, end: u64) -> u16 {
+	let crc: u32 = 0u32
+	for i in start..end {
+		crc = crc ^ (data[i].to_u32() << 8u32)
+		for _ in 0..8u32 {
+			if (crc & 0x8000u32) != 0u32 {
+				crc = ((crc << 1u32) ^ 0x8005u32) & 0xFFFFu32
+			} else {
+				crc = (crc << 1u32) & 0xFFFFu32
+			}
+		}
+	}
+	crc.to_u16()
+}
+
+priv fn test_push_bits(mut out: Vec<u8>, mut cur: u32, mut used: u32, val: u64, count: u32) {
+	let i = count
+	while i > 0u32 {
+		i -= 1u32
+		cur = (cur << 1u32) | (((val >> i.to_u64()) & 1u64).to_u32())
+		used += 1u32
+		if used == 8u32 {
+			out.push((cur & 255u32).to_u8())
+			cur = 0u32
+			used = 0u32
+		}
+	}
+}
+
+test "flac lpc order-2 subframe with rice2 residual decoding" {
+	// Target 8 mono 16-bit samples: [100, 200, 305, 408, 513, 615, 720, 822]
+	// LPC order 2, qlp_prec = 4 bits, qlp_shift = 0, coeffs = [2, -1], residuals = [5, -2, 2, -3, 3, -3]
+	let expected: [i32; 8] = [100i32, 200i32, 305i32, 408i32, 513i32, 615i32, 720i32, 822i32]
+	let res: [i32; 6] = [5i32, -2i32, 2i32, -3i32, 3i32, -3i32]
+
+	let out: Vec<u8> = []
+	let cur: u32 = 0u32
+	let used: u32 = 0u32
+	// "fLaC" + STREAMINFO (44100 Hz, 1 ch, 16 bps, 8 samples)
+	out.push(102u8); out.push(76u8); out.push(97u8); out.push(67u8)
+	out.push(0x80u8); out.push(0u8); out.push(0u8); out.push(34u8)
+	test_push_bits(mut out, mut cur, mut used, 8u64, 16u32) // min block
+	test_push_bits(mut out, mut cur, mut used, 8u64, 16u32) // max block
+	test_push_bits(mut out, mut cur, mut used, 0u64, 24u32) // min frame
+	test_push_bits(mut out, mut cur, mut used, 0u64, 24u32) // max frame
+	test_push_bits(mut out, mut cur, mut used, 44100u64, 20u32) // sr
+	test_push_bits(mut out, mut cur, mut used, 0u64, 3u32) // ch-1
+	test_push_bits(mut out, mut cur, mut used, 15u64, 5u32) // bps-1
+	test_push_bits(mut out, mut cur, mut used, 8u64, 36u32) // total samples
+	for _ in 0..16u32 { out.push(0u8) } // MD5
+
+	let frame_start = out.len()
+	// Frame header: sync 0xFFF8, bs=6 (8-bit blocksize-1), sr=9 (44100), ch=0 (mono), bps=4 (16-bit), res=0
+	test_push_bits(mut out, mut cur, mut used, 0xFFF8u64, 16u32)
+	test_push_bits(mut out, mut cur, mut used, 6u64, 4u32)
+	test_push_bits(mut out, mut cur, mut used, 9u64, 4u32)
+	test_push_bits(mut out, mut cur, mut used, 0u64, 4u32)
+	test_push_bits(mut out, mut cur, mut used, 4u64, 3u32)
+	test_push_bits(mut out, mut cur, mut used, 0u64, 1u32)
+	test_push_bits(mut out, mut cur, mut used, 0u64, 8u32) // frame 0
+	test_push_bits(mut out, mut cur, mut used, 7u64, 8u32) // blocksize - 1 = 7
+	let c8 = test_flac_crc8(out.view_of(), frame_start, out.len())
+	out.push(c8)
+
+	// Subframe header: pad=0, type=33 (LPC order 2 = 31 + 2), wasted=0
+	test_push_bits(mut out, mut cur, mut used, 0u64, 1u32)
+	test_push_bits(mut out, mut cur, mut used, 33u64, 6u32)
+	test_push_bits(mut out, mut cur, mut used, 0u64, 1u32)
+	// Warm-up samples: 100, 200 (16-bit signed)
+	test_push_bits(mut out, mut cur, mut used, 100u64, 16u32)
+	test_push_bits(mut out, mut cur, mut used, 200u64, 16u32)
+	// LPC metadata: qlp_prec - 1 = 3 (4 bits), qlp_shift = 0 (5 bits), coeffs = [2, -1] (4-bit signed: 0b0010, 0b1111)
+	test_push_bits(mut out, mut cur, mut used, 3u64, 4u32)
+	test_push_bits(mut out, mut cur, mut used, 0u64, 5u32)
+	test_push_bits(mut out, mut cur, mut used, 2u64, 4u32)
+	test_push_bits(mut out, mut cur, mut used, 15u64, 4u32)
+	// Residual: RICE2 (method=1), partition_order=0, rice_param=2 (5 bits)
+	test_push_bits(mut out, mut cur, mut used, 1u64, 2u32)
+	test_push_bits(mut out, mut cur, mut used, 0u64, 4u32)
+	test_push_bits(mut out, mut cur, mut used, 2u64, 5u32)
+	for i in 0..6u64 {
+		let r = res[i]
+		let folded: u64 = if r >= 0i32 { (r.to_u64()) << 1u64 } else { (((-r).to_u64()) << 1u64) - 1u64 }
+		let q = folded >> 2u64
+		let rem = folded & 3u64
+		for _ in 0..q { test_push_bits(mut out, mut cur, mut used, 0u64, 1u32) }
+		test_push_bits(mut out, mut cur, mut used, 1u64, 1u32)
+		test_push_bits(mut out, mut cur, mut used, rem, 2u32)
+	}
+	if used > 0u32 {
+		out.push(((cur << (8u32 - used)) & 255u32).to_u8())
+	}
+	let c16 = test_flac_crc16(out.view_of(), frame_start, out.len())
+	out.push(((c16 >> 8u16) & 255u16).to_u8())
+	out.push((c16 & 255u16).to_u8())
+
+	let .Some(dec) = assets.decode_flac_pcm(out.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec.sample_rate == 44100u32 && dec.channels == 1u16 && dec.samples.len() == 8u64)
+	for i in 0..8u64 {
+		let got = std.f32.round(dec.samples[i] * 32768.0f32).to_i32()
+		assert(got == expected[i])
+	}
+}
+
+test "ogg page crc, multi-page packet reassembly, vorbis and opus header parsing" {
+	// Build Vorbis ID header (30 bytes)
+	let vorbis_pkt: Vec<u8> = Vec.with_capacity<u8>(30u64)
+	vorbis_pkt.push(1u8)
+	vorbis_pkt.push(118u8) // 'v'
+	vorbis_pkt.push(111u8) // 'o'
+	vorbis_pkt.push(114u8) // 'r'
+	vorbis_pkt.push(98u8) // 'b'
+	vorbis_pkt.push(105u8) // 'i'
+	vorbis_pkt.push(115u8) // 's'
+	test_push_u32_le(mut vorbis_pkt, 0u32) // version
+	vorbis_pkt.push(2u8) // channels
+	test_push_u32_le(mut vorbis_pkt, 44100u32) // sample_rate
+	test_push_u32_le(mut vorbis_pkt, 192000u32) // max
+	test_push_u32_le(mut vorbis_pkt, 128000u32) // nom
+	test_push_u32_le(mut vorbis_pkt, 64000u32) // min
+	vorbis_pkt.push(0xB8u8) // blocksize_0 = 2^8 = 256, blocksize_1 = 2^11 = 2048
+	vorbis_pkt.push(1u8) // framing bit
+
+	// Multi-page packet split across page 1 (255 bytes, continued_next=true) and page 2 (100 bytes, cont+EOS)
+	let part1: Vec<u8> = []
+	for i in 0..255u64 { part1.push((i & 255u64).to_u8()) }
+	let part2: Vec<u8> = []
+	for i in 0..100u64 { part2.push((200u64 - i).to_u8()) }
+
+	let p0 = assets.encode_ogg_page(0x12345678u32, 0u32, 0u64, 0x02u8, vorbis_pkt.view_of(), false)
+	let p1 = assets.encode_ogg_page(0x12345678u32, 1u32, 1024u64, 0x00u8, part1.view_of(), true)
+	let p2 = assets.encode_ogg_page(0x12345678u32, 2u32, 2048u64, 0x05u8, part2.view_of(), false)
+
+	let stream: Vec<u8> = []
+	for i in 0..p0.len() { stream.push(p0[i]) }
+	for i in 0..p1.len() { stream.push(p1[i]) }
+	for i in 0..p2.len() { stream.push(p2[i]) }
+
+	let pages = assets.parse_ogg_pages(stream.view_of())
+	assert(pages.len() == 3u64)
+	assert(pages[0].crc_valid && pages[1].crc_valid && pages[2].crc_valid)
+	assert(pages[0].serial_number == 0x12345678u32 && pages[2].granule_position == 2048u64)
+
+	// Flip a payload bit and confirm CRC validation detects corruption
+	let bad_stream = stream.clone()
+	bad_stream[bad_stream.len() - 1u64] = bad_stream[bad_stream.len() - 1u64] ^ 1u8
+	let bad_pages = assets.parse_ogg_pages(bad_stream.view_of())
+	assert(bad_pages.len() == 3u64 && bad_pages[0].crc_valid && !bad_pages[2].crc_valid)
+
+	// Extract reassembled packets
+	let packets = assets.extract_ogg_packets(pages.view_of())
+	assert(packets.len() == 2u64)
+	assert(packets[0].is_bos && !packets[0].is_eos && packets[0].data.len() == 30u64)
+	assert(!packets[1].is_bos && packets[1].is_eos && packets[1].data.len() == 355u64)
+	assert(packets[1].data[0] == 0u8 && packets[1].data[254] == 254u8 && packets[1].data[255] == 200u8 && packets[1].data[354] == 101u8)
+
+	// Parse Vorbis ID header from BOS packet
+	let .Some(vh) = assets.parse_vorbis_id_header(packets[0].data.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(vh.version == 0u32 && vh.channels == 2u8 && vh.sample_rate == 44100u32)
+	assert(vh.bitrate_nominal == 128000i32 && vh.blocksize_0 == 256u32 && vh.blocksize_1 == 2048u32)
+
+	// Parse Opus ID header ("OpusHead")
+	let opus_pkt: Vec<u8> = [
+		79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8, // "OpusHead"
+		1u8, // version
+		2u8, // channels
+		0x38u8, 0x01u8, // pre_skip = 312 LE
+		0x80u8, 0xBBu8, 0x00u8, 0x00u8, // input_sample_rate = 48000 LE
+		0x00u8, 0xFFu8, // output_gain = -256 LE (0xFF00)
+		0u8, // channel_mapping_family
+	]
+	let .Some(oh) = assets.parse_opus_id_header(opus_pkt.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(oh.version == 1u8 && oh.channels == 2u8 && oh.pre_skip == 312u16)
+	assert(oh.input_sample_rate == 48000u32 && oh.output_gain == -256i16 && oh.channel_mapping_family == 0u8)
+}
+
+test "mp3 id3v2 skip and mpeg-1 layer iii frame parser" {
+	let mp3: Vec<u8> = []
+	// ID3v2.3 header (10 bytes) + 20 bytes tag payload = 30 bytes total
+	mp3.push(73u8); mp3.push(68u8); mp3.push(51u8) // "ID3"
+	mp3.push(3u8); mp3.push(0u8) // v2.3
+	mp3.push(0u8) // flags
+	mp3.push(0u8); mp3.push(0u8); mp3.push(0u8); mp3.push(20u8) // synchsafe size = 20
+	for _ in 0..20u64 { mp3.push(0u8) }
+
+	// Frame 0: MPEG-1 (11), Layer III (01), no CRC (1) -> 0xFF, 0xFB
+	// 128 kbps (idx 9 = 0b1001), 44100 Hz (idx 0 = 0b00), padding = 0 -> 0x90
+	// Stereo (0b00) -> 0x00. Frame bytes = 144 * 128000 / 44100 + 0 = 417
+	mp3.push(0xFFu8); mp3.push(0xFBu8); mp3.push(0x90u8); mp3.push(0x00u8)
+	for _ in 0..413u64 { mp3.push(0u8) }
+
+	// Frame 1: same, padding = 1 -> 0x92. Frame bytes = 418
+	mp3.push(0xFFu8); mp3.push(0xFBu8); mp3.push(0x92u8); mp3.push(0xC0u8) // mono (0b11)
+	for _ in 0..414u64 { mp3.push(0u8) }
+
+	// Frame 2: 192 kbps (idx 11 = 0b1011), 48000 Hz (idx 1 = 0b01), padding = 0 -> 0xB4. Frame bytes = 576
+	mp3.push(0xFFu8); mp3.push(0xFBu8); mp3.push(0xB4u8); mp3.push(0x00u8)
+	for _ in 0..572u64 { mp3.push(0u8) }
+
+	let frames = assets.parse_mp3_frames(mp3.view_of())
+	assert(frames.len() == 3u64)
+	assert(frames[0].offset == 30u64 && frames[0].frame_bytes == 417u32 && frames[0].mpeg_version == 1u8 && frames[0].layer == 3u8)
+	assert(frames[0].bitrate_kbps == 128u32 && frames[0].sample_rate == 44100u32 && frames[0].channels == 2u8 && !frames[0].padding)
+	assert(frames[1].offset == 447u64 && frames[1].frame_bytes == 418u32 && frames[1].channels == 1u8 && frames[1].padding)
+	assert(frames[2].offset == 865u64 && frames[2].frame_bytes == 576u32 && frames[2].bitrate_kbps == 192u32 && frames[2].sample_rate == 48000u32)
+
+	let dur = assets.mp3_duration_seconds(frames.view_of())
+	assert(dur > 0.075f32 && dur < 0.078f32)
+}
+
+test "qoa compression ratio, snr accuracy, and decode_audio_auto dispatch" {
+	let n_frames = 1024u32
+	let samples: Vec<f32> = Vec.with_capacity<f32>(n_frames.to_u64() * 2u64)
+	for i in 0..n_frames {
+		let t = i.to_f32() / 44100.0f32
+		let l = 0.65f32 * std.f32.sin(t * std.f32.TAU * 440.0f32) + 0.2f32 * std.f32.sin(t * std.f32.TAU * 880.0f32)
+		let r = 0.60f32 * std.f32.cos(t * std.f32.TAU * 330.0f32) + 0.15f32 * std.f32.sin(t * std.f32.TAU * 660.0f32)
+		samples.push(l)
+		samples.push(r)
+	}
+	let clip = assets.AudioClipData { sample_rate: 44100u32, channels: 2u16, samples: samples }
+	let qoa_bytes = assets.encode_qoa_pcm(clip)
+	let raw_pcm_bytes = n_frames.to_u64() * 4u64
+	// Verify strong compression (~4.5x - 5x smaller than 16-bit PCM)
+	assert(qoa_bytes.len() * 4u64 < raw_pcm_bytes)
+
+	let .Some(dec_qoa) = assets.decode_qoa_pcm(qoa_bytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec_qoa.sample_rate == 44100u32 && dec_qoa.channels == 2u16 && dec_qoa.samples.len() == clip.samples.len())
+
+	// Compute signal power vs noise power: SNR > 30 dB => sig_pow / err_pow > 1000
+	let sig_pow = 0.0f32
+	let err_pow = 0.0f32
+	for i in 0..clip.samples.len() {
+		let s = clip.samples[i]
+		let e = s - dec_qoa.samples[i]
+		sig_pow = sig_pow + s * s
+		err_pow = err_pow + e * e
+	}
+	assert(err_pow > 0.0f32 && sig_pow > err_pow * 1000.0f32)
+
+	// Unified decode_audio_auto dispatch for WAV, FLAC, and QOA
+	let wav_bytes = assets.encode_wav_pcm16(clip)
+	let .Some(auto_wav) = assets.decode_audio_auto(wav_bytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(auto_wav.sample_rate == 44100u32 && auto_wav.samples.len() == clip.samples.len())
+
+	let flac_in: Vec<i16> = [100i16, -200i16, 300i16, -400i16, 500i16, -600i16, 700i16, -800i16]
+	let flac_bytes = assets.encode_flac_verbatim_16(48000u32, 2u16, flac_in.view_of())
+	let .Some(auto_flac) = assets.decode_audio_auto(flac_bytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(auto_flac.sample_rate == 48000u32 && auto_flac.channels == 2u16 && auto_flac.samples.len() == 8u64)
+
+	let .Some(auto_qoa) = assets.decode_audio_auto(qoa_bytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(auto_qoa.sample_rate == 44100u32 && auto_qoa.samples.len() == clip.samples.len())
+
+	let junk: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+	assert(assets.decode_audio_auto(junk.view_of()).is_none())
+}

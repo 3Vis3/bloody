@@ -1,0 +1,718 @@
+namespace assets;
+
+// ---------------------------------------------------------------------------
+// Pure-Blood DDS & KTX2 Compressed Texture Decoders + Software BCn Fallback
+// (caps: [] for Native & Wasm parity)
+// ---------------------------------------------------------------------------
+
+/// GPU block-compressed and uncompressed texture formats supported by DDS and KTX2 loaders.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum assets.CompressedFormat {
+	Bc1RgbaUnorm
+	Bc2RgbaUnorm
+	Bc3RgbaUnorm
+	Bc4RUnorm
+	Bc5RgUnorm
+	Bc7RgbaUnorm
+	Etc2Rgb8Unorm
+	Astc4x4Unorm
+	Rgba8Unorm
+	Rgba16Float
+}
+
+/// A single mip level payload extracted from a DDS or KTX2 texture container.
+@derive(std.Eq, std.Show)
+pub struct assets.CompressedMipLevel {
+	pub width: u32
+	pub height: u32
+	pub row_pitch: u32
+	pub data: Vec<u8>
+}
+
+/// Decoded compressed texture container (2D, 2D array, or cubemap) with all mip levels.
+@derive(std.Eq, std.Show)
+pub struct assets.CompressedTextureData {
+	pub width: u32
+	pub height: u32
+	pub array_layers: u32
+	pub is_cubemap: bool
+	pub format: assets.CompressedFormat
+	pub mips: Vec<assets.CompressedMipLevel>
+}
+
+// ---- Little-endian byte helpers ----
+
+priv fn dds_read_u16_le(data: [u8], off: u64) -> u16 {
+	data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn dds_read_u32_le(data: [u8], off: u64) -> u32 {
+	data[off].to_u32()
+		| (data[off + 1u64].to_u32() << 8u32)
+		| (data[off + 2u64].to_u32() << 16u32)
+		| (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn dds_read_u64_le(data: [u8], off: u64) -> u64 {
+	dds_read_u32_le(data, off).to_u64() | (dds_read_u32_le(data, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn dds_push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+	out.push_u32_le((v & 0xFFFFFFFFu64).to_u32())
+	out.push_u32_le(((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+// ---- Format layout helpers ----
+
+priv fn compressed_block_info(fmt: assets.CompressedFormat) -> (u32, u32) {
+	// Returns (block_dim, bytes_per_block)
+	match fmt {
+		assets.CompressedFormat.Bc1RgbaUnorm => (4u32, 8u32),
+		assets.CompressedFormat.Bc2RgbaUnorm => (4u32, 16u32),
+		assets.CompressedFormat.Bc3RgbaUnorm => (4u32, 16u32),
+		assets.CompressedFormat.Bc4RUnorm => (4u32, 8u32),
+		assets.CompressedFormat.Bc5RgUnorm => (4u32, 16u32),
+		assets.CompressedFormat.Bc7RgbaUnorm => (4u32, 16u32),
+		assets.CompressedFormat.Etc2Rgb8Unorm => (4u32, 8u32),
+		assets.CompressedFormat.Astc4x4Unorm => (4u32, 16u32),
+		assets.CompressedFormat.Rgba8Unorm => (1u32, 4u32),
+		assets.CompressedFormat.Rgba16Float => (1u32, 8u32),
+	}
+}
+
+priv fn compressed_mip_layout(fmt: assets.CompressedFormat, width: u32, height: u32) -> (u32, u64) {
+	let (bdim, bpb) = compressed_block_info(fmt)
+	let blocks_w = (width + bdim - 1u32) / bdim
+	let blocks_h = (height + bdim - 1u32) / bdim
+	let row_pitch = blocks_w * bpb
+	let total_bytes = row_pitch.to_u64() * blocks_h.to_u64()
+	(row_pitch, total_bytes)
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+	if a > b { a } else { b }
+}
+
+// ---- DDS constants ----
+
+priv const DDS_MAGIC: u32 = 0x20534444u32 // "DDS "
+priv const DDS_FOURCC_DXT1: u32 = 0x31545844u32
+priv const DDS_FOURCC_DXT3: u32 = 0x33545844u32
+priv const DDS_FOURCC_DXT5: u32 = 0x35545844u32
+priv const DDS_FOURCC_ATI1: u32 = 0x31495441u32
+priv const DDS_FOURCC_BC4U: u32 = 0x55344342u32
+priv const DDS_FOURCC_ATI2: u32 = 0x32495441u32
+priv const DDS_FOURCC_BC5U: u32 = 0x55354342u32
+priv const DDS_FOURCC_DX10: u32 = 0x30315844u32
+
+priv const DDPF_FOURCC: u32 = 0x4u32
+priv const DDPF_RGB: u32 = 0x40u32
+priv const DDSCAPS2_CUBEMAP: u32 = 0x200u32
+priv const DDS_RESOURCE_MISC_TEXTURECUBE: u32 = 0x4u32
+
+priv fn dxgi_format_to_compressed(dxgi: u32) -> Option<assets.CompressedFormat> {
+	match dxgi {
+		71u32 => .Some(assets.CompressedFormat.Bc1RgbaUnorm),
+		72u32 => .Some(assets.CompressedFormat.Bc1RgbaUnorm),
+		74u32 => .Some(assets.CompressedFormat.Bc2RgbaUnorm),
+		75u32 => .Some(assets.CompressedFormat.Bc2RgbaUnorm),
+		77u32 => .Some(assets.CompressedFormat.Bc3RgbaUnorm),
+		78u32 => .Some(assets.CompressedFormat.Bc3RgbaUnorm),
+		80u32 => .Some(assets.CompressedFormat.Bc4RUnorm),
+		83u32 => .Some(assets.CompressedFormat.Bc5RgUnorm),
+		98u32 => .Some(assets.CompressedFormat.Bc7RgbaUnorm),
+		99u32 => .Some(assets.CompressedFormat.Bc7RgbaUnorm),
+		28u32 => .Some(assets.CompressedFormat.Rgba8Unorm),
+		29u32 => .Some(assets.CompressedFormat.Rgba8Unorm),
+		10u32 => .Some(assets.CompressedFormat.Rgba16Float),
+		_ => .None,
+	}
+}
+
+/// Decodes a DirectDraw Surface (`.dds`) container (DX9 FourCC or DX10 extended header)
+/// into block-aligned mip levels for 2D textures, texture arrays, and cubemaps.
+pub fn assets.decode_dds(bytes: [u8]) -> Option<assets.CompressedTextureData> {
+	if bytes.len() < 128u64 {
+		return .None
+	}
+	if dds_read_u32_le(bytes, 0u64) != DDS_MAGIC {
+		return .None
+	}
+	let header_size = dds_read_u32_le(bytes, 4u64)
+	if header_size != 124u32 {
+		return .None
+	}
+	let height = dds_read_u32_le(bytes, 12u64)
+	let width = dds_read_u32_le(bytes, 16u64)
+	if width == 0u32 || height == 0u32 {
+		return .None
+	}
+	let raw_mips = dds_read_u32_le(bytes, 28u64)
+	let mip_count = if raw_mips == 0u32 { 1u32 } else { raw_mips }
+	if mip_count > 32u32 {
+		return .None
+	}
+
+	let pf_size = dds_read_u32_le(bytes, 76u64)
+	if pf_size != 32u32 {
+		return .None
+	}
+	let pf_flags = dds_read_u32_le(bytes, 80u64)
+	let fourcc = dds_read_u32_le(bytes, 84u64)
+	let rgb_bits = dds_read_u32_le(bytes, 88u64)
+	let caps2 = dds_read_u32_le(bytes, 112u64)
+
+	let data_offset: u64 = 128u64
+	let is_cubemap = (caps2 & DDSCAPS2_CUBEMAP) != 0u32
+	let array_size: u32 = 1u32
+	let fmt: assets.CompressedFormat = assets.CompressedFormat.Bc1RgbaUnorm
+
+	if (pf_flags & DDPF_FOURCC) != 0u32 {
+		if fourcc == DDS_FOURCC_DXT1 {
+			fmt = assets.CompressedFormat.Bc1RgbaUnorm
+		} else if fourcc == DDS_FOURCC_DXT3 {
+			fmt = assets.CompressedFormat.Bc2RgbaUnorm
+		} else if fourcc == DDS_FOURCC_DXT5 {
+			fmt = assets.CompressedFormat.Bc3RgbaUnorm
+		} else if fourcc == DDS_FOURCC_ATI1 || fourcc == DDS_FOURCC_BC4U {
+			fmt = assets.CompressedFormat.Bc4RUnorm
+		} else if fourcc == DDS_FOURCC_ATI2 || fourcc == DDS_FOURCC_BC5U {
+			fmt = assets.CompressedFormat.Bc5RgUnorm
+		} else if fourcc == DDS_FOURCC_DX10 {
+			if bytes.len() < 148u64 {
+				return .None
+			}
+			let dxgi = dds_read_u32_le(bytes, 128u64)
+			let misc_flag = dds_read_u32_le(bytes, 136u64)
+			let raw_array = dds_read_u32_le(bytes, 140u64)
+			let .Some(mapped) = dxgi_format_to_compressed(dxgi) else {
+				return .None
+			}
+			fmt = mapped
+			if (misc_flag & DDS_RESOURCE_MISC_TEXTURECUBE) != 0u32 {
+				is_cubemap = true
+			}
+			array_size = if raw_array == 0u32 { 1u32 } else { raw_array }
+			data_offset = 148u64
+		} else {
+			return .None
+		}
+	} else if (pf_flags & DDPF_RGB) != 0u32 && rgb_bits == 32u32 {
+		fmt = assets.CompressedFormat.Rgba8Unorm
+	} else {
+		return .None
+	}
+
+	let total_slices = if is_cubemap { array_size * 6u32 } else { array_size }
+	if total_slices == 0u32 || total_slices > 2048u32 {
+		return .None
+	}
+
+	// Precompute per-mip dimensions, pitches, and slice sizes.
+	let mip_ws: Vec<u32> = Vec.with_capacity<u32>(mip_count.to_u64())
+	let mip_hs: Vec<u32> = Vec.with_capacity<u32>(mip_count.to_u64())
+	let mip_pitches: Vec<u32> = Vec.with_capacity<u32>(mip_count.to_u64())
+	let mip_sizes: Vec<u64> = Vec.with_capacity<u64>(mip_count.to_u64())
+	let single_slice_bytes: u64 = 0u64
+	let mw = width
+	let mh = height
+	for _ in 0..mip_count {
+		let (pitch, sz) = compressed_mip_layout(fmt, mw, mh)
+		mip_ws.push(mw)
+		mip_hs.push(mh)
+		mip_pitches.push(pitch)
+		mip_sizes.push(sz)
+		single_slice_bytes += sz
+		mw = max_u32(1u32, mw >> 1u32)
+		mh = max_u32(1u32, mh >> 1u32)
+	}
+
+	let required_bytes = single_slice_bytes * total_slices.to_u64()
+	if data_offset + required_bytes > bytes.len() {
+		return .None
+	}
+
+	// DDS stores data slice-major (for each slice: mip0..mipN). Pack each mip's slices together.
+	let mips: Vec<assets.CompressedMipLevel> = Vec.with_capacity<assets.CompressedMipLevel>(mip_count.to_u64())
+	let mip_offsets_in_slice: Vec<u64> = Vec.with_capacity<u64>(mip_count.to_u64())
+	let rel: u64 = 0u64
+	for m in 0..mip_count.to_u64() {
+		mip_offsets_in_slice.push(rel)
+		rel += mip_sizes[m]
+	}
+
+	for m in 0..mip_count.to_u64() {
+		let sz = mip_sizes[m]
+		let buf = Vec.with_capacity<u8>(sz * total_slices.to_u64())
+		for s in 0..total_slices.to_u64() {
+			let base = data_offset + s * single_slice_bytes + mip_offsets_in_slice[m]
+			for k in 0..sz {
+				buf.push(bytes[base + k])
+			}
+		}
+		mips.push(assets.CompressedMipLevel {
+			width: mip_ws[m],
+			height: mip_hs[m],
+			row_pitch: mip_pitches[m],
+			data: buf,
+		})
+	}
+
+	.Some(assets.CompressedTextureData {
+		width: width,
+		height: height,
+		array_layers: total_slices,
+		is_cubemap: is_cubemap,
+		format: fmt,
+		mips: mips,
+	})
+}
+
+/// Encodes a single-mip BC1 (DXT1) DDS container from raw 8-byte BC1 blocks.
+pub fn assets.encode_dds_bc1(width: u32, height: u32, blocks: [u8]) -> Vec<u8> {
+	let out = std.bytes.Bytes.with_capacity(128u64 + blocks.len())
+	// Magic "DDS "
+	out.push_u32_le(DDS_MAGIC)
+	// DDS_HEADER (124 bytes)
+	out.push_u32_le(124u32) // dwSize
+	out.push_u32_le(0x00081007u32) // DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT | DDSD_LINEARSIZE
+	out.push_u32_le(height)
+	out.push_u32_le(width)
+	out.push_u32_le(blocks.len().to_u32()) // dwPitchOrLinearSize
+	out.push_u32_le(0u32) // dwDepth
+	out.push_u32_le(1u32) // dwMipMapCount
+	for _ in 0..11u32 {
+		out.push_u32_le(0u32) // dwReserved1[11]
+	}
+	// DDS_PIXELFORMAT (32 bytes)
+	out.push_u32_le(32u32) // dwSize
+	out.push_u32_le(DDPF_FOURCC) // dwFlags
+	out.push_u32_le(DDS_FOURCC_DXT1) // dwFourCC
+	out.push_u32_le(0u32) // dwRGBBitCount
+	out.push_u32_le(0u32) // dwRBitMask
+	out.push_u32_le(0u32) // dwGBitMask
+	out.push_u32_le(0u32) // dwBBitMask
+	out.push_u32_le(0u32) // dwABitMask
+	// Caps & reserved
+	out.push_u32_le(0x1000u32) // DDSCAPS_TEXTURE
+	out.push_u32_le(0u32) // dwCaps2
+	out.push_u32_le(0u32) // dwCaps3
+	out.push_u32_le(0u32) // dwCaps4
+	out.push_u32_le(0u32) // dwReserved2
+	// Payload
+	out.push_bytes(blocks)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- KTX2 Decoder & Minimal Encoder ----
+
+priv fn ktx2_magic_valid(bytes: [u8]) -> bool {
+	if bytes.len() < 12u64 {
+		return false
+	}
+	bytes[0] == 0xABu8
+		&& bytes[1] == 0x4Bu8
+		&& bytes[2] == 0x54u8
+		&& bytes[3] == 0x58u8
+		&& bytes[4] == 0x20u8
+		&& bytes[5] == 0x32u8
+		&& bytes[6] == 0x30u8
+		&& bytes[7] == 0xBBu8
+		&& bytes[8] == 0x0Du8
+		&& bytes[9] == 0x0Au8
+		&& bytes[10] == 0x1Au8
+		&& bytes[11] == 0x0Au8
+}
+
+priv fn vk_format_to_compressed(vk: u32) -> Option<assets.CompressedFormat> {
+	match vk {
+		131u32 => .Some(assets.CompressedFormat.Bc1RgbaUnorm),
+		132u32 => .Some(assets.CompressedFormat.Bc1RgbaUnorm),
+		133u32 => .Some(assets.CompressedFormat.Bc1RgbaUnorm),
+		134u32 => .Some(assets.CompressedFormat.Bc1RgbaUnorm),
+		135u32 => .Some(assets.CompressedFormat.Bc2RgbaUnorm),
+		136u32 => .Some(assets.CompressedFormat.Bc2RgbaUnorm),
+		137u32 => .Some(assets.CompressedFormat.Bc3RgbaUnorm),
+		138u32 => .Some(assets.CompressedFormat.Bc3RgbaUnorm),
+		139u32 => .Some(assets.CompressedFormat.Bc4RUnorm),
+		141u32 => .Some(assets.CompressedFormat.Bc5RgUnorm),
+		145u32 => .Some(assets.CompressedFormat.Bc7RgbaUnorm),
+		146u32 => .Some(assets.CompressedFormat.Bc7RgbaUnorm),
+		147u32 => .Some(assets.CompressedFormat.Etc2Rgb8Unorm),
+		148u32 => .Some(assets.CompressedFormat.Etc2Rgb8Unorm),
+		157u32 => .Some(assets.CompressedFormat.Astc4x4Unorm),
+		158u32 => .Some(assets.CompressedFormat.Astc4x4Unorm),
+		37u32 => .Some(assets.CompressedFormat.Rgba8Unorm),
+		43u32 => .Some(assets.CompressedFormat.Rgba8Unorm),
+		97u32 => .Some(assets.CompressedFormat.Rgba16Float),
+		_ => .None,
+	}
+}
+
+/// Decodes a Khronos KTX2 (`.ktx2`) container with raw (un-supercompressed, `scheme == 0`) mip levels.
+/// Returns `.None` if the magic is invalid, the Vulkan format is unsupported, or supercompression is enabled.
+pub fn assets.decode_ktx2(bytes: [u8]) -> Option<assets.CompressedTextureData> {
+	if bytes.len() < 80u64 || !ktx2_magic_valid(bytes) {
+		return .None
+	}
+	let vk_format = dds_read_u32_le(bytes, 12u64)
+	let width = dds_read_u32_le(bytes, 20u64)
+	let height = dds_read_u32_le(bytes, 24u64)
+	let raw_layers = dds_read_u32_le(bytes, 32u64)
+	let face_count = dds_read_u32_le(bytes, 36u64)
+	let raw_levels = dds_read_u32_le(bytes, 40u64)
+	let supercomp = dds_read_u32_le(bytes, 44u64)
+
+	if supercomp != 0u32 {
+		return .None
+	}
+	if width == 0u32 || height == 0u32 {
+		return .None
+	}
+	if face_count != 1u32 && face_count != 6u32 {
+		return .None
+	}
+	let .Some(fmt) = vk_format_to_compressed(vk_format) else {
+		return .None
+	}
+
+	let level_count = if raw_levels == 0u32 { 1u32 } else { raw_levels }
+	if level_count > 32u32 {
+		return .None
+	}
+	let layer_count = if raw_layers == 0u32 { 1u32 } else { raw_layers }
+	let is_cubemap = face_count == 6u32
+	let array_layers = layer_count * face_count
+
+	let level_index_end = 80u64 + level_count.to_u64() * 24u64
+	if level_index_end > bytes.len() {
+		return .None
+	}
+
+	let mips: Vec<assets.CompressedMipLevel> = Vec.with_capacity<assets.CompressedMipLevel>(level_count.to_u64())
+	let mw = width
+	let mh = height
+	for m in 0..level_count.to_u64() {
+		let entry_off = 80u64 + m * 24u64
+		let byte_off = dds_read_u64_le(bytes, entry_off)
+		let byte_len = dds_read_u64_le(bytes, entry_off + 8u64)
+		if byte_off + byte_len > bytes.len() {
+			return .None
+		}
+		let (row_pitch, _slice_bytes) = compressed_mip_layout(fmt, mw, mh)
+		let buf = Vec.with_capacity<u8>(byte_len)
+		for k in 0..byte_len {
+			buf.push(bytes[byte_off + k])
+		}
+		mips.push(assets.CompressedMipLevel {
+			width: mw,
+			height: mh,
+			row_pitch: row_pitch,
+			data: buf,
+		})
+		mw = max_u32(1u32, mw >> 1u32)
+		mh = max_u32(1u32, mh >> 1u32)
+	}
+
+	.Some(assets.CompressedTextureData {
+		width: width,
+		height: height,
+		array_layers: array_layers,
+		is_cubemap: is_cubemap,
+		format: fmt,
+		mips: mips,
+	})
+}
+
+/// Encodes a minimal single-level KTX2 container (`supercompressionScheme = 0`) with the given `vk_format`.
+pub fn assets.encode_ktx2_minimal(width: u32, height: u32, vk_format: u32, level0_data: [u8]) -> Vec<u8> {
+	let out = std.bytes.Bytes.with_capacity(104u64 + level0_data.len())
+	// 12-byte identifier
+	out.push_byte(0xABu8)
+	out.push_byte(0x4Bu8)
+	out.push_byte(0x54u8)
+	out.push_byte(0x58u8)
+	out.push_byte(0x20u8)
+	out.push_byte(0x32u8)
+	out.push_byte(0x30u8)
+	out.push_byte(0xBBu8)
+	out.push_byte(0x0Du8)
+	out.push_byte(0x0Au8)
+	out.push_byte(0x1Au8)
+	out.push_byte(0x0Au8)
+	// Header fields (offsets 12..80)
+	out.push_u32_le(vk_format) // vkFormat
+	out.push_u32_le(1u32) // typeSize
+	out.push_u32_le(width) // pixelWidth
+	out.push_u32_le(height) // pixelHeight
+	out.push_u32_le(0u32) // pixelDepth
+	out.push_u32_le(0u32) // layerCount
+	out.push_u32_le(1u32) // faceCount
+	out.push_u32_le(1u32) // levelCount
+	out.push_u32_le(0u32) // supercompressionScheme
+	// Index offsets (dfd, kvd, sgd) = 32 bytes of zeros
+	out.push_u32_le(0u32) // dfdByteOffset
+	out.push_u32_le(0u32) // dfdByteLength
+	out.push_u32_le(0u32) // kvdByteOffset
+	out.push_u32_le(0u32) // kvdByteLength
+	dds_push_u64_le(mut out, 0u64) // sgdByteOffset
+	dds_push_u64_le(mut out, 0u64) // sgdByteLength
+	// Level 0 index entry (24 bytes, starts at offset 80; payload starts at 104)
+	dds_push_u64_le(mut out, 104u64)
+	dds_push_u64_le(mut out, level0_data.len())
+	dds_push_u64_le(mut out, level0_data.len())
+	// Level 0 bytes
+	out.push_bytes(level0_data)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- Software BC1 / BC3 / BC4 / BC5 Fallback Decompressor ----
+
+priv fn rgb565_to_rgb8(c: u16) -> (u8, u8, u8) {
+	let r5 = ((c >> 11u16) & 31u16).to_u32()
+	let g6 = ((c >> 5u16) & 63u16).to_u32()
+	let b5 = (c & 31u16).to_u32()
+	let r = ((r5 << 3u32) | (r5 >> 2u32)).to_u8()
+	let g = ((g6 << 2u32) | (g6 >> 4u32)).to_u8()
+	let b = ((b5 << 3u32) | (b5 >> 2u32)).to_u8()
+	(r, g, b)
+}
+
+priv fn decode_bc4_block(data: [u8], off: u64) -> [u8; 16] {
+	let a0 = data[off].to_u32()
+	let a1 = data[off + 1u64].to_u32()
+	let pal: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	pal[0] = a0.to_u8()
+	pal[1] = a1.to_u8()
+	if a0 > a1 {
+		pal[2] = ((6u32 * a0 + 1u32 * a1 + 3u32) / 7u32).to_u8()
+		pal[3] = ((5u32 * a0 + 2u32 * a1 + 3u32) / 7u32).to_u8()
+		pal[4] = ((4u32 * a0 + 3u32 * a1 + 3u32) / 7u32).to_u8()
+		pal[5] = ((3u32 * a0 + 4u32 * a1 + 3u32) / 7u32).to_u8()
+		pal[6] = ((2u32 * a0 + 5u32 * a1 + 3u32) / 7u32).to_u8()
+		pal[7] = ((1u32 * a0 + 6u32 * a1 + 3u32) / 7u32).to_u8()
+	} else {
+		pal[2] = ((4u32 * a0 + 1u32 * a1 + 2u32) / 5u32).to_u8()
+		pal[3] = ((3u32 * a0 + 2u32 * a1 + 2u32) / 5u32).to_u8()
+		pal[4] = ((2u32 * a0 + 3u32 * a1 + 2u32) / 5u32).to_u8()
+		pal[5] = ((1u32 * a0 + 4u32 * a1 + 2u32) / 5u32).to_u8()
+		pal[6] = 0u8
+		pal[7] = 255u8
+	}
+	let bits: u64 = data[off + 2u64].to_u64()
+		| (data[off + 3u64].to_u64() << 8u64)
+		| (data[off + 4u64].to_u64() << 16u64)
+		| (data[off + 5u64].to_u64() << 24u64)
+		| (data[off + 6u64].to_u64() << 32u64)
+		| (data[off + 7u64].to_u64() << 40u64)
+	let out: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	for i in 0..16u64 {
+		let idx = (bits >> (i * 3u64)) & 7u64
+		out[i] = pal[idx]
+	}
+	out
+}
+
+priv fn decode_bc1_color_block(data: [u8], off: u64, force_four_color: bool) -> [u8; 64] {
+	let c0 = dds_read_u16_le(data, off)
+	let c1 = dds_read_u16_le(data, off + 2u64)
+	let bits = dds_read_u32_le(data, off + 4u64)
+	let (r0, g0, b0) = rgb565_to_rgb8(c0)
+	let (r1, g1, b1) = rgb565_to_rgb8(c1)
+
+	let pr: [u8; 4] = [r0, r1, 0u8, 0u8]
+	let pg: [u8; 4] = [g0, g1, 0u8, 0u8]
+	let pb: [u8; 4] = [b0, b1, 0u8, 0u8]
+	let pa: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+
+	if force_four_color || c0 > c1 {
+		pr[2] = ((2u32 * r0.to_u32() + r1.to_u32() + 1u32) / 3u32).to_u8()
+		pg[2] = ((2u32 * g0.to_u32() + g1.to_u32() + 1u32) / 3u32).to_u8()
+		pb[2] = ((2u32 * b0.to_u32() + b1.to_u32() + 1u32) / 3u32).to_u8()
+		pr[3] = ((r0.to_u32() + 2u32 * r1.to_u32() + 1u32) / 3u32).to_u8()
+		pg[3] = ((g0.to_u32() + 2u32 * g1.to_u32() + 1u32) / 3u32).to_u8()
+		pb[3] = ((b0.to_u32() + 2u32 * b1.to_u32() + 1u32) / 3u32).to_u8()
+	} else {
+		pr[2] = ((r0.to_u32() + r1.to_u32()) / 2u32).to_u8()
+		pg[2] = ((g0.to_u32() + g1.to_u32()) / 2u32).to_u8()
+		pb[2] = ((b0.to_u32() + b1.to_u32()) / 2u32).to_u8()
+		pr[3] = 0u8
+		pg[3] = 0u8
+		pb[3] = 0u8
+		pa[3] = 0u8
+	}
+
+	let out: [u8; 64] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
+	for i in 0..16u64 {
+		let idx = ((bits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+		let o = i * 4u64
+		out[o] = pr[idx]
+		out[o + 1u64] = pg[idx]
+		out[o + 2u64] = pb[idx]
+		out[o + 3u64] = pa[idx]
+	}
+	out
+}
+
+/// Decompresses mip `mip_idx` of a BC1, BC3, BC4, BC5 (or RGBA8) `CompressedTextureData`
+/// into an uncompressed RGBA8 `assets.TextureData` suitable for software/TUI/Studio previews.
+pub fn assets.decompress_bcn_to_rgba8(tex: assets.CompressedTextureData, mip_idx: u64) -> Option<assets.TextureData> {
+	if mip_idx >= tex.mips.len() {
+		return .None
+	}
+	let mip = tex.mips[mip_idx]
+	let w = mip.width
+	let h = mip.height
+	if w == 0u32 || h == 0u32 {
+		return .None
+	}
+	let w64 = w.to_u64()
+	let h64 = h.to_u64()
+	let total_px = w64 * h64
+	if total_px > 67108864u64 {
+		return .None
+	}
+	let src = mip.data.view_of()
+
+	if tex.format == assets.CompressedFormat.Rgba8Unorm {
+		let need = total_px * 4u64
+		if src.len() < need {
+			return .None
+		}
+		let rgba = Vec.with_capacity<u8>(need)
+		for i in 0..need {
+			rgba.push(src[i])
+		}
+		return .Some(assets.TextureData { width: w, height: h, rgba: rgba })
+	}
+
+	let bpb: u64 = match tex.format {
+		assets.CompressedFormat.Bc1RgbaUnorm => 8u64,
+		assets.CompressedFormat.Bc3RgbaUnorm => 16u64,
+		assets.CompressedFormat.Bc4RUnorm => 8u64,
+		assets.CompressedFormat.Bc5RgUnorm => 16u64,
+		_ => return .None,
+	}
+
+	let bx_count = ((w + 3u32) / 4u32).to_u64()
+	let by_count = ((h + 3u32) / 4u32).to_u64()
+	let needed_bytes = bx_count * by_count * bpb
+	if src.len() < needed_bytes {
+		return .None
+	}
+
+	let rgba = Vec.with_capacity<u8>(total_px * 4u64)
+	for _ in 0..(total_px * 4u64) {
+		rgba.push(0u8)
+	}
+
+	for by in 0..by_count {
+		for bx in 0..bx_count {
+			let block_off = (by * bx_count + bx) * bpb
+			match tex.format {
+				assets.CompressedFormat.Bc1RgbaUnorm => {
+					let pixels = decode_bc1_color_block(src, block_off, false)
+					for py in 0..4u64 {
+						let y = by * 4u64 + py
+						if y >= h64 {
+							continue
+						}
+						for px in 0..4u64 {
+							let x = bx * 4u64 + px
+							if x >= w64 {
+								continue
+							}
+							let s = (py * 4u64 + px) * 4u64
+							let d = (y * w64 + x) * 4u64
+							rgba[d] = pixels[s]
+							rgba[d + 1u64] = pixels[s + 1u64]
+							rgba[d + 2u64] = pixels[s + 2u64]
+							rgba[d + 3u64] = pixels[s + 3u64]
+						}
+					}
+				}
+				assets.CompressedFormat.Bc3RgbaUnorm => {
+					let alphas = decode_bc4_block(src, block_off)
+					let pixels = decode_bc1_color_block(src, block_off + 8u64, true)
+					for py in 0..4u64 {
+						let y = by * 4u64 + py
+						if y >= h64 {
+							continue
+						}
+						for px in 0..4u64 {
+							let x = bx * 4u64 + px
+							if x >= w64 {
+								continue
+							}
+							let pi = py * 4u64 + px
+							let s = pi * 4u64
+							let d = (y * w64 + x) * 4u64
+							rgba[d] = pixels[s]
+							rgba[d + 1u64] = pixels[s + 1u64]
+							rgba[d + 2u64] = pixels[s + 2u64]
+							rgba[d + 3u64] = alphas[pi]
+						}
+					}
+				}
+				assets.CompressedFormat.Bc4RUnorm => {
+					let reds = decode_bc4_block(src, block_off)
+					for py in 0..4u64 {
+						let y = by * 4u64 + py
+						if y >= h64 {
+							continue
+						}
+						for px in 0..4u64 {
+							let x = bx * 4u64 + px
+							if x >= w64 {
+								continue
+							}
+							let r = reds[py * 4u64 + px]
+							let d = (y * w64 + x) * 4u64
+							rgba[d] = r
+							rgba[d + 1u64] = r
+							rgba[d + 2u64] = r
+							rgba[d + 3u64] = 255u8
+						}
+					}
+				}
+				assets.CompressedFormat.Bc5RgUnorm => {
+					let reds = decode_bc4_block(src, block_off)
+					let greens = decode_bc4_block(src, block_off + 8u64)
+					for py in 0..4u64 {
+						let y = by * 4u64 + py
+						if y >= h64 {
+							continue
+						}
+						for px in 0..4u64 {
+							let x = bx * 4u64 + px
+							if x >= w64 {
+								continue
+							}
+							let pi = py * 4u64 + px
+							let r = reds[pi]
+							let g = greens[pi]
+							let nx = (r.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+							let ny = (g.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+							let nz_sq = 1.0f32 - nx * nx - ny * ny
+							let nz = if nz_sq > 0.0f32 { std.f32.sqrt(nz_sq) } else { 0.0f32 }
+							let b_f = std.f32.clamp(std.f32.round((nz * 0.5f32 + 0.5f32) * 255.0f32), 0.0f32, 255.0f32)
+							let d = (y * w64 + x) * 4u64
+							rgba[d] = r
+							rgba[d + 1u64] = g
+							rgba[d + 2u64] = b_f.to_u8()
+							rgba[d + 3u64] = 255u8
+						}
+					}
+				}
+				_ => return .None,
+			}
+		}
+	}
+
+	.Some(assets.TextureData { width: w, height: h, rgba: rgba })
+}
