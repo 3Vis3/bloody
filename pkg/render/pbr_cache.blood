@@ -1753,6 +1753,84 @@ pub struct render.SkinnedDraw3D {
 	pub joint_matrices: Vec<spatial.Mat4>
 }
 
+/// Converts a decoded glTF 2.0 primitive (including JOINTS_0 and WEIGHTS_0) into a GPU `SkinnedMeshData`.
+pub fn render.skinned_mesh_from_gltf_primitive(prim: assets.GltfPrimitive) -> render.SkinnedMeshData {
+	let n = prim.mesh.vertices.len()
+	let verts: Vec<render.SkinnedVertex3D> = Vec.with_capacity<render.SkinnedVertex3D>(n)
+	for i in 0..n {
+		let v = prim.mesh.vertices[i]
+		let j0: u32 = 0u32
+		let j1: u32 = 0u32
+		let j2: u32 = 0u32
+		let j3: u32 = 0u32
+		if i < prim.joints.len() {
+			let j = prim.joints[i]
+			j0 = j.j0.to_u32()
+			j1 = j.j1.to_u32()
+			j2 = j.j2.to_u32()
+			j3 = j.j3.to_u32()
+		}
+		let w0: f32 = 1.0f32
+		let w1: f32 = 0.0f32
+		let w2: f32 = 0.0f32
+		let w3: f32 = 0.0f32
+		if i < prim.weights.len() {
+			let w = prim.weights[i]
+			w0 = w.x
+			w1 = w.y
+			w2 = w.z
+			w3 = w.w
+		}
+		verts.push(render.SkinnedVertex3D {
+			px: v.px,
+			py: v.py,
+			pz: v.pz,
+			nx: v.nx,
+			ny: v.ny,
+			nz: v.nz,
+			u: v.u,
+			v: v.v,
+			j0: j0,
+			j1: j1,
+			j2: j2,
+			j3: j3,
+			w0: w0,
+			w1: w1,
+			w2: w2,
+			w3: w3,
+		})
+	}
+	render.SkinnedMeshData { vertices: verts, indices: prim.mesh.indices.clone() }
+}
+
+/// Converts a decoded glTF 2.0 PBR material into a `render.PbrMaterial`.
+pub fn render.pbr_material_from_gltf(mat: assets.GltfMaterial, albedo_tex_id: u32) -> render.PbrMaterial {
+	let alpha_mode = match mat.alpha_mode {
+		.Opaque => render.AlphaMode.Opaque,
+		.Mask => render.AlphaMode.Mask(mat.alpha_cutoff),
+		.Blend => render.AlphaMode.Blend,
+	}
+	render.PbrMaterial {
+		albedo: render.Color.rgba(
+			mat.base_color_factor.x,
+			mat.base_color_factor.y,
+			mat.base_color_factor.z,
+			mat.base_color_factor.w,
+		),
+		metallic: mat.metallic_factor,
+		roughness: mat.roughness_factor,
+		emissive: render.Color.rgba(
+			mat.emissive_factor.x,
+			mat.emissive_factor.y,
+			mat.emissive_factor.z,
+			1.0f32,
+		),
+		tex_id: albedo_tex_id,
+		alpha_mode: alpha_mode,
+		double_sided: mat.double_sided,
+	}
+}
+
 pub fn render.pack_skinned_mesh(mesh: render.SkinnedMeshData) -> (Vec<u8>, Vec<u8>) {
 	let vb = std.bytes.Bytes.with_capacity(mesh.vertices.len() * 64u64)
 	for i in 0..mesh.vertices.len() {

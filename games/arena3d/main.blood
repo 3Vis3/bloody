@@ -226,3 +226,170 @@ test "arena3d preserves 64-bit WorldPos hierarchy and replicates via multi-zone 
 	net.sim_transport_drop(tbox)
 	assert(client.bodies.len() == 9u64)
 }
+
+test "arena3d integrates skinned PBR, physics3d, nav, scissored ui_layout, and live studio RPC" {
+	// 1. glTF primitive -> anim skinning -> GPU SkinnedDraw3D -> cached 3-pass PBR on live Metal/Vulkan
+	let skel = anim.SkeletonAsset.new()
+	let root_bone = skel.add_bone("root", -1i32, anim.BoneTransform.identity(), spatial.Mat4.identity())
+	let _ = root_bone
+	let poses: Vec<anim.BoneTransform> = [anim.BoneTransform.identity()]
+	let skin_mats = provide { anim.SkinningKern.Serial } {
+		anim.skin_skeleton(skel, poses.view_of())
+	}
+	assert(skin_mats.len() == 1u64)
+
+	let cube = assets.gen_cube_mesh()
+	let joints: Vec<assets.JointIndices4> = []
+	let weights: Vec<spatial.Vec4> = []
+	for _ in 0..cube.vertices.len() {
+		joints.push(assets.JointIndices4 { j0: 0u16, j1: 0u16, j2: 0u16, j3: 0u16 })
+		weights.push(spatial.Vec4 { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+	}
+	let prim = assets.GltfPrimitive { mesh: cube, joints: joints, weights: weights }
+	let skinned_mesh = render.skinned_mesh_from_gltf_primitive(prim)
+	let mat = render.pbr_material_from_gltf(assets.GltfMaterial {
+		base_color_factor: spatial.Vec4 { x: 0.2f32, y: 0.8f32, z: 0.5f32, w: 1.0f32 },
+		metallic_factor: 0.3f32,
+		roughness_factor: 0.4f32,
+	}, render.TEX_WHITE)
+
+	let pbr = render.build_pbr_showcase_scene()
+	pbr.skinned_draws.push(render.SkinnedDraw3D {
+		mesh: skinned_mesh,
+		model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		material: mat,
+		joint_matrices: skin_mats,
+	})
+
+	let rendered_png: Vec<u8> = []
+	provide { gpu_native.NativeShim } {
+		let ok = try {
+			let dev = gpu_native.device_init(false)?
+			defer gpu_native.device_shutdown(dev)
+			provide { gpu_native.Gpu.Native(dev) } {
+				let cache = render.GpuCache.init()?
+				let rgba = try {
+					render.render_pbr_offscreen_cached(mut cache, pbr, 128u32, 96u32)?
+				} catch {
+					e => {
+						render.GpuCache.destroy(move cache)
+						fail e
+					}
+				}
+				render.GpuCache.destroy(move cache)
+				assert(rgba.len() == 128u64 * 96u64 * 4u64)
+				rendered_png = render.encode_png_rgba8(128u32, 96u32, rgba.view_of())
+				assert(gpu_native.device_error_count(dev) == 0u32)
+			}
+			true
+		} catch {
+			gpu_api.Error.InvalidHandle => false,
+			gpu_api.Error.BadState => false,
+			gpu_api.Error.SwapchainOutdated => false,
+			gpu_api.Error.DeviceError(_) => false,
+		}
+		assert(ok)
+	}
+	assert(rendered_png.len() > 32u64)
+
+	// 2. 3D physics + 3D navmesh
+	let pbodies = physics3d.Body3D.Columns.new()
+	let ents = ecs.Entities.new()
+	let floor_e = ents.spawn()
+	let box_e = ents.spawn()
+	pbodies.insert(floor_e, physics3d.Body3D {
+		px: 0.0, py: -1.0, pz: 0.0, half_x: 10.0f32, half_y: 1.0f32, half_z: 10.0f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 0.0f32, is_static: true,
+	}, 0u64)
+	pbodies.insert(box_e, physics3d.Body3D {
+		px: 0.0, py: 0.9, pz: 0.0, half_x: 1.0f32, half_y: 1.0f32, half_z: 1.0f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 1.0f32,
+	}, 0u64)
+	let contacts = physics3d.resolve_contacts_3d(mut pbodies, 1u64)
+	assert(contacts.len() >= 1u64)
+
+	let verts: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(8.0f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(8.0f32, 0.0f32, 8.0f32),
+		spatial.Vec3.new(0.0f32, 0.0f32, 8.0f32),
+	]
+	let idxs: Vec<u32> = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+	let mesh_nav = nav.NavMesh.from_triangles(verts.view_of(), idxs.view_of(), 2.0f32, 45.0f32, 0.5f32)
+	assert(mesh_nav.polys.len() >= 1u64)
+	let nav_path = nav.find_path_filtered(mesh_nav, 1.0f32, 0.0f32, 1.0f32, 7.0f32, 0.0f32, 7.0f32, 1.0f32, 0u32, 0u32)
+	assert(nav_path.len() >= 2u64)
+
+	// 3. Clipped ui_layout -> scissored RenderWorld quads
+	let ui_ents = ecs.Entities.new()
+	let ui_nodes = ui_layout.UiNode.Columns.new()
+	let ui_rel = ecs.Relation.new<ecs.ChildOf>()
+	let panel = ui_ents.spawn()
+	let child = ui_ents.spawn()
+	ui_nodes.insert(panel, ui_layout.UiNode {
+		width: 200.0f32, height: 100.0f32, overflow_clip: true, bg_a: 0.9f32,
+	}, 0u64)
+	ui_nodes.insert(child, ui_layout.UiNode {
+		width: 120.0f32, height: 40.0f32, bg_r: 0.2f32, bg_g: 0.6f32, bg_b: 0.9f32, bg_a: 1.0f32,
+	}, 0u64)
+	let _ = ui_rel.add_acyclic(child, panel, 0u64)
+	let ui_rects = ui_layout.compute_layout(ui_nodes, ui_rel, panel, 640.0f32, 480.0f32)
+	let ui_rw = render.RenderWorld.new()
+	ui_layout.emit_ui_quads(ui_nodes, ui_rects, mut ui_rw, 640.0f32, 480.0f32)
+	let found_scissor = false
+	for q in 0..ui_rw.quads_2d.len() {
+		if ui_rw.quads_2d[q].scissor_w == 200u32 && ui_rw.quads_2d[q].scissor_h == 100u32 {
+			found_scissor = true
+		}
+	}
+	assert(found_scissor)
+
+	// 4. Live Studio RPC viewport_frame + ChildOf hierarchy over loopback TCP
+	let w = arena3d.new_world()
+	let sess = agent.AgentSession.new()
+	provide { std.sys.Net.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Arena3D Live")?
+		defer agent_native.RpcServer.close(move srv)
+		srv.set_viewport_png(rendered_png.view_of())
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+		let tick: u64 = 1u64
+
+		let req_vp = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.viewport_frame" })}\n"
+		std.sys.Net.send(cli.fd, req_vp)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut sess, mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 1u64 { break }
+		}
+		assert(srv.requests_served == 1u64)
+		let vp_buf = std.bytes.Bytes.new()
+		for _ in 0u32..512u32 {
+			let n = std.sys.Net.recv(cli.fd, mut vp_buf)?
+			if n == 0u64 { break }
+			let v = vp_buf.view_of()
+			if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 { break }
+		}
+		let vp_resp = std.json.decode<agent.RpcResponse>(vp_buf.to_str()?.trim())?
+		assert(vp_resp.ok)
+		let vp_frame = std.json.decode<agent.ViewportFrameResult>(vp_resp.result_json)?
+		assert(vp_frame.has_frame && vp_frame.width == 128u32 && vp_frame.height == 96u32 && vp_frame.data_b64.len() > 32u64)
+
+		let req_hier = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.hierarchy" })}\n"
+		std.sys.Net.send(cli.fd, req_hier)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut sess, mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 2u64 { break }
+		}
+		let h_buf = std.bytes.Bytes.new()
+		for _ in 0u32..512u32 {
+			let n = std.sys.Net.recv(cli.fd, mut h_buf)?
+			if n == 0u64 { break }
+			let v = h_buf.view_of()
+			if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 { break }
+		}
+		let h_resp = std.json.decode<agent.RpcResponse>(h_buf.to_str()?.trim())?
+		assert(h_resp.ok)
+		let links = std.json.decode<Vec<agent.HierarchyLink>>(h_resp.result_json)?
+		assert(links.len() == 8u64)
+	}
+}

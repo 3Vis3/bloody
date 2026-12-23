@@ -476,8 +476,15 @@ test "ui_layout overflow_clip intersection, z_index hit test, UiText measurement
 	let f_last = ui_layout.next_focus_tree_order(nodes, states, rel, root, .None, -1i32)
 	assert(f_last == .Some(text_input_e))
 
-	// Emit extended quads (shadows, gradients, 9-slice, text, z-sorted)
+	// Emit extended quads (shadows, gradients, 9-slice, text, z-sorted) and verify scissor rects propagate from clip_rect
 	let rw = render.RenderWorld.new()
 	ui_layout.emit_ui_quads_ex(nodes, styles, texts, fb, rects, mut rw, 1280.0f32, 720.0f32)
 	assert(rw.quads_2d.len() >= 15u64)
+	let saw_scissored = false
+	for q in 0..rw.quads_2d.len() {
+		if rw.quads_2d[q].scissor_w > 0u32 && rw.quads_2d[q].scissor_h > 0u32 {
+			saw_scissored = true
+		}
+	}
+	assert(saw_scissored)
 }
