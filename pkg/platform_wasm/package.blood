@@ -28,6 +28,16 @@ Package {
 				"bloody_wasm_canvas_width",
 				"bloody_wasm_canvas_height",
 				"bloody_wasm_canvas_dpr",
+				"bloody_wasm_storage_ptr",
+				"bloody_wasm_storage_cap",
+				"bloody_wasm_storage_len",
+				"bloody_wasm_storage_set_len",
+				"bloody_wasm_storage_mark_dirty",
+				"bloody_wasm_storage_take_dirty",
+				"bloody_wasm_storage_read_u32",
+				"bloody_wasm_storage_write_u32",
+				"bloody_wasm_cursor_set",
+				"bloody_wasm_cursor_get",
 			]
 			common: Link {
 				c_sources: ["c/bridge.c"]

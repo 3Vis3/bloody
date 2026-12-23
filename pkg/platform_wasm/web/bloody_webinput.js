@@ -157,10 +157,16 @@ export function attachWebInput(canvas, handlers) {
 /**
  * Resize canvas backing store to match CSS size times devicePixelRatio.
  * Returns the effective DPR used.
+ *
+ * For responsive containers (canvas CSS-sized at 100vw x 100vh or similar),
+ * call this on every resize (or via autoFitCanvas) so the backing store always
+ * equals cssPixels * dpr and the browser never stretches a stale buffer.
+ * Hidden or not-yet-laid-out canvases (zero rect) keep their previous size.
  */
 export function fitCanvasDpr(canvas, maxDpr = 2.0) {
   const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
   const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return dpr;
   const w = Math.max(1, Math.round(rect.width * dpr));
   const h = Math.max(1, Math.round(rect.height * dpr));
   if (canvas.width !== w || canvas.height !== h) {
@@ -168,6 +174,36 @@ export function fitCanvasDpr(canvas, maxDpr = 2.0) {
     canvas.height = h;
   }
   return dpr;
+}
+
+/**
+ * Keep a CSS-sized canvas sharp across container resizes and DPR changes.
+ * Returns an unsubscribe function.
+ */
+export function autoFitCanvas(canvas, maxDpr = 2.0, onFit) {
+  const apply = () => {
+    const dpr = fitCanvasDpr(canvas, maxDpr);
+    if (onFit) onFit(dpr);
+  };
+  apply();
+  if (typeof ResizeObserver !== "function") return () => {};
+  const ro = new ResizeObserver(apply);
+  ro.observe(canvas);
+  return () => ro.disconnect();
+}
+
+const CURSOR_CSS = ["default", "pointer", "crosshair"];
+
+/**
+ * Apply a cursor style hint to a canvas.
+ * Maps 0 -> "default", 1 -> "pointer", 2 -> "crosshair"; unknown ids fall
+ * back to "default". Matches platform_wasm.CURSOR_* constants.
+ */
+export function setCursorStyle(canvas, cursorId) {
+  const css = CURSOR_CSS[cursorId] || "default";
+  if (canvas.style.cursor !== css) {
+    canvas.style.cursor = css;
+  }
 }
 
 /**

@@ -21,6 +21,16 @@ pub extern service WasmBridgeC {
 	fn canvas_width() -> u32 = "bloody_wasm_canvas_width"
 	fn canvas_height() -> u32 = "bloody_wasm_canvas_height"
 	fn canvas_dpr() -> f32 = "bloody_wasm_canvas_dpr"
+	fn storage_ptr() -> u32 = "bloody_wasm_storage_ptr"
+	fn storage_cap() -> u32 = "bloody_wasm_storage_cap"
+	fn storage_len() -> u32 = "bloody_wasm_storage_len"
+	fn storage_set_len(len: u32) = "bloody_wasm_storage_set_len"
+	fn storage_mark_dirty(len: u32) = "bloody_wasm_storage_mark_dirty"
+	fn storage_take_dirty() -> u32 = "bloody_wasm_storage_take_dirty"
+	fn storage_read_u32(word_idx: u32) -> u32 = "bloody_wasm_storage_read_u32"
+	fn storage_write_u32(word_idx: u32, val: u32) = "bloody_wasm_storage_write_u32"
+	fn cursor_set(style: u32) = "bloody_wasm_cursor_set"
+	fn cursor_get() -> u32 = "bloody_wasm_cursor_get"
 }
 
 pub fn platform_wasm.slot_get() -> u64 needs { platform_wasm.WasmBridgeC } {
@@ -124,6 +134,57 @@ pub fn platform_wasm.canvas_height() -> u32 needs { platform_wasm.WasmBridgeC } 
 
 pub fn platform_wasm.canvas_dpr() -> f32 needs { platform_wasm.WasmBridgeC } {
 	platform_wasm.WasmBridgeC.canvas_dpr()
+}
+
+// ---- Persistent storage slot ----
+
+pub const platform_wasm.STORAGE_CAP: u32 = 4096u32
+pub const platform_wasm.STORAGE_WORDS: u32 = 1024u32
+
+pub fn platform_wasm.storage_ptr() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.storage_ptr()
+}
+
+pub fn platform_wasm.storage_cap() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.storage_cap()
+}
+
+pub fn platform_wasm.storage_len() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.storage_len()
+}
+
+pub fn platform_wasm.storage_set_len(len: u32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.storage_set_len(len)
+}
+
+pub fn platform_wasm.storage_mark_dirty(len: u32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.storage_mark_dirty(len)
+}
+
+pub fn platform_wasm.storage_take_dirty() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.storage_take_dirty()
+}
+
+pub fn platform_wasm.storage_read_u32(word_idx: u32) -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.storage_read_u32(word_idx)
+}
+
+pub fn platform_wasm.storage_write_u32(word_idx: u32, val: u32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.storage_write_u32(word_idx, val)
+}
+
+// ---- Cursor style hint ----
+
+pub const platform_wasm.CURSOR_DEFAULT: u32 = 0u32
+pub const platform_wasm.CURSOR_POINTER: u32 = 1u32
+pub const platform_wasm.CURSOR_CROSSHAIR: u32 = 2u32
+
+pub fn platform_wasm.set_cursor(style: u32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.cursor_set(style)
+}
+
+pub fn platform_wasm.get_cursor() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.cursor_get()
 }
 
 // ---- Audio event ring bridge ----
@@ -231,6 +292,54 @@ test "platform_wasm slot, gamepad bridge, rumble, and command buffer" {
 		assert(platform_wasm.canvas_width() == 1920u32)
 		assert(platform_wasm.canvas_height() == 1080u32)
 		assert(platform_wasm.canvas_dpr() == 2.0f32)
+
+		// Storage slot: capacity, pointer, word round-trip
+		assert(platform_wasm.storage_cap() == 4096u32)
+		assert(platform_wasm.storage_cap() == platform_wasm.STORAGE_CAP)
+		assert(platform_wasm.storage_ptr() != 0u32)
+		platform_wasm.storage_write_u32(0u32, 0xDEADBEEFu32)
+		platform_wasm.storage_write_u32(1u32, 42u32)
+		platform_wasm.storage_write_u32(1023u32, 0x12345678u32)
+		assert(platform_wasm.storage_read_u32(0u32) == 0xDEADBEEFu32)
+		assert(platform_wasm.storage_read_u32(1u32) == 42u32)
+		assert(platform_wasm.storage_read_u32(1023u32) == 0x12345678u32)
+		// Out-of-bounds word index: read returns 0, write is a no-op
+		assert(platform_wasm.storage_read_u32(1024u32) == 0u32)
+		assert(platform_wasm.storage_read_u32(0xFFFFFFFFu32) == 0u32)
+		platform_wasm.storage_write_u32(1024u32, 7u32)
+		platform_wasm.storage_write_u32(0xFFFFFFFFu32, 7u32)
+		assert(platform_wasm.storage_read_u32(1024u32) == 0u32)
+		assert(platform_wasm.storage_read_u32(0u32) == 0xDEADBEEFu32)
+
+		// Dirty flag protocol
+		assert(platform_wasm.storage_take_dirty() == 0u32)
+		platform_wasm.storage_mark_dirty(8u32)
+		assert(platform_wasm.storage_len() == 8u32)
+		assert(platform_wasm.storage_take_dirty() == 8u32)
+		assert(platform_wasm.storage_take_dirty() == 0u32)
+		// mark_dirty clamps to capacity
+		platform_wasm.storage_mark_dirty(100000u32)
+		assert(platform_wasm.storage_len() == 4096u32)
+		assert(platform_wasm.storage_take_dirty() == 4096u32)
+		// set_len clamps and clears the dirty flag
+		platform_wasm.storage_mark_dirty(64u32)
+		platform_wasm.storage_set_len(16u32)
+		assert(platform_wasm.storage_len() == 16u32)
+		assert(platform_wasm.storage_take_dirty() == 0u32)
+		platform_wasm.storage_set_len(100000u32)
+		assert(platform_wasm.storage_len() == 4096u32)
+		platform_wasm.storage_set_len(0u32)
+		assert(platform_wasm.storage_len() == 0u32)
+
+		// Cursor style round-trip
+		assert(platform_wasm.get_cursor() == platform_wasm.CURSOR_DEFAULT)
+		platform_wasm.set_cursor(platform_wasm.CURSOR_POINTER)
+		assert(platform_wasm.get_cursor() == platform_wasm.CURSOR_POINTER)
+		platform_wasm.set_cursor(platform_wasm.CURSOR_CROSSHAIR)
+		assert(platform_wasm.get_cursor() == platform_wasm.CURSOR_CROSSHAIR)
+		assert(platform_wasm.get_cursor() == 2u32)
+		platform_wasm.set_cursor(platform_wasm.CURSOR_DEFAULT)
+		assert(platform_wasm.get_cursor() == 0u32)
 
 		// Audio event ring bridge
 		let abox = audio_api.wasm_audio_state_new()

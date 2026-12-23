@@ -10,6 +10,8 @@ pub const audio_api.WASM_AUDIO_OP_STOP_VOICE: u32 = 3u32
 pub const audio_api.WASM_AUDIO_OP_SET_MASTER: u32 = 4u32
 pub const audio_api.WASM_AUDIO_OP_SET_BUS_FX: u32 = 5u32
 pub const audio_api.WASM_AUDIO_OP_DEFINE_CLIP: u32 = 6u32
+pub const audio_api.WASM_AUDIO_OP_SET_BUS_GAIN: u32 = 7u32
+pub const audio_api.WASM_AUDIO_OP_SET_TRACK: u32 = 8u32
 
 pub struct audio_api.WasmAudioState {
 	pub events: std.bytes.Bytes
@@ -51,6 +53,32 @@ pub fn audio_api.wasm_audio_state_drop(box_id: u64) {
 
 priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
 	out.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Pushes a SET_BUS_GAIN event (payload 8 bytes: `bus: u32, gain: f32`) onto the event ring.
+/// Standalone helper: does not extend the `Audio` service trait.
+pub fn audio_api.wasm_audio_set_bus_gain(box_id: u64, bus: u32, gain: f32) {
+	let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+		st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SET_BUS_GAIN)
+		st.events.push_u32_le(8u32)
+		st.events.push_u32_le(bus)
+		push_f32_le(mut st.events, gain)
+		0u64
+	}
+}
+
+/// Pushes a SET_TRACK event (payload 12 bytes: `bus: u32, track_id: u32, gain: f32`) onto the
+/// event ring. `track_id == 0` stops the current track on that bus.
+/// Standalone helper: does not extend the `Audio` service trait.
+pub fn audio_api.wasm_audio_set_track(box_id: u64, bus: u32, track_id: u32, gain: f32) {
+	let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+		st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SET_TRACK)
+		st.events.push_u32_le(12u32)
+		st.events.push_u32_le(bus)
+		st.events.push_u32_le(track_id)
+		push_f32_le(mut st.events, gain)
+		0u64
+	}
 }
 
 /// Pull-ABI audio layer: encodes all `Audio` service calls as binary events into a ring
@@ -263,4 +291,50 @@ test "audio wasm encodes all opcodes cleanly and begin_frame clears ring without
 	audio_api.wasm_audio_state_begin_frame(box_id)
 	assert(audio_api.wasm_audio_event_len(box_id) == 0u32)
 	assert(audio_api.wasm_audio_total_played(box_id) == total_before)
+}
+
+test "audio wasm encodes SET_BUS_GAIN and SET_TRACK opcodes with exact payloads" {
+	let box_id = audio_api.wasm_audio_state_new()
+	defer audio_api.wasm_audio_state_drop(box_id)
+
+	audio_api.wasm_audio_set_bus_gain(box_id, 1u32, 0.75f32)
+	audio_api.wasm_audio_set_track(box_id, 1u32, 3u32, 0.5f32)
+	audio_api.wasm_audio_set_track(box_id, 0u32, 0u32, 0.0f32)
+
+	// 8-byte header + payload per event: (8+8) + (8+12) + (8+12) = 56 bytes
+	let len = audio_api.wasm_audio_event_len(box_id)
+	assert(len == 56u32)
+
+	std.hot.with_box<audio_api.WasmAudioState, u64>(box_id) { st =>
+		let bytes = st.events.view_of()
+
+		// Event 0: SET_BUS_GAIN { bus: 1, gain: 0.75 }
+		assert(read_u32_le_at(bytes, 0u64) == audio_api.WASM_AUDIO_OP_SET_BUS_GAIN)
+		assert(read_u32_le_at(bytes, 4u64) == 8u32)
+		assert(read_u32_le_at(bytes, 8u64) == 1u32)
+		assert(std.f32.from_bits(read_u32_le_at(bytes, 12u64)) == 0.75f32)
+
+		// Event 1: SET_TRACK { bus: 1, track_id: 3, gain: 0.5 }
+		assert(read_u32_le_at(bytes, 16u64) == audio_api.WASM_AUDIO_OP_SET_TRACK)
+		assert(read_u32_le_at(bytes, 20u64) == 12u32)
+		assert(read_u32_le_at(bytes, 24u64) == 1u32)
+		assert(read_u32_le_at(bytes, 28u64) == 3u32)
+		assert(std.f32.from_bits(read_u32_le_at(bytes, 32u64)) == 0.5f32)
+
+		// Event 2: SET_TRACK stop { bus: 0, track_id: 0, gain: 0.0 }
+		assert(read_u32_le_at(bytes, 36u64) == audio_api.WASM_AUDIO_OP_SET_TRACK)
+		assert(read_u32_le_at(bytes, 40u64) == 12u32)
+		assert(read_u32_le_at(bytes, 44u64) == 0u32)
+		assert(read_u32_le_at(bytes, 48u64) == 0u32)
+		assert(std.f32.from_bits(read_u32_le_at(bytes, 52u64)) == 0.0f32)
+		0u64
+	}
+
+	// Helpers append to the ring; begin_frame still clears it
+	audio_api.wasm_audio_state_begin_frame(box_id)
+	assert(audio_api.wasm_audio_event_len(box_id) == 0u32)
+
+	// Opcode values stay stable for the JS host
+	assert(audio_api.WASM_AUDIO_OP_SET_BUS_GAIN == 7u32)
+	assert(audio_api.WASM_AUDIO_OP_SET_TRACK == 8u32)
 }
