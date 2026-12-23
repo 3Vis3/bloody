@@ -644,7 +644,7 @@ priv fn resolve_mesh_data(rw: render.RenderWorld, mesh_id: u32) -> assets.MeshDa
 	}
 }
 
-priv fn resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> assets.TextureData {
+pub fn render.resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> assets.TextureData {
 	if tex_id >= 100u32 {
 		let idx = (tex_id - 100u32).to_u64()
 		if idx < rw.custom_textures.len() {
@@ -966,25 +966,30 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 		for i in 0..rw.quads_2d.len() {
 			let q = rw.quads_2d[i]
 			let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
-			let slot: u64 = unique_ids.len()
-			let found = false
-			for u in 0..unique_ids.len() {
-				if unique_ids[u] == tid { slot = u; found = true; break }
+			let existing: Option<u64> = for u in 0..unique_ids.len() {
+				if unique_ids[u] == tid { break .Some(u) }
+			} else {
+				.None
 			}
-			if !found {
-				unique_ids.push(tid)
-				let td = resolve_texture_data(rw, tid)
-				let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-					width: td.width, height: td.height, format: .Rgba8Unorm,
-					usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
-				})?
-				gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
-				let bgb = gpu_api.Gpu.begin_bind_group()
-				gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
-				gpu_api.Gpu.bind_sampler(mut bgb, 1u32, true)
-				let bg = gpu_api.Gpu.build_bind_group(move bgb)
-				cached_tex.push_linear(move gtex)
-				cached_bg.push_linear(move bg)
+			let slot: u64 = match existing {
+				.Some(u) => u,
+				.None => {
+					let next_slot = unique_ids.len()
+					unique_ids.push(tid)
+					let td = render.resolve_texture_data(rw, tid)
+					let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+						width: td.width, height: td.height, format: .Rgba8Unorm,
+						usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+					})?
+					gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
+					let bgb = gpu_api.Gpu.begin_bind_group()
+					gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
+					gpu_api.Gpu.bind_sampler(mut bgb, 1u32, true)
+					let bg = gpu_api.Gpu.build_bind_group(move bgb)
+					cached_tex.push_linear(move gtex)
+					cached_bg.push_linear(move bg)
+					next_slot
+				}
 			}
 			let n_runs = run_tex_slot.len()
 			if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
@@ -1088,25 +1093,30 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 	for i in 0..rw.quads_2d.len() {
 		let q = rw.quads_2d[i]
 		let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
-		let slot: u64 = unique_ids.len()
-		let found = false
-		for u in 0..unique_ids.len() {
-			if unique_ids[u] == tid { slot = u; found = true; break }
+		let existing: Option<u64> = for u in 0..unique_ids.len() {
+			if unique_ids[u] == tid { break .Some(u) }
+		} else {
+			.None
 		}
-		if !found {
-			unique_ids.push(tid)
-			let td = resolve_texture_data(rw, tid)
-			let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-				width: td.width, height: td.height, format: .Rgba8Unorm,
-				usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
-			})?
-			gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
-			let bgb = gpu_api.Gpu.begin_bind_group()
-			gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
-			gpu_api.Gpu.bind_sampler(mut bgb, 1u32, tid != render.TEX_FONT)
-			let bg = gpu_api.Gpu.build_bind_group(move bgb)
-			cached_tex.push_linear(move gtex)
-			cached_bg.push_linear(move bg)
+		let slot: u64 = match existing {
+			.Some(u) => u,
+			.None => {
+				let next_slot = unique_ids.len()
+				unique_ids.push(tid)
+				let td = render.resolve_texture_data(rw, tid)
+				let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: td.width, height: td.height, format: .Rgba8Unorm,
+					usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
+				let bgb = gpu_api.Gpu.begin_bind_group()
+				gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
+				gpu_api.Gpu.bind_sampler(mut bgb, 1u32, tid != render.TEX_FONT)
+				let bg = gpu_api.Gpu.build_bind_group(move bgb)
+				cached_tex.push_linear(move gtex)
+				cached_bg.push_linear(move bg)
+				next_slot
+			}
 		}
 		let n_runs = run_tex_slot.len()
 		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
@@ -1276,7 +1286,7 @@ pub fn render.render_3d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 			defer gpu_api.Gpu.destroy_buffer(move sbuf)
 			gpu_api.Gpu.write_buffer(mut sbuf, 0u64, inst_bytes.view_of())
 
-			let td = resolve_texture_data(rw, key.texture_id)
+			let td = render.resolve_texture_data(rw, key.texture_id)
 			let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 				width: td.width, height: td.height, format: .Rgba8Unorm,
 				usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,

@@ -1,0 +1,132 @@
+namespace gpu_native;
+
+test "gpu_native Batch2DCache renders offscreen RT, samples it via bind_texture_slot, and composites built-in and additive quads" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let cache = render.Batch2DCache.init()?
+			defer render.Batch2DCache.destroy(move cache)
+			let scratch = render.FrameScratch2D.new()
+
+			// Register a bright magenta 4x4 RGBA8 texture at slot 200.
+			let magenta_rgba: Vec<u8> = Vec.with_capacity<u8>(64u64)
+			for _ in 0..16 {
+				magenta_rgba.push(255u8)
+				magenta_rgba.push(40u8)
+				magenta_rgba.push(220u8)
+				magenta_rgba.push(255u8)
+			}
+			cache.register_texture(200u32, 4u32, 4u32, magenta_rgba.view_of())?
+
+			// Pass 1: Render a bright colored textured quad into an offscreen 64x64 .Rgba8Unorm RT.
+			let rt_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 64u32,
+				height: 64u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move rt_tex)
+
+			let rw_rt = render.RenderWorld.new()
+			rw_rt.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+			rw_rt.push_sprite_2d(0.0f32, 0.0f32, 1.0f32, 1.0f32, 200u32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+
+			let rt_runs = render.render_2d_to_offscreen_rt(mut cache, rt_tex, rw_rt, mut scratch)?
+			assert(rt_runs == 1u32)
+
+			// Bind the offscreen RT into Batch2DCache at slot 250 so Pass 2 can sample it.
+			cache.bind_texture_slot(250u32, rt_tex)
+
+			// Pass 2: Composite onto a second 64x64 .Rgba8Unorm target:
+			// - Left half: textured quad sampling offscreen RT slot 250
+			// - Right half: built-in TEX_CHECKER quad tinted bright green
+			// - Center: additive SDF SHAPE_CIRCLE quad in cyan
+			let final_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 64u32,
+				height: 64u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move final_tex)
+
+			let rw_final = render.RenderWorld.new()
+			rw_final.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+			rw_final.push_sprite_2d(-0.5f32, 0.0f32, 0.45f32, 0.9f32, 250u32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+			rw_final.push_sprite_2d(0.5f32, 0.0f32, 0.45f32, 0.9f32, render.TEX_CHECKER, render.Color.rgb(0.2f32, 1.0f32, 0.4f32))
+			rw_final.push_quad(render.Quad2D {
+				cx: 0.0f32,
+				cy: 0.0f32,
+				half_w: 0.25f32,
+				half_h: 0.25f32,
+				color: render.Color.rgba(0.0f32, 0.9f32, 1.0f32, 1.0f32),
+				shape: render.SHAPE_CIRCLE,
+				texture_id: render.TEX_WHITE,
+				additive: true,
+			})
+
+			let final_runs = render.render_2d_to_target_offscreen(mut cache, final_tex.target(), rw_final, mut scratch)?
+			assert(final_runs == 3u32)
+
+			// Copy final_tex to a readback buffer (64 * 4 = 256 bytes per row, already 256B aligned).
+			let bpr: u32 = 256u32
+			let buf_size: u64 = bpr.to_u64() * 64u64
+			let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: buf_size,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move readback)
+
+			let enc = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.copy_tex_to_buf(mut enc, final_tex, readback, gpu_api.RowLayout {
+				offset: 0u64,
+				bytes_per_row: bpr,
+				rows_per_image: 64u32,
+			})
+			let cmd = gpu_api.Gpu.finish(move enc)
+			let fence = gpu_api.Gpu.submit(move cmd)?
+			gpu_api.Gpu.release_fence(move fence)
+
+			let ticket = gpu_api.Gpu.request_readback(readback, 0u64, buf_size)?
+			let pixels: Vec<u8> = Vec.with_capacity<u8>(buf_size)
+			for _ in 0..buf_size { pixels.push(0u8) }
+			let poll = gpu_api.Gpu.poll_readback(move ticket, mut pixels.items.slice_mut(0u64, buf_size))
+			let _ = gpu_api.readback_finish(move poll)
+
+			// 1. Verify offscreen RT sample arrived on the left half (x = 12, y = 32): bright magenta.
+			let left_off = (32u64 * 64u64 + 12u64) * 4u64
+			assert(pixels[left_off] > 200u8)
+			assert(pixels[left_off + 1u64] < 80u8)
+			assert(pixels[left_off + 2u64] > 180u8)
+			assert(pixels[left_off + 3u64] > 200u8)
+
+			// 2. Verify built-in TEX_CHECKER arrived on the right half with both bright and dark cells.
+			let bright_checker = 0u32
+			let dark_checker = 0u32
+			for y in 8u64..56u64 {
+				for x in 44u64..60u64 {
+					let off = (y * 64u64 + x) * 4u64
+					let g = pixels[off + 1u64]
+					if g > 140u8 { bright_checker += 1u32 }
+					if g > 20u8 && g < 100u8 { dark_checker += 1u32 }
+				}
+			}
+			assert(bright_checker > 20u32)
+			assert(dark_checker > 20u32)
+
+			// 3. Verify additive SHAPE_CIRCLE arrived at center (x = 32, y = 32): bright cyan.
+			let center_off = (32u64 * 64u64 + 32u64) * 4u64
+			assert(pixels[center_off + 1u64] > 180u8)
+			assert(pixels[center_off + 2u64] > 200u8)
+
+			// 4. Also verify render_2d_offscreen_cached convenience helper returns matching pixels.
+			let cached_pixels = render.render_2d_offscreen_cached(mut cache, final_tex, rw_final, mut scratch, 64u32, 64u32)?
+			assert(cached_pixels.len() == 64u64 * 64u64 * 4u64)
+			assert(cached_pixels[left_off] > 200u8)
+			assert(cached_pixels[left_off + 2u64] > 180u8)
+			assert(cached_pixels[center_off + 1u64] > 180u8)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
