@@ -1,10 +1,13 @@
 Package {
 	name: "inspect_cli"
 	entry: "inspect_cli.main"
-	caps: [.Stdio, .Fs, .Env]
+	caps: [.Stdio, .Fs, .Env, .Net]
+	test_caps: [.Net]
 	deps: [
 		Dep { name: "ecs" }
 		Dep { name: "input" }
 		Dep { name: "agent" }
+		Dep { name: "agent_native" }
+		Dep { name: "render" }
 	]
 }

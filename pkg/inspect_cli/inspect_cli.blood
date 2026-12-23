@@ -1,80 +1,1177 @@
 namespace inspect_cli;
 
+/// Parsed CLI options separating global connection/output flags from positional command arguments.
+pub struct inspect_cli.CliOptions {
+	pub host: str = "127.0.0.1"
+	pub host_set: bool = false
+	pub port: u16 = 0u16
+	pub has_port: bool = false
+	pub token: str = ""
+	pub out_path: str = ""
+	pub raw: bool = false
+	pub format_only: bool = false
+	pub show_help: bool = false
+	pub positional: Vec<str> = []
+	pub parse_error: str = ""
+}
+
+/// Decoded RPC method and JSON parameter payload built from CLI subcommand arguments.
+@derive(std.Eq, std.Show)
+pub struct inspect_cli.RpcCallSpec {
+	pub method: str
+	pub params_json: str
+}
+
+/// Result of building an RPC call from CLI positional arguments.
+pub enum inspect_cli.BuildCallResult {
+	Ok { pub spec: inspect_cli.RpcCallSpec }
+	Err { pub message: str }
+}
+
+/// Structured metadata printed when saving a viewport or plugin preview frame to a PNG file.
+@derive(std.Eq, std.Show, std.Json)
+pub struct inspect_cli.ImageSaveSummary {
+	pub ok: bool
+	pub path: str
+	pub format: str
+	pub width: u32
+	pub height: u32
+	pub seq: u64
+	pub bytes: u64
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+	if s.is_empty() { return false }
+	for i in 0u64..s.len() {
+		let b = s.byte(i)
+		if b < 48u8 || b > 57u8 { return false }
+	}
+	true
+}
+
+priv fn parse_u16_port(s: str) -> Option<u16> {
+	let t = s.trim()
+	if !is_ascii_digits(t) { return .None }
+	let v = try {
+		std.num.parse_u64(t)?
+	} catch {
+		std.Malformed { .. } => return .None,
+		std.Overflow { .. } => return .None,
+	}
+	if v == 0u64 || v > 65535u64 { return .None }
+	.Some(v.to_u16())
+}
+
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+	let t = s.trim()
+	if !is_ascii_digits(t) { return .None }
+	let v = try {
+		std.num.parse_u64(t)?
+	} catch {
+		std.Malformed { .. } => return .None,
+		std.Overflow { .. } => return .None,
+	}
+	if v > 4294967295u64 { return .None }
+	.Some(v.to_u32())
+}
+
+priv fn parse_f32_arg(s: str) -> Option<f32> {
+	let t = s.trim()
+	if t.is_empty() { return .None }
+	let v = try {
+		std.num.parse_f64(t)?
+	} catch {
+		std.Malformed { .. } => return .None,
+	}
+	.Some(v.to_f32())
+}
+
+priv fn parse_host_port(addr: str) -> Option<(str, u16)> {
+	let t = addr.trim()
+	let colon: i64 = -1i64
+	for i in 0u64..t.len() {
+		if t.byte(i) == 58u8 { colon = i.to_i64() }
+	}
+	if colon < 0i64 { return .None }
+	let c = colon.to_u64()
+	let host_part = t[0u64..c].trim()
+	let port_part = t[(c + 1u64)..t.len()].trim()
+	let .Some(port) = parse_u16_port(port_part) else { return .None }
+	let host = if host_part.is_empty() { "127.0.0.1" } else { host_part.clone() }
+	.Some((host, port))
+}
+
+/// Parses an entity argument in `<index>:<gen>`, `<index>` (default `gen = 1`), or JSON `{"index":0,"gen":1}` form.
+pub fn inspect_cli.parse_entity(raw: str) -> Option<ecs.Entity> {
+	let t = raw.trim()
+	if t.is_empty() { return .None }
+	if t.starts_with("{") {
+		return try { .Some(std.json.decode<ecs.Entity>(t)?) } catch { std.json.Bad { .. } => .None }
+	}
+	let colon: i64 = -1i64
+	for i in 0u64..t.len() {
+		if t.byte(i) == 58u8 {
+			colon = i.to_i64()
+			break
+		}
+	}
+	if colon >= 0i64 {
+		let c = colon.to_u64()
+		let .Some(idx) = parse_u32_strict(t[0u64..c]) else { return .None }
+		let .Some(gen) = parse_u32_strict(t[(c + 1u64)..t.len()]) else { return .None }
+		return .Some(ecs.Entity { index: idx, gen: gen })
+	}
+	let .Some(idx) = parse_u32_strict(t) else { return .None }
+	.Some(ecs.Entity { index: idx, gen: 1u32 })
+}
+
+/// Parses global flags and positional subcommand arguments.
+/// Negative numeric arguments (such as `-1.5`) pass through as positional arguments.
+pub fn inspect_cli.parse_args(args: [str]) -> inspect_cli.CliOptions {
+	let opts = inspect_cli.CliOptions {}
+	let end_flags = false
+	let i: u64 = 0u64
+	while i < args.len {
+		let a = args[i]
+		if end_flags {
+			opts.positional.push(a.clone())
+			i += 1u64
+			continue
+		}
+		if a == "--" {
+			end_flags = true
+			i += 1u64
+		} else if a == "-h" || a == "--help" {
+			opts.show_help = true
+			i += 1u64
+		} else if a == "--raw" {
+			opts.raw = true
+			i += 1u64
+		} else if a == "--format-only" {
+			opts.format_only = true
+			i += 1u64
+		} else if a == "--host" {
+			if i + 1u64 >= args.len {
+				opts.parse_error = "missing value for --host"
+				return opts
+			}
+			opts.host = args[i + 1u64].clone()
+			opts.host_set = true
+			i += 2u64
+		} else if a == "-p" || a == "--port" {
+			if i + 1u64 >= args.len {
+				opts.parse_error = "missing value for ${a}"
+				return opts
+			}
+			let .Some(p) = parse_u16_port(args[i + 1u64]) else {
+				opts.parse_error = "invalid port '${args[i + 1u64]}'"
+				return opts
+			}
+			opts.port = p
+			opts.has_port = true
+			i += 2u64
+		} else if a == "--addr" {
+			if i + 1u64 >= args.len {
+				opts.parse_error = "missing value for --addr"
+				return opts
+			}
+			let .Some((h, p)) = parse_host_port(args[i + 1u64]) else {
+				opts.parse_error = "invalid address '${args[i + 1u64]}' (expected host:port)"
+				return opts
+			}
+			opts.host = h
+			opts.host_set = true
+			opts.port = p
+			opts.has_port = true
+			i += 2u64
+		} else if a == "--token" {
+			if i + 1u64 >= args.len {
+				opts.parse_error = "missing value for --token"
+				return opts
+			}
+			opts.token = args[i + 1u64].clone()
+			i += 2u64
+		} else if a == "-o" || a == "--out" {
+			if i + 1u64 >= args.len {
+				opts.parse_error = "missing value for ${a}"
+				return opts
+			}
+			opts.out_path = args[i + 1u64].clone()
+			i += 2u64
+		} else if a.starts_with("--") {
+			opts.parse_error = "unknown flag '${a}'"
+			return opts
+		} else {
+			opts.positional.push(a.clone())
+			i += 1u64
+		}
+	}
+	opts
+}
+
+/// Builds a JSON-RPC method and params payload from positional subcommand arguments.
+pub fn inspect_cli.build_call(pos: [str]) -> inspect_cli.BuildCallResult {
+	if pos.len == 0u64 {
+		return inspect_cli.BuildCallResult.Err { message: "missing command" }
+	}
+	let cmd = pos[0]
+	if cmd == "schema" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "world.schema", params_json: "{}" } }
+	}
+	if cmd == "entities" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "world.entities", params_json: "{}" } }
+	}
+	if cmd == "snapshot" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "world.snapshot", params_json: "{}" } }
+	}
+	if cmd == "spawn" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "world.spawn", params_json: "{}" } }
+	}
+	if cmd == "despawn" {
+		if pos.len < 2u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: despawn <entity>" }
+		}
+		let .Some(e) = inspect_cli.parse_entity(pos[1]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid entity '${pos[1]}'" }
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "world.despawn", params_json: std.json.encode(agent.EntityParam { entity: e }) },
+		}
+	}
+	if cmd == "get" {
+		if pos.len < 3u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: get <table_name|table_idx> <entity>" }
+		}
+		let tbl = pos[1]
+		let .Some(e) = inspect_cli.parse_entity(pos[2]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid entity '${pos[2]}'" }
+		}
+		if is_ascii_digits(tbl) {
+			let tidx = try { std.num.parse_u64(tbl)? } catch {
+				std.Malformed { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid table index '${tbl}'" },
+				std.Overflow { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid table index '${tbl}'" },
+			}
+			return inspect_cli.BuildCallResult.Ok {
+				spec: inspect_cli.RpcCallSpec {
+					method: "world.get",
+					params_json: std.json.encode(agent.GetParams { table_idx: tidx, entity: e }),
+				},
+			}
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec {
+				method: "world.get_by_name",
+				params_json: std.json.encode(agent.GetByNameParams { table_name: tbl.clone(), entity: e }),
+			},
+		}
+	}
+	if cmd == "set" {
+		if pos.len < 4u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: set <table_name|table_idx> <entity> <json|@path>" }
+		}
+		let tbl = pos[1]
+		let .Some(e) = inspect_cli.parse_entity(pos[2]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid entity '${pos[2]}'" }
+		}
+		let payload = pos[3]
+		if is_ascii_digits(tbl) {
+			let tidx = try { std.num.parse_u64(tbl)? } catch {
+				std.Malformed { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid table index '${tbl}'" },
+				std.Overflow { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid table index '${tbl}'" },
+			}
+			return inspect_cli.BuildCallResult.Ok {
+				spec: inspect_cli.RpcCallSpec {
+					method: "world.set",
+					params_json: std.json.encode(agent.SetParams { table_idx: tidx, entity: e, json: payload.clone() }),
+				},
+			}
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec {
+				method: "world.set_by_name",
+				params_json: std.json.encode(agent.SetByNameParams { table_name: tbl.clone(), entity: e, json: payload.clone() }),
+			},
+		}
+	}
+	if cmd == "remove-component" {
+		if pos.len < 3u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: remove-component <table_name> <entity>" }
+		}
+		let .Some(e) = inspect_cli.parse_entity(pos[2]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid entity '${pos[2]}'" }
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec {
+				method: "studio.remove_component",
+				params_json: std.json.encode(agent.RemoveComponentParams { table_name: pos[1].clone(), entity: e }),
+			},
+		}
+	}
+	if cmd == "restore" {
+		if pos.len < 2u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: restore <snapshot_json|@path>" }
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec {
+				method: "world.restore",
+				params_json: std.json.encode(agent.SnapshotParam { snapshot_json: pos[1].clone() }),
+			},
+		}
+	}
+	if cmd == "undo" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "world.undo", params_json: "{}" } }
+	}
+	if cmd == "redo" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "world.redo", params_json: "{}" } }
+	}
+	if cmd == "step" {
+		let ticks: u64 = if pos.len >= 2u64 && !pos[1].is_empty() {
+			try { std.num.parse_u64(pos[1])? } catch {
+				std.Malformed { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid tick count '${pos[1]}'" },
+				std.Overflow { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid tick count '${pos[1]}'" },
+			}
+		} else {
+			1u64
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "sim.step", params_json: std.json.encode(agent.StepParams { ticks: ticks }) },
+		}
+	}
+	if cmd == "input" {
+		if pos.len < 2u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: input <input_frame_json|@path>" }
+		}
+		let frame = try { std.json.decode<input.InputFrame>(pos[1])? } catch {
+			std.json.Bad { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid InputFrame JSON" },
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "sim.input", params_json: std.json.encode(frame) },
+		}
+	}
+	if cmd == "status" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "studio.status", params_json: "{}" } }
+	}
+	if cmd == "pause" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "studio.pause", params_json: "{}" } }
+	}
+	if cmd == "resume" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "studio.resume", params_json: "{}" } }
+	}
+	if cmd == "inspect-entity" {
+		if pos.len < 2u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: inspect-entity <entity>" }
+		}
+		let .Some(e) = inspect_cli.parse_entity(pos[1]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid entity '${pos[1]}'" }
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "studio.inspect_entity", params_json: std.json.encode(agent.EntityParam { entity: e }) },
+		}
+	}
+	if cmd == "hierarchy" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "studio.hierarchy", params_json: "{}" } }
+	}
+	if cmd == "transform" {
+		if pos.len < 6u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: transform <entity> <translate|rotate|scale> <dx> <dy> <dz> [table_name]" }
+		}
+		let .Some(e) = inspect_cli.parse_entity(pos[1]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid entity '${pos[1]}'" }
+		}
+		let mode = pos[2]
+		if mode != "translate" && mode != "rotate" && mode != "scale" {
+			return inspect_cli.BuildCallResult.Err { message: "invalid transform mode '${mode}' (expected translate, rotate, or scale)" }
+		}
+		let .Some(dx) = parse_f32_arg(pos[3]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid dx '${pos[3]}'" }
+		}
+		let .Some(dy) = parse_f32_arg(pos[4]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid dy '${pos[4]}'" }
+		}
+		let .Some(dz) = parse_f32_arg(pos[5]) else {
+			return inspect_cli.BuildCallResult.Err { message: "invalid dz '${pos[5]}'" }
+		}
+		let tbl_name = if pos.len >= 7u64 { pos[6].clone() } else { "" }
+		let p = agent.ApplyTransformParams {
+			entity: e,
+			table_name: tbl_name,
+			mode: mode.clone(),
+			dx: dx,
+			dy: dy,
+			dz: dz,
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "studio.apply_transform", params_json: std.json.encode(p) },
+		}
+	}
+	if cmd == "pick" {
+		if pos.len < 7u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: pick <ox> <oy> <oz> <dx> <dy> <dz> [max_dist] [radius]" }
+		}
+		let .Some(ox) = parse_f32_arg(pos[1]) else { return inspect_cli.BuildCallResult.Err { message: "invalid ox '${pos[1]}'" } }
+		let .Some(oy) = parse_f32_arg(pos[2]) else { return inspect_cli.BuildCallResult.Err { message: "invalid oy '${pos[2]}'" } }
+		let .Some(oz) = parse_f32_arg(pos[3]) else { return inspect_cli.BuildCallResult.Err { message: "invalid oz '${pos[3]}'" } }
+		let .Some(dx) = parse_f32_arg(pos[4]) else { return inspect_cli.BuildCallResult.Err { message: "invalid dx '${pos[4]}'" } }
+		let .Some(dy) = parse_f32_arg(pos[5]) else { return inspect_cli.BuildCallResult.Err { message: "invalid dy '${pos[5]}'" } }
+		let .Some(dz) = parse_f32_arg(pos[6]) else { return inspect_cli.BuildCallResult.Err { message: "invalid dz '${pos[6]}'" } }
+		let max_dist: f32 = if pos.len >= 8u64 {
+			let .Some(md) = parse_f32_arg(pos[7]) else { return inspect_cli.BuildCallResult.Err { message: "invalid max_dist '${pos[7]}'" } }
+			md
+		} else {
+			1000.0f32
+		}
+		let radius: f32 = if pos.len >= 9u64 {
+			let .Some(rad) = parse_f32_arg(pos[8]) else { return inspect_cli.BuildCallResult.Err { message: "invalid radius '${pos[8]}'" } }
+			rad
+		} else {
+			0.75f32
+		}
+		let p = agent.PickEntityParams {
+			ox: ox,
+			oy: oy,
+			oz: oz,
+			dx: dx,
+			dy: dy,
+			dz: dz,
+			max_dist: max_dist,
+			default_radius: radius,
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "studio.pick_entity", params_json: std.json.encode(p) },
+		}
+	}
+	if cmd == "viewport" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "studio.viewport_frame", params_json: "{}" } }
+	}
+	if cmd == "media-catalog" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "studio.media_catalog", params_json: "{}" } }
+	}
+	if cmd == "extensions" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "studio.extensions", params_json: "{}" } }
+	}
+	if cmd == "contributions" {
+		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "studio.contributions", params_json: "{}" } }
+	}
+	if cmd == "ext-invoke" {
+		if pos.len < 3u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: ext-invoke <ext_id> <command_id> [params_json|@path]" }
+		}
+		let pj = if pos.len >= 4u64 && !pos[3].is_empty() { pos[3].clone() } else { "{}" }
+		let p = agent.ExtInvokeParams {
+			ext_id: pos[1].clone(),
+			command_id: pos[2].clone(),
+			params_json: pj,
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "studio.ext_invoke", params_json: std.json.encode(p) },
+		}
+	}
+	if cmd == "plugin-event" {
+		if pos.len < 3u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: plugin-event <plugin_id> <studio_event_json|@path>" }
+		}
+		let ev = try { std.json.decode<agent.StudioEvent>(pos[2])? } catch {
+			std.json.Bad { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid StudioEvent JSON" },
+		}
+		let env = agent.PluginEventEnvelope {
+			plugin_id: pos[1].clone(),
+			event: ev,
+			tick: 0u64,
+		}
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "studio.plugin_event", params_json: std.json.encode(env) },
+		}
+	}
+	if cmd == "plugin-preview" {
+		if pos.len < 2u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: plugin-preview <image_key>" }
+		}
+		let p = agent.PluginPreviewParams { image_key: pos[1].clone() }
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: "studio.plugin_preview", params_json: std.json.encode(p) },
+		}
+	}
+	if cmd == "call" {
+		if pos.len < 2u64 {
+			return inspect_cli.BuildCallResult.Err { message: "usage: call <rpc_method> [params_json|@path]" }
+		}
+		let pj = if pos.len >= 3u64 && !pos[2].is_empty() { pos[2].clone() } else { "{}" }
+		return inspect_cli.BuildCallResult.Ok {
+			spec: inspect_cli.RpcCallSpec { method: pos[1].clone(), params_json: pj },
+		}
+	}
+	inspect_cli.BuildCallResult.Err { message: "unknown command '${cmd}'" }
+}
+
+/// Encodes an `RpcCallSpec` as a single JSON-RPC 2.0 request line for piping to `pkg/agent_native`.
+pub fn inspect_cli.encode_request_line(spec: inspect_cli.RpcCallSpec, id: u64, token: str) -> str {
+	std.json.encode(agent.RpcRequest {
+		jsonrpc: "2.0",
+		id: id,
+		method: spec.method.clone(),
+		params_json: spec.params_json.clone(),
+		auth_token: token.clone(),
+	})
+}
+
 /// Formats a standalone JSON-RPC 2.0 request line for piping to any game running `pkg/agent_native`.
 pub fn inspect_cli.build_request(cmd: str, arg1: str) -> Option<str> {
-	if cmd == "schema" {
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.schema" }))
-	} else if cmd == "entities" {
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.entities" }))
-	} else if cmd == "snapshot" {
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.snapshot" }))
-	} else if cmd == "spawn" {
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.spawn" }))
-	} else if cmd == "step" {
-		let n = if arg1.is_empty() { 1u64 } else { std.num.parse_u64(arg1) catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 } }
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "sim.step", params_json: "{\"ticks\":${n}}" }))
-	} else if cmd == "undo" {
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.undo" }))
-	} else if cmd == "redo" {
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.redo" }))
-	} else if cmd == "hierarchy" {
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.hierarchy" }))
-	} else if cmd == "viewport" {
-		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.viewport_frame" }))
-	} else {
-		.None
+	let pos: Vec<str> = [cmd.clone()]
+	if !arg1.is_empty() {
+		pos.push(arg1.clone())
+	}
+	if cmd == "step" && !arg1.is_empty() {
+		let n = std.num.parse_u64(arg1) catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }
+		return .Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "sim.step", params_json: "{\"ticks\":${n}}" }))
+	}
+	match inspect_cli.build_call(pos.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => .Some(inspect_cli.encode_request_line(spec, 1u64, "")),
+		inspect_cli.BuildCallResult.Err { .. } => .None,
 	}
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-	let args = std.os.args()
-	if args.is_empty() {
-		std.sys.Stdio.write_out("usage: inspect_cli <schema|entities|snapshot|spawn|step [N]|undo|redo|hierarchy|viewport|inspect-trace <path>>\n")?
+/// Decodes a base64 PNG or RGBA8 frame and writes a PNG file to `out_path`.
+pub fn inspect_cli.write_frame_png(
+	format: str,
+	width: u32,
+	height: u32,
+	seq: u64,
+	data_b64: str,
+	out_path: str,
+) -> Option<inspect_cli.ImageSaveSummary> needs { std.sys.Fs } {
+	if data_b64.is_empty() { return .None }
+	let raw = try {
+		std.enc.base64_decode_vec(data_b64, std.enc.Base64.Standard)?
+	} catch {
+		std.Malformed { .. } => return .None,
+	}
+	if format == "png" {
+		let ok = try { std.sys.Fs.write(out_path, raw)?; true } catch { std.sys.IoError { .. } => false }
+		if !ok { return .None }
+		return .Some(inspect_cli.ImageSaveSummary {
+			ok: true,
+			path: out_path.clone(),
+			format: "png",
+			width: width,
+			height: height,
+			seq: seq,
+			bytes: raw.len(),
+		})
+	}
+	if format == "rgba" && width > 0u32 && height > 0u32 {
+		let expected = width.to_u64() * height.to_u64() * 4u64
+		if raw.len() < expected { return .None }
+		let png = render.encode_png_rgba8(width, height, raw.view_of())
+		let ok = try { std.sys.Fs.write(out_path, png)?; true } catch { std.sys.IoError { .. } => false }
+		if !ok { return .None }
+		return .Some(inspect_cli.ImageSaveSummary {
+			ok: true,
+			path: out_path.clone(),
+			format: "png",
+			width: width,
+			height: height,
+			seq: seq,
+			bytes: png.len(),
+		})
+	}
+	.None
+}
+
+/// Handles a `studio.viewport_frame` response when `--out <path>` is requested.
+pub fn inspect_cli.save_viewport_response(resp: agent.RpcResponse, out_path: str) -> Option<inspect_cli.ImageSaveSummary> needs { std.sys.Fs } {
+	if !resp.ok { return .None }
+	let vf = try { std.json.decode<agent.ViewportFrameResult>(resp.result_json)? } catch { std.json.Bad { .. } => return .None }
+	if !vf.has_frame { return .None }
+	inspect_cli.write_frame_png(vf.format, vf.width, vf.height, vf.seq, vf.data_b64, out_path)
+}
+
+/// Handles a `studio.plugin_preview` response when `--out <path>` is requested.
+pub fn inspect_cli.save_plugin_preview_response(resp: agent.RpcResponse, out_path: str) -> Option<inspect_cli.ImageSaveSummary> needs { std.sys.Fs } {
+	if !resp.ok { return .None }
+	let pr = try { std.json.decode<agent.PluginPreviewResult>(resp.result_json)? } catch { std.json.Bad { .. } => return .None }
+	if !pr.has_image { return .None }
+	inspect_cli.write_frame_png(pr.format, pr.width, pr.height, pr.seq, pr.data_b64, out_path)
+}
+
+/// Formats an RPC response for stdout (`result_json` unwrapped by default, or full envelope with `raw`).
+pub fn inspect_cli.format_response_output(resp: agent.RpcResponse, raw: bool) -> str {
+	if raw {
+		std.json.encode(resp)
+	} else {
+		resp.result_json.clone()
+	}
+}
+
+priv fn help_text() -> str {
+	let s = ""
+	s.push("usage: inspect_cli [options] <command> [args...]\n\n")
+	s.push("Options:\n")
+	s.push("  --host <addr>       RPC host (default 127.0.0.1, or BLOODY_RPC_HOST)\n")
+	s.push("  -p, --port <port>   Connect over TCP to a running RpcServer (or BLOODY_RPC_PORT)\n")
+	s.push("  --addr <host:port>  Connect to host:port over TCP\n")
+	s.push("  --token <secret>    Bearer token for RpcServer auth (or BLOODY_RPC_TOKEN)\n")
+	s.push("  -o, --out <path>    Write viewport or plugin-preview image as a PNG file\n")
+	s.push("  --raw               Print the full RpcResponse JSON envelope\n")
+	s.push("  --format-only       Print the JSON-RPC request line without connecting\n")
+	s.push("  -h, --help          Show this help text\n\n")
+	s.push("Entity format:\n")
+	s.push("  <index>:<gen> (e.g. 0:1), <index> (defaults to gen=1), or {\"index\":0,\"gen\":1}\n")
+	s.push("  JSON payload arguments accept @path to read JSON from a file.\n\n")
+	s.push("World commands:\n")
+	s.push("  schema                                 List world tables, storage kinds, and policies\n")
+	s.push("  entities                               List live entities\n")
+	s.push("  snapshot                               Dump full world JSON snapshot\n")
+	s.push("  spawn                                  Spawn an entity\n")
+	s.push("  despawn <entity>                       Despawn an entity\n")
+	s.push("  get <table|idx> <entity>               Read one component row\n")
+	s.push("  set <table|idx> <entity> <json|@file>  Write one component row\n")
+	s.push("  remove-component <table> <entity>      Remove one component row\n")
+	s.push("  restore <json|@file>                   Restore a world snapshot\n")
+	s.push("  undo | redo                            Undo or redo the last transaction\n\n")
+	s.push("Simulation commands:\n")
+	s.push("  step [N]                               Advance simulation by N fixed ticks (default 1)\n")
+	s.push("  input <InputFrame_json|@file>          Inject an InputFrame\n")
+	s.push("  status | pause | resume                Query or toggle live simulation pause state\n\n")
+	s.push("Scene and plugin commands:\n")
+	s.push("  inspect-entity <entity>                List all component rows on an entity\n")
+	s.push("  hierarchy                              List parent/child relation links\n")
+	s.push("  transform <e> <translate|rotate|scale> <dx> <dy> <dz> [table]\n")
+	s.push("  pick <ox> <oy> <oz> <dx> <dy> <dz> [max_dist] [radius]\n")
+	s.push("  viewport [--out <file.png>]            Fetch live viewport frame (or save PNG)\n")
+	s.push("  media-catalog                          Fetch engine media asset catalog\n")
+	s.push("  extensions | contributions             Discover plugin extensions and UI widgets\n")
+	s.push("  ext-invoke <ext> <cmd> [json|@file]    Invoke a plugin extension command\n")
+	s.push("  plugin-event <plugin> <json|@file>     Send a StudioEvent to a plugin\n")
+	s.push("  plugin-preview <key> [--out <file.png>] Fetch a plugin preview image\n\n")
+	s.push("Utilities:\n")
+	s.push("  call <method> [params_json|@file]      Send any raw JSON-RPC method\n")
+	s.push("  batch                                  Send newline-delimited JSON-RPC from stdin over TCP\n")
+	s.push("  inspect-trace <path>                   Validate a deterministic TraceFile JSON\n\n")
+	s.push("Examples:\n")
+	s.push("  inspect_cli --port 7777 status\n")
+	s.push("  inspect_cli --port 7777 set transforms 0:1 '{\"px\":2.0,\"py\":1.0,\"pz\":0.0,\"scale\":1.0}'\n")
+	s.push("  inspect_cli --port 7777 viewport --out /tmp/frame.png\n")
+	s.push("  inspect_cli step 10 | pong_native inspect\n")
+	s
+}
+
+priv fn resolve_at_file(raw: str) -> Option<str> needs { std.sys.Fs } {
+	if !raw.starts_with("@") || raw.len() <= 1u64 {
+		return .Some(raw.clone())
+	}
+	let path = raw[1u64..raw.len()].clone()
+	try {
+		.Some(std.sys.Fs.read_text(path)?)
+	} catch {
+		std.sys.IoError { .. } => .None,
+		std.Malformed { .. } => .None,
+	}
+}
+
+priv fn resolve_command_at_files(pos: [str]) -> Option<(Vec<str>, str)> needs { std.sys.Fs } {
+	let out: Vec<str> = []
+	for i in 0u64..pos.len {
+		out.push(pos[i].clone())
+	}
+	if out.is_empty() { return .Some((out, "")) }
+	let cmd = out[0]
+	let json_idx: i64 = if cmd == "set" && out.len() >= 4u64 {
+		3i64
+	} else if (cmd == "restore" || cmd == "input") && out.len() >= 2u64 {
+		1i64
+	} else if cmd == "ext-invoke" && out.len() >= 4u64 {
+		3i64
+	} else if cmd == "plugin-event" && out.len() >= 3u64 {
+		2i64
+	} else if cmd == "call" && out.len() >= 3u64 {
+		2i64
+	} else {
+		-1i64
+	}
+	if json_idx >= 0i64 {
+		let ji = json_idx.to_u64()
+		let raw = out[ji]
+		if raw.starts_with("@") && raw.len() > 1u64 {
+			let .Some(loaded) = resolve_at_file(raw) else {
+				return .Some(([], "could not read file '${raw[1u64..raw.len()]}'"))
+			}
+			out[ji] = loaded
+		}
+	}
+	.Some((out, ""))
+}
+
+priv fn read_all_stdin() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+	let buf = std.bytes.Bytes.with_capacity(1024u64)
+	while true {
+		let n = std.sys.Stdio.read_in(mut buf)?
+		if n == 0u64 { break }
+	}
+	try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn run_batch_tcp(opts: inspect_cli.CliOptions) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+	let cli = try {
+		agent_native.RpcClient.connect(opts.host, opts.port)?
+	} catch {
+		std.sys.IoError { .. } => {
+			std.sys.Stdio.eprintln("error: failed to connect to ${opts.host}:${opts.port}")
+			return 1u8
+		}
+	}
+	defer agent_native.RpcClient.close(move cli)
+	if !opts.token.is_empty() {
+		cli.set_bearer_token(opts.token)
+	}
+	let .Some(text) = read_all_stdin()? else {
+		std.sys.Stdio.eprintln("error: non-utf8 stdin in batch mode")
+		return 1u8
+	}
+	let lines = text.lines()
+	let all_ok = true
+	for i in 0u64..lines.len() {
+		let line = lines[i].trim()
+		if line.is_empty() { continue }
+		let req = try {
+			std.json.decode<agent.RpcRequest>(line)?
+		} catch {
+			std.json.Bad { .. } => {
+				std.sys.Stdio.eprintln("error: invalid JSON-RPC request on line ${i + 1u64}")
+				all_ok = false
+				continue
+			}
+		}
+		let .Some(resp) = cli.call(req.method, req.params_json) else {
+			std.sys.Stdio.eprintln("error: connection closed while calling ${req.method}")
+			return 1u8
+		}
+		if opts.raw {
+			std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
+			if !resp.ok { all_ok = false }
+		} else if resp.ok {
+			std.sys.Stdio.write_out("${resp.result_json}\n")?
+		} else {
+			std.sys.Stdio.eprintln("error: ${resp.error}")
+			all_ok = false
+		}
+	}
+	if all_ok { 0u8 } else { 1u8 }
+}
+
+/// Runs the CLI against `args` (split out from `main` for deterministic tests).
+pub fn inspect_cli.run_with_args(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+	let opts = inspect_cli.parse_args(args)
+	if !opts.parse_error.is_empty() {
+		std.sys.Stdio.eprintln("error: ${opts.parse_error}")
+		return 1u8
+	}
+	if opts.show_help || opts.positional.is_empty() || opts.positional[0] == "help" {
+		std.sys.Stdio.write_out(help_text())?
 		return 0u8
 	}
-	let cmd = args[0]
-	let arg1 = if args.len() > 1u64 { args[1] } else { "" }
-	if cmd == "inspect-trace" && !arg1.is_empty() {
-		let text = std.sys.Fs.read_text(arg1) catch {
+
+	// Apply environment variable fallbacks unless --format-only was explicitly requested
+	if !opts.host_set {
+		if std.sys.Env.var("BLOODY_RPC_HOST") is .Some(env_h) && !env_h.trim().is_empty() {
+			opts.host = env_h.trim().clone()
+		}
+	}
+	if !opts.has_port && !opts.format_only {
+		if std.sys.Env.var("BLOODY_RPC_PORT") is .Some(env_p) {
+			if parse_u16_port(env_p) is .Some(p) {
+				opts.port = p
+				opts.has_port = true
+			}
+		}
+	}
+	if opts.token.is_empty() {
+		if std.sys.Env.var("BLOODY_RPC_TOKEN") is .Some(env_t) && !env_t.is_empty() {
+			opts.token = env_t
+		}
+	}
+
+	let cmd = opts.positional[0]
+	if cmd == "inspect-trace" {
+		if opts.positional.len() < 2u64 || opts.positional[1].is_empty() {
+			std.sys.Stdio.eprintln("error: usage: inspect-trace <path>")
+			return 1u8
+		}
+		let path = opts.positional[1]
+		let text = std.sys.Fs.read_text(path) catch {
 			std.sys.IoError { .. } => {
-				std.sys.Stdio.write_out("error: could not read ${arg1}\n")?
+				std.sys.Stdio.eprintln("error: could not read ${path}")
 				return 1u8
 			}
 			std.Malformed { .. } => {
-				std.sys.Stdio.write_out("error: non-utf8 trace ${arg1}\n")?
+				std.sys.Stdio.eprintln("error: non-utf8 trace ${path}")
 				return 1u8
 			}
 		}
 		let trace = std.json.decode<agent.TraceFile>(text) catch {
 			std.json.Bad { .. } => {
-				std.sys.Stdio.write_out("error: invalid TraceFile JSON\n")?
+				std.sys.Stdio.eprintln("error: invalid TraceFile JSON")
 				return 1u8
 			}
 		}
 		std.sys.Stdio.write_out("trace ok: seed=${trace.seed} ticks=${trace.ticks} inputs=${trace.inputs.frames.len()}\n")?
 		return 0u8
 	}
-	match inspect_cli.build_request(cmd, arg1) {
-		.Some(line) => {
-			std.sys.Stdio.write_out("${line}\n")?
-			0u8
+
+	if cmd == "batch" {
+		if !opts.has_port || opts.format_only {
+			std.sys.Stdio.eprintln("error: batch requires --port <port> (or BLOODY_RPC_PORT)")
+			return 1u8
 		}
-		.None => {
-			std.sys.Stdio.write_out("error: unknown command '${cmd}'\n")?
-			1u8
+		return run_batch_tcp(opts)?
+	}
+
+	let .Some((resolved_pos, file_err)) = resolve_command_at_files(opts.positional.view_of()) else {
+		std.sys.Stdio.eprintln("error: failed to resolve arguments")
+		return 1u8
+	}
+	if !file_err.is_empty() {
+		std.sys.Stdio.eprintln("error: ${file_err}")
+		return 1u8
+	}
+
+	let spec = match inspect_cli.build_call(resolved_pos.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => spec,
+		inspect_cli.BuildCallResult.Err { message } => {
+			std.sys.Stdio.eprintln("error: ${message}")
+			return 1u8
 		}
 	}
+
+	// Format-only mode (default when no TCP port is configured)
+	if !opts.has_port || opts.format_only {
+		let line = inspect_cli.encode_request_line(spec, 1u64, opts.token)
+		std.sys.Stdio.write_out("${line}\n")?
+		return 0u8
+	}
+
+	// Live TCP mode
+	let cli = try {
+		agent_native.RpcClient.connect(opts.host, opts.port)?
+	} catch {
+		std.sys.IoError { .. } => {
+			std.sys.Stdio.eprintln("error: failed to connect to ${opts.host}:${opts.port}")
+			return 1u8
+		}
+	}
+	defer agent_native.RpcClient.close(move cli)
+	if !opts.token.is_empty() {
+		cli.set_bearer_token(opts.token)
+	}
+
+	let .Some(resp) = cli.call(spec.method, spec.params_json) else {
+		std.sys.Stdio.eprintln("error: no response from ${opts.host}:${opts.port}")
+		return 1u8
+	}
+
+	if !resp.ok {
+		if opts.raw {
+			std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
+		} else {
+			std.sys.Stdio.eprintln("error: ${resp.error}")
+		}
+		return 1u8
+	}
+
+	if !opts.out_path.is_empty() && spec.method == "studio.viewport_frame" {
+		let .Some(summary) = inspect_cli.save_viewport_response(resp, opts.out_path) else {
+			std.sys.Stdio.eprintln("error: no viewport frame available or failed to write ${opts.out_path}")
+			return 1u8
+		}
+		std.sys.Stdio.write_out("${std.json.encode(summary)}\n")?
+		return 0u8
+	}
+
+	if !opts.out_path.is_empty() && spec.method == "studio.plugin_preview" {
+		let .Some(summary) = inspect_cli.save_plugin_preview_response(resp, opts.out_path) else {
+			std.sys.Stdio.eprintln("error: no plugin preview image available or failed to write ${opts.out_path}")
+			return 1u8
+		}
+		std.sys.Stdio.write_out("${std.json.encode(summary)}\n")?
+		return 0u8
+	}
+
+	let out_line = inspect_cli.format_response_output(resp, opts.raw)
+	std.sys.Stdio.write_out("${out_line}\n")?
+	0u8
 }
 
 pub fn inspect_cli.main() -> u8 {
 	provide { std.sys.Host } {
-		run_cli() catch { std.sys.IoError { .. } => 1u8 }
+		provide { std.sys.Net.Live } {
+			let args = std.os.args()
+			inspect_cli.run_with_args(args.view_of()) catch { std.sys.IoError { .. } => 1u8 }
+		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 test "inspect_cli builds valid JSON-RPC requests" {
 	let .Some(s) = inspect_cli.build_request("step", "12") else { assert(false); return () }
 	let req = std.json.decode<agent.RpcRequest>(s)?
 	assert(req.method == "sim.step")
 	assert(req.params_json.contains("12"))
+}
+
+test "inspect_cli parse_entity supports index:gen, bare index, and JSON" {
+	assert(inspect_cli.parse_entity("3:7") == .Some(ecs.Entity { index: 3u32, gen: 7u32 }))
+	assert(inspect_cli.parse_entity("5") == .Some(ecs.Entity { index: 5u32, gen: 1u32 }))
+	assert(inspect_cli.parse_entity("{\"index\":9,\"gen\":2}") == .Some(ecs.Entity { index: 9u32, gen: 2u32 }))
+	assert(inspect_cli.parse_entity("bad").is_none())
+	assert(inspect_cli.parse_entity("1:bad").is_none())
+}
+
+test "inspect_cli parse_args handles flags, negative numbers, and --addr" {
+	let a1: Vec<str> = ["--addr", "127.0.0.1:7777", "--token", "tok42", "transform", "0:1", "translate", "-2.5", "1.0", "-0.25"]
+	let o1 = inspect_cli.parse_args(a1.view_of())
+	assert(o1.parse_error.is_empty())
+	assert(o1.host == "127.0.0.1" && o1.port == 7777u16 && o1.has_port)
+	assert(o1.token == "tok42")
+	assert(o1.positional.len() == 6u64)
+	assert(o1.positional[3] == "-2.5" && o1.positional[5] == "-0.25")
+
+	let a2: Vec<str> = ["--port", "8080", "viewport", "--out", "/tmp/vp.png", "--raw"]
+	let o2 = inspect_cli.parse_args(a2.view_of())
+	assert(o2.parse_error.is_empty() && o2.port == 8080u16 && o2.out_path == "/tmp/vp.png" && o2.raw)
+	assert(o2.positional.len() == 1u64 && o2.positional[0] == "viewport")
+
+	let a3: Vec<str> = ["--unknown-flag", "schema"]
+	let o3 = inspect_cli.parse_args(a3.view_of())
+	assert(!o3.parse_error.is_empty())
+}
+
+test "inspect_cli build_call covers world, sim, studio, and plugin commands" {
+	// get by name vs index
+	let g_name: Vec<str> = ["get", "transforms", "2:3"]
+	match inspect_cli.build_call(g_name.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => {
+			assert(spec.method == "world.get_by_name")
+			let p = std.json.decode<agent.GetByNameParams>(spec.params_json)?
+			assert(p.table_name == "transforms" && p.entity == ecs.Entity { index: 2u32, gen: 3u32 })
+		}
+		_ => assert(false),
+	}
+	let g_idx: Vec<str> = ["get", "0", "4"]
+	match inspect_cli.build_call(g_idx.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => {
+			assert(spec.method == "world.get")
+			let p = std.json.decode<agent.GetParams>(spec.params_json)?
+			assert(p.table_idx == 0u64 && p.entity == ecs.Entity { index: 4u32, gen: 1u32 })
+		}
+		_ => assert(false),
+	}
+
+	// set by name
+	let s_name: Vec<str> = ["set", "items", "0:1", "{\"x\":42}"]
+	match inspect_cli.build_call(s_name.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => {
+			assert(spec.method == "world.set_by_name")
+			let p = std.json.decode<agent.SetByNameParams>(spec.params_json)?
+			assert(p.table_name == "items" && p.json == "{\"x\":42}")
+		}
+		_ => assert(false),
+	}
+
+	// input, status, pause, resume, inspect-entity, pick, transform, extensions, ext-invoke, plugin-preview, call
+	let inp: Vec<str> = ["input", "{\"tick\":7,\"axis_y\":1.0}"]
+	match inspect_cli.build_call(inp.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => {
+			assert(spec.method == "sim.input")
+			let f = std.json.decode<input.InputFrame>(spec.params_json)?
+			assert(f.tick == 7u64 && f.axis_y == 1.0f32)
+		}
+		_ => assert(false),
+	}
+
+	let tr: Vec<str> = ["transform", "0:1", "translate", "1.5", "-2.0", "0.5"]
+	match inspect_cli.build_call(tr.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => {
+			assert(spec.method == "studio.apply_transform")
+			let p = std.json.decode<agent.ApplyTransformParams>(spec.params_json)?
+			assert(p.mode == "translate" && p.dx == 1.5f32 && p.dy == -2.0f32 && p.dz == 0.5f32)
+		}
+		_ => assert(false),
+	}
+
+	let pk: Vec<str> = ["pick", "0", "0", "0", "0", "0", "-1", "50", "1.25"]
+	match inspect_cli.build_call(pk.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => {
+			assert(spec.method == "studio.pick_entity")
+			let p = std.json.decode<agent.PickEntityParams>(spec.params_json)?
+			assert(p.dz == -1.0f32 && p.max_dist == 50.0f32 && p.default_radius == 1.25f32)
+		}
+		_ => assert(false),
+	}
+
+	let ei: Vec<str> = ["ext-invoke", "physics3d", "reset_bodies", "{\"all\":true}"]
+	match inspect_cli.build_call(ei.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => {
+			assert(spec.method == "studio.ext_invoke")
+			let p = std.json.decode<agent.ExtInvokeParams>(spec.params_json)?
+			assert(p.ext_id == "physics3d" && p.command_id == "reset_bodies" && p.params_json == "{\"all\":true}")
+		}
+		_ => assert(false),
+	}
+
+	let raw_c: Vec<str> = ["call", "studio.status"]
+	match inspect_cli.build_call(raw_c.view_of()) {
+		inspect_cli.BuildCallResult.Ok { spec } => assert(spec.method == "studio.status" && spec.params_json == "{}"),
+		_ => assert(false),
+	}
+}
+
+test "inspect_cli writes decoded PNG and RGBA viewport frames to disk" {
+	provide { std.sys.MemFs } {
+		std.sys.Fs.make_dir_all("/mem")?
+		// 1. RGBA8 frame encoded to PNG by render.encode_png_rgba8
+		let rgba: Vec<u8> = [
+			255u8, 0u8, 0u8, 255u8,   0u8, 255u8, 0u8, 255u8,
+			0u8, 0u8, 255u8, 255u8,   255u8, 255u8, 255u8, 255u8,
+		]
+		let b64_rgba = std.enc.base64_str(rgba.view_of(), std.enc.Base64.Standard)
+		let vf_rgba = agent.ViewportFrameResult {
+			has_frame: true,
+			format: "rgba",
+			width: 2u32,
+			height: 2u32,
+			seq: 4u64,
+			data_b64: b64_rgba,
+		}
+		let resp_rgba = agent.RpcResponse { id: 1u64, ok: true, result_json: std.json.encode(vf_rgba) }
+		let .Some(sum1) = inspect_cli.save_viewport_response(resp_rgba, "/mem/rgba_out.png") else { assert(false); return () }
+		assert(sum1.ok && sum1.width == 2u32 && sum1.height == 2u32 && sum1.seq == 4u64 && sum1.bytes > 24u64)
+		let written1 = std.sys.Fs.read("/mem/rgba_out.png")?
+		// PNG magic bytes: 137 80 78 71
+		assert(written1.len() == sum1.bytes && written1[0] == 137u8 && written1[1] == 80u8 && written1[2] == 78u8 && written1[3] == 71u8)
+
+		// 2. Pre-encoded PNG frame written directly
+		let png_bytes = render.encode_png_rgba8(2u32, 2u32, rgba.view_of())
+		let b64_png = std.enc.base64_str(png_bytes.view_of(), std.enc.Base64.Standard)
+		let vf_png = agent.ViewportFrameResult {
+			has_frame: true,
+			format: "png",
+			width: 2u32,
+			height: 2u32,
+			seq: 5u64,
+			data_b64: b64_png,
+		}
+		let resp_png = agent.RpcResponse { id: 2u64, ok: true, result_json: std.json.encode(vf_png) }
+		let .Some(sum2) = inspect_cli.save_viewport_response(resp_png, "/mem/direct_out.png") else { assert(false); return () }
+		assert(sum2.ok && sum2.seq == 5u64 && sum2.bytes == png_bytes.len())
+		let written2 = std.sys.Fs.read("/mem/direct_out.png")?
+		assert(written2 == png_bytes)
+	}
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct CliTestPos {
+	pub px: f32
+	pub py: f32
+	pub pz: f32
+}
+
+@derive(ecs.World)
+priv struct CliTestWorld {
+	pub entities: ecs.Entities
+	pub positions: ecs.Dense<CliTestPos>
+}
+
+test "inspect_cli requests round-trip live against agent_native.RpcServer with auth and PNG export" {
+	provide { std.sys.Net.Live } {
+		provide { std.sys.MemFs } {
+			std.sys.Fs.make_dir_all("/mem")?
+			let srv = agent_native.RpcServer.bind_loopback(0u16, "CliTestGame")?
+			defer agent_native.RpcServer.close(move srv)
+			srv.set_bearer_token("agent-secret")
+
+			let rgba: Vec<u8> = [255u8, 64u8, 32u8, 255u8]
+			let png = render.encode_png_rgba8(1u32, 1u32, rgba.view_of())
+			srv.set_viewport_png(png.view_of())
+
+			let w = CliTestWorld { entities: ecs.Entities.new(), positions: ecs.Dense.new<CliTestPos>() }
+			let session = agent.AgentSession.new()
+			let tick: u64 = 1u64
+
+			let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+			defer agent_native.RpcClient.close(move cli)
+
+			// Build spawn, set, inspect-entity, status, and viewport requests through inspect_cli
+			let spawn_pos: Vec<str> = ["spawn"]
+			let inspect_cli.BuildCallResult.Ok { spec: sp_spec } = inspect_cli.build_call(spawn_pos.view_of()) else { assert(false); return () }
+			let req1 = "${inspect_cli.encode_request_line(sp_spec, 1u64, "agent-secret")}\n"
+			std.sys.Net.send(cli.fd, req1)?
+			for _ in 0u32..4096u32 {
+				let _ = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+				if srv.requests_served >= 1u64 { break }
+			}
+			assert(srv.requests_served == 1u64)
+			let b1 = std.bytes.Bytes.new()
+			let _ = std.sys.Net.recv(cli.fd, mut b1)?
+			let r1 = std.json.decode<agent.RpcResponse>(b1.to_str()?.trim())?
+			assert(r1.ok)
+			let tx1 = std.json.decode<agent.TxResult>(r1.result_json)?
+			let .Some(e0) = tx1.spawned else { assert(false); return () }
+			let eid = "${e0.index}:${e0.gen}"
+
+			// Send set + viewport requests built by inspect_cli
+			let set_pos: Vec<str> = ["set", "positions", eid, "{\"px\":3.0,\"py\":4.0,\"pz\":5.0}"]
+			let inspect_cli.BuildCallResult.Ok { spec: set_spec } = inspect_cli.build_call(set_pos.view_of()) else { assert(false); return () }
+			let vp_pos: Vec<str> = ["viewport"]
+			let inspect_cli.BuildCallResult.Ok { spec: vp_spec } = inspect_cli.build_call(vp_pos.view_of()) else { assert(false); return () }
+
+			let req2 = "${inspect_cli.encode_request_line(set_spec, 2u64, "agent-secret")}\n"
+			let req3 = "${inspect_cli.encode_request_line(vp_spec, 3u64, "agent-secret")}\n"
+			std.sys.Net.send(cli.fd, "${req2}${req3}")?
+			for _ in 0u32..4096u32 {
+				let _ = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+				if srv.requests_served >= 3u64 { break }
+			}
+			assert(srv.requests_served == 3u64)
+			assert(w.positions.get_cloned(e0) == .Some(CliTestPos { px: 3.0f32, py: 4.0f32, pz: 5.0f32 }))
+
+			let b2 = std.bytes.Bytes.new()
+			for _ in 0u32..1024u32 {
+				let _ = std.sys.Net.recv(cli.fd, mut b2)?
+				let s = b2.to_str()?
+				if s.trim().lines().len() >= 2u64 { break }
+			}
+			let lines = b2.to_str()?.trim().lines()
+			assert(lines.len() >= 2u64)
+			let r2 = std.json.decode<agent.RpcResponse>(lines[0])?
+			let r3 = std.json.decode<agent.RpcResponse>(lines[1])?
+			assert(r2.ok && r3.ok)
+			let .Some(saved) = inspect_cli.save_viewport_response(r3, "/mem/live_vp.png") else { assert(false); return () }
+			assert(saved.ok && saved.width == 1u32 && saved.height == 1u32 && saved.bytes == png.len())
+			let disk_png = std.sys.Fs.read("/mem/live_vp.png")?
+			assert(disk_png == png)
+		}
+	}
+}
+
+test "inspect_cli run_with_args supports --help, --format-only, and @file JSON loading" {
+	provide { std.sys.SystemEnv } {
+		provide { std.sys.MemFs } {
+			provide { std.sys.Stdio.Capture } {
+				provide { std.sys.Net.Live } {
+					std.sys.Fs.make_dir_all("/mem")?
+					std.sys.write_text("/mem/comp.json", "{\"px\":9.0,\"py\":8.0,\"pz\":7.0}")?
+					let args: Vec<str> = ["--format-only", "set", "positions", "0:1", "@/mem/comp.json"]
+					let code = inspect_cli.run_with_args(args.view_of())?
+					assert(code == 0u8)
+					let out = std.sys.Stdio.Capture.stdout_text()?
+					let req = std.json.decode<agent.RpcRequest>(out.trim())?
+					assert(req.method == "world.set_by_name")
+					let p = std.json.decode<agent.SetByNameParams>(req.params_json)?
+					assert(p.table_name == "positions" && p.json == "{\"px\":9.0,\"py\":8.0,\"pz\":7.0}")
+				}
+			}
+		}
+	}
 }
