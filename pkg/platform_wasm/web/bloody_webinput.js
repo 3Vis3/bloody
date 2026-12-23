@@ -81,6 +81,63 @@ export function attachWebInput(canvas, handlers = {}) {
   let gamepadsSeen = false;
   let pointerLocked = false;
 
+  // Multi-touch (up to 10 concurrent contacts), 2-finger pinch/rotate deltas, and IME composition state.
+  const activeTouches = new Map();
+  let prevTwoFingerDist = 0;
+  let prevTwoFingerAngle = 0;
+  let hadTwoFingers = false;
+  let pinchDelta = 0;
+  let rotateDelta = 0;
+  let imeActive = false;
+  let imePreedit = "";
+  const imeCommitQueue = [];
+  const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+  function wrapAnglePi(rad) {
+    let a = rad;
+    while (a > Math.PI) a -= Math.PI * 2;
+    while (a < -Math.PI) a += Math.PI * 2;
+    return a;
+  }
+
+  function updateTwoFingerGestures() {
+    const live = [];
+    for (const t of activeTouches.values()) {
+      if (t.phase === 0 || t.phase === 1) live.push(t);
+    }
+    if (live.length >= 2) {
+      const dx = live[1].x - live[0].x;
+      const dy = live[1].y - live[0].y;
+      const dist = Math.hypot(dx, dy);
+      const angle = Math.atan2(dy, dx);
+      if (hadTwoFingers && prevTwoFingerDist > 1e-4 && dist > 1e-4) {
+        pinchDelta += (dist / prevTwoFingerDist) - 1.0;
+        rotateDelta += wrapAnglePi(angle - prevTwoFingerAngle);
+      }
+      prevTwoFingerDist = dist;
+      prevTwoFingerAngle = angle;
+      hadTwoFingers = true;
+    } else {
+      hadTwoFingers = false;
+      prevTwoFingerDist = 0;
+      prevTwoFingerAngle = 0;
+    }
+  }
+
+  function encodeUtf8(str) {
+    if (utf8Encoder) return utf8Encoder.encode(str);
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+      const cp = str.codePointAt(i);
+      if (cp > 0xFFFF) i++;
+      if (cp <= 0x7F) out.push(cp);
+      else if (cp <= 0x7FF) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+      else if (cp <= 0xFFFF) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+    }
+    return new Uint8Array(out);
+  }
+
   function setHidBit(hid, down) {
     if (hid <= 0 || hid >= 256) return;
     const idx = hid >>> 5;
@@ -100,6 +157,12 @@ export function attachWebInput(canvas, handlers = {}) {
     pointerButtons = 0;
     mouseDx = 0;
     mouseDy = 0;
+    for (const t of activeTouches.values()) {
+      t.phase = 3; // Cancelled
+    }
+    hadTwoFingers = false;
+    imeActive = false;
+    imePreedit = "";
   }
 
   function toCanvasCoords(e) {
@@ -190,9 +253,55 @@ export function attachWebInput(canvas, handlers = {}) {
     e.preventDefault();
   }
 
+  function ingestTouchEvent(e, phase) {
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const list = e.changedTouches || [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const id = (t.identifier >>> 0) + 1;
+      if (!activeTouches.has(id) && activeTouches.size >= 10) continue;
+      const x = t.clientX - rect.left;
+      const y = t.clientY - rect.top;
+      activeTouches.set(id, { id, x, y, phase });
+    }
+    updateTwoFingerGestures();
+    if (handlers.onTouch) handlers.onTouch(Array.from(activeTouches.values()), phase, e);
+  }
+
+  function onTouchStart(e) { ingestTouchEvent(e, 0); }
+  function onTouchMove(e) { ingestTouchEvent(e, 1); }
+  function onTouchEnd(e) { ingestTouchEvent(e, 2); }
+  function onTouchCancel(e) { ingestTouchEvent(e, 3); }
+
+  function onCompositionStart(e) {
+    imeActive = true;
+    imePreedit = (e && typeof e.data === "string") ? e.data : "";
+    if (handlers.onCompositionStart) handlers.onCompositionStart(imePreedit, e);
+  }
+
+  function onCompositionUpdate(e) {
+    imeActive = true;
+    imePreedit = (e && typeof e.data === "string") ? e.data : "";
+    if (handlers.onCompositionUpdate) handlers.onCompositionUpdate(imePreedit, e);
+  }
+
+  function onCompositionEnd(e) {
+    const committed = (e && typeof e.data === "string") ? e.data : imePreedit;
+    imeActive = false;
+    imePreedit = "";
+    if (committed && committed.length > 0) {
+      imeCommitQueue.push(committed);
+    }
+    if (handlers.onCompositionEnd) handlers.onCompositionEnd(committed, e);
+  }
+
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("keyup", onKeyUp);
   window.addEventListener("blur", onBlur);
+  window.addEventListener("compositionstart", onCompositionStart);
+  window.addEventListener("compositionupdate", onCompositionUpdate);
+  window.addEventListener("compositionend", onCompositionEnd);
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("pointerlockchange", onPointerLockChange);
@@ -202,6 +311,10 @@ export function attachWebInput(canvas, handlers = {}) {
   canvas.addEventListener("pointerup", onPointerUp);
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("contextmenu", onContextMenu);
+  canvas.addEventListener("touchstart", onTouchStart, { passive: false });
+  canvas.addEventListener("touchmove", onTouchMove, { passive: false });
+  canvas.addEventListener("touchend", onTouchEnd, { passive: false });
+  canvas.addEventListener("touchcancel", onTouchCancel, { passive: false });
 
   function mapGamepad(gp) {
     if (!gp || !gp.connected) return null;
@@ -250,6 +363,24 @@ export function attachWebInput(canvas, handlers = {}) {
       mouseDx = 0;
       mouseDy = 0;
       return { x: pointerX, y: pointerY, dx, dy, buttons: pointerButtons, wheel, wheelX };
+    },
+    getTouches() {
+      const list = Array.from(activeTouches.values()).map((t) => ({ ...t }));
+      for (const [id, t] of activeTouches.entries()) {
+        if (t.phase >= 2) activeTouches.delete(id);
+      }
+      return list;
+    },
+    getGestures() {
+      const p = pinchDelta;
+      const r = rotateDelta;
+      pinchDelta = 0;
+      rotateDelta = 0;
+      return { pinchDelta: p, rotateDelta: r };
+    },
+    getIme() {
+      const commits = imeCommitQueue.splice(0, imeCommitQueue.length);
+      return { active: imeActive, preedit: imePreedit, commits };
     },
     requestPointerLock() {
       if (typeof canvas.requestPointerLock === "function") {
@@ -300,6 +431,47 @@ export function attachWebInput(canvas, handlers = {}) {
       if (typeof exp.bloody_wasm_pointer_add_delta === "function" && (ptr.dx !== 0 || ptr.dy !== 0)) {
         exp.bloody_wasm_pointer_add_delta(ptr.dx, ptr.dy);
       }
+      // Push active multi-touch contacts
+      if (typeof exp.bloody_wasm_touch_set === "function") {
+        if (typeof exp.bloody_wasm_touch_clear_ended === "function") {
+          exp.bloody_wasm_touch_clear_ended();
+        }
+        const touches = this.getTouches();
+        for (let i = 0; i < touches.length; i++) {
+          const t = touches[i];
+          exp.bloody_wasm_touch_set(t.id >>> 0, t.x, t.y, t.phase >>> 0);
+        }
+      }
+      // Push 2-finger pinch & rotate gesture deltas
+      const gest = this.getGestures();
+      if (typeof exp.bloody_wasm_gesture_add === "function" && (gest.pinchDelta !== 0 || gest.rotateDelta !== 0)) {
+        exp.bloody_wasm_gesture_add(gest.pinchDelta, gest.rotateDelta);
+      }
+      // Push IME composition preedit & committed UTF-8 strings
+      const ime = this.getIme();
+      if (typeof exp.bloody_wasm_ime_set_active === "function") {
+        exp.bloody_wasm_ime_set_active(ime.active ? 1 : 0);
+      }
+      if (ime.active && typeof exp.bloody_wasm_ime_set_preedit_len === "function") {
+        const bytes = encodeUtf8(ime.preedit);
+        const cap = typeof exp.bloody_wasm_ime_preedit_cap === "function" ? (exp.bloody_wasm_ime_preedit_cap() >>> 0) : 256;
+        const n = Math.min(bytes.length, cap);
+        if (exp.memory && typeof exp.bloody_wasm_ime_preedit_ptr === "function") {
+          const prePtr = exp.bloody_wasm_ime_preedit_ptr() >>> 0;
+          new Uint8Array(exp.memory.buffer, prePtr, n).set(bytes.subarray(0, n));
+        } else if (typeof exp.bloody_wasm_ime_preedit_write_byte === "function") {
+          for (let i = 0; i < n; i++) exp.bloody_wasm_ime_preedit_write_byte(i, bytes[i]);
+        }
+        exp.bloody_wasm_ime_set_preedit_len(n, n, n);
+      }
+      if (ime.commits.length > 0 && typeof exp.bloody_wasm_ime_commit_push_byte === "function") {
+        for (let c = 0; c < ime.commits.length; c++) {
+          const bytes = encodeUtf8(ime.commits[c]);
+          for (let i = 0; i < bytes.length; i++) {
+            exp.bloody_wasm_ime_commit_push_byte(bytes[i]);
+          }
+        }
+      }
       if (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function") {
         const pads = navigator.getGamepads();
         const setPad = exp.set_gamepad || exp.bloody_wasm_pad_set;
@@ -333,6 +505,9 @@ export function attachWebInput(canvas, handlers = {}) {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("compositionstart", onCompositionStart);
+      window.removeEventListener("compositionupdate", onCompositionUpdate);
+      window.removeEventListener("compositionend", onCompositionEnd);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
         document.removeEventListener("pointerlockchange", onPointerLockChange);
@@ -342,6 +517,10 @@ export function attachWebInput(canvas, handlers = {}) {
       canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("wheel", onWheel);
       canvas.removeEventListener("contextmenu", onContextMenu);
+      canvas.removeEventListener("touchstart", onTouchStart);
+      canvas.removeEventListener("touchmove", onTouchMove);
+      canvas.removeEventListener("touchend", onTouchEnd);
+      canvas.removeEventListener("touchcancel", onTouchCancel);
     },
   };
 }

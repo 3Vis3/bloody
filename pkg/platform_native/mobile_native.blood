@@ -1,0 +1,184 @@
+namespace platform_native;
+
+pub extern service MobileShim {
+	fn platform_kind() -> u32 = "bpn_mobile_platform_kind"
+	fn reset() = "bpn_mobile_reset"
+	fn set_surface(handle: u64, width: u32, height: u32, scale: f32) = "bpn_mobile_set_surface"
+	fn surface_handle() -> u64 = "bpn_mobile_surface_handle"
+	fn surface_width() -> u32 = "bpn_mobile_surface_width"
+	fn surface_height() -> u32 = "bpn_mobile_surface_height"
+	fn surface_scale() -> f32 = "bpn_mobile_surface_scale"
+	fn set_lifecycle(state: u32) = "bpn_mobile_set_lifecycle"
+	fn get_lifecycle() -> u32 = "bpn_mobile_get_lifecycle"
+	fn poll_lifecycle_changed() -> u32 = "bpn_mobile_poll_lifecycle_changed"
+	fn inject_touch(id: u64, x: f32, y: f32, pressure: f32, phase: u32) = "bpn_mobile_inject_touch"
+	fn touch_count() -> u32 = "bpn_mobile_touch_count"
+	fn touch_get(idx: u32, mut out_data: [f32]) -> u64 = "bpn_mobile_touch_get"
+	fn clear_ended_touches() = "bpn_mobile_clear_ended_touches"
+}
+
+/// Mobile application lifecycle state reported by iOS UIKit or Android NativeActivity.
+@derive(Copy, std.Eq, std.Show)
+pub enum platform_native.MobileLifecycle {
+	Active
+	Paused
+	Resumed
+	LowMemory
+	Terminated
+}
+
+pub fn platform_native.MobileLifecycle.to_u32(s: platform_native.MobileLifecycle) -> u32 {
+	match s {
+		platform_native.MobileLifecycle.Active => 0u32,
+		platform_native.MobileLifecycle.Paused => 1u32,
+		platform_native.MobileLifecycle.Resumed => 2u32,
+		platform_native.MobileLifecycle.LowMemory => 3u32,
+		platform_native.MobileLifecycle.Terminated => 4u32,
+	}
+}
+
+pub fn platform_native.mobile_lifecycle_from_u32(code: u32) -> platform_native.MobileLifecycle {
+	match code {
+		0u32 => platform_native.MobileLifecycle.Active,
+		1u32 => platform_native.MobileLifecycle.Paused,
+		2u32 => platform_native.MobileLifecycle.Resumed,
+		3u32 => platform_native.MobileLifecycle.LowMemory,
+		_ => platform_native.MobileLifecycle.Terminated,
+	}
+}
+
+/// Runtime mobile host platform backing the mobile bridge.
+@derive(Copy, std.Eq, std.Show)
+pub enum platform_native.MobilePlatform {
+	DesktopSim
+	Ios
+	Android
+}
+
+/// Active mobile presentation surface (`CAMetalLayer*` on iOS, `ANativeWindow*` on Android).
+@derive(Copy, std.Eq, std.Show)
+pub struct platform_native.MobileSurface {
+	pub handle: u64
+	pub width: u32
+	pub height: u32
+	pub scale_factor: f32
+}
+
+pub fn platform_native.mobile_platform() -> platform_native.MobilePlatform needs { platform_native.MobileShim } {
+	match platform_native.MobileShim.platform_kind() {
+		1u32 => platform_native.MobilePlatform.Ios,
+		2u32 => platform_native.MobilePlatform.Android,
+		_ => platform_native.MobilePlatform.DesktopSim,
+	}
+}
+
+pub fn platform_native.mobile_reset() needs { platform_native.MobileShim } {
+	platform_native.MobileShim.reset()
+}
+
+pub fn platform_native.mobile_set_surface(handle: u64, width: u32, height: u32, scale_factor: f32) needs { platform_native.MobileShim } {
+	platform_native.MobileShim.set_surface(handle, width, height, scale_factor)
+}
+
+pub fn platform_native.mobile_surface() -> platform_native.MobileSurface needs { platform_native.MobileShim } {
+	platform_native.MobileSurface {
+		handle: platform_native.MobileShim.surface_handle(),
+		width: platform_native.MobileShim.surface_width(),
+		height: platform_native.MobileShim.surface_height(),
+		scale_factor: platform_native.MobileShim.surface_scale(),
+	}
+}
+
+pub fn platform_native.mobile_set_lifecycle(state: platform_native.MobileLifecycle) needs { platform_native.MobileShim } {
+	platform_native.MobileShim.set_lifecycle(state.to_u32())
+}
+
+pub fn platform_native.mobile_lifecycle() -> platform_native.MobileLifecycle needs { platform_native.MobileShim } {
+	platform_native.mobile_lifecycle_from_u32(platform_native.MobileShim.get_lifecycle())
+}
+
+pub fn platform_native.mobile_poll_lifecycle_changed() -> bool needs { platform_native.MobileShim } {
+	platform_native.MobileShim.poll_lifecycle_changed() != 0u32
+}
+
+pub fn platform_native.mobile_inject_touch(pt: input.TouchPoint) needs { platform_native.MobileShim } {
+	platform_native.MobileShim.inject_touch(pt.id, pt.x, pt.y, pt.pressure, pt.phase.to_u32())
+}
+
+pub fn platform_native.mobile_poll_touches() -> Vec<input.TouchPoint> needs { platform_native.MobileShim } {
+	let out: Vec<input.TouchPoint> = []
+	let count = platform_native.MobileShim.touch_count()
+	let data: Vec<f32> = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+	for i in 0u32..count {
+		let tid = platform_native.MobileShim.touch_get(i, mut data.items.slice_mut(0u64, 4u64))
+		if tid != 0u64 {
+			let phase_code = if data[3] < 0.0f32 { 0u32 } else { data[3].to_u32() }
+			out.push(input.TouchPoint {
+				id: tid,
+				x: data[0],
+				y: data[1],
+				pressure: data[2],
+				phase: input.touch_phase_from_u32(phase_code),
+			})
+		}
+	}
+	out
+}
+
+pub fn platform_native.mobile_clear_ended_touches() needs { platform_native.MobileShim } {
+	platform_native.MobileShim.clear_ended_touches()
+}
+
+test "platform_native mobile bridge lifecycle, surface, and multi-touch roundtrip" {
+	provide { platform_native.MobileShim } {
+		platform_native.mobile_reset()
+		assert(platform_native.mobile_platform() == platform_native.MobilePlatform.DesktopSim)
+		assert(platform_native.mobile_lifecycle() == platform_native.MobileLifecycle.Active)
+		assert(!platform_native.mobile_poll_lifecycle_changed())
+
+		// Surface registration (simulates CAMetalLayer* or ANativeWindow*)
+		platform_native.mobile_set_surface(0xCAFEBABEu64, 1179u32, 2556u32, 3.0f32)
+		let surf = platform_native.mobile_surface()
+		assert(surf.handle == 0xCAFEBABEu64)
+		assert(surf.width == 1179u32 && surf.height == 2556u32 && surf.scale_factor == 3.0f32)
+
+		// Lifecycle transitions
+		platform_native.mobile_set_lifecycle(platform_native.MobileLifecycle.Paused)
+		assert(platform_native.mobile_poll_lifecycle_changed())
+		assert(!platform_native.mobile_poll_lifecycle_changed())
+		assert(platform_native.mobile_lifecycle() == platform_native.MobileLifecycle.Paused)
+
+		platform_native.mobile_set_lifecycle(platform_native.MobileLifecycle.Resumed)
+		assert(platform_native.mobile_lifecycle() == platform_native.MobileLifecycle.Resumed)
+		platform_native.mobile_set_lifecycle(platform_native.MobileLifecycle.LowMemory)
+		assert(platform_native.mobile_lifecycle() == platform_native.MobileLifecycle.LowMemory)
+		platform_native.mobile_set_lifecycle(platform_native.MobileLifecycle.Terminated)
+		assert(platform_native.mobile_lifecycle() == platform_native.MobileLifecycle.Terminated)
+
+		// Multi-touch injection -> TouchState + GestureRecognizer roundtrip
+		platform_native.mobile_inject_touch(input.TouchPoint { id: 1u64, x: 100.0f32, y: 200.0f32, pressure: 0.8f32, phase: input.TouchPhase.Started })
+		platform_native.mobile_inject_touch(input.TouchPoint { id: 2u64, x: 200.0f32, y: 200.0f32, pressure: 0.9f32, phase: input.TouchPhase.Started })
+		let pts = platform_native.mobile_poll_touches()
+		assert(pts.len() == 2u64)
+		assert(pts[0].id == 1u64 && pts[1].id == 2u64)
+
+		let rec = input.GestureRecognizer.new()
+		let _ = rec.push_batch(pts.view_of(), 1u64)
+
+		// Spread fingers 2x -> Pinch gesture synthesized
+		platform_native.mobile_inject_touch(input.TouchPoint { id: 1u64, x: 50.0f32, y: 200.0f32, pressure: 0.8f32, phase: input.TouchPhase.Moved })
+		platform_native.mobile_inject_touch(input.TouchPoint { id: 2u64, x: 250.0f32, y: 200.0f32, pressure: 0.9f32, phase: input.TouchPhase.Moved })
+		let pts2 = platform_native.mobile_poll_touches()
+		let gestures = rec.push_batch(pts2.view_of(), 2u64)
+		assert(gestures.len() >= 1u64 && gestures[0].kind == input.GestureKind.Pinch)
+		assert(std.f32.abs(gestures[0].scale_delta - 2.0f32) < 0.01f32)
+
+		// End touch 1 and clear ended touches
+		platform_native.mobile_inject_touch(input.TouchPoint { id: 1u64, x: 50.0f32, y: 200.0f32, pressure: 0.0f32, phase: input.TouchPhase.Ended })
+		platform_native.mobile_clear_ended_touches()
+		let pts3 = platform_native.mobile_poll_touches()
+		assert(pts3.len() == 1u64 && pts3[0].id == 2u64)
+
+		platform_native.mobile_reset()
+	}
+}

@@ -40,7 +40,20 @@
 #define BPN_BACKEND_WIN32    4u
 
 #define BPN_TEXT_BUF_CAP 256u
+#define BPN_IME_BUF_CAP 256u
+#define BPN_MAX_TOUCHES 10u
 #define BPN_CLIPBOARD_CAP 65536u
+
+typedef struct BpnTouchPoint {
+    uint32_t active;
+    uint64_t id;
+    float x;
+    float y;
+    float pressure;
+    uint32_t phase; /* 0 = Started, 1 = Moved, 2 = Ended, 3 = Cancelled */
+} BpnTouchPoint;
+
+static uint64_t g_bpn_next_window_id = 1ULL;
 
 /* Key bitmask bits shared with platform_native.blood */
 #define BPN_BIT_W      (1ULL << 0)
@@ -141,6 +154,7 @@ typedef struct BpnWlApi {
     const struct bpn_wl_interface *wl_seat_interface;
     const struct bpn_wl_interface *wl_pointer_interface;
     const struct bpn_wl_interface *wl_keyboard_interface;
+    const struct bpn_wl_interface *wl_touch_interface;
 } BpnWlApi;
 
 static const struct bpn_wl_interface bpn_xdg_wm_base_interface;
@@ -310,6 +324,7 @@ static int bpn_wl_load_api(BpnWlApi *api) {
     api->wl_seat_interface = (const struct bpn_wl_interface *)dlsym(api->lib, "wl_seat_interface");
     api->wl_pointer_interface = (const struct bpn_wl_interface *)dlsym(api->lib, "wl_pointer_interface");
     api->wl_keyboard_interface = (const struct bpn_wl_interface *)dlsym(api->lib, "wl_keyboard_interface");
+    api->wl_touch_interface = (const struct bpn_wl_interface *)dlsym(api->lib, "wl_touch_interface");
 
     if (!api->wl_registry_interface || !api->wl_compositor_interface ||
         !api->wl_surface_interface || !api->wl_seat_interface ||
@@ -333,7 +348,9 @@ static int bpn_wl_load_api(BpnWlApi *api) {
  * ========================================================================== */
 
 typedef struct BpnWindow {
+    uint64_t window_id;
     uint32_t backend_kind;
+    uint32_t focused;
 #ifdef __linux__
     /* X11 state */
     Display *dpy;
@@ -352,6 +369,7 @@ typedef struct BpnWindow {
     struct bpn_wl_proxy *wl_seat;
     struct bpn_wl_proxy *wl_keyboard;
     struct bpn_wl_proxy *wl_pointer;
+    struct bpn_wl_proxy *wl_touch;
     struct bpn_wl_proxy *wl_ptr_constraints;
     struct bpn_wl_proxy *wl_locked_ptr;
     struct bpn_wl_proxy *wl_rel_ptr_mgr;
@@ -384,6 +402,8 @@ typedef struct BpnWindow {
     float mouse_dy;
     float scroll_delta;
     float scroll_x;
+    float pinch_delta;
+    float rotate_delta;
     float last_raw_x;
     float last_raw_y;
     uint32_t has_last_raw;
@@ -396,6 +416,11 @@ typedef struct BpnWindow {
     uint32_t resized;
     uint8_t text_buf[BPN_TEXT_BUF_CAP];
     uint32_t text_len;
+    uint8_t ime_preedit_buf[BPN_IME_BUF_CAP];
+    uint32_t ime_preedit_len;
+    uint8_t ime_commit_buf[BPN_IME_BUF_CAP];
+    uint32_t ime_commit_len;
+    BpnTouchPoint touches[BPN_MAX_TOUCHES];
 } BpnWindow;
 
 #if defined(__linux__) || defined(_WIN32)
@@ -404,6 +429,52 @@ static void bpn_text_append(BpnWindow *w, const uint8_t *bytes, size_t len) {
     if (w->text_len + (uint32_t)len > BPN_TEXT_BUF_CAP) return;
     memcpy(w->text_buf + w->text_len, bytes, len);
     w->text_len += (uint32_t)len;
+}
+
+static void bpn_touch_upsert(BpnWindow *w, uint64_t id, float x, float y, float pressure, uint32_t phase) {
+    if (!w) return;
+    int slot = -1;
+    for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
+        if (w->touches[i].active && w->touches[i].id == id) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
+            if (!w->touches[i].active) {
+                slot = (int)i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) return;
+    w->touches[slot].active = 1u;
+    w->touches[slot].id = id;
+    w->touches[slot].x = x;
+    w->touches[slot].y = y;
+    w->touches[slot].pressure = pressure;
+    w->touches[slot].phase = phase;
+}
+#endif
+
+#ifdef _WIN32
+static void bpn_ime_set_preedit(BpnWindow *w, const uint8_t *bytes, size_t len) {
+    if (!w) return;
+    if (!bytes || len == 0u) {
+        w->ime_preedit_len = 0u;
+        return;
+    }
+    if (len > BPN_IME_BUF_CAP) len = BPN_IME_BUF_CAP;
+    memcpy(w->ime_preedit_buf, bytes, len);
+    w->ime_preedit_len = (uint32_t)len;
+}
+
+static void bpn_ime_append_commit(BpnWindow *w, const uint8_t *bytes, size_t len) {
+    if (!w || !bytes || len == 0u) return;
+    if (w->ime_commit_len + (uint32_t)len > BPN_IME_BUF_CAP) return;
+    memcpy(w->ime_commit_buf + w->ime_commit_len, bytes, len);
+    w->ime_commit_len += (uint32_t)len;
 }
 #endif
 
@@ -630,13 +701,16 @@ static void bpn_wl_kbd_keymap(void *data, struct bpn_wl_proxy *kbd, uint32_t fmt
 }
 
 static void bpn_wl_kbd_enter(void *data, struct bpn_wl_proxy *kbd, uint32_t serial, struct bpn_wl_proxy *surf, struct bpn_wl_array *keys) {
-    (void)data; (void)kbd; (void)serial; (void)surf; (void)keys;
+    (void)kbd; (void)serial; (void)surf; (void)keys;
+    BpnWindow *w = (BpnWindow *)data;
+    if (w) w->focused = 1u;
 }
 
 static void bpn_wl_kbd_leave(void *data, struct bpn_wl_proxy *kbd, uint32_t serial, struct bpn_wl_proxy *surf) {
     (void)kbd; (void)serial; (void)surf;
     BpnWindow *w = (BpnWindow *)data;
     if (w) {
+        w->focused = 0u;
         w->keys_mask = 0ULL;
         memset(w->hid_words, 0, sizeof(w->hid_words));
     }
@@ -829,6 +903,70 @@ static const struct bpn_wl_pointer_listener bpn_wl_ptr_listener = {
     bpn_wl_ptr_warp,
 };
 
+static void bpn_wl_touch_down(void *data, struct bpn_wl_proxy *touch, uint32_t serial, uint32_t time_ms, struct bpn_wl_proxy *surf, int32_t id, bpn_wl_fixed_t x, bpn_wl_fixed_t y) {
+    (void)touch; (void)serial; (void)time_ms; (void)surf;
+    BpnWindow *w = (BpnWindow *)data;
+    if (w) bpn_touch_upsert(w, (uint64_t)(id + 1), (float)x / 256.0f, (float)y / 256.0f, 1.0f, 0u);
+}
+
+static void bpn_wl_touch_up(void *data, struct bpn_wl_proxy *touch, uint32_t serial, uint32_t time_ms, int32_t id) {
+    (void)touch; (void)serial; (void)time_ms;
+    BpnWindow *w = (BpnWindow *)data;
+    if (!w) return;
+    uint64_t tid = (uint64_t)(id + 1);
+    for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
+        if (w->touches[i].active && w->touches[i].id == tid) {
+            w->touches[i].phase = 2u;
+            break;
+        }
+    }
+}
+
+static void bpn_wl_touch_motion(void *data, struct bpn_wl_proxy *touch, uint32_t time_ms, int32_t id, bpn_wl_fixed_t x, bpn_wl_fixed_t y) {
+    (void)touch; (void)time_ms;
+    BpnWindow *w = (BpnWindow *)data;
+    if (w) bpn_touch_upsert(w, (uint64_t)(id + 1), (float)x / 256.0f, (float)y / 256.0f, 1.0f, 1u);
+}
+
+static void bpn_wl_touch_frame(void *data, struct bpn_wl_proxy *touch) { (void)data; (void)touch; }
+
+static void bpn_wl_touch_cancel(void *data, struct bpn_wl_proxy *touch) {
+    (void)touch;
+    BpnWindow *w = (BpnWindow *)data;
+    if (!w) return;
+    for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
+        if (w->touches[i].active) w->touches[i].phase = 3u;
+    }
+}
+
+static void bpn_wl_touch_shape(void *data, struct bpn_wl_proxy *touch, int32_t id, bpn_wl_fixed_t maj, bpn_wl_fixed_t min) {
+    (void)data; (void)touch; (void)id; (void)maj; (void)min;
+}
+
+static void bpn_wl_touch_orientation(void *data, struct bpn_wl_proxy *touch, int32_t id, bpn_wl_fixed_t orient) {
+    (void)data; (void)touch; (void)id; (void)orient;
+}
+
+struct bpn_wl_touch_listener {
+    void (*down)(void *, struct bpn_wl_proxy *, uint32_t, uint32_t, struct bpn_wl_proxy *, int32_t, bpn_wl_fixed_t, bpn_wl_fixed_t);
+    void (*up)(void *, struct bpn_wl_proxy *, uint32_t, uint32_t, int32_t);
+    void (*motion)(void *, struct bpn_wl_proxy *, uint32_t, int32_t, bpn_wl_fixed_t, bpn_wl_fixed_t);
+    void (*frame)(void *, struct bpn_wl_proxy *);
+    void (*cancel)(void *, struct bpn_wl_proxy *);
+    void (*shape)(void *, struct bpn_wl_proxy *, int32_t, bpn_wl_fixed_t, bpn_wl_fixed_t);
+    void (*orientation)(void *, struct bpn_wl_proxy *, int32_t, bpn_wl_fixed_t);
+};
+
+static const struct bpn_wl_touch_listener bpn_wl_touch_listener = {
+    bpn_wl_touch_down,
+    bpn_wl_touch_up,
+    bpn_wl_touch_motion,
+    bpn_wl_touch_frame,
+    bpn_wl_touch_cancel,
+    bpn_wl_touch_shape,
+    bpn_wl_touch_orientation,
+};
+
 static void bpn_wl_seat_caps(void *data, struct bpn_wl_proxy *seat, uint32_t caps) {
     BpnWindow *w = (BpnWindow *)data;
     if (!w) return;
@@ -860,6 +998,16 @@ static void bpn_wl_seat_caps(void *data, struct bpn_wl_proxy *seat, uint32_t cap
     } else if (!(caps & 2u) && w->wl_keyboard) {
         w->wl.proxy_destroy(w->wl_keyboard);
         w->wl_keyboard = NULL;
+    }
+
+    if ((caps & 4u) && !w->wl_touch && w->wl.wl_touch_interface) {
+        w->wl_touch = w->wl.proxy_marshal_constructor(seat, 2u, w->wl.wl_touch_interface, NULL);
+        if (w->wl_touch) {
+            w->wl.proxy_add_listener(w->wl_touch, (void (**)(void))&bpn_wl_touch_listener, w);
+        }
+    } else if (!(caps & 4u) && w->wl_touch) {
+        w->wl.proxy_destroy(w->wl_touch);
+        w->wl_touch = NULL;
     }
 }
 
@@ -1011,6 +1159,7 @@ static void bpn_close_wayland(BpnWindow *w) {
         w->wl.proxy_destroy(w->wl_ptr_constraints);
         w->wl_ptr_constraints = NULL;
     }
+    if (w->wl_touch) { w->wl.proxy_destroy(w->wl_touch); w->wl_touch = NULL; }
     if (w->wl_keyboard) { w->wl.proxy_destroy(w->wl_keyboard); w->wl_keyboard = NULL; }
     if (w->wl_pointer) { w->wl.proxy_destroy(w->wl_pointer); w->wl_pointer = NULL; }
     if (w->wl_seat) { w->wl.proxy_destroy(w->wl_seat); w->wl_seat = NULL; }
@@ -1059,7 +1208,9 @@ static BpnWindow *bpn_try_open_wayland(const char *title_buf, uint32_t width, ui
         return NULL;
     }
 
+    w->window_id = g_bpn_next_window_id++;
     w->backend_kind = BPN_BACKEND_WAYLAND;
+    w->focused = 1u;
     w->width = width;
     w->height = height;
     w->scale_factor = 1.0f;
@@ -1262,6 +1413,56 @@ static uint8_t map_macos_keycode_hid(unsigned short kc) {
  * ========================================================================== */
 #ifdef _WIN32
 
+#ifndef WM_IME_STARTCOMPOSITION
+#define WM_IME_STARTCOMPOSITION 0x010D
+#endif
+#ifndef WM_IME_ENDCOMPOSITION
+#define WM_IME_ENDCOMPOSITION 0x010E
+#endif
+#ifndef WM_IME_COMPOSITION
+#define WM_IME_COMPOSITION 0x010F
+#endif
+#ifndef GCS_COMPSTR
+#define GCS_COMPSTR 0x0008
+#endif
+#ifndef GCS_RESULTSTR
+#define GCS_RESULTSTR 0x0800
+#endif
+
+static void bpn_win32_read_ime_string(BpnWindow *w, HWND hwnd, DWORD index, int is_commit) {
+    HMODULE imm = LoadLibraryA("imm32.dll");
+    if (!imm) return;
+    typedef HANDLE (WINAPI *ImmGetContextFn)(HWND);
+    typedef BOOL (WINAPI *ImmReleaseContextFn)(HWND, HANDLE);
+    typedef LONG (WINAPI *ImmGetCompStrWFn)(HANDLE, DWORD, LPVOID, DWORD);
+    ImmGetContextFn get_ctx = (ImmGetContextFn)(void *)GetProcAddress(imm, "ImmGetContext");
+    ImmReleaseContextFn rel_ctx = (ImmReleaseContextFn)(void *)GetProcAddress(imm, "ImmReleaseContext");
+    ImmGetCompStrWFn get_str = (ImmGetCompStrWFn)(void *)GetProcAddress(imm, "ImmGetCompositionStringW");
+    if (get_ctx && rel_ctx && get_str) {
+        HANDLE himc = get_ctx(hwnd);
+        if (himc) {
+            LONG bytes = get_str(himc, index, NULL, 0);
+            if (bytes > 0 && bytes <= 512) {
+                wchar_t wbuf[257];
+                LONG got = get_str(himc, index, wbuf, (DWORD)bytes);
+                if (got > 0) {
+                    int wchars = (int)(got / (LONG)sizeof(wchar_t));
+                    char utf8[BPN_IME_BUF_CAP];
+                    int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, utf8, (int)sizeof(utf8), NULL, NULL);
+                    if (n > 0) {
+                        if (is_commit) bpn_ime_append_commit(w, (const uint8_t *)utf8, (size_t)n);
+                        else bpn_ime_set_preedit(w, (const uint8_t *)utf8, (size_t)n);
+                    }
+                }
+            } else if (!is_commit) {
+                w->ime_preedit_len = 0u;
+            }
+            rel_ctx(hwnd, himc);
+        }
+    }
+    FreeLibrary(imm);
+}
+
 static void bpn_win32_enable_dpi(void) {
     static int done = 0;
     if (done) return;
@@ -1401,11 +1602,61 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_DESTROY:
             w->should_close = 1u;
             return 0;
+        case WM_SETFOCUS:
+            w->focused = 1u;
+            return 0;
         case WM_KILLFOCUS:
+            w->focused = 0u;
             w->keys_mask = 0ULL;
             memset(w->hid_words, 0, sizeof(w->hid_words));
             w->mouse_buttons = 0u;
             return 0;
+        case WM_IME_STARTCOMPOSITION:
+            w->ime_preedit_len = 0u;
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_IME_COMPOSITION:
+            if (lp & GCS_COMPSTR) {
+                bpn_win32_read_ime_string(w, hwnd, GCS_COMPSTR, 0);
+            }
+            if (lp & GCS_RESULTSTR) {
+                bpn_win32_read_ime_string(w, hwnd, GCS_RESULTSTR, 1);
+                w->ime_preedit_len = 0u;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_IME_ENDCOMPOSITION:
+            w->ime_preedit_len = 0u;
+            return DefWindowProcW(hwnd, msg, wp, lp);
+#ifdef WM_TOUCH
+        case WM_TOUCH: {
+            UINT count = LOWORD(wp);
+            if (count > BPN_MAX_TOUCHES) count = BPN_MAX_TOUCHES;
+            HMODULE u32 = GetModuleHandleA("user32.dll");
+            if (u32 && count > 0u) {
+                typedef BOOL (WINAPI *GetTouchInfoFn)(HTOUCHINPUT, UINT, PTOUCHINPUT, int);
+                typedef BOOL (WINAPI *CloseTouchFn)(HTOUCHINPUT);
+                GetTouchInfoFn get_info = (GetTouchInfoFn)(void *)GetProcAddress(u32, "GetTouchInputInfo");
+                CloseTouchFn close_touch = (CloseTouchFn)(void *)GetProcAddress(u32, "CloseTouchInputHandle");
+                if (get_info && close_touch) {
+                    TOUCHINPUT pts[BPN_MAX_TOUCHES];
+                    if (get_info((HTOUCHINPUT)lp, count, pts, (int)sizeof(TOUCHINPUT))) {
+                        for (UINT i = 0; i < count; ++i) {
+                            POINT pt;
+                            pt.x = pts[i].x / 100;
+                            pt.y = pts[i].y / 100;
+                            ScreenToClient(hwnd, &pt);
+                            uint32_t phase = 1u;
+                            if (pts[i].dwFlags & TOUCHEVENTF_DOWN) phase = 0u;
+                            else if (pts[i].dwFlags & TOUCHEVENTF_UP) phase = 2u;
+                            bpn_touch_upsert(w, (uint64_t)pts[i].dwID + 1ULL, (float)pt.x, (float)pt.y, 1.0f, phase);
+                        }
+                        close_touch((HTOUCHINPUT)lp);
+                        return 0;
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+#endif
         case WM_SIZE: {
             uint32_t nw = (uint32_t)(lp & 0xFFFFu);
             uint32_t nh = (uint32_t)((lp >> 16) & 0xFFFFu);
@@ -1580,7 +1831,9 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
         XCloseDisplay(dpy);
         return 0;
     }
+    w->window_id = g_bpn_next_window_id++;
     w->backend_kind = BPN_BACKEND_X11;
+    w->focused = 1u;
     w->dpy = dpy;
     w->win = win;
     w->wm_delete = wm_delete;
@@ -1633,7 +1886,9 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
         bpn_msg_void(ns_win, "close");
         return 0;
     }
+    w->window_id = g_bpn_next_window_id++;
     w->backend_kind = BPN_BACKEND_METAL;
+    w->focused = 1u;
     w->ns_app = app;
     w->ns_window = ns_win;
     w->ns_view = view;
@@ -1679,7 +1934,9 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
         DestroyWindow(hwnd);
         return 0;
     }
+    w->window_id = g_bpn_next_window_id++;
     w->backend_kind = BPN_BACKEND_WIN32;
+    w->focused = 1u;
     w->hinstance = hinst;
     w->hwnd = hwnd;
     w->width = width;
@@ -1702,6 +1959,16 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
+#ifdef WM_TOUCH
+    {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        if (u32) {
+            typedef BOOL (WINAPI *RegTouchFn)(HWND, ULONG);
+            RegTouchFn reg_touch = (RegTouchFn)(void *)GetProcAddress(u32, "RegisterTouchWindow");
+            if (reg_touch) reg_touch(hwnd, 0);
+        }
+    }
+#endif
     return (uint64_t)(uintptr_t)w;
 
 #else
@@ -1752,6 +2019,13 @@ uint32_t bpn_window_poll(uint64_t win_h) {
     w->mouse_dy = 0.0f;
     w->scroll_delta = 0.0f;
     w->scroll_x = 0.0f;
+    w->pinch_delta = 0.0f;
+    w->rotate_delta = 0.0f;
+    for (uint32_t ti = 0u; ti < BPN_MAX_TOUCHES; ++ti) {
+        if (w->touches[ti].active && w->touches[ti].phase >= 2u) {
+            w->touches[ti].active = 0u;
+        }
+    }
 
 #ifdef __linux__
     if (w->backend_kind == BPN_BACKEND_WAYLAND && w->wl_display) {
@@ -1777,7 +2051,10 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 if ((Atom)ev.xclient.data.l[0] == w->wm_delete) {
                     w->should_close = 1u;
                 }
+            } else if (ev.type == FocusIn) {
+                w->focused = 1u;
             } else if (ev.type == FocusOut) {
+                w->focused = 0u;
                 w->keys_mask = 0ULL;
                 memset(w->hid_words, 0, sizeof(w->hid_words));
                 w->mouse_buttons = 0u;
@@ -1930,6 +2207,83 @@ uint32_t bpn_window_poll(uint64_t win_h) {
     }
 #endif
     return w->should_close;
+}
+
+uint64_t bpn_window_id(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return w ? w->window_id : 0ULL;
+}
+
+uint32_t bpn_window_is_focused(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return w ? w->focused : 0u;
+}
+
+uint32_t bpn_window_poll_ime_preedit(uint64_t win_h, uint8_t *dst, size_t dst_len) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w || w->ime_preedit_len == 0u) return 0u;
+    uint32_t n = w->ime_preedit_len;
+    if (dst && dst_len > 0u) {
+        if ((size_t)n > dst_len) n = (uint32_t)dst_len;
+        memcpy(dst, w->ime_preedit_buf, n);
+    } else {
+        n = 0u;
+    }
+    return n;
+}
+
+uint32_t bpn_window_poll_ime_commit(uint64_t win_h, uint8_t *dst, size_t dst_len) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w || w->ime_commit_len == 0u) return 0u;
+    uint32_t n = w->ime_commit_len;
+    if (dst && dst_len > 0u) {
+        if ((size_t)n > dst_len) n = (uint32_t)dst_len;
+        memcpy(dst, w->ime_commit_buf, n);
+    } else {
+        n = 0u;
+    }
+    w->ime_commit_len = 0u;
+    return n;
+}
+
+uint32_t bpn_window_touch_count(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w) return 0u;
+    uint32_t c = 0u;
+    for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
+        if (w->touches[i].active) c++;
+    }
+    return c;
+}
+
+uint64_t bpn_window_touch_get(uint64_t win_h, uint32_t idx, float *out_data, size_t out_len) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w) return 0ULL;
+    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
+        if (!w->touches[i].active) continue;
+        if (seen == idx) {
+            if (out_data && out_len >= 4u) {
+                out_data[0] = w->touches[i].x;
+                out_data[1] = w->touches[i].y;
+                out_data[2] = w->touches[i].pressure;
+                out_data[3] = (float)w->touches[i].phase;
+            }
+            return w->touches[i].id;
+        }
+        seen++;
+    }
+    return 0ULL;
+}
+
+float bpn_window_gesture_pinch_delta(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return w ? w->pinch_delta : 0.0f;
+}
+
+float bpn_window_gesture_rotate_delta(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return w ? w->rotate_delta : 0.0f;
 }
 
 uint32_t bpn_window_backend_kind(uint64_t win_h) {

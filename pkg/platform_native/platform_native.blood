@@ -21,6 +21,14 @@ pub extern service WindowShim {
 	fn scroll_delta(win: u64) -> f32 = "bpn_window_scroll_delta"
 	fn scroll_x(win: u64) -> f32 = "bpn_window_scroll_x"
 	fn poll_text(win: u64, mut dst: [u8]) -> u32 = "bpn_window_poll_text"
+	fn window_id(win: u64) -> u64 = "bpn_window_id"
+	fn is_focused(win: u64) -> u32 = "bpn_window_is_focused"
+	fn poll_ime_preedit(win: u64, mut dst: [u8]) -> u32 = "bpn_window_poll_ime_preedit"
+	fn poll_ime_commit(win: u64, mut dst: [u8]) -> u32 = "bpn_window_poll_ime_commit"
+	fn touch_count(win: u64) -> u32 = "bpn_window_touch_count"
+	fn touch_get(win: u64, idx: u32, mut out_data: [f32]) -> u64 = "bpn_window_touch_get"
+	fn gesture_pinch_delta(win: u64) -> f32 = "bpn_window_gesture_pinch_delta"
+	fn gesture_rotate_delta(win: u64) -> f32 = "bpn_window_gesture_rotate_delta"
 	fn scale_factor(win: u64) -> f32 = "bpn_window_scale_factor"
 	fn set_cursor_grab(win: u64, grabbed: u32) = "bpn_window_set_cursor_grab"
 	fn set_cursor_visible(win: u64, visible: u32) = "bpn_window_set_cursor_visible"
@@ -174,6 +182,208 @@ pub fn platform_native.poll_text(win: platform_native.NativeWindow) -> Vec<u8> n
 	let n = platform_native.WindowShim.poll_text(win.raw, mut buf.items.slice_mut(0u64, 256u64)).to_u64()
 	let out: Vec<u8> = Vec.with_capacity<u8>(n)
 	for i in 0..n { out.push(buf[i]) }
+	out
+}
+
+/// Returns the stable OS window identifier for `win` (`0` for headless windows).
+pub fn platform_native.window_id(win: platform_native.NativeWindow) -> u64 needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return 0u64 }
+	platform_native.WindowShim.window_id(win.raw)
+}
+
+/// Returns `true` when `win` currently holds OS keyboard focus.
+pub fn platform_native.is_focused(win: platform_native.NativeWindow) -> bool needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return false }
+	platform_native.WindowShim.is_focused(win.raw) != 0u32
+}
+
+/// Reads the current IME composition preedit UTF-8 string for `win`.
+pub fn platform_native.poll_ime_preedit(win: platform_native.NativeWindow) -> str needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return "" }
+	let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+	for _ in 0..256u64 { buf.push(0u8) }
+	let n = platform_native.WindowShim.poll_ime_preedit(win.raw, mut buf.items.slice_mut(0u64, 256u64)).to_u64()
+	if n == 0u64 { return "" }
+	let out: Vec<u8> = Vec.with_capacity<u8>(n)
+	for i in 0..n { out.push(buf[i]) }
+	try { out.to_str()? } catch { std.Malformed { .. } => "<utf8-error>" }
+}
+
+/// Drains committed IME UTF-8 text emitted by `win` since the last poll.
+pub fn platform_native.poll_ime_commit(win: platform_native.NativeWindow) -> str needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return "" }
+	let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+	for _ in 0..256u64 { buf.push(0u8) }
+	let n = platform_native.WindowShim.poll_ime_commit(win.raw, mut buf.items.slice_mut(0u64, 256u64)).to_u64()
+	if n == 0u64 { return "" }
+	let out: Vec<u8> = Vec.with_capacity<u8>(n)
+	for i in 0..n { out.push(buf[i]) }
+	try { out.to_str()? } catch { std.Malformed { .. } => "<utf8-error>" }
+}
+
+/// Reads active touch points currently reported by `win`.
+pub fn platform_native.poll_touches(win: platform_native.NativeWindow) -> Vec<input.TouchPoint> needs { platform_native.WindowShim } {
+	let out: Vec<input.TouchPoint> = []
+	if win.raw == 0u64 { return out }
+	let count = platform_native.WindowShim.touch_count(win.raw)
+	let data: Vec<f32> = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+	for i in 0u32..count {
+		let tid = platform_native.WindowShim.touch_get(win.raw, i, mut data.items.slice_mut(0u64, 4u64))
+		if tid != 0u64 {
+			let phase_code = if data[3] < 0.0f32 { 0u32 } else { data[3].to_u32() }
+			out.push(input.TouchPoint {
+				id: tid,
+				x: data[0],
+				y: data[1],
+				pressure: data[2],
+				phase: input.touch_phase_from_u32(phase_code),
+			})
+		}
+	}
+	out
+}
+
+/// Returns the per-frame trackpad/touch pinch magnification delta for `win`.
+pub fn platform_native.gesture_pinch_delta(win: platform_native.NativeWindow) -> f32 needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return 0.0f32 }
+	platform_native.WindowShim.gesture_pinch_delta(win.raw)
+}
+
+/// Returns the per-frame trackpad/touch rotation delta in radians for `win`.
+pub fn platform_native.gesture_rotate_delta(win: platform_native.NativeWindow) -> f32 needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return 0.0f32 }
+	platform_native.WindowShim.gesture_rotate_delta(win.raw)
+}
+
+/// Entry stored inside `platform_native.WindowRegistry`.
+@derive(Copy, std.Eq, std.Show)
+pub struct platform_native.WindowEntry {
+	pub id: u64
+	pub window: platform_native.NativeWindow
+	pub focused: bool = false
+}
+
+/// Per-window poll result emitted by `platform_native.WindowRegistry.poll_all`.
+@derive(std.Eq, std.Show)
+pub struct platform_native.WindowPollEvent {
+	pub window_id: u64
+	pub focused: bool
+	pub poll: platform_native.PollResult
+	pub ime_preedit: str = ""
+	pub ime_commit: str = ""
+	pub touches: Vec<input.TouchPoint> = []
+	pub pinch_delta: f32 = 0.0f32
+	pub rotate_delta: f32 = 0.0f32
+}
+
+pub const platform_native.MAX_WINDOWS: u64 = 8u64
+
+/// Multi-window registry managing up to 8 live OS or headless windows with independent event routing.
+@derive(std.Eq, std.Show)
+pub struct platform_native.WindowRegistry {
+	pub entries: Vec<platform_native.WindowEntry> = []
+	pub next_synthetic_id: u64 = 1000u64
+}
+
+pub fn platform_native.WindowRegistry.new() -> platform_native.WindowRegistry {
+	platform_native.WindowRegistry { entries: [], next_synthetic_id: 1000u64 }
+}
+
+pub fn platform_native.WindowRegistry.count(reg: platform_native.WindowRegistry) -> u64 {
+	reg.entries.len()
+}
+
+pub fn platform_native.WindowRegistry.register(mut reg: platform_native.WindowRegistry, win: platform_native.NativeWindow) -> u64 needs { platform_native.WindowShim } {
+	if reg.entries.len() >= platform_native.MAX_WINDOWS {
+		return 0u64
+	}
+	let wid = if win.raw != 0u64 {
+		let os_id = platform_native.WindowShim.window_id(win.raw)
+		if os_id != 0u64 { os_id } else {
+			let s = reg.next_synthetic_id
+			reg.next_synthetic_id += 1u64
+			s
+		}
+	} else {
+		let s = reg.next_synthetic_id
+		reg.next_synthetic_id += 1u64
+		s
+	}
+	let foc = platform_native.is_focused(win)
+	reg.entries.push(platform_native.WindowEntry { id: wid, window: win, focused: foc })
+	wid
+}
+
+pub fn platform_native.WindowRegistry.open(mut reg: platform_native.WindowRegistry, config: platform_native.WindowConfig) -> u64 needs { platform_native.WindowShim } {
+	if reg.entries.len() >= platform_native.MAX_WINDOWS {
+		return 0u64
+	}
+	let win = platform_native.open_window(config)
+	reg.register(win)
+}
+
+pub fn platform_native.WindowRegistry.get(reg: platform_native.WindowRegistry, id: u64) -> Option<platform_native.NativeWindow> {
+	for i in 0..reg.entries.len() {
+		if reg.entries[i].id == id {
+			return .Some(reg.entries[i].window)
+		}
+	}
+	.None
+}
+
+pub fn platform_native.WindowRegistry.focused_id(reg: platform_native.WindowRegistry) -> Option<u64> {
+	for i in 0..reg.entries.len() {
+		if reg.entries[i].focused {
+			return .Some(reg.entries[i].id)
+		}
+	}
+	.None
+}
+
+pub fn platform_native.WindowRegistry.close(mut reg: platform_native.WindowRegistry, id: u64) needs { platform_native.WindowShim } {
+	let i: u64 = 0u64
+	while i < reg.entries.len() {
+		if reg.entries[i].id == id {
+			let w = reg.entries[i].window
+			platform_native.close_window(w)
+			let last = reg.entries.len() - 1u64
+			if i != last {
+				reg.entries[i] = reg.entries[last]
+			}
+			let _ = reg.entries.pop() ?? platform_native.WindowEntry { id: 0u64, window: w, focused: false }
+			return ()
+		}
+		i += 1u64
+	}
+}
+
+pub fn platform_native.WindowRegistry.close_all(mut reg: platform_native.WindowRegistry) needs { platform_native.WindowShim } {
+	for i in 0..reg.entries.len() {
+		platform_native.close_window(reg.entries[i].window)
+	}
+	reg.entries.clear()
+}
+
+/// Polls every registered window independently and returns per-window input, focus, IME, touch, and gesture state.
+pub fn platform_native.WindowRegistry.poll_all(mut reg: platform_native.WindowRegistry, tick: u64) -> Vec<platform_native.WindowPollEvent> needs { platform_native.WindowShim } {
+	let out: Vec<platform_native.WindowPollEvent> = []
+	for entry in mut reg.entries {
+		let w = entry.window
+		let wid = entry.id
+		let pr = platform_native.poll_input(w, tick)
+		let foc = platform_native.is_focused(w)
+		entry.focused = foc
+		out.push(platform_native.WindowPollEvent {
+			window_id: wid,
+			focused: foc,
+			poll: pr,
+			ime_preedit: platform_native.poll_ime_preedit(w),
+			ime_commit: platform_native.poll_ime_commit(w),
+			touches: platform_native.poll_touches(w),
+			pinch_delta: platform_native.gesture_pinch_delta(w),
+			rotate_delta: platform_native.gesture_rotate_delta(w),
+		})
+	}
 	out
 }
 
@@ -349,6 +559,11 @@ test "platform_native live window open/fallback, poll, HID, controls, and fs ass
 		assert(polled.scale_factor >= 1.0f32)
 		let txt = platform_native.poll_text(win)
 		assert(txt.len() == 0u64)
+		assert(platform_native.poll_ime_preedit(win) == "")
+		assert(platform_native.poll_ime_commit(win) == "")
+		assert(platform_native.poll_touches(win).len() == 0u64)
+		assert(platform_native.gesture_pinch_delta(win) == 0.0f32)
+		assert(platform_native.gesture_rotate_delta(win) == 0.0f32)
 		platform_native.close_window(win)
 	}
 
@@ -360,5 +575,41 @@ test "platform_native live window open/fallback, poll, HID, controls, and fs ass
 			let bytes = assets.AssetSource.load_bytes("scene.json")?
 			assert(bytes.len() == 11u64)
 		}
+	}
+}
+
+test "platform_native WindowRegistry manages multiple simultaneous windows and independent polls" {
+	provide { platform_native.WindowShim } {
+		assert(platform_native.WindowShim.window_id(0u64) == 0u64)
+		assert(platform_native.WindowShim.is_focused(0u64) == 0u32)
+		assert(platform_native.WindowShim.touch_count(0u64) == 0u32)
+		assert(platform_native.WindowShim.gesture_pinch_delta(0u64) == 0.0f32)
+		assert(platform_native.WindowShim.gesture_rotate_delta(0u64) == 0.0f32)
+
+		let reg = platform_native.WindowRegistry.new()
+		assert(reg.count() == 0u64)
+
+		let id1 = reg.open(platform_native.WindowConfig { title: "Primary", width: 320u32, height: 240u32, headless: true })
+		let id2 = reg.open(platform_native.WindowConfig { title: "Secondary", width: 400u32, height: 300u32, headless: true })
+		assert(id1 != 0u64 && id2 != 0u64 && id1 != id2)
+		assert(reg.count() == 2u64)
+		assert(reg.get(id1) is .Some(_))
+		assert(reg.get(id2) is .Some(_))
+		assert(reg.get(999999u64) is .None)
+
+		let events = reg.poll_all(7u64)
+		assert(events.len() == 2u64)
+		assert(events[0].window_id == id1 && events[1].window_id == id2)
+		assert(events[0].poll.frame.tick == 7u64 && events[1].poll.frame.tick == 7u64)
+		assert(events[0].ime_preedit == "" && events[0].ime_commit == "")
+		assert(events[0].touches.len() == 0u64)
+
+		reg.close(id1)
+		assert(reg.count() == 1u64)
+		assert(reg.get(id1) is .None)
+		assert(reg.get(id2) is .Some(_))
+
+		reg.close_all()
+		assert(reg.count() == 0u64)
 	}
 }

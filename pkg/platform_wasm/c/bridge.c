@@ -282,3 +282,222 @@ void bloody_wasm_cursor_set(uint32_t style) {
 uint32_t bloody_wasm_cursor_get(void) {
     return g_cursor_style;
 }
+
+// ---- Multi-touch state (up to 10 concurrent touches) ----
+
+#define BLOODY_WASM_MAX_TOUCHES 10u
+
+typedef struct BloodyWasmTouch {
+    uint32_t active;
+    uint32_t id;
+    float x;
+    float y;
+    uint32_t phase; /* 0 = Started, 1 = Moved, 2 = Ended, 3 = Cancelled */
+} BloodyWasmTouch;
+
+static BloodyWasmTouch g_touches[BLOODY_WASM_MAX_TOUCHES];
+
+void bloody_wasm_touch_set(uint32_t id, float x, float y, uint32_t phase) {
+    if (phase > 3u) phase = 3u;
+    int slot = -1;
+    for (uint32_t i = 0u; i < BLOODY_WASM_MAX_TOUCHES; ++i) {
+        if (g_touches[i].active && g_touches[i].id == id) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (uint32_t i = 0u; i < BLOODY_WASM_MAX_TOUCHES; ++i) {
+            if (!g_touches[i].active) {
+                slot = (int)i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) return;
+    g_touches[slot].active = 1u;
+    g_touches[slot].id = id;
+    g_touches[slot].x = x;
+    g_touches[slot].y = y;
+    g_touches[slot].phase = phase;
+}
+
+void bloody_wasm_touch_clear_ended(void) {
+    for (uint32_t i = 0u; i < BLOODY_WASM_MAX_TOUCHES; ++i) {
+        if (g_touches[i].active && g_touches[i].phase >= 2u) {
+            g_touches[i].active = 0u;
+        }
+    }
+}
+
+void bloody_wasm_touch_clear_all(void) {
+    for (uint32_t i = 0u; i < BLOODY_WASM_MAX_TOUCHES; ++i) {
+        g_touches[i].active = 0u;
+        g_touches[i].id = 0u;
+        g_touches[i].x = 0.0f;
+        g_touches[i].y = 0.0f;
+        g_touches[i].phase = 0u;
+    }
+}
+
+static const BloodyWasmTouch *bloody_wasm_touch_at(uint32_t idx) {
+    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < BLOODY_WASM_MAX_TOUCHES; ++i) {
+        if (!g_touches[i].active) continue;
+        if (seen == idx) return &g_touches[i];
+        seen++;
+    }
+    return NULL;
+}
+
+uint32_t bloody_wasm_touch_count(void) {
+    uint32_t c = 0u;
+    for (uint32_t i = 0u; i < BLOODY_WASM_MAX_TOUCHES; ++i) {
+        if (g_touches[i].active) c++;
+    }
+    return c;
+}
+
+uint32_t bloody_wasm_touch_id(uint32_t idx) {
+    const BloodyWasmTouch *t = bloody_wasm_touch_at(idx);
+    return t ? t->id : 0u;
+}
+
+float bloody_wasm_touch_x(uint32_t idx) {
+    const BloodyWasmTouch *t = bloody_wasm_touch_at(idx);
+    return t ? t->x : 0.0f;
+}
+
+float bloody_wasm_touch_y(uint32_t idx) {
+    const BloodyWasmTouch *t = bloody_wasm_touch_at(idx);
+    return t ? t->y : 0.0f;
+}
+
+uint32_t bloody_wasm_touch_phase(uint32_t idx) {
+    const BloodyWasmTouch *t = bloody_wasm_touch_at(idx);
+    return t ? t->phase : 0u;
+}
+
+// ---- Pinch / Rotate gesture deltas ----
+
+static float g_gesture_pinch = 0.0f;
+static float g_gesture_rotate = 0.0f;
+
+void bloody_wasm_gesture_add(float pinch_delta, float rotate_rad) {
+    g_gesture_pinch += pinch_delta;
+    g_gesture_rotate += rotate_rad;
+}
+
+float bloody_wasm_gesture_pinch(void) {
+    float v = g_gesture_pinch;
+    g_gesture_pinch = 0.0f;
+    return v;
+}
+
+float bloody_wasm_gesture_rotate(void) {
+    float v = g_gesture_rotate;
+    g_gesture_rotate = 0.0f;
+    return v;
+}
+
+// ---- IME preedit buffer + committed UTF-8 ring ----
+
+#define BLOODY_WASM_IME_CAP 256u
+
+static uint8_t g_ime_preedit[BLOODY_WASM_IME_CAP];
+static uint32_t g_ime_preedit_len = 0u;
+static uint32_t g_ime_cursor_start = 0u;
+static uint32_t g_ime_cursor_end = 0u;
+static uint32_t g_ime_active = 0u;
+
+static uint8_t g_ime_commit_ring[BLOODY_WASM_IME_CAP];
+static uint32_t g_ime_commit_head = 0u;
+static uint32_t g_ime_commit_count = 0u;
+
+uint32_t bloody_wasm_ime_preedit_ptr(void) {
+    return (uint32_t)(uintptr_t)g_ime_preedit;
+}
+
+uint32_t bloody_wasm_ime_preedit_cap(void) {
+    return BLOODY_WASM_IME_CAP;
+}
+
+void bloody_wasm_ime_set_preedit_len(uint32_t len, uint32_t cursor_start, uint32_t cursor_end) {
+    if (len > BLOODY_WASM_IME_CAP) len = BLOODY_WASM_IME_CAP;
+    g_ime_preedit_len = len;
+    g_ime_cursor_start = cursor_start <= len ? cursor_start : len;
+    g_ime_cursor_end = cursor_end <= len ? cursor_end : len;
+    if (len > 0u) g_ime_active = 1u;
+}
+
+void bloody_wasm_ime_preedit_write_byte(uint32_t idx, uint32_t byte_val) {
+    if (idx < BLOODY_WASM_IME_CAP) {
+        g_ime_preedit[idx] = (uint8_t)(byte_val & 0xFFu);
+    }
+}
+
+uint32_t bloody_wasm_ime_preedit_len(void) {
+    return g_ime_preedit_len;
+}
+
+uint32_t bloody_wasm_ime_preedit_byte(uint32_t idx) {
+    return idx < g_ime_preedit_len ? (uint32_t)g_ime_preedit[idx] : 0u;
+}
+
+uint32_t bloody_wasm_ime_cursor_start(void) {
+    return g_ime_cursor_start;
+}
+
+uint32_t bloody_wasm_ime_cursor_end(void) {
+    return g_ime_cursor_end;
+}
+
+uint32_t bloody_wasm_ime_is_active(void) {
+    return g_ime_active;
+}
+
+void bloody_wasm_ime_set_active(uint32_t active) {
+    g_ime_active = active ? 1u : 0u;
+    if (!g_ime_active) {
+        g_ime_preedit_len = 0u;
+        g_ime_cursor_start = 0u;
+        g_ime_cursor_end = 0u;
+    }
+}
+
+void bloody_wasm_ime_commit_push_byte(uint32_t byte_val) {
+    uint32_t tail = (g_ime_commit_head + g_ime_commit_count) % BLOODY_WASM_IME_CAP;
+    if (g_ime_commit_count == BLOODY_WASM_IME_CAP) {
+        g_ime_commit_ring[tail] = (uint8_t)(byte_val & 0xFFu);
+        g_ime_commit_head = (g_ime_commit_head + 1u) % BLOODY_WASM_IME_CAP;
+    } else {
+        g_ime_commit_ring[tail] = (uint8_t)(byte_val & 0xFFu);
+        g_ime_commit_count++;
+    }
+}
+
+uint32_t bloody_wasm_ime_commit_len(void) {
+    return g_ime_commit_count;
+}
+
+uint32_t bloody_wasm_ime_commit_pop_byte(void) {
+    if (g_ime_commit_count == 0u) return 0u;
+    uint32_t v = (uint32_t)g_ime_commit_ring[g_ime_commit_head];
+    g_ime_commit_head = (g_ime_commit_head + 1u) % BLOODY_WASM_IME_CAP;
+    g_ime_commit_count--;
+    return v;
+}
+
+void bloody_wasm_ime_commit_clear(void) {
+    g_ime_commit_head = 0u;
+    g_ime_commit_count = 0u;
+}
+
+void bloody_wasm_ime_clear(void) {
+    g_ime_active = 0u;
+    g_ime_preedit_len = 0u;
+    g_ime_cursor_start = 0u;
+    g_ime_cursor_end = 0u;
+    g_ime_commit_head = 0u;
+    g_ime_commit_count = 0u;
+}

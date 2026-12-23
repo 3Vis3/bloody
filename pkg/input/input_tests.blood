@@ -282,3 +282,136 @@ test "InputBuffer stores presses within tick window, consumes once, and expires 
 	let dec = std.json.decode<input.InputBuffer>(enc)?
 	assert(dec == buf)
 }
+
+test "TouchState tracks up to 10 concurrent touches and computes centroids, distances, and angles" {
+	let st = input.TouchState.new()
+	assert(st.active_count() == 0u64)
+	assert(st.centroid() is .None)
+	assert(st.pair_distance() is .None)
+
+	// Add 12 touches; only first 10 are accepted
+	for i in 1u64..13u64 {
+		st.apply_point(input.TouchPoint {
+			id: i,
+			x: i.to_f32() * 10.0f32,
+			y: 0.0f32,
+			pressure: 0.75f32,
+			phase: input.TouchPhase.Started,
+		})
+	}
+	assert(st.active_count() == 10u64)
+	assert(st.get(10u64) is .Some(_))
+	assert(st.get(11u64) is .None)
+
+	// Clear and test 2-finger centroid, distance, and angle
+	st.clear()
+	st.apply_point(input.TouchPoint { id: 1u64, x: 0.0f32, y: 0.0f32, pressure: 1.0f32, phase: input.TouchPhase.Started })
+	st.apply_point(input.TouchPoint { id: 2u64, x: 30.0f32, y: 40.0f32, pressure: 0.5f32, phase: input.TouchPhase.Started })
+	let .Some((cx, cy)) = st.centroid() else { assert(false); return () }
+	assert(approx_eq(cx, 15.0f32, 0.001f32) && approx_eq(cy, 20.0f32, 0.001f32))
+	let .Some(dist) = st.pair_distance() else { assert(false); return () }
+	assert(approx_eq(dist, 50.0f32, 0.001f32))
+
+	// Move touch 2 to (0, 100) -> distance 100, angle pi/2
+	st.apply_point(input.TouchPoint { id: 2u64, x: 0.0f32, y: 100.0f32, pressure: 0.9f32, phase: input.TouchPhase.Moved })
+	let .Some(dist2) = st.pair_distance() else { assert(false); return () }
+	assert(approx_eq(dist2, 100.0f32, 0.001f32))
+	let .Some(ang) = st.pair_angle_rad() else { assert(false); return () }
+	assert(approx_eq(ang, 1.5707963f32, 0.001f32))
+
+	// End touch 1 -> 1 active touch left
+	st.apply_point(input.TouchPoint { id: 1u64, x: 0.0f32, y: 0.0f32, pressure: 0.0f32, phase: input.TouchPhase.Ended })
+	assert(st.active_count() == 1u64)
+	assert(st.get(1u64) is .None)
+	assert(st.get(2u64) is .Some(_))
+
+	// JSON roundtrip
+	let enc = std.json.encode(st)
+	let dec = std.json.decode<input.TouchState>(enc)?
+	assert(dec == st)
+}
+
+test "GestureRecognizer synthesizes deterministic Pan, Pinch, Rotate, and DoubleTap gestures" {
+	let rec = input.GestureRecognizer.new()
+
+	// 1. Single-finger Pan
+	let _ = rec.push_touch(input.TouchPoint { id: 1u64, x: 100.0f32, y: 100.0f32, phase: input.TouchPhase.Started }, 1u64)
+	let pan_ev = rec.push_touch(input.TouchPoint { id: 1u64, x: 135.0f32, y: 120.0f32, phase: input.TouchPhase.Moved }, 2u64)
+	assert(pan_ev.len() == 1u64)
+	assert(pan_ev[0].kind == input.GestureKind.Pan)
+	assert(approx_eq(pan_ev[0].dx, 35.0f32, 0.001f32) && approx_eq(pan_ev[0].dy, 20.0f32, 0.001f32))
+	let _ = rec.push_touch(input.TouchPoint { id: 1u64, x: 135.0f32, y: 120.0f32, phase: input.TouchPhase.Ended }, 3u64)
+
+	// 2. Two-finger Pinch (2x expansion) + Rotate (90 deg CCW around origin)
+	rec.reset()
+	let start_pair: Vec<input.TouchPoint> = [
+		input.TouchPoint { id: 10u64, x: -50.0f32, y: 0.0f32, phase: input.TouchPhase.Started },
+		input.TouchPoint { id: 11u64, x: 50.0f32, y: 0.0f32, phase: input.TouchPhase.Started },
+	]
+	let init_ev = rec.push_batch(start_pair.view_of(), 10u64)
+	assert(init_ev.len() == 0u64)
+
+	// Spread from distance 100 to distance 200 and rotate +pi/2
+	let moved_pair: Vec<input.TouchPoint> = [
+		input.TouchPoint { id: 10u64, x: 0.0f32, y: -100.0f32, phase: input.TouchPhase.Moved },
+		input.TouchPoint { id: 11u64, x: 0.0f32, y: 100.0f32, phase: input.TouchPhase.Moved },
+	]
+	let multi_ev = rec.push_batch(moved_pair.view_of(), 11u64)
+	let saw_pinch = false
+	let saw_rotate = false
+	for i in 0..multi_ev.len() {
+		let g = multi_ev[i]
+		if g.kind == input.GestureKind.Pinch {
+			assert(approx_eq(g.scale_delta, 2.0f32, 0.001f32))
+			assert(approx_eq(g.cx, 0.0f32, 0.001f32) && approx_eq(g.cy, 0.0f32, 0.001f32))
+			saw_pinch = true
+		} else if g.kind == input.GestureKind.Rotate {
+			assert(approx_eq(g.rotation_rad, 1.5707963f32, 0.002f32))
+			saw_rotate = true
+		}
+	}
+	assert(saw_pinch && saw_rotate)
+
+	// 3. DoubleTap within tick window and distance threshold
+	rec.reset()
+	let _ = rec.push_touch(input.TouchPoint { id: 20u64, x: 200.0f32, y: 300.0f32, phase: input.TouchPhase.Started }, 50u64)
+	let tap1 = rec.push_touch(input.TouchPoint { id: 20u64, x: 201.0f32, y: 301.0f32, phase: input.TouchPhase.Ended }, 52u64)
+	assert(tap1.len() == 0u64)
+	let _ = rec.push_touch(input.TouchPoint { id: 21u64, x: 203.0f32, y: 299.0f32, phase: input.TouchPhase.Started }, 60u64)
+	let tap2 = rec.push_touch(input.TouchPoint { id: 21u64, x: 203.0f32, y: 299.0f32, phase: input.TouchPhase.Ended }, 62u64)
+	assert(tap2.len() == 1u64 && tap2[0].kind == input.GestureKind.DoubleTap)
+	assert(approx_eq(tap2[0].cx, 203.0f32, 0.001f32) && approx_eq(tap2[0].cy, 299.0f32, 0.001f32))
+}
+
+test "ImeState tracks preedit composition, cursor range, committed queue, and JSON roundtrip" {
+	let ime = input.ImeState.new()
+	assert(!ime.enabled && !ime.is_composing())
+
+	ime.apply_ime_event(input.ImeEvent.Enabled)
+	assert(ime.enabled && !ime.is_composing())
+
+	ime.apply_ime_event(input.ImeEvent.Preedit { text: "nihon", cursor_start: 2u32, cursor_end: 5u32 })
+	assert(ime.is_composing())
+	assert(ime.preedit == "nihon")
+	assert(ime.cursor_start == 2u32 && ime.cursor_end == 5u32)
+
+	ime.apply_ime_event(input.ImeEvent.Commit { text: "日本" })
+	assert(!ime.is_composing())
+	assert(ime.preedit == "")
+	assert(ime.cursor_start == 0u32 && ime.cursor_end == 0u32)
+
+	ime.apply_ime_event(input.ImeEvent.Commit { text: "語" })
+	assert(ime.committed.len() == 2u64)
+
+	// JSON roundtrip while queue has items
+	let enc = std.json.encode(ime)
+	let dec = std.json.decode<input.ImeState>(enc)?
+	assert(dec == ime)
+
+	let combined = ime.take_committed_text()
+	assert(combined == "日本語")
+	assert(ime.committed.len() == 0u64)
+
+	ime.apply_ime_event(input.ImeEvent.Disabled)
+	assert(!ime.enabled && !ime.is_composing())
+}

@@ -5,12 +5,27 @@
 #include <stddef.h>
 #include <string.h>
 
+#define BPN_MAX_WINDOWS 8u
+#define BPN_TEXT_BUF_CAP 256u
+#define BPN_IME_BUF_CAP 256u
+#define BPN_MAX_TOUCHES 10u
+
+typedef struct BpnTouchPoint {
+    uint32_t active;
+    uint64_t id;
+    float x;
+    float y;
+    float pressure;
+    uint32_t phase; /* 0 = Started, 1 = Moved, 2 = Ended, 3 = Cancelled */
+} BpnTouchPoint;
+
+@class BpnWindow;
+
 // AppKit owns the view and its layer. Blood holds the window until close.
-@interface BpnMetalView : NSView
-@end
-@implementation BpnMetalView
-- (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
-- (BOOL)wantsUpdateLayer { return YES; }
+@interface BpnMetalView : NSView <NSTextInputClient> {
+    NSRange _markedRange;
+    NSRange _selectedRange;
+}
 @end
 
 // Physical key codes match the X11 input bits, independent of keyboard layout.
@@ -165,21 +180,201 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
     words[hid >> 6] &= ~(1ull << (hid & 63u));
 }
 
-#define BPN_TEXT_BUF_CAP 256u
-
 @interface BpnWindow : NSWindow {
 @public
-    uint32_t width, height, buttons, clicks;
-    uint64_t keys, pressed;
-    uint64_t hidKeys[4], hidPressed[4];
+    uint64_t windowId;
+    uint32_t width, height, buttons, clicks, pendingClicks;
+    uint64_t keys, pressed, pendingPressed;
+    uint64_t hidKeys[4], hidPressed[4], pendingHidPressed[4];
     float mouseX, mouseY, dx, dy, scroll, scrollX, scaleFactor;
+    float pendingDx, pendingDy, pendingScroll, pendingScrollX;
+    float pinchDelta, rotateDelta, pendingPinchDelta, pendingRotateDelta;
     uint8_t textBuf[BPN_TEXT_BUF_CAP];
     uint32_t textLen;
-    BOOL closed, resized, grabbed, wantsGrab, cursorVisible, cursorHiddenByUs;
+    uint8_t imePreeditBuf[BPN_IME_BUF_CAP];
+    uint32_t imePreeditLen;
+    uint8_t imeCommitBuf[BPN_IME_BUF_CAP];
+    uint32_t imeCommitLen;
+    BpnTouchPoint touches[BPN_MAX_TOUCHES];
+    BOOL closed, resized, pendingResized, focused, grabbed, wantsGrab, cursorVisible, cursorHiddenByUs;
 }
 - (void)syncSize;
 - (void)syncCursorVisibility;
 - (void)grab:(BOOL)enable;
+- (void)setImePreedit:(NSString *)str;
+- (void)appendImeCommit:(NSString *)str;
+- (void)upsertTouchId:(uint64_t)tid x:(float)x y:(float)y pressure:(float)p phase:(uint32_t)phase;
+- (void)commitPendingFrame;
+@end
+
+/* Multi-window registry routing NSEvents independently across up to 8 live windows. */
+static BpnWindow *g_bpn_windows[BPN_MAX_WINDOWS];
+static uint64_t g_bpn_next_window_id = 1ull;
+
+static void bpnRegisterWindow(BpnWindow *win) {
+    if (!win) return;
+    for (uint32_t i = 0; i < BPN_MAX_WINDOWS; i++) {
+        if (g_bpn_windows[i] == win) return;
+    }
+    for (uint32_t i = 0; i < BPN_MAX_WINDOWS; i++) {
+        if (!g_bpn_windows[i]) {
+            g_bpn_windows[i] = win;
+            return;
+        }
+    }
+}
+
+static void bpnUnregisterWindow(BpnWindow *win) {
+    if (!win) return;
+    for (uint32_t i = 0; i < BPN_MAX_WINDOWS; i++) {
+        if (g_bpn_windows[i] == win) {
+            g_bpn_windows[i] = nil;
+        }
+    }
+}
+
+static BpnWindow *bpnFindRegisteredWindow(NSWindow *nsWin) {
+    if (!nsWin) return nil;
+    for (uint32_t i = 0; i < BPN_MAX_WINDOWS; i++) {
+        if (g_bpn_windows[i] == nsWin) {
+            return g_bpn_windows[i];
+        }
+    }
+    return nil;
+}
+
+static NSString *bpnExtractString(id stringObj) {
+    if (!stringObj) return nil;
+    if ([stringObj isKindOfClass:[NSAttributedString class]]) {
+        return [(NSAttributedString *)stringObj string];
+    }
+    if ([stringObj isKindOfClass:[NSString class]]) {
+        return (NSString *)stringObj;
+    }
+    return nil;
+}
+
+@implementation BpnMetalView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        _markedRange = NSMakeRange(NSNotFound, 0);
+        _selectedRange = NSMakeRange(0, 0);
+        self.allowedTouchTypes = NSTouchTypeMaskIndirect;
+    }
+    return self;
+}
+- (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    NSString *s = bpnExtractString(string);
+    if (s && s.length > 0) {
+        _markedRange = NSMakeRange(0, s.length);
+        _selectedRange = selectedRange;
+    } else {
+        _markedRange = NSMakeRange(NSNotFound, 0);
+        _selectedRange = NSMakeRange(0, 0);
+    }
+    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    if (win) [win setImePreedit:s];
+}
+
+- (void)unmarkText {
+    _markedRange = NSMakeRange(NSNotFound, 0);
+    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    if (win) [win setImePreedit:nil];
+}
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    NSString *s = bpnExtractString(string);
+    _markedRange = NSMakeRange(NSNotFound, 0);
+    _selectedRange = NSMakeRange(0, 0);
+    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    if (win) {
+        [win setImePreedit:nil];
+        if (s && s.length > 0) [win appendImeCommit:s];
+    }
+}
+
+- (BOOL)hasMarkedText {
+    return _markedRange.location != NSNotFound && _markedRange.length > 0;
+}
+
+- (NSRange)markedRange {
+    return _markedRange;
+}
+
+- (NSRange)selectedRange {
+    return _selectedRange;
+}
+
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
+    return @[];
+}
+
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    (void)range;
+    if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
+    return nil;
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    (void)point;
+    return 0;
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    (void)range;
+    if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
+    return NSZeroRect;
+}
+
+- (void)magnifyWithEvent:(NSEvent *)event {
+    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    if (win) {
+        win->pendingPinchDelta += (float)event.magnification;
+    }
+}
+
+- (void)rotateWithEvent:(NSEvent *)event {
+    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    if (win) {
+        // AppKit reports rotation in degrees; convert to radians.
+        win->pendingRotateDelta += (float)(event.rotation * (3.14159265358979323846 / 180.0));
+    }
+}
+
+- (void)ingestTouchesFromEvent:(NSEvent *)event phase:(uint32_t)phase {
+    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    if (!win) return;
+    NSSet<NSTouch *> *touches = [event touchesMatchingPhase:NSTouchPhaseAny inView:self];
+    for (NSTouch *t in touches) {
+        uint64_t tid = (uint64_t)[t.identity hash];
+        if (tid == 0) tid = 1;
+        NSPoint np = t.normalizedPosition;
+        [win upsertTouchId:tid x:(float)np.x y:(float)np.y pressure:1.0f phase:phase];
+    }
+}
+
+- (void)touchesBeganWithEvent:(NSEvent *)event {
+    [self ingestTouchesFromEvent:event phase:0u];
+}
+
+- (void)touchesMovedWithEvent:(NSEvent *)event {
+    [self ingestTouchesFromEvent:event phase:1u];
+}
+
+- (void)touchesEndedWithEvent:(NSEvent *)event {
+    [self ingestTouchesFromEvent:event phase:2u];
+}
+
+- (void)touchesCancelledWithEvent:(NSEvent *)event {
+    [self ingestTouchesFromEvent:event phase:3u];
+}
 @end
 
 @implementation BpnWindow
@@ -191,10 +386,10 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
     if (sf < 1.0) sf = 1.0;
     scaleFactor = (float)sf;
     uint32_t w = (uint32_t)llround(size.width), h = (uint32_t)llround(size.height);
-    resized = w != width || h != height;
-    if (resized) {
+    if (w != width || h != height) {
         width = w;
         height = h;
+        pendingResized = YES;
         CAMetalLayer *layer = (CAMetalLayer *)view.layer;
         layer.contentsScale = sf;
         layer.drawableSize = CGSizeMake(w, h);
@@ -230,15 +425,89 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
     wantsGrab = NO;
     cursorVisible = YES;
     [self grab:NO];
+    focused = NO;
     closed = YES;
     [super close];
 }
+- (void)becomeKeyWindow {
+    focused = YES;
+    [super becomeKeyWindow];
+}
 - (void)resignKeyWindow {
+    focused = NO;
     [self grab:NO];
-    keys = pressed = buttons = clicks = 0;
+    keys = pressed = pendingPressed = buttons = clicks = pendingClicks = 0;
     memset(hidKeys, 0, sizeof(hidKeys));
     memset(hidPressed, 0, sizeof(hidPressed));
+    memset(pendingHidPressed, 0, sizeof(pendingHidPressed));
     [super resignKeyWindow];
+}
+- (void)setImePreedit:(NSString *)str {
+    if (!str || str.length == 0) {
+        imePreeditLen = 0u;
+        return;
+    }
+    const char *utf8 = str.UTF8String;
+    if (!utf8) {
+        imePreeditLen = 0u;
+        return;
+    }
+    size_t ulen = strlen(utf8);
+    if (ulen > BPN_IME_BUF_CAP) ulen = BPN_IME_BUF_CAP;
+    memcpy(imePreeditBuf, utf8, ulen);
+    imePreeditLen = (uint32_t)ulen;
+}
+- (void)appendImeCommit:(NSString *)str {
+    if (!str || str.length == 0) return;
+    const char *utf8 = str.UTF8String;
+    if (!utf8) return;
+    size_t ulen = strlen(utf8);
+    if (ulen > 0 && imeCommitLen + (uint32_t)ulen <= BPN_IME_BUF_CAP) {
+        memcpy(imeCommitBuf + imeCommitLen, utf8, ulen);
+        imeCommitLen += (uint32_t)ulen;
+    }
+}
+- (void)upsertTouchId:(uint64_t)tid x:(float)x y:(float)y pressure:(float)p phase:(uint32_t)phase {
+    int slot = -1;
+    for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
+        if (touches[i].active && touches[i].id == tid) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
+            if (!touches[i].active) {
+                slot = (int)i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) return;
+    touches[slot].active = 1u;
+    touches[slot].id = tid;
+    touches[slot].x = x;
+    touches[slot].y = y;
+    touches[slot].pressure = p;
+    touches[slot].phase = phase;
+}
+- (void)commitPendingFrame {
+    pressed = pendingPressed;
+    pendingPressed = 0;
+    memcpy(hidPressed, pendingHidPressed, sizeof(hidPressed));
+    memset(pendingHidPressed, 0, sizeof(pendingHidPressed));
+    clicks = pendingClicks;
+    pendingClicks = 0;
+    dx = pendingDx;
+    dy = pendingDy;
+    scroll = pendingScroll;
+    scrollX = pendingScrollX;
+    pinchDelta = pendingPinchDelta;
+    rotateDelta = pendingRotateDelta;
+    pendingDx = pendingDy = pendingScroll = pendingScrollX = 0;
+    pendingPinchDelta = pendingRotateDelta = 0;
+    resized = pendingResized;
+    pendingResized = NO;
 }
 - (void)appendText:(NSString *)chars {
     if (!chars || chars.length == 0) return;
@@ -268,12 +537,15 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
                 break;
             }
             keys |= keyMask(event.keyCode);
-            pressed |= keyMask(event.keyCode);
+            pendingPressed |= keyMask(event.keyCode);
             uint8_t hid = macKeyToHid(event.keyCode);
             hidSetBit(hidKeys, hid);
-            hidSetBit(hidPressed, hid);
+            hidSetBit(pendingHidPressed, hid);
             if (!(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand))) {
                 [self appendText:event.characters];
+                if ([self.contentView isKindOfClass:[BpnMetalView class]]) {
+                    [(BpnMetalView *)self.contentView interpretKeyEvents:@[event]];
+                }
             }
             return;
         }
@@ -287,7 +559,7 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
             if (flags & NSEventModifierFlagShift) {
                 keys |= 1ull << 20;
                 hidSetBit(hidKeys, 225);
-                hidSetBit(hidPressed, 225);
+                hidSetBit(pendingHidPressed, 225);
             } else {
                 keys &= ~(1ull << 20);
                 hidClearBit(hidKeys, 225);
@@ -296,7 +568,7 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
             if (flags & NSEventModifierFlagControl) {
                 keys |= 1ull << 21;
                 hidSetBit(hidKeys, 224);
-                hidSetBit(hidPressed, 224);
+                hidSetBit(pendingHidPressed, 224);
             } else {
                 keys &= ~(1ull << 21);
                 hidClearBit(hidKeys, 224);
@@ -304,14 +576,14 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
             }
             if (flags & NSEventModifierFlagOption) {
                 hidSetBit(hidKeys, 226);
-                hidSetBit(hidPressed, 226);
+                hidSetBit(pendingHidPressed, 226);
             } else {
                 hidClearBit(hidKeys, 226);
                 hidClearBit(hidKeys, 230);
             }
             if (flags & NSEventModifierFlagCommand) {
                 hidSetBit(hidKeys, 227);
-                hidSetBit(hidPressed, 227);
+                hidSetBit(pendingHidPressed, 227);
             } else {
                 hidClearBit(hidKeys, 227);
                 hidClearBit(hidKeys, 231);
@@ -321,8 +593,8 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
             break;
         }
         case NSEventTypeScrollWheel:
-            scroll += (float)event.scrollingDeltaY;
-            scrollX += (float)event.scrollingDeltaX;
+            pendingScroll += (float)event.scrollingDeltaY;
+            pendingScrollX += (float)event.scrollingDeltaX;
             break;
         case NSEventTypeMouseMoved:
         case NSEventTypeLeftMouseDown:
@@ -347,16 +619,16 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
             if (!grabbed && !NSPointInRect(p, view.bounds)) break;
             if (event.type == NSEventTypeMouseMoved || event.type == NSEventTypeLeftMouseDragged ||
                 event.type == NSEventTypeRightMouseDragged || event.type == NSEventTypeOtherMouseDragged) {
-                dx += (float)event.deltaX;
-                dy += (float)event.deltaY;
+                pendingDx += (float)event.deltaX;
+                pendingDy += (float)event.deltaY;
             }
-            if (event.type == NSEventTypeLeftMouseDown) { buttons |= 1u; clicks |= 1u; }
-            if (event.type == NSEventTypeRightMouseDown) { buttons |= 2u; clicks |= 2u; }
+            if (event.type == NSEventTypeLeftMouseDown) { buttons |= 1u; pendingClicks |= 1u; }
+            if (event.type == NSEventTypeRightMouseDown) { buttons |= 2u; pendingClicks |= 2u; }
             if (event.type == NSEventTypeOtherMouseDown) {
                 NSInteger bn = event.buttonNumber;
-                if (bn == 2) { buttons |= 4u; clicks |= 4u; }
-                else if (bn == 3) { buttons |= 8u; clicks |= 8u; }
-                else if (bn == 4) { buttons |= 16u; clicks |= 16u; }
+                if (bn == 2) { buttons |= 4u; pendingClicks |= 4u; }
+                else if (bn == 3) { buttons |= 8u; pendingClicks |= 8u; }
+                else if (bn == 4) { buttons |= 16u; pendingClicks |= 16u; }
             }
             if (view.bounds.size.width > 0 && view.bounds.size.height > 0) {
                 mouseX = (float)(2.0 * p.x / view.bounds.size.width - 1.0);
@@ -388,6 +660,7 @@ uint64_t bpn_window_open(const uint8_t *title, size_t len, uint32_t w, uint32_t 
         BpnWindow *win = [[BpnWindow alloc] initWithContentRect:rect styleMask:style
                                     backing:NSBackingStoreBuffered defer:NO screen:screen];
         if (!win) return 0;
+        win->windowId = g_bpn_next_window_id++;
         win->cursorVisible = YES;
         win->cursorHiddenByUs = NO;
         win->scaleFactor = (float)(scale >= 1.0 ? scale : 1.0);
@@ -401,13 +674,18 @@ uint64_t bpn_window_open(const uint8_t *title, size_t len, uint32_t w, uint32_t 
         BpnMetalView *view = [[[BpnMetalView alloc] initWithFrame:rect] autorelease];
         view.wantsLayer = YES;
         win.contentView = view;
+        [win makeFirstResponder:view];
+        bpnRegisterWindow(win);
         [win center];
         [win makeKeyAndOrderFront:nil];
         [NSApp activate];
         // Launching a CLI binary from a background terminal may leave it behind
         // the terminal window. Show it once without forcing keyboard focus.
         if (!NSApp.active) [win orderFrontRegardless];
+        win->focused = win.keyWindow;
         [win syncSize];
+        win->pendingResized = NO;
+        win->resized = NO;
         return (uintptr_t)win;
     }
 }
@@ -415,8 +693,32 @@ uint64_t bpn_window_open(const uint8_t *title, size_t len, uint32_t w, uint32_t 
 void bpn_window_close(uint64_t handle) {
     @autoreleasepool {
         BpnWindow *win = (BpnWindow *)handle;
-        if (win && !win->closed) [win close];
-        [win release];
+        if (win) {
+            bpnUnregisterWindow(win);
+            if (!win->closed) [win close];
+            [win release];
+        }
+    }
+}
+
+static void bpnDrainEventsForRegistry(BpnWindow *primary) {
+    // AppKit can deliver the first visibility change after makeKeyAndOrderFront.
+    // Limit the wait so the caller can still run timers while hidden.
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.05];
+    while (!primary->closed) {
+        BOOL visible = (primary.occlusionState & NSWindowOcclusionStateVisible) != 0;
+        NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+            untilDate:visible ? NSDate.distantPast : deadline inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (!event) break;
+        BpnWindow *owner = bpnFindRegisteredWindow(event.window);
+        if (owner && !owner->closed &&
+            event.type != NSEventTypeAppKitDefined &&
+            event.type != NSEventTypeSystemDefined &&
+            event.type != NSEventTypeApplicationDefined) {
+            [owner sendEvent:event];
+        } else {
+            [NSApp sendEvent:event];
+        }
     }
 }
 
@@ -424,33 +726,31 @@ uint32_t bpn_window_poll(uint64_t handle) {
     BpnWindow *win = (BpnWindow *)handle;
     if (!win) return 0;
     @autoreleasepool {
-        // Keep taps that begin and end in one frame visible to the simulation.
-        win->pressed = 0;
-        memset(win->hidPressed, 0, sizeof(win->hidPressed));
-        win->clicks = 0;
-        win->dx = win->dy = win->scroll = win->scrollX = 0;
-        // AppKit can deliver the first visibility change after makeKeyAndOrderFront.
-        // Limit the wait so the caller can still run timers while hidden.
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.05];
-        while (!win->closed) {
-            BOOL visible = (win.occlusionState & NSWindowOcclusionStateVisible) != 0;
-            NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
-                untilDate:visible ? NSDate.distantPast : deadline inMode:NSDefaultRunLoopMode dequeue:YES];
-            if (!event) break;
-            [NSApp sendEvent:event];
+        // Clear ended/cancelled touches from previous frame before draining new events.
+        for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
+            if (win->touches[i].active && win->touches[i].phase >= 2u) {
+                win->touches[i].active = 0u;
+            }
         }
+        bpnDrainEventsForRegistry(win);
         if (!win->closed) {
             [NSApp updateWindows];
             if (!(win.occlusionState & NSWindowOcclusionStateVisible)) {
                 [win grab:NO];
+                [win commitPendingFrame];
                 return 2;
             }
             [win grab:win->wantsGrab];
             [win syncSize];
+            win->focused = win.keyWindow;
         }
+        [win commitPendingFrame];
         return win->closed;
     }
 }
+
+uint64_t bpn_window_id(uint64_t h) { return h ? ((BpnWindow *)h)->windowId : 0ull; }
+uint32_t bpn_window_is_focused(uint64_t h) { return h ? (((BpnWindow *)h)->focused ? 1u : 0u) : 0u; }
 
 uint64_t bpn_window_metal_layer(uint64_t h) {
     return h ? (uintptr_t)((BpnWindow *)h).contentView.layer : 0;
@@ -468,6 +768,8 @@ float bpn_window_mouse_dy(uint64_t h) { return h ? ((BpnWindow *)h)->dy : 0; }
 float bpn_window_scroll_delta(uint64_t h) { return h ? ((BpnWindow *)h)->scroll : 0; }
 float bpn_window_scroll_x(uint64_t h) { return h ? ((BpnWindow *)h)->scrollX : 0; }
 float bpn_window_scale_factor(uint64_t h) { return h ? ((BpnWindow *)h)->scaleFactor : 1.0f; }
+float bpn_window_gesture_pinch_delta(uint64_t h) { return h ? ((BpnWindow *)h)->pinchDelta : 0.0f; }
+float bpn_window_gesture_rotate_delta(uint64_t h) { return h ? ((BpnWindow *)h)->rotateDelta : 0.0f; }
 
 void bpn_window_set_cursor_grab(uint64_t h, uint32_t enabled) {
     BpnWindow *win = (BpnWindow *)h;
@@ -526,6 +828,63 @@ uint32_t bpn_window_poll_text(uint64_t h, uint8_t *dst, size_t dst_len) {
     }
     win->textLen = 0u;
     return n;
+}
+
+uint32_t bpn_window_poll_ime_preedit(uint64_t h, uint8_t *dst, size_t dst_len) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win || win->imePreeditLen == 0u) return 0u;
+    uint32_t n = win->imePreeditLen;
+    if (dst && dst_len > 0u) {
+        if ((size_t)n > dst_len) n = (uint32_t)dst_len;
+        memcpy(dst, win->imePreeditBuf, n);
+    } else {
+        n = 0u;
+    }
+    return n;
+}
+
+uint32_t bpn_window_poll_ime_commit(uint64_t h, uint8_t *dst, size_t dst_len) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win || win->imeCommitLen == 0u) return 0u;
+    uint32_t n = win->imeCommitLen;
+    if (dst && dst_len > 0u) {
+        if ((size_t)n > dst_len) n = (uint32_t)dst_len;
+        memcpy(dst, win->imeCommitBuf, n);
+    } else {
+        n = 0u;
+    }
+    win->imeCommitLen = 0u;
+    return n;
+}
+
+uint32_t bpn_window_touch_count(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win) return 0u;
+    uint32_t c = 0u;
+    for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
+        if (win->touches[i].active) c++;
+    }
+    return c;
+}
+
+uint64_t bpn_window_touch_get(uint64_t h, uint32_t idx, float *out_data, size_t out_len) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win) return 0ull;
+    uint32_t seen = 0u;
+    for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
+        if (!win->touches[i].active) continue;
+        if (seen == idx) {
+            if (out_data && out_len >= 4u) {
+                out_data[0] = win->touches[i].x;
+                out_data[1] = win->touches[i].y;
+                out_data[2] = win->touches[i].pressure;
+                out_data[3] = (float)win->touches[i].phase;
+            }
+            return win->touches[i].id;
+        }
+        seen++;
+    }
+    return 0ull;
 }
 
 float bpn_window_mouse_x(uint64_t h) { return h ? ((BpnWindow *)h)->mouseX : 0; }

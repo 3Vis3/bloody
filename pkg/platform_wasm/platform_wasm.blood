@@ -41,6 +41,32 @@ pub extern service WasmBridgeC {
 	fn storage_write_u32(word_idx: u32, val: u32) = "bloody_wasm_storage_write_u32"
 	fn cursor_set(style: u32) = "bloody_wasm_cursor_set"
 	fn cursor_get() -> u32 = "bloody_wasm_cursor_get"
+	fn touch_set(id: u32, x: f32, y: f32, phase: u32) = "bloody_wasm_touch_set"
+	fn touch_clear_ended() = "bloody_wasm_touch_clear_ended"
+	fn touch_clear_all() = "bloody_wasm_touch_clear_all"
+	fn touch_count() -> u32 = "bloody_wasm_touch_count"
+	fn touch_id(idx: u32) -> u32 = "bloody_wasm_touch_id"
+	fn touch_x(idx: u32) -> f32 = "bloody_wasm_touch_x"
+	fn touch_y(idx: u32) -> f32 = "bloody_wasm_touch_y"
+	fn touch_phase(idx: u32) -> u32 = "bloody_wasm_touch_phase"
+	fn gesture_add(pinch_delta: f32, rotate_rad: f32) = "bloody_wasm_gesture_add"
+	fn gesture_pinch() -> f32 = "bloody_wasm_gesture_pinch"
+	fn gesture_rotate() -> f32 = "bloody_wasm_gesture_rotate"
+	fn ime_preedit_ptr() -> u32 = "bloody_wasm_ime_preedit_ptr"
+	fn ime_preedit_cap() -> u32 = "bloody_wasm_ime_preedit_cap"
+	fn ime_set_preedit_len(len: u32, cursor_start: u32, cursor_end: u32) = "bloody_wasm_ime_set_preedit_len"
+	fn ime_preedit_write_byte(idx: u32, byte_val: u32) = "bloody_wasm_ime_preedit_write_byte"
+	fn ime_preedit_len() -> u32 = "bloody_wasm_ime_preedit_len"
+	fn ime_preedit_byte(idx: u32) -> u32 = "bloody_wasm_ime_preedit_byte"
+	fn ime_cursor_start() -> u32 = "bloody_wasm_ime_cursor_start"
+	fn ime_cursor_end() -> u32 = "bloody_wasm_ime_cursor_end"
+	fn ime_is_active() -> u32 = "bloody_wasm_ime_is_active"
+	fn ime_set_active(active: u32) = "bloody_wasm_ime_set_active"
+	fn ime_commit_push_byte(byte_val: u32) = "bloody_wasm_ime_commit_push_byte"
+	fn ime_commit_len() -> u32 = "bloody_wasm_ime_commit_len"
+	fn ime_commit_pop_byte() -> u32 = "bloody_wasm_ime_commit_pop_byte"
+	fn ime_commit_clear() = "bloody_wasm_ime_commit_clear"
+	fn ime_clear() = "bloody_wasm_ime_clear"
 }
 
 pub fn platform_wasm.slot_get() -> u64 needs { platform_wasm.WasmBridgeC } {
@@ -241,6 +267,130 @@ pub fn platform_wasm.set_cursor(style: u32) needs { platform_wasm.WasmBridgeC } 
 
 pub fn platform_wasm.get_cursor() -> u32 needs { platform_wasm.WasmBridgeC } {
 	platform_wasm.WasmBridgeC.cursor_get()
+}
+
+// ---- Multi-touch, gestures, and IME bridge ----
+
+pub fn platform_wasm.write_touch(pt: input.TouchPoint) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.touch_set(pt.id.to_u32(), pt.x, pt.y, pt.phase.to_u32())
+}
+
+pub fn platform_wasm.read_touches() -> Vec<input.TouchPoint> needs { platform_wasm.WasmBridgeC } {
+	let n = platform_wasm.WasmBridgeC.touch_count()
+	let out: Vec<input.TouchPoint> = []
+	for i in 0u32..n {
+		out.push(input.TouchPoint {
+			id: platform_wasm.WasmBridgeC.touch_id(i).to_u64(),
+			x: platform_wasm.WasmBridgeC.touch_x(i),
+			y: platform_wasm.WasmBridgeC.touch_y(i),
+			pressure: 1.0f32,
+			phase: input.touch_phase_from_u32(platform_wasm.WasmBridgeC.touch_phase(i)),
+		})
+	}
+	out
+}
+
+pub fn platform_wasm.clear_ended_touches() needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.touch_clear_ended()
+}
+
+pub fn platform_wasm.clear_all_touches() needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.touch_clear_all()
+}
+
+pub fn platform_wasm.add_gesture_delta(pinch_delta: f32, rotate_rad: f32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.gesture_add(pinch_delta, rotate_rad)
+}
+
+pub fn platform_wasm.read_gesture_pinch() -> f32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.gesture_pinch()
+}
+
+pub fn platform_wasm.read_gesture_rotate() -> f32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.gesture_rotate()
+}
+
+pub fn platform_wasm.ime_preedit_ptr() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.ime_preedit_ptr()
+}
+
+pub fn platform_wasm.ime_preedit_cap() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.ime_preedit_cap()
+}
+
+pub fn platform_wasm.write_ime_preedit(text: str, cursor_start: u32, cursor_end: u32) needs { platform_wasm.WasmBridgeC } {
+	let cap = platform_wasm.WasmBridgeC.ime_preedit_cap()
+	let bytes = std.bytes.of_str(text)
+	let n = if bytes.len() > cap.to_u64() { cap } else { bytes.len().to_u32() }
+	for i in 0u32..n {
+		platform_wasm.WasmBridgeC.ime_preedit_write_byte(i, bytes[i.to_u64()].to_u32())
+	}
+	platform_wasm.WasmBridgeC.ime_set_preedit_len(n, cursor_start, cursor_end)
+}
+
+pub fn platform_wasm.read_ime_preedit() -> str needs { platform_wasm.WasmBridgeC } {
+	let n = platform_wasm.WasmBridgeC.ime_preedit_len()
+	if n == 0u32 { return "" }
+	let buf: Vec<u8> = Vec.with_capacity<u8>(n.to_u64())
+	for i in 0u32..n {
+		buf.push(platform_wasm.WasmBridgeC.ime_preedit_byte(i).to_u8())
+	}
+	try { buf.to_str()? } catch { std.Malformed { .. } => "<utf8-error>" }
+}
+
+pub fn platform_wasm.ime_cursor_range() -> (u32, u32) needs { platform_wasm.WasmBridgeC } {
+	(platform_wasm.WasmBridgeC.ime_cursor_start(), platform_wasm.WasmBridgeC.ime_cursor_end())
+}
+
+pub fn platform_wasm.ime_is_active() -> bool needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.ime_is_active() != 0u32
+}
+
+pub fn platform_wasm.set_ime_active(active: bool) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.ime_set_active(if active { 1u32 } else { 0u32 })
+}
+
+pub fn platform_wasm.push_ime_commit(text: str) needs { platform_wasm.WasmBridgeC } {
+	let bytes = std.bytes.of_str(text)
+	for i in 0..bytes.len() {
+		platform_wasm.WasmBridgeC.ime_commit_push_byte(bytes[i].to_u32())
+	}
+}
+
+pub fn platform_wasm.drain_ime_commit() -> str needs { platform_wasm.WasmBridgeC } {
+	let n = platform_wasm.WasmBridgeC.ime_commit_len()
+	if n == 0u32 { return "" }
+	let buf: Vec<u8> = Vec.with_capacity<u8>(n.to_u64())
+	for _ in 0u32..n {
+		buf.push(platform_wasm.WasmBridgeC.ime_commit_pop_byte().to_u8())
+	}
+	try { buf.to_str()? } catch { std.Malformed { .. } => "<utf8-error>" }
+}
+
+pub fn platform_wasm.clear_ime() needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.ime_clear()
+}
+
+/// Synchronizes current Wasm IME bridge preedit/commit state into a deterministic `input.ImeState`.
+pub fn platform_wasm.sync_ime_state(mut st: input.ImeState) needs { platform_wasm.WasmBridgeC } {
+	let active = platform_wasm.ime_is_active()
+	let pre = platform_wasm.read_ime_preedit()
+	let (cs, ce) = platform_wasm.ime_cursor_range()
+	let committed = platform_wasm.drain_ime_commit()
+	if active && !st.enabled {
+		st.apply_ime_event(input.ImeEvent.Enabled)
+	}
+	if pre != "" {
+		st.apply_ime_event(input.ImeEvent.Preedit { text: pre, cursor_start: cs, cursor_end: ce })
+	} else if st.preedit != "" && committed == "" {
+		st.apply_ime_event(input.ImeEvent.Preedit { text: "", cursor_start: 0u32, cursor_end: 0u32 })
+	}
+	if committed != "" {
+		st.apply_ime_event(input.ImeEvent.Commit { text: committed })
+	}
+	if !active && st.enabled {
+		st.apply_ime_event(input.ImeEvent.Disabled)
+	}
 }
 
 // ---- Audio event ring bridge ----
@@ -444,5 +594,58 @@ test "platform_wasm slot, gamepad bridge, rumble, and command buffer" {
 		assert(steps == 3u32)
 		let a = platform_wasm.FixedTimestep.alpha(mut_ft)
 		assert(a >= 0.0f32 && a < 1.0f32)
+	}
+}
+
+test "platform_wasm multi-touch, pinch/rotate gestures, and IME UTF-8 preedit/commit bridge" {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.clear_all_touches()
+		platform_wasm.clear_ime()
+
+		// Multi-touch up to 10 touches
+		platform_wasm.write_touch(input.TouchPoint { id: 1u64, x: 10.0f32, y: 20.0f32, phase: input.TouchPhase.Started })
+		platform_wasm.write_touch(input.TouchPoint { id: 2u64, x: 50.0f32, y: 80.0f32, phase: input.TouchPhase.Moved })
+		let ts = platform_wasm.read_touches()
+		assert(ts.len() == 2u64)
+		assert(ts[0].id == 1u64 && ts[0].x == 10.0f32 && ts[0].y == 20.0f32 && ts[0].phase == input.TouchPhase.Started)
+		assert(ts[1].id == 2u64 && ts[1].x == 50.0f32 && ts[1].y == 80.0f32 && ts[1].phase == input.TouchPhase.Moved)
+
+		// Ending touch 1 and clearing ended touches leaves touch 2
+		platform_wasm.write_touch(input.TouchPoint { id: 1u64, x: 10.0f32, y: 20.0f32, phase: input.TouchPhase.Ended })
+		platform_wasm.clear_ended_touches()
+		let ts2 = platform_wasm.read_touches()
+		assert(ts2.len() == 1u64 && ts2[0].id == 2u64)
+		platform_wasm.clear_all_touches()
+		assert(platform_wasm.read_touches().len() == 0u64)
+
+		// Pinch / Rotate gesture deltas accumulate and reset on read
+		platform_wasm.add_gesture_delta(0.15f32, 0.25f32)
+		platform_wasm.add_gesture_delta(0.10f32, -0.05f32)
+		assert(std.f32.abs(platform_wasm.read_gesture_pinch() - 0.25f32) < 0.001f32)
+		assert(std.f32.abs(platform_wasm.read_gesture_rotate() - 0.20f32) < 0.001f32)
+		assert(platform_wasm.read_gesture_pinch() == 0.0f32)
+		assert(platform_wasm.read_gesture_rotate() == 0.0f32)
+
+		// IME preedit + commit UTF-8 ring synced to input.ImeState
+		assert(platform_wasm.ime_preedit_ptr() != 0u32)
+		assert(platform_wasm.ime_preedit_cap() == 256u32)
+		let ime = input.ImeState.new()
+		platform_wasm.write_ime_preedit("kanji", 1u32, 5u32)
+		assert(platform_wasm.ime_is_active())
+		assert(platform_wasm.read_ime_preedit() == "kanji")
+		let (cs, ce) = platform_wasm.ime_cursor_range()
+		assert(cs == 1u32 && ce == 5u32)
+		platform_wasm.sync_ime_state(mut ime)
+		assert(ime.is_composing() && ime.preedit == "kanji" && ime.cursor_start == 1u32 && ime.cursor_end == 5u32)
+
+		// Commit UTF-8 text and end composition
+		platform_wasm.set_ime_active(false)
+		platform_wasm.push_ime_commit("漢字")
+		platform_wasm.sync_ime_state(mut ime)
+		assert(!ime.enabled && !ime.is_composing())
+		assert(ime.take_committed_text() == "漢字")
+		assert(platform_wasm.drain_ime_commit() == "")
+
+		platform_wasm.clear_ime()
 	}
 }

@@ -32,6 +32,13 @@ pub const audio_native.BUS_MUSIC: u32 = 1u32
 pub const audio_native.BUS_VOICE: u32 = 2u32
 pub const audio_native.BUS_AMBIENT: u32 = 3u32
 
+pub const audio_native.BACKEND_HEADLESS: u32 = 0u32
+pub const audio_native.BACKEND_PIPEWIRE: u32 = 1u32
+pub const audio_native.BACKEND_ALSA: u32 = 2u32
+pub const audio_native.BACKEND_COREAUDIO: u32 = 3u32
+pub const audio_native.BACKEND_WINMM: u32 = 4u32
+pub const audio_native.BACKEND_WASAPI: u32 = 5u32
+
 pub fn audio_native.device_init(open_hardware: bool) -> u64 needs { audio_native.AudioShim } {
 	audio_native.AudioShim.init(if open_hardware { 1u32 } else { 0u32 })
 }
@@ -44,15 +51,19 @@ pub fn audio_native.has_hardware_output(dev: u64) -> bool needs { audio_native.A
 	audio_native.AudioShim.has_hardware(dev) != 0u32
 }
 
-pub fn audio_native.backend_name(dev: u64) -> str needs { audio_native.AudioShim } {
-	match audio_native.AudioShim.backend_code(dev) {
-		1u32 => "pipewire/pulse",
-		2u32 => "alsa",
-		3u32 => "coreaudio",
-		4u32 => "winmm",
-		5u32 => "wasapi",
+pub fn audio_native.backend_name_for_code(code: u32) -> str {
+	match code {
+		audio_native.BACKEND_PIPEWIRE => "pipewire/pulse",
+		audio_native.BACKEND_ALSA => "alsa",
+		audio_native.BACKEND_COREAUDIO => "coreaudio",
+		audio_native.BACKEND_WINMM => "winmm",
+		audio_native.BACKEND_WASAPI => "wasapi",
 		_ => "headless",
 	}
+}
+
+pub fn audio_native.backend_name(dev: u64) -> str needs { audio_native.AudioShim } {
+	audio_native.backend_name_for_code(audio_native.AudioShim.backend_code(dev))
 }
 
 pub fn audio_native.set_bus_gain(dev: u64, bus: u32, gain: f32) needs { audio_native.AudioShim } {
@@ -479,5 +490,30 @@ test "audio_native honors PlayDesc.bus, voice stealing, 256 clip slots, live voi
 			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
 			assert(pcm[0] == 0.0f32)
 		}
+	}
+}
+
+test "audio_native backend constants map cleanly to WASAPI, WinMM, CoreAudio, PipeWire, ALSA, and headless" {
+	assert(audio_native.BACKEND_HEADLESS == 0u32)
+	assert(audio_native.BACKEND_PIPEWIRE == 1u32)
+	assert(audio_native.BACKEND_ALSA == 2u32)
+	assert(audio_native.BACKEND_COREAUDIO == 3u32)
+	assert(audio_native.BACKEND_WINMM == 4u32)
+	assert(audio_native.BACKEND_WASAPI == 5u32)
+	assert(audio_native.backend_name_for_code(audio_native.BACKEND_HEADLESS) == "headless")
+	assert(audio_native.backend_name_for_code(audio_native.BACKEND_PIPEWIRE) == "pipewire/pulse")
+	assert(audio_native.backend_name_for_code(audio_native.BACKEND_ALSA) == "alsa")
+	assert(audio_native.backend_name_for_code(audio_native.BACKEND_COREAUDIO) == "coreaudio")
+	assert(audio_native.backend_name_for_code(audio_native.BACKEND_WINMM) == "winmm")
+	assert(audio_native.backend_name_for_code(audio_native.BACKEND_WASAPI) == "wasapi")
+	assert(audio_native.backend_name_for_code(99u32) == "headless")
+
+	provide { audio_native.AudioShim } {
+		let dev = audio_native.device_init(false)
+		assert(dev != 0u64)
+		defer audio_native.device_shutdown(dev)
+		assert(audio_native.AudioShim.backend_code(dev) == audio_native.BACKEND_HEADLESS)
+		assert(!audio_native.has_hardware_output(dev))
+		assert(audio_native.backend_name(dev) == "headless")
 	}
 }

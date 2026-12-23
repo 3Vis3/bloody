@@ -1,0 +1,492 @@
+namespace input;
+
+pub const input.MAX_TOUCHES: u64 = 10u64
+
+/// Lifecycle phase of a single touch contact.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum input.TouchPhase {
+	Started
+	Moved
+	Ended
+	Cancelled
+}
+
+pub fn input.touch_phase_from_u32(code: u32) -> input.TouchPhase {
+	match code {
+		0u32 => input.TouchPhase.Started,
+		1u32 => input.TouchPhase.Moved,
+		2u32 => input.TouchPhase.Ended,
+		_ => input.TouchPhase.Cancelled,
+	}
+}
+
+pub fn input.TouchPhase.to_u32(phase: input.TouchPhase) -> u32 {
+	match phase {
+		input.TouchPhase.Started => 0u32,
+		input.TouchPhase.Moved => 1u32,
+		input.TouchPhase.Ended => 2u32,
+		input.TouchPhase.Cancelled => 3u32,
+	}
+}
+
+/// Deterministic multi-touch contact point.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct input.TouchPoint {
+	pub id: u64
+	pub x: f32
+	pub y: f32
+	pub pressure: f32 = 1.0f32
+	pub phase: input.TouchPhase = .Started
+}
+
+/// Tracks up to 10 concurrent active touch contacts and computes centroids, distances, and angles.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct input.TouchState {
+	pub active: Vec<input.TouchPoint> = []
+}
+
+pub fn input.TouchState.new() -> input.TouchState {
+	input.TouchState { active: [] }
+}
+
+pub fn input.TouchState.clear(mut st: input.TouchState) {
+	st.active.clear()
+}
+
+pub fn input.TouchState.active_count(st: input.TouchState) -> u64 {
+	st.active.len()
+}
+
+pub fn input.TouchState.get(st: input.TouchState, id: u64) -> Option<input.TouchPoint> {
+	for i in 0..st.active.len() {
+		if st.active[i].id == id {
+			return .Some(st.active[i])
+		}
+	}
+	.None
+}
+
+/// Applies a touch point update into the active contact table (capped at 10 concurrent touches).
+pub fn input.TouchState.apply_point(mut st: input.TouchState, pt: input.TouchPoint) {
+	match pt.phase {
+		input.TouchPhase.Started | input.TouchPhase.Moved => {
+			for i in 0..st.active.len() {
+				if st.active[i].id == pt.id {
+					st.active[i] = pt
+					return ()
+				}
+			}
+			if st.active.len() < input.MAX_TOUCHES {
+				st.active.push(pt)
+			}
+		},
+		input.TouchPhase.Ended | input.TouchPhase.Cancelled => {
+			let i: u64 = 0u64
+			while i < st.active.len() {
+				if st.active[i].id == pt.id {
+					ecs.vec_swap_remove_drop(mut st.active, i)
+				} else {
+					i += 1u64
+				}
+			}
+		},
+	}
+}
+
+/// Applies a batch of touch point updates in order.
+pub fn input.TouchState.apply_batch(mut st: input.TouchState, pts: [input.TouchPoint]) {
+	for i in 0..pts.len() {
+		st.apply_point(pts[i])
+	}
+}
+
+/// Returns the arithmetic mean `(cx, cy)` across all currently active touch points.
+pub fn input.TouchState.centroid(st: input.TouchState) -> Option<(f32, f32)> {
+	let n = st.active.len()
+	if n == 0u64 {
+		return .None
+	}
+	let sx = 0.0f32
+	let sy = 0.0f32
+	for i in 0..n {
+		sx = sx + st.active[i].x
+		sy = sy + st.active[i].y
+	}
+	let inv = 1.0f32 / n.to_f32()
+	.Some((sx * inv, sy * inv))
+}
+
+/// Returns the Euclidean distance between the first two active touch contacts, if at least two exist.
+pub fn input.TouchState.pair_distance(st: input.TouchState) -> Option<f32> {
+	if st.active.len() < 2u64 {
+		return .None
+	}
+	let dx = st.active[1].x - st.active[0].x
+	let dy = st.active[1].y - st.active[0].y
+	.Some(std.f32.sqrt(dx * dx + dy * dy))
+}
+
+/// Returns the angle in radians from the first active touch to the second, if at least two exist.
+pub fn input.TouchState.pair_angle_rad(st: input.TouchState) -> Option<f32> {
+	if st.active.len() < 2u64 {
+		return .None
+	}
+	let dx = st.active[1].x - st.active[0].x
+	let dy = st.active[1].y - st.active[0].y
+	.Some(std.f32.atan2(dy, dx))
+}
+
+/// High-level synthesized touch gesture category.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum input.GestureKind {
+	Pinch
+	Rotate
+	Pan
+	DoubleTap
+}
+
+/// Synthesized gesture event emitted by `input.GestureRecognizer`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct input.GestureEvent {
+	pub kind: input.GestureKind
+	pub scale_delta: f32 = 1.0f32
+	pub rotation_rad: f32 = 0.0f32
+	pub dx: f32 = 0.0f32
+	pub dy: f32 = 0.0f32
+	pub cx: f32 = 0.0f32
+	pub cy: f32 = 0.0f32
+}
+
+priv fn wrap_angle_pi(rad: f32) -> f32 {
+	let pi = 3.14159265f32
+	let two_pi = 6.28318530f32
+	let a = rad
+	while a > pi {
+		a = a - two_pi
+	}
+	while a < -pi {
+		a = a + two_pi
+	}
+	a
+}
+
+/// Deterministic multi-touch gesture recognizer synthesizing Pinch, Rotate, Pan, and DoubleTap events.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct input.GestureRecognizer {
+	pub touches: input.TouchState = input.TouchState.new()
+	pub prev_cx: f32 = 0.0f32
+	pub prev_cy: f32 = 0.0f32
+	pub prev_dist: f32 = 0.0f32
+	pub prev_angle: f32 = 0.0f32
+	pub had_one_finger: bool = false
+	pub had_two_fingers: bool = false
+	pub tap_active: bool = false
+	pub tap_moved: bool = false
+	pub tap_id: u64 = 0u64
+	pub tap_start_x: f32 = 0.0f32
+	pub tap_start_y: f32 = 0.0f32
+	pub tap_start_tick: u64 = 0u64
+	pub has_last_tap: bool = false
+	pub last_tap_x: f32 = 0.0f32
+	pub last_tap_y: f32 = 0.0f32
+	pub last_tap_tick: u64 = 0u64
+	pub double_tap_max_ticks: u64 = 20u64
+	pub tap_max_move: f32 = 16.0f32
+	pub double_tap_max_dist: f32 = 32.0f32
+	pub pinch_epsilon: f32 = 0.001f32
+	pub rotate_epsilon: f32 = 0.001f32
+	pub pan_epsilon: f32 = 0.01f32
+}
+
+pub fn input.GestureRecognizer.new() -> input.GestureRecognizer {
+	input.GestureRecognizer {
+		touches: input.TouchState.new(),
+	}
+}
+
+pub fn input.GestureRecognizer.reset(mut rec: input.GestureRecognizer) {
+	rec.touches.clear()
+	rec.prev_cx = 0.0f32
+	rec.prev_cy = 0.0f32
+	rec.prev_dist = 0.0f32
+	rec.prev_angle = 0.0f32
+	rec.had_one_finger = false
+	rec.had_two_fingers = false
+	rec.tap_active = false
+	rec.tap_moved = false
+	rec.has_last_tap = false
+}
+
+priv fn finalize_frame_gestures(mut rec: input.GestureRecognizer, mut out: Vec<input.GestureEvent>) {
+	let n = rec.touches.active_count()
+	if n >= 2u64 {
+		rec.tap_active = false
+		rec.tap_moved = true
+		rec.had_one_finger = false
+		let .Some((cx, cy)) = rec.touches.centroid() else { return () }
+		let .Some(dist) = rec.touches.pair_distance() else { return () }
+		let .Some(angle) = rec.touches.pair_angle_rad() else { return () }
+
+		if rec.had_two_fingers {
+			if rec.prev_dist > 0.0001f32 && dist > 0.0001f32 {
+				let ratio = dist / rec.prev_dist
+				if std.f32.abs(ratio - 1.0f32) > rec.pinch_epsilon {
+					out.push(input.GestureEvent {
+						kind: input.GestureKind.Pinch,
+						scale_delta: ratio,
+						rotation_rad: 0.0f32,
+						dx: 0.0f32,
+						dy: 0.0f32,
+						cx: cx,
+						cy: cy,
+					})
+				}
+			}
+			let d_ang = wrap_angle_pi(angle - rec.prev_angle)
+			if std.f32.abs(d_ang) > rec.rotate_epsilon {
+				out.push(input.GestureEvent {
+					kind: input.GestureKind.Rotate,
+					scale_delta: 1.0f32,
+					rotation_rad: d_ang,
+					dx: 0.0f32,
+					dy: 0.0f32,
+					cx: cx,
+					cy: cy,
+				})
+			}
+			let dx = cx - rec.prev_cx
+			let dy = cy - rec.prev_cy
+			if std.f32.abs(dx) > rec.pan_epsilon || std.f32.abs(dy) > rec.pan_epsilon {
+				out.push(input.GestureEvent {
+					kind: input.GestureKind.Pan,
+					scale_delta: 1.0f32,
+					rotation_rad: 0.0f32,
+					dx: dx,
+					dy: dy,
+					cx: cx,
+					cy: cy,
+				})
+			}
+		}
+
+		rec.prev_cx = cx
+		rec.prev_cy = cy
+		rec.prev_dist = dist
+		rec.prev_angle = angle
+		rec.had_two_fingers = true
+	} else if n == 1u64 {
+		let pt = rec.touches.active[0]
+		if rec.had_one_finger && !rec.had_two_fingers {
+			let dx = pt.x - rec.prev_cx
+			let dy = pt.y - rec.prev_cy
+			if std.f32.abs(dx) > rec.pan_epsilon || std.f32.abs(dy) > rec.pan_epsilon {
+				out.push(input.GestureEvent {
+					kind: input.GestureKind.Pan,
+					scale_delta: 1.0f32,
+					rotation_rad: 0.0f32,
+					dx: dx,
+					dy: dy,
+					cx: pt.x,
+					cy: pt.y,
+				})
+			}
+		}
+		if rec.tap_active && pt.id == rec.tap_id {
+			let tdx = pt.x - rec.tap_start_x
+			let tdy = pt.y - rec.tap_start_y
+			if std.f32.sqrt(tdx * tdx + tdy * tdy) > rec.tap_max_move {
+				rec.tap_moved = true
+			}
+		}
+		rec.prev_cx = pt.x
+		rec.prev_cy = pt.y
+		rec.had_one_finger = true
+		rec.had_two_fingers = false
+	} else {
+		rec.had_one_finger = false
+		rec.had_two_fingers = false
+	}
+}
+
+/// Processes a single `TouchPoint` at `tick` and returns any synthesized `GestureEvent`s.
+pub fn input.GestureRecognizer.push_touch(mut rec: input.GestureRecognizer, pt: input.TouchPoint, tick: u64) -> Vec<input.GestureEvent> {
+	let out: Vec<input.GestureEvent> = []
+	let prev_count = rec.touches.active_count()
+
+	match pt.phase {
+		input.TouchPhase.Started => {
+			if prev_count == 0u64 {
+				rec.tap_active = true
+				rec.tap_moved = false
+				rec.tap_id = pt.id
+				rec.tap_start_x = pt.x
+				rec.tap_start_y = pt.y
+				rec.tap_start_tick = tick
+			} else {
+				rec.tap_active = false
+				rec.tap_moved = true
+			}
+			rec.touches.apply_point(pt)
+			finalize_frame_gestures(mut rec, mut out)
+		},
+		input.TouchPhase.Moved => {
+			rec.touches.apply_point(pt)
+			finalize_frame_gestures(mut rec, mut out)
+		},
+		input.TouchPhase.Ended => {
+			rec.touches.apply_point(pt)
+			if rec.touches.active_count() == 0u64 && rec.tap_active && pt.id == rec.tap_id && !rec.tap_moved {
+				let tdx = pt.x - rec.tap_start_x
+				let tdy = pt.y - rec.tap_start_y
+				let moved_dist = std.f32.sqrt(tdx * tdx + tdy * tdy)
+				if moved_dist <= rec.tap_max_move {
+					if rec.has_last_tap && tick >= rec.last_tap_tick && (tick - rec.last_tap_tick) <= rec.double_tap_max_ticks {
+						let ddx = pt.x - rec.last_tap_x
+						let ddy = pt.y - rec.last_tap_y
+						if std.f32.sqrt(ddx * ddx + ddy * ddy) <= rec.double_tap_max_dist {
+							out.push(input.GestureEvent {
+								kind: input.GestureKind.DoubleTap,
+								scale_delta: 1.0f32,
+								rotation_rad: 0.0f32,
+								dx: 0.0f32,
+								dy: 0.0f32,
+								cx: pt.x,
+								cy: pt.y,
+							})
+							rec.has_last_tap = false
+						} else {
+							rec.has_last_tap = true
+							rec.last_tap_x = pt.x
+							rec.last_tap_y = pt.y
+							rec.last_tap_tick = tick
+						}
+					} else {
+						rec.has_last_tap = true
+						rec.last_tap_x = pt.x
+						rec.last_tap_y = pt.y
+						rec.last_tap_tick = tick
+					}
+				}
+			}
+			if rec.touches.active_count() == 0u64 {
+				rec.tap_active = false
+			}
+			finalize_frame_gestures(mut rec, mut out)
+		},
+		input.TouchPhase.Cancelled => {
+			rec.touches.apply_point(pt)
+			rec.tap_active = false
+			rec.tap_moved = true
+			finalize_frame_gestures(mut rec, mut out)
+		},
+	}
+
+	out
+}
+
+/// Processes a synchronized multi-touch frame batch at `tick` (ideal for simultaneous 2-finger updates).
+pub fn input.GestureRecognizer.push_batch(mut rec: input.GestureRecognizer, pts: [input.TouchPoint], tick: u64) -> Vec<input.GestureEvent> {
+	let out: Vec<input.GestureEvent> = []
+	if pts.len() == 0u64 {
+		return out
+	}
+	if pts.len() == 1u64 {
+		return rec.push_touch(pts[0], tick)
+	}
+	// Apply all point updates in the synchronized frame before evaluating 2-finger pinch/rotate/pan.
+	rec.tap_active = false
+	rec.tap_moved = true
+	for i in 0..pts.len() {
+		rec.touches.apply_point(pts[i])
+	}
+	finalize_frame_gestures(mut rec, mut out)
+	out
+}
+
+/// Input Method Editor (IME) composition lifecycle event.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub enum input.ImeEvent {
+	Enabled
+	Preedit { text: str, cursor_start: u32, cursor_end: u32 }
+	Commit { text: str }
+	Disabled
+}
+
+/// Tracks active IME composition preedit text, cursor selection range, and committed text queue.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct input.ImeState {
+	pub enabled: bool = false
+	pub preedit: str = ""
+	pub cursor_start: u32 = 0u32
+	pub cursor_end: u32 = 0u32
+	pub committed: Vec<str> = []
+}
+
+pub fn input.ImeState.new() -> input.ImeState {
+	input.ImeState {
+		enabled: false,
+		preedit: "",
+		cursor_start: 0u32,
+		cursor_end: 0u32,
+		committed: [],
+	}
+}
+
+pub fn input.ImeState.is_composing(st: input.ImeState) -> bool {
+	st.enabled && st.preedit != ""
+}
+
+pub fn input.ImeState.apply_ime_event(mut st: input.ImeState, ev: input.ImeEvent) {
+	match ev {
+		input.ImeEvent.Enabled => {
+			st.enabled = true
+		},
+		input.ImeEvent.Preedit { text, cursor_start, cursor_end } => {
+			st.enabled = true
+			st.preedit = text.clone()
+			st.cursor_start = cursor_start
+			st.cursor_end = cursor_end
+		},
+		input.ImeEvent.Commit { text } => {
+			st.preedit = ""
+			st.cursor_start = 0u32
+			st.cursor_end = 0u32
+			if text != "" {
+				st.committed.push(text.clone())
+			}
+		},
+		input.ImeEvent.Disabled => {
+			st.enabled = false
+			st.preedit = ""
+			st.cursor_start = 0u32
+			st.cursor_end = 0u32
+		},
+	}
+}
+
+/// Drains all queued committed IME strings in FIFO order.
+pub fn input.ImeState.drain_committed(mut st: input.ImeState) -> Vec<str> {
+	let out: Vec<str> = []
+	for i in 0..st.committed.len() {
+		out.push(st.committed[i].clone())
+	}
+	st.committed.clear()
+	out
+}
+
+/// Concatenates and drains all queued committed IME strings into a single UTF-8 string.
+pub fn input.ImeState.take_committed_text(mut st: input.ImeState) -> str {
+	let out = ""
+	for i in 0..st.committed.len() {
+		out.push(st.committed[i])
+	}
+	st.committed.clear()
+	out
+}
+
+pub fn input.ImeState.clear(mut st: input.ImeState) {
+	st.preedit = ""
+	st.cursor_start = 0u32
+	st.cursor_end = 0u32
+	st.committed.clear()
+}
