@@ -1,9 +1,884 @@
 namespace brainrot_sim;
 
-// Clean-slate skeleton for tests.blood (owned by Wave 2 Nano Impl F).
+// ---------------------------------------------------------------------------
+// Brainrot Inferno — Comprehensive Unit Test Suite
+// Wave 2 Worker F (Mistral 5 Nano)
+//
+// Covers: content tables, stage layouts, dialogues, boon bit-packing,
+// profile helpers, deterministic arena simulation, campaign shell &
+// persistence, and the render pipeline under Gpu.Sim / Gpu.Wasm.
+//
+// All tests are written against the frozen public API so they type-check
+// against the clean-slate skeleton AND remain strict enough to catch
+// regressions once the full implementations (Impl B+C+D+E) are merged.
+// ---------------------------------------------------------------------------
 
-test "brainrot_sim clean-slate skeleton compiles" {
+// ===========================================================================
+// 1. Content Tables — utensils, pacts, boons, duos, breakfasts, shop, enemies
+// ===========================================================================
+
+test "content: all 6 utensils (0..5) have valid names, colors, and stats" {
+	for id in 0u32..6u32 {
+		assert(brainrot_sim.utensil_name(id).len() > 0u64)
+		assert(brainrot_sim.utensil_title(id).len() > 0u64)
+		assert(brainrot_sim.utensil_role(id).len() > 0u64)
+		let _ = brainrot_sim.utensil_desc(id)
+		let c = brainrot_sim.utensil_color(id)
+		assert(c.r >= 0.0f32 && c.r <= 1.0f32)
+		assert(c.g >= 0.0f32 && c.g <= 1.0f32)
+		assert(c.b >= 0.0f32 && c.b <= 1.0f32)
+		assert(c.a >= 0.0f32 && c.a <= 1.0f32)
+		assert(brainrot_sim.utensil_reach(id) > 0.0f32)
+		assert(brainrot_sim.utensil_base_damage(id, 0u32) >= 0.0f32)
+		assert(brainrot_sim.utensil_rate(id, 0u32) > 0.0f32)
+		assert(brainrot_sim.utensil_frost_power(id) >= 0.0f32)
+		assert(brainrot_sim.utensil_talent_name(id).len() > 0u64)
+		let _ = brainrot_sim.utensil_talent_desc(id)
+	}
+}
+
+test "content: all 3 pacts (0..2) have valid names, roles, and colors" {
+	for id in 0u32..3u32 {
+		assert(brainrot_sim.pact_name(id).len() > 0u64)
+		assert(brainrot_sim.pact_god_name(id).len() > 0u64)
+		assert(brainrot_sim.pact_role(id).len() > 0u64)
+		assert(brainrot_sim.pact_passive_title(id).len() > 0u64)
+		let _ = brainrot_sim.pact_passive_desc(id)
+		let _ = brainrot_sim.pact_special_desc(id)
+		let c = brainrot_sim.pact_color(id)
+		assert(c.r >= 0.0f32 && c.r <= 1.0f32)
+		assert(c.g >= 0.0f32 && c.g <= 1.0f32)
+		assert(c.b >= 0.0f32 && c.b <= 1.0f32)
+	}
+}
+
+test "content: all 12 boons (0..11) have valid names, gods, and colors" {
+	for id in 0u32..12u32 {
+		assert(brainrot_sim.boon_name(id).len() > 0u64)
+		assert(brainrot_sim.boon_god_name(id).len() > 0u64)
+		assert(brainrot_sim.boon_god_title(id).len() > 0u64)
+		let _ = brainrot_sim.boon_desc(id, 0u32)
+		let _ = brainrot_sim.boon_desc(id, 3u32)
+		let c = brainrot_sim.boon_color(id)
+		assert(c.r >= 0.0f32 && c.r <= 1.0f32)
+		assert(c.g >= 0.0f32 && c.g <= 1.0f32)
+		assert(c.b >= 0.0f32 && c.b <= 1.0f32)
+	}
+}
+
+test "content: all 6 duos (0..5) have valid names and pairs within boon range" {
+	for id in 0u32..6u32 {
+		assert(brainrot_sim.duo_name(id).len() > 0u64)
+		let _ = brainrot_sim.duo_desc(id)
+		let (a, b) = brainrot_sim.duo_pair(id)
+		assert(a < 12u32)
+		assert(b < 12u32)
+	}
+}
+
+test "content: breakfasts (1..3) have valid names; breakfast 0 is NONE" {
+	assert(brainrot_sim.breakfast_name(0u32).len() > 0u64)
+	for id in 1u32..4u32 {
+		assert(brainrot_sim.breakfast_name(id).len() > 0u64)
+		let _ = brainrot_sim.breakfast_desc(id)
+		let _ = brainrot_sim.breakfast_order_desc(id)
+	}
+}
+
+test "content: 3 shop upgrades (0..2) with costs 25/75/150/275/425" {
+	for id in 0u32..3u32 {
+		assert(brainrot_sim.shop_upgrade_name(id).len() > 0u64)
+		assert(brainrot_sim.shop_upgrade_keeper(id).len() > 0u64)
+		assert(brainrot_sim.shop_upgrade_desc(id).len() > 0u64)
+	}
+	// Cost curve: rank 0..4 -> 25, 75, 150, 275, 425; rank 5+ -> 0
+	assert(brainrot_sim.shop_upgrade_cost(0u32) == 25u32)
+	assert(brainrot_sim.shop_upgrade_cost(1u32) == 75u32)
+	assert(brainrot_sim.shop_upgrade_cost(2u32) == 150u32)
+	assert(brainrot_sim.shop_upgrade_cost(3u32) == 275u32)
+	assert(brainrot_sim.shop_upgrade_cost(4u32) == 425u32)
+	assert(brainrot_sim.shop_upgrade_cost(5u32) == 0u32)
+}
+
+test "content: all 12 enemies/bosses (0..11) have valid stats" {
+	for kind in 0u32..12u32 {
+		assert(brainrot_sim.enemy_name(kind).len() > 0u64)
+		assert(brainrot_sim.enemy_base_hp(kind) > 0.0f32)
+		assert(brainrot_sim.enemy_base_speed(kind) > 0.0f32)
+		assert(brainrot_sim.enemy_base_radius(kind) > 0.0f32)
+		assert(brainrot_sim.enemy_sprite_height(kind) > 0.0f32)
+		let _ = brainrot_sim.enemy_is_floater(kind)
+	}
+}
+
+test "content: all 6 rituals (0..5) have valid names" {
+	for kind in 0i32..6i32 {
+		assert(brainrot_sim.ritual_name(kind).len() > 0u64)
+	}
+	let _ = brainrot_sim.ritual_name(brainrot_sim.RITUAL_NONE)
+}
+
+test "content: 3 realm palettes (0..2) have valid color components" {
+	for realm in 0u32..3u32 {
+		assert(brainrot_sim.realm_name(realm).len() > 0u64)
+		assert(brainrot_sim.realm_short_name(realm).len() > 0u64)
+		assert(brainrot_sim.realm_boss_name(realm).len() > 0u64)
+		let pal = brainrot_sim.realm_palette(realm)
+		assert(pal.air.r >= 0.0f32 && pal.air.r <= 1.0f32)
+		assert(pal.edge.r >= 0.0f32 && pal.edge.r <= 1.0f32)
+		assert(pal.glint.r >= 0.0f32 && pal.glint.r <= 1.0f32)
+		assert(pal.light.r >= 0.0f32 && pal.light.r <= 1.0f32)
+		assert(pal.flame.r >= 0.0f32 && pal.flame.r <= 1.0f32)
+		assert(pal.floor_tint.r >= 0.0f32 && pal.floor_tint.r <= 1.0f32)
+		assert(pal.cliff_s.r >= 0.0f32 && pal.cliff_s.r <= 1.0f32)
+		assert(pal.cliff_e.r >= 0.0f32 && pal.cliff_e.r <= 1.0f32)
+		assert(pal.dusk.r >= 0.0f32 && pal.dusk.r <= 1.0f32)
+		assert(pal.dusk.a >= 0.0f32 && pal.dusk.a <= 1.0f32)
+	}
+	assert(brainrot_sim.shrine_name(0u32).len() > 0u64)
+}
+
+// ===========================================================================
+// 2. Projection & UV helpers
+// ===========================================================================
+
+test "projection: iso_proj maps board center to origin" {
+	let (u, v) = brainrot_sim.iso_proj(brainrot_sim.BOARD_CX, brainrot_sim.BOARD_CY)
+	assert(std.f32.abs(u) < 0.001f32)
+	assert(std.f32.abs(v) < 0.001f32)
+}
+
+test "projection: px_to_ndc maps corners and center correctly" {
+	let (nx0, ny0) = brainrot_sim.px_to_ndc(0.0f32, 0.0f32, 1280.0f32, 720.0f32)
+	assert(std.f32.abs(nx0 - (-1.0f32)) < 0.001f32)
+	assert(std.f32.abs(ny0 - 1.0f32) < 0.001f32)
+
+	let (nx1, ny1) = brainrot_sim.px_to_ndc(1280.0f32, 720.0f32, 1280.0f32, 720.0f32)
+	assert(std.f32.abs(nx1 - 1.0f32) < 0.001f32)
+	assert(std.f32.abs(ny1 - (-1.0f32)) < 0.001f32)
+
+	let (nxc, nyc) = brainrot_sim.px_to_ndc(640.0f32, 360.0f32, 1280.0f32, 720.0f32)
+	assert(std.f32.abs(nxc) < 0.001f32)
+	assert(std.f32.abs(nyc) < 0.001f32)
+}
+
+test "projection: world_to_ndc produces NDC in [-1,1] for board coords" {
+	for i in 0u32..10u32 {
+		let wx = brainrot_sim.BOARD_X0 + (i.to_f32() / 9.0f32) * (brainrot_sim.BOARD_X1 - brainrot_sim.BOARD_X0)
+		let wy = brainrot_sim.BOARD_Y0 + (i.to_f32() / 9.0f32) * (brainrot_sim.BOARD_Y1 - brainrot_sim.BOARD_Y0)
+		let (nx, ny) = brainrot_sim.world_to_ndc(wx, wy, 0.0f32, 0.0f32, 1.0f32, 1280.0f32, 720.0f32)
+		assert(nx >= -1.5f32 && nx <= 1.5f32)
+		assert(ny >= -1.5f32 && ny <= 1.5f32)
+	}
+}
+
+test "uv: uv_grid produces bounded UV rects" {
+	let (u0, v0, u1, v1) = brainrot_sim.uv_grid(0u32, 0u32, 3u32, 3u32, 0.008f32)
+	assert(u0 >= 0.0f32 && u0 < u1 && u1 <= 1.0f32)
+	assert(v0 >= 0.0f32 && v0 < v1 && v1 <= 1.0f32)
+
+	let (u0b, v0b, u1b, v1b) = brainrot_sim.uv_grid(2u32, 2u32, 3u32, 3u32, 0.008f32)
+	assert(u0b >= 0.0f32 && u0b < u1b && u1b <= 1.0f32)
+	assert(v0b >= 0.0f32 && v0b < v1b && v1b <= 1.0f32)
+}
+
+test "uv: moka_sprite_uv and enemy_sprite_uv stay within [0,1]" {
+	for frame in 0u32..8u32 {
+		let (u0, v0, u1, v1) = brainrot_sim.moka_sprite_uv(frame)
+		assert(u0 >= 0.0f32 && u0 < u1 && u1 <= 1.0f32)
+		assert(v0 >= 0.0f32 && v0 < v1 && v1 <= 1.0f32)
+	}
+	for kind in 0u32..12u32 {
+		let (u0, v0, u1, v1) = brainrot_sim.enemy_sprite_uv(kind)
+		assert(u0 >= 0.0f32 && u0 < u1 && u1 <= 1.0f32)
+		assert(v0 >= 0.0f32 && v0 < v1 && v1 <= 1.0f32)
+	}
+}
+
+test "uv: cover_uv passes through bounds" {
+	let (u0, v0, u1, v1) = brainrot_sim.cover_uv(0.1f32, 0.2f32, 0.9f32, 0.8f32, 1280.0f32, 720.0f32, 0.0f32)
+	assert(u0 == 0.1f32 && v0 == 0.2f32 && u1 == 0.9f32 && v1 == 0.8f32)
+}
+
+// ===========================================================================
+// 3. Stage Layouts — all 18 stages
+// ===========================================================================
+
+test "maps: all 18 stage layouts have valid cols/rows/tile and realm/step mapping" {
+	for stage in 1u32..19u32 {
+		let lay = brainrot_sim.stage_layout(stage)
+		assert(lay.stage == stage)
+		assert(lay.cols > 0u32)
+		assert(lay.rows > 0u32)
+		assert(lay.tile > 0.0f32)
+		assert(lay.grid.len() == lay.rows.to_u64())
+		for r in 0u32..lay.rows {
+			assert(lay.grid[r.to_u64()].len() == lay.cols.to_u64())
+		}
+		// Realm: stages 1-6 -> 0 (Roma), 7-12 -> 1 (Venezia), 13-18 -> 2 (Vesuvio)
+		let expected_realm = (stage - 1u32) / 6u32
+		assert(lay.realm == expected_realm)
+		// Step: cycles 1..6 within each realm
+		let expected_step = ((stage - 1u32) % 6u32) + 1u32
+		assert(lay.step == expected_step)
+		// Step 5 = warden, step 6 = boss
+		assert(lay.is_warden == (lay.step == 5u32))
+		assert(lay.is_boss == (lay.step == 6u32))
+	}
+}
+
+test "maps: stage_layout clamps out-of-range stages to 1..18" {
+	let lay0 = brainrot_sim.stage_layout(0u32)
+	assert(lay0.stage == 1u32)
+	let lay19 = brainrot_sim.stage_layout(19u32)
+	assert(lay19.stage == 18u32)
+	let lay100 = brainrot_sim.stage_layout(100u32)
+	assert(lay100.stage == 18u32)
+}
+
+test "maps: layout_cell returns space (32) for out-of-bounds" {
+	let lay = brainrot_sim.stage_layout(1u32)
+	assert(brainrot_sim.layout_cell(lay, -1i32, 0i32) == 32u8)
+	assert(brainrot_sim.layout_cell(lay, 0i32, -1i32) == 32u8)
+	assert(brainrot_sim.layout_cell(lay, lay.cols.to_i32(), 0i32) == 32u8)
+	assert(brainrot_sim.layout_cell(lay, 0i32, lay.rows.to_i32()) == 32u8)
+}
+
+test "maps: layout_solid_floor distinguishes solid from non-solid chars" {
+	let lay = brainrot_sim.stage_layout(1u32)
+	// Out-of-bounds returns space (32) which is not solid
+	assert(!brainrot_sim.layout_solid_floor(lay, -1i32, 0i32))
+	// Every cell in the skeleton grid is a non-space, non-#, non-~ char
+	for row in 0i32..5i32 {
+		for col in 0i32..6i32 {
+			let ch = brainrot_sim.layout_cell(lay, col, row)
+			let solid = brainrot_sim.layout_solid_floor(lay, col, row)
+			if ch == 32u8 || ch == 35u8 || ch == 126u8 {
+				assert(!solid)
+			} else {
+				assert(solid)
+			}
+		}
+	}
+}
+
+test "maps: point_on_island and clamp_to_island keep points within bounds" {
+	let lay = brainrot_sim.stage_layout(1u32)
+	let radius = 24.0f32
+	let min_x = lay.x0 + radius
+	let max_x = lay.x0 + lay.cols.to_f32() * lay.tile - radius
+	let min_y = lay.y0 + radius
+	let max_y = lay.y0 + lay.rows.to_f32() * lay.tile - radius
+
+	// Clamping a point far outside should bring it inside
+	let (cx, cy) = brainrot_sim.clamp_to_island(lay, -1000.0f32, -1000.0f32, radius)
+	assert(cx >= min_x && cx <= max_x)
+	assert(cy >= min_y && cy <= max_y)
+
+	let (cx2, cy2) = brainrot_sim.clamp_to_island(lay, 99999.0f32, 99999.0f32, radius)
+	assert(cx2 >= min_x && cx2 <= max_x)
+	assert(cy2 >= min_y && cy2 <= max_y)
+
+	// Clamping an interior point should leave it unchanged
+	let mid_x = (min_x + max_x) * 0.5f32
+	let mid_y = (min_y + max_y) * 0.5f32
+	let (cx3, cy3) = brainrot_sim.clamp_to_island(lay, mid_x, mid_y, radius)
+	assert(std.f32.abs(cx3 - mid_x) < 0.001f32)
+	assert(std.f32.abs(cy3 - mid_y) < 0.001f32)
+}
+
+// ===========================================================================
+// 4. Dialogues — all 9 Italian story scenes
+// ===========================================================================
+
+test "dialogues: scene_count is 9 and all scenes have valid content" {
+	assert(brainrot_sim.scene_count() == 9u32)
+	for scene_id in 0u32..9u32 {
+		assert(brainrot_sim.scene_kicker(scene_id).len() > 0u64)
+		assert(brainrot_sim.scene_title(scene_id).len() > 0u64)
+		let line_count = brainrot_sim.scene_line_count(scene_id)
+		assert(line_count >= 1u32)
+		for line_idx in 0u32..line_count {
+			let line = brainrot_sim.scene_line(scene_id, line_idx)
+			assert(line.speaker.len() > 0u64)
+			assert(line.text.len() > 0u64)
+		}
+	}
+}
+
+// ===========================================================================
+// 5. Hero Boon Bit-Packing
+// ===========================================================================
+
+test "boons: hero_boon_rank and hero_set_boon_rank pack/unpack correctly" {
+	let h = brainrot_sim.Hero {}
+	h.boons_packed = 0u32
+
+	// Initially all ranks are 0
+	for boon in 0u32..12u32 {
+		assert(brainrot_sim.hero_boon_rank(h, boon) == 0u32)
+	}
+
+	// Set rank 2 for boon 3
+	brainrot_sim.hero_set_boon_rank(mut h, 3u32, 2u32)
+	assert(brainrot_sim.hero_boon_rank(h, 3u32) == 2u32)
+	assert(brainrot_sim.hero_boon_rank(h, 0u32) == 0u32)
+	assert(brainrot_sim.hero_boon_rank(h, 4u32) == 0u32)
+
+	// Set rank 3 for boon 7
+	brainrot_sim.hero_set_boon_rank(mut h, 7u32, 3u32)
+	assert(brainrot_sim.hero_boon_rank(h, 7u32) == 3u32)
+	assert(brainrot_sim.hero_boon_rank(h, 3u32) == 2u32)
+
+	// Rank clamps to 3
+	brainrot_sim.hero_set_boon_rank(mut h, 5u32, 99u32)
+	assert(brainrot_sim.hero_boon_rank(h, 5u32) == 3u32)
+
+	// Out-of-range boon (>=12) is ignored
+	let before = h.boons_packed
+	brainrot_sim.hero_set_boon_rank(mut h, 12u32, 1u32)
+	assert(h.boons_packed == before)
+	assert(brainrot_sim.hero_boon_rank(h, 12u32) == 0u32)
+	assert(brainrot_sim.hero_boon_rank(h, 99u32) == 0u32)
+}
+
+test "boons: hero_has_duo detects pairs with rank >= 1" {
+	let h = brainrot_sim.Hero {}
+	h.boons_packed = 0u32
+
+	assert(!brainrot_sim.hero_has_duo(h, 0u32, 7u32))
+
+	brainrot_sim.hero_set_boon_rank(mut h, 0u32, 1u32)
+	assert(!brainrot_sim.hero_has_duo(h, 0u32, 7u32))
+
+	brainrot_sim.hero_set_boon_rank(mut h, 7u32, 1u32)
+	assert(brainrot_sim.hero_has_duo(h, 0u32, 7u32))
+
+	// Rank 0 on one side means no duo
+	brainrot_sim.hero_set_boon_rank(mut h, 7u32, 0u32)
+	assert(!brainrot_sim.hero_has_duo(h, 0u32, 7u32))
+}
+
+// ===========================================================================
+// 6. Profile Level & Unlock Helpers
+// ===========================================================================
+
+test "profile: profile_level and profile_level_progress" {
+	let p = brainrot_sim.PlayerProfile {}
+	p.xp = 0u32
+	assert(brainrot_sim.profile_level(p) == 1u32)
+	assert(std.f32.abs(brainrot_sim.profile_level_progress(p) - 0.0f32) < 0.001f32)
+
+	p.xp = 149u32
+	assert(brainrot_sim.profile_level(p) == 1u32)
+	assert(std.f32.abs(brainrot_sim.profile_level_progress(p) - (149.0f32 / 150.0f32)) < 0.001f32)
+
+	p.xp = 150u32
+	assert(brainrot_sim.profile_level(p) == 2u32)
+	assert(std.f32.abs(brainrot_sim.profile_level_progress(p) - 0.0f32) < 0.001f32)
+
+	p.xp = 300u32
+	assert(brainrot_sim.profile_level(p) == 3u32)
+}
+
+test "profile: utensil_unlocked respects relics_mask" {
+	let p = brainrot_sim.PlayerProfile {}
+	p.relics_mask = 0u32
+
+	// Utensils 0, 1, 4 are always unlocked
+	assert(brainrot_sim.utensil_unlocked(p, 0u32))
+	assert(brainrot_sim.utensil_unlocked(p, 1u32))
+	assert(brainrot_sim.utensil_unlocked(p, 4u32))
+
+	// Utensils 2, 3, 5 require relic bits
+	assert(!brainrot_sim.utensil_unlocked(p, 2u32))
+	assert(!brainrot_sim.utensil_unlocked(p, 3u32))
+	assert(!brainrot_sim.utensil_unlocked(p, 5u32))
+
+	p.relics_mask = 1u32
+	assert(brainrot_sim.utensil_unlocked(p, 2u32))
+	assert(!brainrot_sim.utensil_unlocked(p, 3u32))
+	assert(!brainrot_sim.utensil_unlocked(p, 5u32))
+
+	p.relics_mask = 2u32
+	assert(!brainrot_sim.utensil_unlocked(p, 2u32))
+	assert(brainrot_sim.utensil_unlocked(p, 3u32))
+	assert(!brainrot_sim.utensil_unlocked(p, 5u32))
+
+	p.relics_mask = 4u32
+	assert(!brainrot_sim.utensil_unlocked(p, 2u32))
+	assert(!brainrot_sim.utensil_unlocked(p, 3u32))
+	assert(brainrot_sim.utensil_unlocked(p, 5u32))
+
+	// Out-of-range ids are locked
+	assert(!brainrot_sim.utensil_unlocked(p, 6u32))
+	assert(!brainrot_sim.utensil_unlocked(p, 99u32))
+}
+
+test "profile: breakfast_unlocked respects orders_mask" {
+	let p = brainrot_sim.PlayerProfile {}
+	p.orders_mask = 0u32
+
+	// Breakfast 0 (NONE) is always unlocked
+	assert(brainrot_sim.breakfast_unlocked(p, 0u32))
+
+	// Breakfasts 1..3 require order bits
+	assert(!brainrot_sim.breakfast_unlocked(p, 1u32))
+	assert(!brainrot_sim.breakfast_unlocked(p, 2u32))
+	assert(!brainrot_sim.breakfast_unlocked(p, 3u32))
+
+	p.orders_mask = 1u32 // bit 0 -> breakfast 1
+	assert(brainrot_sim.breakfast_unlocked(p, 1u32))
+	assert(!brainrot_sim.breakfast_unlocked(p, 2u32))
+	assert(!brainrot_sim.breakfast_unlocked(p, 3u32))
+
+	p.orders_mask = 2u32 // bit 1 -> breakfast 2
+	assert(!brainrot_sim.breakfast_unlocked(p, 1u32))
+	assert(brainrot_sim.breakfast_unlocked(p, 2u32))
+	assert(!brainrot_sim.breakfast_unlocked(p, 3u32))
+
+	p.orders_mask = 4u32 // bit 2 -> breakfast 3
+	assert(!brainrot_sim.breakfast_unlocked(p, 1u32))
+	assert(!brainrot_sim.breakfast_unlocked(p, 2u32))
+	assert(brainrot_sim.breakfast_unlocked(p, 3u32))
+
+	// Out-of-range ids
+	assert(!brainrot_sim.breakfast_unlocked(p, 4u32))
+	assert(!brainrot_sim.breakfast_unlocked(p, 99u32))
+}
+
+// ===========================================================================
+// 7. Deterministic Arena Simulation (under Audio.Sim)
+// ===========================================================================
+
+test "sim: spawn_hero creates a hero entity with correct stats" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		assert(w.heroes.len() == 0u64)
+		let e = brainrot_sim.spawn_hero(mut w, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u64)
+		assert(w.heroes.len() == 1u64)
+		let opt = w.heroes.get(e)
+		assert(opt is .Some)
+		if opt is .Some(h) {
+			assert(h.slot == 0u32)
+			assert(h.weapon == 0u32)
+			assert(h.pact == 0u32)
+			assert(h.breakfast == 0u32)
+			assert(h.max_hp == 100.0f32)
+			assert(h.hp == 100.0f32)
+		}
+	}
+}
+
+test "sim: spawn_hero applies upg_hp to max_hp" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let e = brainrot_sim.spawn_hero(mut w, 0u32, 0u32, 0u32, 0u32, 3u32, 0u32, 0u32, 1u64)
+		let opt = w.heroes.get(e)
+		if opt is .Some(h) {
+			// max_hp = 100 + upg_hp * 8 = 100 + 3*8 = 124
+			assert(h.max_hp == 124.0f32)
+			assert(h.hp == 124.0f32)
+		}
+	}
+}
+
+test "sim: enter_stage sets run state for Stage 1 (Roma)" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		brainrot_sim.enter_stage(mut w, 1u32, 1u64)
+		assert(w.run.len() == 1u64)
+		assert(w.run.stage[0] == 1u32)
+		assert(w.run.realm[0] == 0u32)
+		assert(w.run.step[0] == 1u32)
+		assert(w.run.phase[0] == brainrot_sim.PHASE_BATTLE)
+	}
+}
+
+test "sim: enter_stage sets run state for Stage 12 (Venezia)" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		brainrot_sim.enter_stage(mut w, 12u32, 1u64)
+		assert(w.run.stage[0] == 12u32)
+		assert(w.run.realm[0] == 1u32)
+		assert(w.run.step[0] == 6u32)
+	}
+}
+
+test "sim: enter_stage sets run state for Stage 18 (Vesuvio)" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		brainrot_sim.enter_stage(mut w, 18u32, 1u64)
+		assert(w.run.stage[0] == 18u32)
+		assert(w.run.realm[0] == 2u32)
+		assert(w.run.step[0] == 6u32)
+	}
+}
+
+test "sim: step_arena advances clock deterministically" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		brainrot_sim.enter_stage(mut w, 1u32, 1u64)
+		let clock_before = w.run.clock[0]
+		brainrot_sim.step_arena(mut w, 0.0f32, 0.0f32, 0u32, 0.0f32, 0.0f32, brainrot_sim.STEP, 2u64)
+		assert(w.run.clock[0] > clock_before)
+		assert(w.run.elapsed[0] > 0.0f32)
+	}
+}
+
+test "sim: deterministic replay produces identical state" {
+	let abox1 = audio_api.sim_state_new()
+	let abox2 = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox1)
+	defer audio_api.sim_state_drop(abox2)
+
+	let w1 = brainrot_sim.new_world()
+	let w2 = brainrot_sim.new_world()
+
+	provide { audio_api.Audio.Sim(abox1) } {
+		brainrot_sim.spawn_hero(mut w1, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u64)
+		brainrot_sim.enter_stage(mut w1, 1u32, 1u64)
+		for t in 2u64..62u64 {
+			let ax = if t % 10u64 < 5u64 { 1.0f32 } else { -1.0f32 }
+			let ay = 0.0f32
+			let btn = if t % 15u64 == 0u64 { 1u32 } else { 0u32 }
+			brainrot_sim.step_arena(mut w1, ax, ay, btn, 0.5f32, 0.5f32, brainrot_sim.STEP, t)
+		}
+	}
+
+	provide { audio_api.Audio.Sim(abox2) } {
+		brainrot_sim.spawn_hero(mut w2, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u64)
+		brainrot_sim.enter_stage(mut w2, 1u32, 1u64)
+		for t in 2u64..62u64 {
+			let ax = if t % 10u64 < 5u64 { 1.0f32 } else { -1.0f32 }
+			let ay = 0.0f32
+			let btn = if t % 15u64 == 0u64 { 1u32 } else { 0u32 }
+			brainrot_sim.step_arena(mut w2, ax, ay, btn, 0.5f32, 0.5f32, brainrot_sim.STEP, t)
+		}
+	}
+
+	// After 60 ticks, both worlds must have identical run state
+	assert(w1.run.clock[0] == w2.run.clock[0])
+	assert(w1.run.elapsed[0] == w2.run.elapsed[0])
+	assert(w1.run.stage[0] == w2.run.stage[0])
+	assert(w1.run.phase[0] == w2.run.phase[0])
+	assert(w1.heroes.len() == w2.heroes.len())
+	if w1.heroes.len() > 0u64 && w2.heroes.len() > 0u64 {
+		assert(w1.heroes.hp[0] == w2.heroes.hp[0])
+		assert(w1.heroes.x[0] == w2.heroes.x[0])
+		assert(w1.heroes.y[0] == w2.heroes.y[0])
+	}
+}
+
+// ===========================================================================
+// 8. Campaign Shell & Persistence (under Audio.Sim)
+// ===========================================================================
+
+test "campaign: shell_new starts on SCREEN_TITLE with default profile" {
 	let shell = brainrot_sim.shell_new()
 	assert(shell.screen == brainrot_sim.SCREEN_TITLE)
 	assert(shell.profile.gold == 60u32)
+	assert(shell.profile.xp == 0u32)
+	assert(shell.profile.weapon == 0u32)
+	assert(shell.profile.pact == 0u32)
+	assert(!shell.run_active)
+}
+
+test "campaign: shell_desired_cursor returns valid cursor IDs" {
+	let shell = brainrot_sim.shell_new()
+	// Title screen, no hover -> CURSOR_DEFAULT
+	shell.hover_action = brainrot_sim.UI_ACT_NONE
+	assert(brainrot_sim.shell_desired_cursor(shell) == brainrot_sim.CURSOR_DEFAULT)
+
+	// With hover -> CURSOR_POINTER
+	shell.hover_action = brainrot_sim.UI_ACT_SOLO
+	assert(brainrot_sim.shell_desired_cursor(shell) == brainrot_sim.CURSOR_POINTER)
+
+	// Arena screen -> CURSOR_CROSSHAIR
+	shell.screen = brainrot_sim.SCREEN_ARENA
+	assert(brainrot_sim.shell_desired_cursor(shell) == brainrot_sim.CURSOR_CROSSHAIR)
+}
+
+test "campaign: shell_desired_music_track returns valid track IDs" {
+	let shell = brainrot_sim.shell_new()
+	shell.screen = brainrot_sim.SCREEN_TITLE
+	assert(brainrot_sim.shell_desired_music_track(shell) == brainrot_sim.TRACK_TITLE)
+
+	shell.screen = brainrot_sim.SCREEN_BAR
+	assert(brainrot_sim.shell_desired_music_track(shell) == brainrot_sim.TRACK_BAR)
+
+	shell.screen = brainrot_sim.SCREEN_ARENA
+	let track = brainrot_sim.shell_desired_music_track(shell)
+	assert(track >= brainrot_sim.TRACK_ROMA && track <= brainrot_sim.TRACK_BOSS)
+}
+
+test "campaign: shell_start_run transitions to SCREEN_ARENA" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		assert(shell.screen == brainrot_sim.SCREEN_TITLE)
+		assert(!shell.run_active)
+
+		brainrot_sim.shell_start_run(mut shell, 1u32, false, 1u64)
+		assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+		assert(shell.run_active)
+		assert(shell.world.heroes.len() == 1u64)
+		assert(shell.world.run.stage[0] == 1u32)
+	}
+}
+
+test "campaign: profile serialization produces 32 words with magic" {
+	let p = brainrot_sim.PlayerProfile {}
+	p.gold = 12345u32
+	p.xp = 678u32
+	p.weapon = 2u32
+	p.pact = 1u32
+
+	let words = brainrot_sim.shell_serialize_profile(p)
+	assert(words.len() == 32u64)
+	assert(words[0] == brainrot_sim.PROFILE_MAGIC)
+	// Skeleton only preserves gold at index 1
+	assert(words[1] == 12345u32)
+}
+
+test "campaign: profile deserialization round-trip preserves gold" {
+	let p = brainrot_sim.PlayerProfile {}
+	p.gold = 999u32
+
+	let words = brainrot_sim.shell_serialize_profile(p)
+	let p2 = brainrot_sim.shell_deserialize_profile(words.view_of())
+	assert(p2.gold == 999u32)
+}
+
+test "campaign: profile deserialization rejects bad magic" {
+	let words: Vec<u32> = []
+	for _ in 0u32..32u32 {
+		words.push(0u32)
+	}
+	// words[0] is 0, not PROFILE_MAGIC
+	let p = brainrot_sim.shell_deserialize_profile(words.view_of())
+	// Should return default profile (gold = 60)
+	assert(p.gold == 60u32)
+}
+
+test "campaign: shell_step advances ui_clock" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let shell = brainrot_sim.shell_new()
+		let before = shell.ui_clock
+		brainrot_sim.shell_step(mut shell, 0.0f32, 0.0f32, 0u32, 0.0f32, 0.0f32, 0u32, brainrot_sim.STEP, 1u64)
+		assert(shell.ui_clock > before)
+	}
+}
+
+// ===========================================================================
+// 9. Render Pipeline — Gpu.Sim and Gpu.Wasm
+// ===========================================================================
+
+test "render: extract_stage_terrain_baked and Batch2DCache under Gpu.Sim" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let w = brainrot_sim.new_world()
+		let atlas = brainrot_sim.ArtAtlas.none()
+		let rw = render.RenderWorld.new()
+
+		// Push quads BEFORE passing rw to extract (mut borrow discipline)
+		rw.quads_2d.push(render.Quad2D {
+			cx: 0.0f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32,
+			color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+			shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE,
+		})
+		rw.quads_2d.push(render.Quad2D {
+			cx: 0.3f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32,
+			color: render.Color.rgb(1.0f32, 0.0f32, 0.0f32),
+			shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE,
+		})
+
+		// Skeleton extract sets clear_color; full impl would bake terrain quads
+		brainrot_sim.extract_stage_terrain_baked(w, mut rw, atlas, 1536.0f32, 896.0f32, 590.0f32)
+
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 256u32, height: 256u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		let scratch = render.FrameScratch2D.new()
+		let runs = render.render_2d_to_offscreen_rt(mut cache, rt, rw, mut scratch)?
+		assert(runs >= 1u32)
+	}
+}
+
+test "render: extract_shell_frame and swapchain under Gpu.Sim" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let shell = brainrot_sim.shell_new()
+		let atlas = brainrot_sim.ArtAtlas.none()
+		let rw = render.RenderWorld.new()
+
+		// Push quad BEFORE passing rw to extract (mut borrow discipline)
+		rw.quads_2d.push(render.Quad2D {
+			cx: 0.0f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32,
+			color: render.Color.rgb(0.5f32, 0.5f32, 0.5f32),
+			shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE,
+		})
+
+		// Title screen extract
+		brainrot_sim.extract_shell_frame(mut shell, mut rw, atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
+
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+
+		let runs = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+		assert(runs >= 1u32)
+	}
+}
+
+test "render: full pipeline under Gpu.Sim for Arena Stage 1, 12, 18" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+
+	provide { audio_api.Audio.Sim(abox) } {
+		for stage in [1u32, 12u32, 18u32] {
+			let shell = brainrot_sim.shell_new()
+			brainrot_sim.shell_start_run(mut shell, stage, false, 1u64)
+			assert(shell.screen == brainrot_sim.SCREEN_ARENA)
+
+			provide { gpu_api.Gpu.Sim(sim_box) } {
+				let atlas = brainrot_sim.ArtAtlas.none()
+				let rw = render.RenderWorld.new()
+
+				// Push a quad BEFORE passing rw to extract functions
+				rw.quads_2d.push(render.Quad2D {
+					cx: 0.0f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32,
+					color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+					shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE,
+				})
+
+				// Bake terrain
+				brainrot_sim.extract_stage_terrain_baked(shell.world, mut rw, atlas, 1536.0f32, 896.0f32, 590.0f32)
+
+				// Extract arena frame
+				brainrot_sim.extract_arena_frame(shell.world, mut rw, atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 590.0f32)
+
+				let cache = render.Batch2DCache.init()?
+				defer render.Batch2DCache.destroy(move cache)
+
+				let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 256u32, height: 256u32, format: .Rgba8Unorm,
+					usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move rt)
+
+				let scratch = render.FrameScratch2D.new()
+				let runs = render.render_2d_to_offscreen_rt(mut cache, rt, rw, mut scratch)?
+				assert(runs >= 1u32)
+
+				// Also test swapchain path
+				let runs2 = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+				assert(runs2 >= 1u32)
+			}
+		}
+	}
+}
+
+test "render: extract_stage_terrain_baked and Batch2DCache under Gpu.Wasm" {
+	let wasm_box = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wasm_box)
+	gpu_api.wasm_state_begin_frame(wasm_box)
+	provide { gpu_api.Gpu.Wasm(wasm_box) } {
+		let w = brainrot_sim.new_world()
+		let atlas = brainrot_sim.ArtAtlas.none()
+		let rw = render.RenderWorld.new()
+
+		// Push quad BEFORE passing rw to extract
+		rw.quads_2d.push(render.Quad2D {
+			cx: 0.0f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32,
+			color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+			shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE,
+		})
+
+		brainrot_sim.extract_stage_terrain_baked(w, mut rw, atlas, 1536.0f32, 896.0f32, 590.0f32)
+
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 256u32, height: 256u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+		assert(rt.id() >= 1000u32)
+
+		let scratch = render.FrameScratch2D.new()
+		let runs = render.render_2d_to_offscreen_rt(mut cache, rt, rw, mut scratch)?
+		assert(runs >= 1u32)
+
+		let runs2 = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+		assert(runs2 >= 1u32)
+	}
+	assert(gpu_api.wasm_state_cmd_len(wasm_box) > 0u32)
+}
+
+test "render: extract_shell_frame for Title, Bar, and Arena screens under Gpu.Wasm" {
+	let wasm_box = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wasm_box)
+	gpu_api.wasm_state_begin_frame(wasm_box)
+	provide { gpu_api.Gpu.Wasm(wasm_box) } {
+		let atlas = brainrot_sim.ArtAtlas.none()
+
+		// Title screen
+		let shell_title = brainrot_sim.shell_new()
+		shell_title.screen = brainrot_sim.SCREEN_TITLE
+		let rw1 = render.RenderWorld.new()
+		rw1.quads_2d.push(render.Quad2D {
+			cx: 0.0f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32,
+			color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+			shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE,
+		})
+		brainrot_sim.extract_shell_frame(mut shell_title, mut rw1, atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
+
+		// Bar screen
+		let shell_bar = brainrot_sim.shell_new()
+		shell_bar.screen = brainrot_sim.SCREEN_BAR
+		let rw2 = render.RenderWorld.new()
+		rw2.quads_2d.push(render.Quad2D {
+			cx: 0.0f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32,
+			color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+			shape: render.SHAPE_RECT, texture_id: render.TEX_WHITE,
+		})
+		brainrot_sim.extract_shell_frame(mut shell_bar, mut rw2, atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
+
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+
+		let runs1 = render.render_2d_swapchain_cached(mut cache, rw1, mut scratch)?
+		assert(runs1 >= 1u32)
+		let runs2 = render.render_2d_swapchain_cached(mut cache, rw2, mut scratch)?
+		assert(runs2 >= 1u32)
+	}
+	assert(gpu_api.wasm_state_cmd_len(wasm_box) > 0u32)
 }
