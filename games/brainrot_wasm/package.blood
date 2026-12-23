@@ -10,6 +10,6 @@ Package {
 		Dep { name: "platform_wasm", allow_ffi: true }
 	]
 	ffi: Ffi {
-		symbols: ["init", "step_frame", "set_gamepad", "pop_rumble_ms", "rumble_low", "rumble_high", "cmd_ptr", "cmd_len", "stage_num", "bpw_*"]
+		symbols: ["init", "step_frame", "set_stage", "set_gamepad", "pop_rumble_ms", "rumble_low", "rumble_high", "cmd_ptr", "cmd_len", "runs_ptr", "runs_count", "stage_num", "audio_plays", "bpw_*"]
 	}
 }

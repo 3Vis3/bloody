@@ -1,0 +1,784 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brainrot Inferno — Bloody Engine (Wasm)</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0c0c0f;
+    --bar: #151519;
+    --border: #26262c;
+    --ctrl: #1e1e23;
+    --ctrl-hover: #292930;
+    --ctrl-active: #34343d;
+    --text: #e6e6eb;
+    --muted: #8b8b95;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    height: 40px;
+    padding: 0 12px;
+    background: var(--bar);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+  }
+  .title span {
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .stages {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  button {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--ctrl);
+    color: var(--text);
+    font: inherit;
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  button:hover { background: var(--ctrl-hover); }
+  button.active {
+    background: var(--ctrl-active);
+    border-color: #4b4b57;
+  }
+  .meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+  }
+  main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+    position: relative;
+  }
+  canvas {
+    width: min(100%, calc((100vh - 78px) * 16 / 9));
+    aspect-ratio: 16 / 9;
+    background: #08080c;
+    border: 1px solid var(--border);
+    display: block;
+    image-rendering: auto;
+  }
+  footer {
+    height: 24px;
+    padding: 0 12px;
+    background: var(--bar);
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    padding: 1px 4px;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    background: var(--ctrl);
+    color: var(--text);
+    margin-right: 2px;
+  }
+  #status {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(12, 12, 15, 0.85);
+    font-family: ui-monospace, monospace;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  #status.hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">Brainrot Inferno <span>Blood / Wasm32</span></div>
+  <div class="stages" role="group" aria-label="Stage">
+    <button data-stage="6">Roma</button>
+    <button data-stage="12" class="active">Venezia</button>
+    <button data-stage="14">Chiuse</button>
+    <button data-stage="18">Vesuvio</button>
+    <button id="audio-btn">Sound off</button>
+  </div>
+  <div class="meta">
+    <span id="backend-lbl">Init</span>
+    <span id="fps-lbl">-- fps</span>
+    <span id="verts-lbl">-- verts</span>
+  </div>
+</header>
+<main>
+  <canvas id="game" width="1280" height="720" tabindex="0"></canvas>
+  <div id="status">Loading Blood Wasm &amp; sprite sheets...</div>
+</main>
+<footer>
+  <div>
+    <kbd>WASD</kbd> Move &nbsp;
+    <kbd>J</kbd><kbd>Click</kbd> Attack &nbsp;
+    <kbd>Space</kbd> Dash &nbsp;
+    <kbd>K</kbd> Espresso &nbsp;
+    <kbd>1</kbd>-<kbd>4</kbd> Stage
+  </div>
+  <div id="pad-lbl">Gamepad: none</div>
+</footer>
+
+<script type="module">
+const OP_CLEAR = 1, OP_WRITE_BUF = 2, OP_DRAW = 3, OP_SUBMIT = 5;
+
+const PAD_SOUTH = 1 << 0, PAD_EAST = 1 << 1, PAD_WEST = 1 << 2, PAD_NORTH = 1 << 3;
+const PAD_LB = 1 << 4, PAD_RB = 1 << 5, PAD_SELECT = 1 << 6, PAD_START = 1 << 7;
+const PAD_LSTICK = 1 << 8, PAD_RSTICK = 1 << 9;
+const PAD_DPAD_UP = 1 << 10, PAD_DPAD_DOWN = 1 << 11, PAD_DPAD_LEFT = 1 << 12, PAD_DPAD_RIGHT = 1 << 13;
+
+const ART_FILES = [
+  [100, "/art/voragini.webp"],
+  [101, "/art/scorci.webp"],
+  [102, "/art/cotto.webp"],
+  [103, "/art/moka.webp"],
+  [104, "/art/squadra.webp"],
+  [105, "/art/brigata.webp"],
+  [106, "/art/mantelli.webp"],
+  [107, "/art/utensili.webp"],
+  [108, "/art/demoni.webp"],
+  [109, "/art/dogana.webp"],
+  [110, "/art/ostacoli.webp"],
+  [111, "/art/archi.webp"],
+  [112, "/art/reliquie.webp"],
+  [113, "/art/colazione.webp"],
+  [114, "/art/icone.webp"],
+  [115, "/art/doni.webp"],
+];
+
+const SHADER_WGSL = `
+@group(0) @binding(0) var sprite_tex: texture_2d<f32>;
+@group(0) @binding(1) var sprite_samp: sampler;
+
+struct VsIn {
+  @location(0) pos: vec2<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) color: vec4<f32>,
+  @location(3) shape_flags: vec2<f32>,
+}
+struct VsOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) shape: f32,
+  @location(3) param: f32,
+}
+@vertex fn vs_2d(v: VsIn) -> VsOut {
+  var o: VsOut;
+  o.clip = vec4<f32>(v.pos, 0.0, 1.0);
+  o.uv = v.uv;
+  o.color = v.color;
+  o.shape = v.shape_flags.x;
+  o.param = v.shape_flags.y;
+  return o;
+}
+@fragment fn fs_2d(i: VsOut) -> @location(0) vec4<f32> {
+  let texel = textureSample(sprite_tex, sprite_samp, i.uv);
+  let p = i.uv * 2.0 - vec2<f32>(1.0, 1.0);
+  let r = length(p);
+  var alpha = i.color.a;
+  if (i.shape > 0.5 && i.shape < 1.5) {
+    let mask = 1.0 - smoothstep(0.92, 1.0, r);
+    if (mask <= 0.01) { discard; }
+    return vec4<f32>(i.color.rgb, alpha * mask);
+  } else if (i.shape >= 1.5 && i.shape < 2.5) {
+    let th = select(i.param, 0.34, i.param <= 0.001);
+    let inner_r = clamp(0.96 - th, 0.05, 0.94);
+    let aa = min(0.04, th * 0.35);
+    let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
+    let inner = smoothstep(inner_r - aa, inner_r + aa, r);
+    let mask = outer * inner;
+    if (mask <= 0.01) { discard; }
+    return vec4<f32>(i.color.rgb, alpha * mask);
+  } else if (i.shape >= 2.5 && i.shape < 3.5) {
+    let d = abs(p.x) + abs(p.y);
+    let mask = 1.0 - smoothstep(0.92, 1.0, d);
+    if (mask <= 0.01) { discard; }
+    return vec4<f32>(i.color.rgb, alpha * mask);
+  } else if (i.shape >= 4.5 && i.shape < 5.5) {
+    let th = select(i.param, 0.06, i.param <= 0.001);
+    let inner_r = clamp(0.96 - th, 0.05, 0.94);
+    let aa = min(0.04, th * 0.35);
+    let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
+    let inner = smoothstep(inner_r - aa, inner_r + aa, r);
+    let ang = atan2(p.y, p.x);
+    let dash = step(0.0, sin(ang * 14.0));
+    let mask = outer * inner * dash;
+    if (mask <= 0.01) { discard; }
+    return vec4<f32>(i.color.rgb, alpha * mask);
+  } else if (i.shape >= 3.5 && i.shape < 4.5) {
+    let c = texel * i.color;
+    if (c.a <= 0.01) { discard; }
+    return c;
+  }
+  return vec4<f32>(i.color.rgb * texel.rgb, alpha * texel.a);
+}
+`;
+
+const VS_GLSL = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_color;
+layout(location = 3) in vec2 a_shape;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_shape;
+out float v_param;
+void main() {
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+  v_uv = a_uv;
+  v_color = a_color;
+  v_shape = a_shape.x;
+  v_param = a_shape.y;
+}
+`;
+
+const FS_GLSL = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+in vec4 v_color;
+in float v_shape;
+in float v_param;
+out vec4 o_col;
+void main() {
+  vec4 texel = texture(u_tex, v_uv);
+  vec2 p = v_uv * 2.0 - vec2(1.0, 1.0);
+  float r = length(p);
+  float alpha = v_color.a;
+  if (v_shape > 0.5 && v_shape < 1.5) {
+    float mask = 1.0 - smoothstep(0.92, 1.0, r);
+    if (mask <= 0.01) discard;
+    o_col = vec4(v_color.rgb, alpha * mask);
+    return;
+  } else if (v_shape >= 1.5 && v_shape < 2.5) {
+    float th = v_param <= 0.001 ? 0.34 : v_param;
+    float inner_r = clamp(0.96 - th, 0.05, 0.94);
+    float aa = min(0.04, th * 0.35);
+    float outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
+    float inner = smoothstep(inner_r - aa, inner_r + aa, r);
+    float mask = outer * inner;
+    if (mask <= 0.01) discard;
+    o_col = vec4(v_color.rgb, alpha * mask);
+    return;
+  } else if (v_shape >= 2.5 && v_shape < 3.5) {
+    float d = abs(p.x) + abs(p.y);
+    float mask = 1.0 - smoothstep(0.92, 1.0, d);
+    if (mask <= 0.01) discard;
+    o_col = vec4(v_color.rgb, alpha * mask);
+    return;
+  } else if (v_shape >= 4.5 && v_shape < 5.5) {
+    float th = v_param <= 0.001 ? 0.06 : v_param;
+    float inner_r = clamp(0.96 - th, 0.05, 0.94);
+    float aa = min(0.04, th * 0.35);
+    float outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
+    float inner = smoothstep(inner_r - aa, inner_r + aa, r);
+    float ang = atan(p.y, p.x);
+    float dash = step(0.0, sin(ang * 14.0));
+    float mask = outer * inner * dash;
+    if (mask <= 0.01) discard;
+    o_col = vec4(v_color.rgb, alpha * mask);
+    return;
+  } else if (v_shape >= 3.5 && v_shape < 4.5) {
+    vec4 c = texel * v_color;
+    if (c.a <= 0.01) discard;
+    o_col = c;
+    return;
+  }
+  o_col = vec4(v_color.rgb * texel.rgb, alpha * texel.a);
+}
+`;
+
+function makeProceduralTextures() {
+  const out = new Map();
+  // 0: white 2x2
+  out.set(0, { width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+  // 5: radial glow 64x64
+  const sz = 64;
+  const glow = new Uint8Array(sz * sz * 4);
+  for (let y = 0; y < sz; y++) {
+    for (let x = 0; x < sz; x++) {
+      const dx = (x + 0.5) / sz * 2 - 1;
+      const dy = (y + 0.5) / sz * 2 - 1;
+      const r = Math.min(1, Math.hypot(dx, dy));
+      const a = Math.pow(Math.max(0, 1 - r), 2.1);
+      const o = (y * sz + x) * 4;
+      glow[o] = 255; glow[o + 1] = 255; glow[o + 2] = 255;
+      glow[o + 3] = Math.round(a * 255);
+    }
+  }
+  out.set(5, { width: sz, height: sz, data: glow });
+  // 6: TEX_FONT (16x6 ASCII 32..126 + middle dot at 95, exact 40x64 cell aspect matching 0.62)
+  const cw = 40, ch = 64, cols = 16, rows = 6;
+  const fc = document.createElement("canvas");
+  fc.width = cols * cw;
+  fc.height = rows * ch;
+  const fctx = fc.getContext("2d");
+  fctx.clearRect(0, 0, fc.width, fc.height);
+  fctx.font = "800 44px system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+  fctx.textAlign = "center";
+  fctx.textBaseline = "middle";
+  fctx.lineJoin = "round";
+  fctx.lineWidth = 5;
+  for (let slot = 0; slot < 96; slot++) {
+    const glyph = slot === 95 ? "\u00b7" : String.fromCharCode(32 + slot);
+    const gx = (slot % cols) * cw + cw * 0.5;
+    const gy = Math.floor(slot / cols) * ch + ch * 0.54;
+    fctx.strokeStyle = "rgba(8, 8, 16, 0.92)";
+    fctx.strokeText(glyph, gx, gy, cw - 4);
+    fctx.fillStyle = "#ffffff";
+    fctx.fillText(glyph, gx, gy, cw - 4);
+  }
+  const fimg = fctx.getImageData(0, 0, fc.width, fc.height);
+  out.set(6, { width: fc.width, height: fc.height, data: new Uint8Array(fimg.data.buffer) });
+  return out;
+}
+
+async function loadArtBitmaps() {
+  const map = new Map();
+  await Promise.all(ART_FILES.map(async ([id, url]) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
+    const blob = await res.blob();
+    const bmp = await createImageBitmap(blob);
+    map.set(id, bmp);
+  }));
+  return map;
+}
+
+async function createWebGpuBackend(canvas, procMap, bmpMap) {
+  if (!navigator.gpu) return null;
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) return null;
+  const device = await adapter.requestDevice();
+  const ctx = canvas.getContext("webgpu");
+  if (!ctx) return null;
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: "opaque" });
+
+  const mod = device.createShaderModule({ code: SHADER_WGSL });
+  const vlayout = [{
+    arrayStride: 40,
+    attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x2" },
+      { shaderLocation: 1, offset: 8, format: "float32x2" },
+      { shaderLocation: 2, offset: 16, format: "float32x4" },
+      { shaderLocation: 3, offset: 32, format: "float32x2" },
+    ],
+  }];
+  const makePipe = (additive) => device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: mod, entryPoint: "vs_2d", buffers: vlayout },
+    fragment: {
+      module: mod,
+      entryPoint: "fs_2d",
+      targets: [{
+        format,
+        blend: additive
+          ? { color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one", operation: "add" } }
+          : { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } },
+      }],
+    },
+    primitive: { topology: "triangle-list" },
+  });
+  const pipeAlpha = makePipe(false);
+  const pipeAdd = makePipe(true);
+  const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+
+  const groupsAlpha = new Map();
+  const groupsAdd = new Map();
+  const bindTex = (id, tex) => {
+    const view = tex.createView();
+    groupsAlpha.set(id, device.createBindGroup({
+      layout: pipeAlpha.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: view }, { binding: 1, resource: sampler }],
+    }));
+    groupsAdd.set(id, device.createBindGroup({
+      layout: pipeAdd.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: view }, { binding: 1, resource: sampler }],
+    }));
+  };
+
+  for (const [id, p] of procMap.entries()) {
+    const tex = device.createTexture({
+      size: [p.width, p.height],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({ texture: tex }, p.data, { bytesPerRow: p.width * 4 }, [p.width, p.height]);
+    bindTex(id, tex);
+  }
+  for (const [id, bmp] of bmpMap.entries()) {
+    const tex = device.createTexture({
+      size: [bmp.width, bmp.height],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    device.queue.copyExternalImageToTexture({ source: bmp }, { texture: tex }, [bmp.width, bmp.height]);
+    bindTex(id, tex);
+  }
+
+  let vbuf = device.createBuffer({ size: 512 * 1024, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  return {
+    name: "WebGPU",
+    render(clear, vertBytes, runsDv, runsCount) {
+      if (vertBytes.byteLength > vbuf.size) {
+        vbuf.destroy();
+        vbuf = device.createBuffer({ size: vertBytes.byteLength * 2, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+      }
+      if (vertBytes.byteLength > 0) device.queue.writeBuffer(vbuf, 0, vertBytes);
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{
+          view: ctx.getCurrentTexture().createView(),
+          loadOp: "clear",
+          storeOp: "store",
+          clearValue: clear,
+        }],
+      });
+      pass.setVertexBuffer(0, vbuf);
+      let lastPipe = null;
+      for (let i = 0; i < runsCount; i++) {
+        const o = i * 16;
+        const first = runsDv.getUint32(o, true);
+        const count = runsDv.getUint32(o + 4, true);
+        const texId = runsDv.getUint32(o + 8, true);
+        const add = runsDv.getUint32(o + 12, true) !== 0;
+        const pipe = add ? pipeAdd : pipeAlpha;
+        if (pipe !== lastPipe) {
+          pass.setPipeline(pipe);
+          lastPipe = pipe;
+        }
+        const gmap = add ? groupsAdd : groupsAlpha;
+        pass.setBindGroup(0, gmap.get(texId) || gmap.get(0));
+        pass.draw(count, 1, first, 0);
+      }
+      pass.end();
+      device.queue.submit([enc.finish()]);
+    },
+  };
+}
+
+function createWebGl2Backend(canvas, procMap, bmpMap) {
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: true, premultipliedAlpha: false });
+  if (!gl) throw new Error("Neither WebGPU nor WebGL2 is available in this browser");
+
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS_GLSL));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS_GLSL));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+
+  const vbo = gl.createBuffer();
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 40, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 40, 8);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 40, 16);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 40, 32);
+
+  const texMap = new Map();
+  const setupTex = (id, upload) => {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    upload();
+    texMap.set(id, t);
+  };
+  for (const [id, p] of procMap.entries()) {
+    setupTex(id, () => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, p.width, p.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, p.data));
+  }
+  for (const [id, bmp] of bmpMap.entries()) {
+    setupTex(id, () => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp));
+  }
+
+  gl.enable(gl.BLEND);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
+
+  return {
+    name: "WebGL2",
+    render(clear, vertBytes, runsDv, runsCount) {
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(clear.r, clear.g, clear.b, clear.a);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, vertBytes, gl.STREAM_DRAW);
+      let lastAdd = -1;
+      let lastTex = -1;
+      for (let i = 0; i < runsCount; i++) {
+        const o = i * 16;
+        const first = runsDv.getUint32(o, true);
+        const count = runsDv.getUint32(o + 4, true);
+        const texId = runsDv.getUint32(o + 8, true);
+        const add = runsDv.getUint32(o + 12, true) !== 0 ? 1 : 0;
+        if (add !== lastAdd) {
+          if (add) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
+          else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          lastAdd = add;
+        }
+        if (texId !== lastTex) {
+          gl.bindTexture(gl.TEXTURE_2D, texMap.get(texId) || texMap.get(0));
+          lastTex = texId;
+        }
+        gl.drawArrays(gl.TRIANGLES, first, count);
+      }
+    },
+  };
+}
+
+function readBrowserGamepad(gp) {
+  if (!gp || !gp.connected) return { connected: 0, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 };
+  const b = gp.buttons || [];
+  const p = (i) => !!(b[i] && (b[i].pressed || b[i].value > 0.5));
+  let m = 0;
+  if (p(0)) m |= PAD_SOUTH; if (p(1)) m |= PAD_EAST; if (p(2)) m |= PAD_WEST; if (p(3)) m |= PAD_NORTH;
+  if (p(4)) m |= PAD_LB; if (p(5)) m |= PAD_RB; if (p(8)) m |= PAD_SELECT; if (p(9)) m |= PAD_START;
+  if (p(10)) m |= PAD_LSTICK; if (p(11)) m |= PAD_RSTICK;
+  if (p(12)) m |= PAD_DPAD_UP; if (p(13)) m |= PAD_DPAD_DOWN; if (p(14)) m |= PAD_DPAD_LEFT; if (p(15)) m |= PAD_DPAD_RIGHT;
+  const ax = gp.axes || [];
+  const dead = (v) => Math.abs(v || 0) < 0.15 ? 0 : v;
+  return {
+    connected: 1, buttons: m >>> 0,
+    lx: dead(ax[0]), ly: dead(ax[1]), rx: dead(ax[2]), ry: dead(ax[3]),
+    lt: b[6] ? b[6].value : 0, rt: b[7] ? b[7].value : 0,
+  };
+}
+
+let audioCtx = null;
+let audioEnabled = false;
+function playBlip(kind) {
+  if (!audioEnabled) return;
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = kind === 2 ? "sawtooth" : "triangle";
+  const now = audioCtx.currentTime;
+  const f0 = kind === 2 ? 220 : kind === 1 ? 520 : 340;
+  osc.frequency.setValueAtTime(f0, now);
+  osc.frequency.exponentialRampToValueAtTime(f0 * 0.45, now + 0.08);
+  g.gain.setValueAtTime(0.08, now);
+  g.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start(now);
+  osc.stop(now + 0.09);
+}
+
+async function boot() {
+  const canvas = document.getElementById("game");
+  const statusEl = document.getElementById("status");
+  const backendEl = document.getElementById("backend-lbl");
+  const fpsEl = document.getElementById("fps-lbl");
+  const vertsEl = document.getElementById("verts-lbl");
+  const padEl = document.getElementById("pad-lbl");
+  const audioBtn = document.getElementById("audio-btn");
+
+  const [wasmResp, bmpMap] = await Promise.all([fetch("/brainrot_web.wasm"), loadArtBitmaps()]);
+  if (!wasmResp.ok) throw new Error(`Failed to fetch /brainrot_web.wasm (${wasmResp.status})`);
+  const { instance } = await WebAssembly.instantiate(await wasmResp.arrayBuffer(), {});
+  const exp = instance.exports;
+  if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
+  exp.init();
+
+  const procMap = makeProceduralTextures();
+  let backend = null;
+  try { backend = await createWebGpuBackend(canvas, procMap, bmpMap); } catch (_) {}
+  if (!backend) backend = createWebGl2Backend(canvas, procMap, bmpMap);
+  backendEl.textContent = backend.name;
+  statusEl.classList.add("hidden");
+
+  const keys = new Set();
+  let mouseAttack = false;
+  canvas.addEventListener("mousedown", () => { canvas.focus(); mouseAttack = true; });
+  window.addEventListener("mouseup", () => { mouseAttack = false; });
+
+  const stageButtons = [...document.querySelectorAll("button[data-stage]")];
+  const selectStage = (st) => {
+    exp.set_stage(st);
+    stageButtons.forEach((b) => b.classList.toggle("active", Number(b.dataset.stage) === st));
+  };
+  stageButtons.forEach((b) => b.addEventListener("click", () => { selectStage(Number(b.dataset.stage)); canvas.focus(); }));
+  audioBtn.addEventListener("click", () => {
+    audioEnabled = !audioEnabled;
+    audioBtn.textContent = audioEnabled ? "Sound on" : "Sound off";
+    audioBtn.classList.toggle("active", audioEnabled);
+    if (audioEnabled) playBlip(1);
+    canvas.focus();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
+    keys.add(e.code);
+    if (e.code === "Digit1") selectStage(6);
+    if (e.code === "Digit2") selectStage(12);
+    if (e.code === "Digit3") selectStage(14);
+    if (e.code === "Digit4") selectStage(18);
+  });
+  window.addEventListener("keyup", (e) => keys.delete(e.code));
+
+  let lastAudioPlays = exp.audio_plays() >>> 0;
+  let fpsCount = 0, fpsTimer = performance.now();
+
+  function frame(now) {
+    const pads = typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
+    let p0 = { connected: 0, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 };
+    let padName = "none";
+    for (let s = 0; s < 4; s++) {
+      const gp = pads[s] || null;
+      const st = readBrowserGamepad(gp);
+      if (s === 0) {
+        p0 = st;
+        if (gp && gp.connected) padName = gp.id.slice(0, 28);
+      }
+      exp.set_gamepad(s, st.connected, st.buttons, st.lx, st.ly, st.rx, st.ry, st.lt, st.rt);
+      if (gp && gp.vibrationActuator) {
+        const ms = exp.pop_rumble_ms(s) >>> 0;
+        if (ms > 0) {
+          gp.vibrationActuator.playEffect("dual-rumble", {
+            startDelay: 0, duration: ms,
+            strongMagnitude: Math.max(0, Math.min(1, exp.rumble_low(s))),
+            weakMagnitude: Math.max(0, Math.min(1, exp.rumble_high(s))),
+          }).catch(() => {});
+        }
+      }
+    }
+    padEl.textContent = `Gamepad: ${padName}`;
+
+    let ax = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+    let ay = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
+    let btns = ((keys.has("KeyJ") || keys.has("KeyZ") || mouseAttack) ? 1 : 0)
+      | ((keys.has("Space") || keys.has("ShiftLeft")) ? 2 : 0)
+      | ((keys.has("KeyK") || keys.has("KeyX")) ? 4 : 0);
+    if (p0.connected) {
+      if (Math.abs(p0.lx) > 0.01) ax = p0.lx;
+      if (Math.abs(p0.ly) > 0.01) ay = p0.ly;
+      if (p0.buttons & PAD_DPAD_LEFT) ax = -1;
+      if (p0.buttons & PAD_DPAD_RIGHT) ax = 1;
+      if (p0.buttons & PAD_DPAD_UP) ay = -1;
+      if (p0.buttons & PAD_DPAD_DOWN) ay = 1;
+      if ((p0.buttons & PAD_WEST) || p0.rt > 0.35) btns |= 1;
+      if (p0.buttons & (PAD_SOUTH | PAD_RB)) btns |= 2;
+      if (p0.buttons & (PAD_NORTH | PAD_LB)) btns |= 4;
+    }
+
+    exp.step_frame(ax, ay, btns);
+
+    const ap = exp.audio_plays() >>> 0;
+    if (ap > lastAudioPlays) {
+      playBlip(btns & 4 ? 2 : btns & 2 ? 1 : 0);
+      lastAudioPlays = ap;
+    }
+
+    const ptr = exp.cmd_ptr() >>> 0;
+    const len = exp.cmd_len() >>> 0;
+    const dv = new DataView(exp.memory.buffer, ptr, len);
+    const bytes = new Uint8Array(exp.memory.buffer, ptr, len);
+    let clear = { r: 0.05, g: 0.04, b: 0.09, a: 1.0 };
+    let vertSlice = new Uint8Array(0);
+    let vcount = 0;
+    let off = 0;
+    while (off < len) {
+      const op = dv.getUint32(off, true);
+      const plen = dv.getUint32(off + 4, true);
+      off += 8;
+      if (op === OP_CLEAR) {
+        clear = {
+          r: dv.getFloat32(off, true),
+          g: dv.getFloat32(off + 4, true),
+          b: dv.getFloat32(off + 8, true),
+          a: dv.getFloat32(off + 12, true),
+        };
+      } else if (op === OP_WRITE_BUF) {
+        const blen = dv.getUint32(off + 8, true);
+        vertSlice = bytes.subarray(off + 12, off + 12 + blen);
+      } else if (op === OP_DRAW) {
+        vcount = dv.getUint32(off, true);
+      } else if (op === OP_SUBMIT) {
+        const rptr = exp.runs_ptr() >>> 0;
+        const rcnt = exp.runs_count() >>> 0;
+        const rdv = new DataView(exp.memory.buffer, rptr, rcnt * 16);
+        backend.render(clear, vertSlice, rdv, rcnt);
+      }
+      off += plen;
+    }
+
+    fpsCount++;
+    if (now - fpsTimer >= 500) {
+      fpsEl.textContent = `${Math.round(fpsCount * 1000 / (now - fpsTimer))} fps`;
+      vertsEl.textContent = `${vcount} verts`;
+      fpsCount = 0;
+      fpsTimer = now;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+boot().catch((err) => {
+  const el = document.getElementById("status");
+  el.textContent = `Error: ${err.message}`;
+  console.error(err);
+});
+</script>
+</body>
+</html>
