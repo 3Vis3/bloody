@@ -16,5 +16,16 @@ Package {
 		Dep { name: "editor" }
 		Dep { name: "ui_layout" }
 		Dep { name: "diagnostics" }
+		Dep {
+			name: "ui"
+			source: .Git { url: "https://github.com/devteapot/blood.git", rev: "56d5ae6b6283af1b3e40eca8e44d0d6d8c0dd35d", path: "pkg/ui" }
+			allow_ffi: true
+			allow_callbacks: ["blood_ui_live_relayout_cb"]
+		}
+		Dep {
+			name: "ui.app"
+			source: .Git { url: "https://github.com/devteapot/blood.git", rev: "56d5ae6b6283af1b3e40eca8e44d0d6d8c0dd35d", path: "pkg/ui/app" }
+			allow_ffi: true
+		}
 	]
 }

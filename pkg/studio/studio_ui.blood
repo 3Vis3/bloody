@@ -1,16 +1,20 @@
 namespace studio;
 
 // ---------------------------------------------------------------------------
-// Bloody Studio — Game-Agnostic Desktop IDE UI (FreeType + Flexbox + Gizmos)
-// Attaches over live TCP JSON-RPC (`pkg/agent_native`) to any running Bloody
-// game (2D, 3D, or headless server) or runs standalone against a PBR sandbox.
+// Bloody Studio — Native Desktop IDE built on Blood's `pkg/ui` + `ui.kit`
+// Uses native Blood layout (`v.col`/`v.row`/`v.stack`/`v.scroll`), native
+// `ui.kit` widgets (`button`, `badge`, `tabs`, `kbd`, `divider_oriented`),
+// editable inspector `v.field`, GPU `v.image` viewport, and antialiased
+// `ui.canvas` vector gizmos, module overlays, and profiler charts.
 // ---------------------------------------------------------------------------
 
 pub const studio.VIEW_W: f32 = 1280.0f32
 pub const studio.VIEW_H: f32 = 720.0f32
+pub const studio.VP_IMG_W: f32 = 664.0f32
+pub const studio.VP_IMG_H: f32 = 374.0f32
 
-@derive(Copy, std.Eq, std.Show)
-pub enum studio.Action {
+@derive(std.Eq, std.Show)
+pub enum studio.Msg {
 	None
 	TogglePause
 	StepOne
@@ -24,21 +28,10 @@ pub enum studio.Action {
 	SelectEntity { pub idx: u64 }
 	SelectExtension { pub idx: u64 }
 	InvokeExtCommand { pub ext_idx: u64, pub cmd_idx: u64 }
+	EditInspectorJson { pub value: str }
+	ApplyInspectorPatch
 	GizmoPick { pub axis: u32 }
-}
-
-pub struct studio.Fonts {
-	pub ui: render.FontAtlas
-	pub display: render.FontAtlas
-	pub solid: render.FontAtlas
-}
-
-pub fn studio.Fonts.fallback() -> studio.Fonts {
-	studio.Fonts {
-		ui: render.FontAtlas.fallback(),
-		display: render.FontAtlas.fallback(),
-		solid: render.FontAtlas.fallback(),
-	}
+	SyncTick
 }
 
 pub struct studio.State {
@@ -55,13 +48,15 @@ pub struct studio.State {
 	pub entities: Vec<ecs.Entity>
 	pub selected_idx: u64
 	pub inspector_rows: Vec<agent_native.EntityRowJson>
+	pub edit_json_draft: str
 	pub extensions: Vec<agent.StudioExtension>
 	pub selected_ext_idx: u64
 	pub console_lines: Vec<str>
 	pub profiler_us: Vec<u64>
 	pub gizmo: editor.ViewportGizmo
-	pub viewport_tex_id: u32
+	pub viewport_image: ui.ImageId
 	pub viewport_label: str
+	pub pending_msgs: Vec<studio.Msg>
 }
 
 pub fn studio.State.new(endpoint: str, app_title: str) -> studio.State {
@@ -79,149 +74,53 @@ pub fn studio.State.new(endpoint: str, app_title: str) -> studio.State {
 		entities: [],
 		selected_idx: 0u64,
 		inspector_rows: [],
+		edit_json_draft: "",
 		extensions: [],
 		selected_ext_idx: 0u64,
 		console_lines: [],
 		profiler_us: [15800u64, 16100u64, 15900u64, 16400u64, 15500u64, 16200u64, 15700u64, 16050u64, 16600u64, 15950u64, 15800u64, 16120u64],
 		gizmo: editor.ViewportGizmo {
-			origin_x: 618.0f32,
-			origin_y: 312.0f32,
-			axis_len: 72.0f32,
+			origin_x: studio.VP_IMG_W * 0.50f32,
+			origin_y: studio.VP_IMG_H * 0.54f32,
+			axis_len: 68.0f32,
 			mode: .Translate,
 			hovered_axis: editor.GIZMO_AXIS_X,
 			active_axis: 0u32,
 			is_3d: true,
 		},
-		viewport_tex_id: 0u32,
+		viewport_image: ui.ImageId.none(),
 		viewport_label: "VULKAN 1280x720",
+		pending_msgs: [],
 	}
 }
 
-priv fn px_to_ndc(px: f32, py: f32, w: f32, h: f32) -> (f32, f32) {
-	((px / w) * 2.0f32 - 1.0f32, 1.0f32 - (py / h) * 2.0f32)
+priv fn col_rgba(r: f32, g: f32, b: f32, a: f32) -> ui.Color {
+	let ru = std.f32.clamp(r * 255.0f32, 0.0f32, 255.0f32).to_u8()
+	let gu = std.f32.clamp(g * 255.0f32, 0.0f32, 255.0f32).to_u8()
+	let bu = std.f32.clamp(b * 255.0f32, 0.0f32, 255.0f32).to_u8()
+	ui.Color.srgb(ru, gu, bu, a)
 }
 
-priv fn push_rect_px(mut rw: render.RenderWorld, x: f32, y: f32, w: f32, h: f32, col: render.Color, vw: f32, vh: f32) {
-	let (x0, y0) = px_to_ndc(x, y, vw, vh)
-	let (x1, y1) = px_to_ndc(x + w, y + h, vw, vh)
-	rw.push_poly_2d(x0, y0, x1, y0, x1, y1, x0, y1, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, false)
-}
-
-priv fn push_line_px(mut rw: render.RenderWorld, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, col: render.Color, vw: f32, vh: f32) {
-	let dx = x1 - x0
-	let dy = y1 - y0
-	let dist = std.f32.sqrt(dx * dx + dy * dy)
-	if dist < 0.001f32 { return () }
-	let nx = (-dy / dist) * (thick * 0.5f32)
-	let ny = (dx / dist) * (thick * 0.5f32)
-	let (ax, ay) = px_to_ndc(x0 + nx, y0 + ny, vw, vh)
-	let (bx, by) = px_to_ndc(x1 + nx, y1 + ny, vw, vh)
-	let (cx, cy) = px_to_ndc(x1 - nx, y1 - ny, vw, vh)
-	let (dx2, dy2) = px_to_ndc(x0 - nx, y0 - ny, vw, vh)
-	rw.push_poly_2d(ax, ay, bx, by, cx, cy, dx2, dy2, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, false)
-}
-
-priv fn accent_color_by_name(name: str) -> render.Color {
-	if name == "green" || name == "ok" {
-		render.Color.rgb(0.196f32, 0.827f32, 0.451f32)
-	} else if name == "amber" || name == "warn" {
-		render.Color.rgb(0.976f32, 0.690f32, 0.184f32)
-	} else if name == "red" || name == "error" {
-		render.Color.rgb(0.937f32, 0.302f32, 0.341f32)
+priv fn status_color(status: str) -> ui.Color {
+	if status == "ok" || status == "green" {
+		ui.Color.from_rgb(0x32d373u32, 1.0)
+	} else if status == "warn" || status == "amber" {
+		ui.Color.from_rgb(0xf9b02fu32, 1.0)
+	} else if status == "error" || status == "red" {
+		ui.Color.from_rgb(0xef4d57u32, 1.0)
 	} else {
-		render.Color.rgb(0.275f32, 0.569f32, 0.996f32)
+		ui.Color.from_rgb(0xf4f8ffu32, 1.0)
 	}
 }
 
-priv fn push_ext_overlays(
-	mut rw: render.RenderWorld,
-	exts: Vec<agent.StudioExtension>,
-	fonts: studio.Fonts,
-	img_x: f32, img_y: f32, img_w: f32, img_h: f32,
-	vw: f32, vh: f32,
-) {
-	for ei in 0..exts.len() {
-		let ext = exts[ei]
-		for oi in 0..ext.overlays.len() {
-			let ov = ext.overlays[oi]
-			let col = render.Color.rgba(ov.r, ov.g, ov.b, ov.a)
-			if ov.kind == "box" {
-				let bx0 = img_x + ov.x0 * img_w
-				let by0 = img_y + ov.y0 * img_h
-				let bx1 = img_x + ov.x1 * img_w
-				let by1 = img_y + ov.y1 * img_h
-				let bw = bx1 - bx0
-				let bh = by1 - by0
-				if bw > 2.0f32 && bh > 2.0f32 {
-					push_rect_px(mut rw, bx0, by0, bw, bh, render.Color.rgba(ov.r, ov.g, ov.b, 0.08f32), vw, vh)
-					push_rect_px(mut rw, bx0, by0, bw, 2.0f32, col, vw, vh)
-					push_rect_px(mut rw, bx0, by1 - 2.0f32, bw, 2.0f32, col, vw, vh)
-					push_rect_px(mut rw, bx0, by0, 2.0f32, bh, col, vw, vh)
-					push_rect_px(mut rw, bx1 - 2.0f32, by0, 2.0f32, bh, col, vw, vh)
-					if !ov.label.is_empty() {
-						let lw = std.f32.max(58.0f32, ov.label.len().to_f32() * 6.8f32 + 12.0f32)
-						push_rect_px(mut rw, bx0, by0, lw, 16.0f32, render.Color.rgba(0.05f32, 0.07f32, 0.11f32, 0.88f32), vw, vh)
-						render.push_text_px(mut rw, fonts.solid, bx0 + 5.0f32, by0 + 3.0f32, 10.0f32, 0u32, ov.label, col, vw, vh)
-					}
-				}
-			} else if ov.kind == "ring" {
-				let cx = img_x + ov.x0 * img_w
-				let cy = img_y + ov.y0 * img_h
-				let rx_px = ov.x1 * img_w
-				let ry_px = ov.y1 * img_h
-				let segs: u32 = 32u32
-				let two_pi = 6.2831853f32
-				for si in 0u32..segs {
-					let a0 = (si.to_f32() / segs.to_f32()) * two_pi
-					let a1 = ((si + 1u32).to_f32() / segs.to_f32()) * two_pi
-					let px0 = cx + std.f32.cos(a0) * rx_px
-					let py0 = cy + std.f32.sin(a0) * ry_px
-					let px1 = cx + std.f32.cos(a1) * rx_px
-					let py1 = cy + std.f32.sin(a1) * ry_px
-					push_line_px(mut rw, px0, py0, px1, py1, 2.4f32, col, vw, vh)
-				}
-				if !ov.label.is_empty() {
-					let lw = std.f32.max(58.0f32, ov.label.len().to_f32() * 6.8f32 + 12.0f32)
-					push_rect_px(mut rw, cx - lw * 0.5f32, cy - ry_px - 18.0f32, lw, 16.0f32, render.Color.rgba(0.05f32, 0.07f32, 0.11f32, 0.90f32), vw, vh)
-					render.push_text_px(mut rw, fonts.solid, cx, cy - ry_px - 15.0f32, 10.0f32, 1u32, ov.label, col, vw, vh)
-				}
-			} else if ov.kind == "line" {
-				let lx0 = img_x + ov.x0 * img_w
-				let ly0 = img_y + ov.y0 * img_h
-				let lx1 = img_x + ov.x1 * img_w
-				let ly1 = img_y + ov.y1 * img_h
-				push_line_px(mut rw, lx0, ly0, lx1, ly1, 1.8f32, col, vw, vh)
-			} else if ov.kind == "badge" && !ov.label.is_empty() {
-				let bx = img_x + ov.x0 * img_w
-				let by = img_y + ov.y0 * img_h
-				let bw = std.f32.max(96.0f32, ov.label.len().to_f32() * 6.6f32 + 22.0f32)
-				render.push_rounded_panel_px(mut rw, bx, by, bw, 20.0f32, 4.0f32, 1.1f32, render.Color.rgba(0.05f32, 0.07f32, 0.12f32, 0.90f32), col, vw, vh)
-				let (dx, dy) = px_to_ndc(bx + 9.0f32, by + 10.0f32, vw, vh)
-				rw.push_circle_2d(dx, dy, 3.2f32 / (vw * 0.5f32), 3.2f32 / (vh * 0.5f32), col)
-				render.push_text_px(mut rw, fonts.solid, bx + 17.0f32, by + 5.0f32, 10.0f32, 0u32, ov.label, render.Color.rgb(0.96f32, 0.98f32, 1.0f32), vw, vh)
-			}
-		}
-	}
-}
-
-priv fn push_pill_button(
-	mut rw: render.RenderWorld,
-	fonts: studio.Fonts,
-	x: f32, y: f32, w: f32, h: f32,
-	label: str,
-	active: bool,
-	accent: render.Color,
-	vw: f32, vh: f32,
-) {
-	let bg = if active {
-		render.Color.rgba(accent.r * 0.28f32 + 0.06f32, accent.g * 0.28f32 + 0.08f32, accent.b * 0.28f32 + 0.12f32, 0.98f32)
+priv fn button_kind_for_accent(accent: str) -> ui.kit.ButtonKind {
+	if accent == "red" || accent == "danger" {
+		.Danger
+	} else if accent == "green" || accent == "amber" {
+		.Primary
 	} else {
-		render.Color.rgba(0.11f32, 0.14f32, 0.20f32, 0.96f32)
+		.Secondary
 	}
-	let bd = if active { accent } else { render.Color.rgb(0.22f32, 0.27f32, 0.37f32) }
-	let tc = if active { render.Color.rgb(0.98f32, 0.99f32, 1.0f32) } else { render.Color.rgb(0.80f32, 0.85f32, 0.93f32) }
-	render.push_rounded_panel_px(mut rw, x, y, w, h, 5.0f32, 1.2f32, bg, bd, vw, vh)
-	render.push_text_px(mut rw, fonts.solid, x + w * 0.5f32, y + 7.0f32, 12.5f32, 1u32, label, tc, vw, vh)
 }
 
 /// Formats a flat JSON object (`{"a":1,"b":"foo"}`) into clean `key: val` pairs for the inspector.
@@ -246,8 +145,8 @@ priv fn split_json_fields(raw: str, max_rows: u64) -> Vec<(str, str)> {
 		if colon < p.len() {
 			let k = p[0u64..colon].trim().replace("\"", "")
 			let v = p[(colon + 1u64)..p.len()].trim().replace("\"", "")
-			let k_short = if k.len() > 14u64 { k[0u64..14u64].clone() } else { k }
-			let v_short = if v.len() > 16u64 { v[0u64..16u64].clone() } else { v }
+			let k_short = if k.len() > 16u64 { k[0u64..16u64].clone() } else { k }
+			let v_short = if v.len() > 18u64 { v[0u64..18u64].clone() } else { v }
 			out.push((k_short, v_short))
 		}
 	}
@@ -258,324 +157,500 @@ priv fn split_json_fields(raw: str, max_rows: u64) -> Vec<(str, str)> {
 	out
 }
 
-/// Builds the complete `1280x720` Bloody Studio desktop UI into `rw`.
-pub fn studio.build_render_world(st: studio.State, mut rw: render.RenderWorld, fonts: studio.Fonts) {
-	let vw = studio.VIEW_W
-	let vh = studio.VIEW_H
-	rw.clear_color = gpu_api.ClearColor { r: 0.043f32, g: 0.055f32, b: 0.086f32, a: 1.0f32 }
+/// Paints antialiased vector module overlays (`box`, `ring`, `line`) and the 2D/3D XYZ gizmo
+/// directly onto Blood's native `ui.canvas.Ctx`.
+priv fn paint_viewport_canvas(st: studio.State, mut c: ui.canvas.Ctx) {
+	let w = studio.VP_IMG_W
+	let h = studio.VP_IMG_H
 
-	let panel_bg = render.Color.rgba(0.075f32, 0.094f32, 0.137f32, 0.98f32)
-	let header_bg = render.Color.rgba(0.102f32, 0.129f32, 0.188f32, 0.99f32)
-	let border_col = render.Color.rgb(0.184f32, 0.227f32, 0.318f32)
-	let accent_blue = render.Color.rgb(0.275f32, 0.569f32, 0.996f32)
-	let accent_green = render.Color.rgb(0.196f32, 0.827f32, 0.451f32)
-	let accent_amber = render.Color.rgb(0.976f32, 0.690f32, 0.184f32)
-	let accent_red = render.Color.rgb(0.937f32, 0.302f32, 0.341f32)
-	let text_hi = render.Color.rgb(0.957f32, 0.973f32, 0.996f32)
-	let text_mid = render.Color.rgb(0.678f32, 0.745f32, 0.855f32)
-	let text_dim = render.Color.rgb(0.478f32, 0.549f32, 0.675f32)
-
-	// ---- TOP STUDIO BAR (0..48) ----
-	push_rect_px(mut rw, 0.0f32, 0.0f32, vw, 48.0f32, render.Color.rgb(0.063f32, 0.078f32, 0.114f32), vw, vh)
-	push_rect_px(mut rw, 0.0f32, 47.0f32, vw, 1.5f32, border_col, vw, vh)
-
-	// Brand badge
-	render.push_rounded_panel_px(mut rw, 10.0f32, 9.0f32, 166.0f32, 30.0f32, 6.0f32, 1.2f32, render.Color.rgb(0.12f32, 0.09f32, 0.16f32), accent_red, vw, vh)
-	let (bdx, bdy) = px_to_ndc(24.0f32, 24.0f32, vw, vh)
-	rw.push_circle_2d(bdx, bdy, 5.5f32 / (vw * 0.5f32), 5.5f32 / (vh * 0.5f32), accent_red)
-	render.push_text_px(mut rw, fonts.display, 37.0f32, 16.0f32, 15.0f32, 0u32, "BLOODY STUDIO", text_hi, vw, vh)
-
-	// Live TCP attach pill
-	let conn_col = if st.attached_live { accent_green } else { accent_blue }
-	let conn_txt = if st.attached_live { "TCP ${st.endpoint}" } else { "LOCAL SANDBOX" }
-	render.push_rounded_panel_px(mut rw, 184.0f32, 10.0f32, 186.0f32, 28.0f32, 6.0f32, 1.2f32, render.Color.rgb(0.08f32, 0.13f32, 0.12f32), conn_col, vw, vh)
-	let (cdx, cdy) = px_to_ndc(197.0f32, 24.0f32, vw, vh)
-	rw.push_circle_2d(cdx, cdy, 4.5f32 / (vw * 0.5f32), 4.5f32 / (vh * 0.5f32), conn_col)
-	render.push_text_px(mut rw, fonts.solid, 208.0f32, 17.0f32, 12.0f32, 0u32, conn_txt, text_hi, vw, vh)
-
-	// Center Transport & Gizmo Toolbar
-	let play_lab = if st.paused { "PLAY" } else { "PAUSE" }
-	push_pill_button(mut rw, fonts, 390.0f32, 10.0f32, 66.0f32, 28.0f32, play_lab, !st.paused, accent_green, vw, vh)
-	push_pill_button(mut rw, fonts, 462.0f32, 10.0f32, 56.0f32, 28.0f32, "STEP", false, accent_blue, vw, vh)
-	push_pill_button(mut rw, fonts, 532.0f32, 10.0f32, 66.0f32, 28.0f32, "SELECT", st.gizmo.mode == editor.GizmoMode.Select, accent_amber, vw, vh)
-	push_pill_button(mut rw, fonts, 604.0f32, 10.0f32, 58.0f32, 28.0f32, "MOVE", st.gizmo.mode == editor.GizmoMode.Translate, accent_amber, vw, vh)
-	push_pill_button(mut rw, fonts, 668.0f32, 10.0f32, 62.0f32, 28.0f32, "SCALE", st.gizmo.mode == editor.GizmoMode.Scale, accent_amber, vw, vh)
-	push_pill_button(mut rw, fonts, 744.0f32, 10.0f32, 66.0f32, 28.0f32, "+SPAWN", false, accent_blue, vw, vh)
-	push_pill_button(mut rw, fonts, 816.0f32, 10.0f32, 56.0f32, 28.0f32, "UNDO", st.undo_depth > 0u64, accent_blue, vw, vh)
-	push_pill_button(mut rw, fonts, 878.0f32, 10.0f32, 56.0f32, 28.0f32, "REDO", st.redo_depth > 0u64, accent_blue, vw, vh)
-
-	// Top-right target badge + telemetry
-	let fps = if st.frame_us > 0u64 { 1_000_000u64 / st.frame_us } else { 60u64 }
-	render.push_text_px(mut rw, fonts.solid, vw - 14.0f32, 11.0f32, 13.0f32, 2u32, "${st.app_title}", accent_amber, vw, vh)
-	render.push_text_px(mut rw, fonts.solid, vw - 14.0f32, 28.0f32, 11.0f32, 2u32, "TICK ${st.tick}  |  ${fps} FPS  |  ENT ${st.entities.len()}  |  TX ${st.tx_count}", text_mid, vw, vh)
-
-	// ---- LEFT DOCK: HIERARCHY (8..268, 56..546) ----
-	let lx = 8.0f32; let ly = 56.0f32; let lw = 260.0f32; let lh = 490.0f32
-	render.push_rounded_panel_px(mut rw, lx, ly, lw, lh, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
-	push_rect_px(mut rw, lx + 1.0f32, ly + 1.0f32, lw - 2.0f32, 30.0f32, header_bg, vw, vh)
-	render.push_text_px(mut rw, fonts.solid, lx + 12.0f32, ly + 9.0f32, 12.5f32, 0u32, "HIERARCHY", text_hi, vw, vh)
-	render.push_text_px(mut rw, fonts.solid, lx + lw - 12.0f32, ly + 9.0f32, 11.5f32, 2u32, "${st.entities.len()} LIVE", accent_blue, vw, vh)
-
-	// Schema summary strip inside hierarchy
-	push_rect_px(mut rw, lx + 8.0f32, ly + 38.0f32, lw - 16.0f32, 24.0f32, render.Color.rgb(0.055f32, 0.071f32, 0.106f32), vw, vh)
-	render.push_text_px(mut rw, fonts.solid, lx + 14.0f32, ly + 44.0f32, 11.0f32, 0u32, "WORLD: ${st.schema.name} (${st.schema.tables.len()} tbl)", text_dim, vw, vh)
-
-	let max_vis: u64 = 16u64
-	let shown = if st.entities.len() < max_vis { st.entities.len() } else { max_vis }
-	for i in 0u64..shown {
-		let e = st.entities[i]
-		let ry = ly + 68.0f32 + i.to_f32() * 25.0f32
-		let is_sel = i == st.selected_idx
-		let rbg = if is_sel { render.Color.rgb(0.145f32, 0.235f32, 0.396f32) } else if (i & 1u64) == 0u64 { render.Color.rgb(0.082f32, 0.102f32, 0.149f32) } else { panel_bg }
-		push_rect_px(mut rw, lx + 6.0f32, ry, lw - 12.0f32, 23.0f32, rbg, vw, vh)
-		if is_sel {
-			push_rect_px(mut rw, lx + 6.0f32, ry, 3.5f32, 23.0f32, accent_blue, vw, vh)
-		}
-		let tag_col = if is_sel { text_hi } else { text_mid }
-		render.push_text_px(mut rw, fonts.solid, lx + 16.0f32, ry + 5.0f32, 12.0f32, 0u32, "Entity #${e.index}", tag_col, vw, vh)
-		render.push_text_px(mut rw, fonts.solid, lx + lw - 14.0f32, ry + 5.0f32, 11.0f32, 2u32, "gen ${e.gen}", text_dim, vw, vh)
-	}
-
-	// ---- CENTER DOCK: LIVE 2D/3D VIEWPORT (276..956, 56..546) ----
-	let vx = 276.0f32; let vy = 56.0f32; let vw_box = 680.0f32; let vh_box = 490.0f32
-	render.push_rounded_panel_px(mut rw, vx, vy, vw_box, vh_box, 7.0f32, 1.2f32, render.Color.rgb(0.039f32, 0.047f32, 0.075f32), border_col, vw, vh)
-	push_rect_px(mut rw, vx + 1.0f32, vy + 1.0f32, vw_box - 2.0f32, 30.0f32, header_bg, vw, vh)
-	render.push_text_px(mut rw, fonts.solid, vx + 12.0f32, vy + 9.0f32, 12.5f32, 0u32, "LIVE VIEWPORT  |  ${st.viewport_label}", text_hi, vw, vh)
-	let gname = match st.gizmo.mode {
-		editor.GizmoMode.Select => "GIZMO: SELECT",
-		editor.GizmoMode.Translate => "GIZMO: TRANSLATE (XYZ)",
-		editor.GizmoMode.Scale => "GIZMO: SCALE (XYZ)",
-	}
-	render.push_text_px(mut rw, fonts.solid, vx + vw_box - 12.0f32, vy + 9.0f32, 11.5f32, 2u32, gname, accent_amber, vw, vh)
-
-	// Viewport content area (16:9 letterboxed inside center dock)
-	let img_x = vx + 10.0f32
-	let img_w = vw_box - 20.0f32
-	let img_h = img_w * (9.0f32 / 16.0f32)
-	let img_y = vy + 38.0f32 + ((vh_box - 74.0f32) - img_h) * 0.5f32
-	let (ix0, iy0) = px_to_ndc(img_x, img_y, vw, vh)
-	let (ix1, iy1) = px_to_ndc(img_x + img_w, img_y + img_h, vw, vh)
-	if st.viewport_tex_id > 0u32 {
-		rw.push_poly_2d(ix0, iy0, ix1, iy0, ix1, iy1, ix0, iy1, st.viewport_tex_id, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false)
-	} else {
-		rw.push_poly_2d(ix0, iy0, ix1, iy0, ix1, iy1, ix0, iy1, render.TEX_NEON_GRID, 0.0f32, 0.0f32, 8.0f32, 4.5f32, render.Color.rgb(0.20f32, 0.28f32, 0.42f32), false)
-	}
-
-	// Dynamic module viewport overlays (BVH boxes, World Partition grids, GAS aura rings, badges)
-	if !st.extensions.is_empty() {
-		push_ext_overlays(mut rw, st.extensions, fonts, img_x, img_y, img_w, img_h, vw, vh)
-	}
-
-	// Interactive 2D/3D Transform Gizmo overlay inside live viewport!
-	editor.draw_viewport_gizmo(mut rw, st.gizmo, fonts.ui, vw, vh)
-
-	// Bottom viewport status strip
-	push_rect_px(mut rw, vx + 1.0f32, vy + vh_box - 28.0f32, vw_box - 2.0f32, 27.0f32, render.Color.rgba(0.06f32, 0.075f32, 0.11f32, 0.96f32), vw, vh)
-	render.push_text_px(mut rw, fonts.solid, vx + 12.0f32, vy + vh_box - 20.0f32, 11.0f32, 0u32, "LMB Pick/Drag Gizmo  |  W Move  E Scale  Space Pause  Z Undo  Y Redo", text_dim, vw, vh)
-
-	// ---- RIGHT DOCK: LIVE COMPONENT INSPECTOR + MODULE EXTENSIONS (964..1272, 56..546) ----
-	let rx = 964.0f32; let ry = 56.0f32; let rw_box = 308.0f32
-	let has_exts = !st.extensions.is_empty()
-	let insp_h = if has_exts { 278.0f32 } else { 490.0f32 }
-	render.push_rounded_panel_px(mut rw, rx, ry, rw_box, insp_h, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
-	push_rect_px(mut rw, rx + 1.0f32, ry + 1.0f32, rw_box - 2.0f32, 30.0f32, header_bg, vw, vh)
-	render.push_text_px(mut rw, fonts.solid, rx + 12.0f32, ry + 9.0f32, 12.5f32, 0u32, "INSPECTOR", text_hi, vw, vh)
-	let sel_label = if st.selected_idx < st.entities.len() {
-		"ENTITY #${st.entities[st.selected_idx].index}"
-	} else {
-		"NO SELECTION"
-	}
-	render.push_text_px(mut rw, fonts.solid, rx + rw_box - 12.0f32, ry + 9.0f32, 11.5f32, 2u32, sel_label, accent_green, vw, vh)
-
-	let cur_y = ry + 38.0f32
-	for ri in 0..st.inspector_rows.len() {
-		if cur_y > ry + insp_h - 38.0f32 { break }
-		let row = st.inspector_rows[ri]
-		let fields = split_json_fields(row.json_value, if has_exts { 4u64 } else { 6u64 })
-		let card_h = 26.0f32 + fields.len().to_f32() * 19.0f32 + 6.0f32
-		if cur_y + card_h > ry + insp_h - 6.0f32 {
-			card_h = (ry + insp_h - 6.0f32) - cur_y
-		}
-		render.push_rounded_panel_px(mut rw, rx + 8.0f32, cur_y, rw_box - 16.0f32, card_h, 5.0f32, 1.0f32, render.Color.rgb(0.059f32, 0.075f32, 0.110f32), render.Color.rgb(0.16f32, 0.21f32, 0.30f32), vw, vh)
-		push_rect_px(mut rw, rx + 9.0f32, cur_y + 1.0f32, rw_box - 18.0f32, 22.0f32, render.Color.rgb(0.11f32, 0.15f32, 0.23f32), vw, vh)
-		render.push_text_px(mut rw, fonts.solid, rx + 16.0f32, cur_y + 6.0f32, 11.5f32, 0u32, row.table_name, accent_blue, vw, vh)
-		render.push_text_px(mut rw, fonts.solid, rx + rw_box - 16.0f32, cur_y + 6.0f32, 10.5f32, 2u32, "tbl #${row.table_idx}", text_dim, vw, vh)
-
-		let fy = cur_y + 27.0f32
-		for fi in 0..fields.len() {
-			if fy > cur_y + card_h - 14.0f32 { break }
-			let (fk, fv) = fields[fi]
-			render.push_text_px(mut rw, fonts.solid, rx + 16.0f32, fy, 11.0f32, 0u32, fk, text_mid, vw, vh)
-			render.push_text_px(mut rw, fonts.solid, rx + rw_box - 16.0f32, fy, 11.0f32, 2u32, fv, text_hi, vw, vh)
-			fy = fy + 19.0f32
-		}
-		cur_y = cur_y + card_h + 8.0f32
-	}
-
-	// ---- RIGHT-LOWER DOCK: DYNAMIC MODULE EXTENSIONS (964..1272, 342..546) ----
-	if has_exts {
-		let ey = 342.0f32
-		let eh = 204.0f32
-		render.push_rounded_panel_px(mut rw, rx, ey, rw_box, eh, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
-		push_rect_px(mut rw, rx + 1.0f32, ey + 1.0f32, rw_box - 2.0f32, 28.0f32, header_bg, vw, vh)
-		render.push_text_px(mut rw, fonts.solid, rx + 12.0f32, ey + 8.0f32, 12.0f32, 0u32, "EXTENSIONS", text_hi, vw, vh)
-		let mod_suffix = if st.extensions.len() == 1u64 { "MODULE" } else { "MODULES" }
-		render.push_text_px(mut rw, fonts.solid, rx + rw_box - 12.0f32, ey + 8.0f32, 11.0f32, 2u32, "${st.extensions.len()} ${mod_suffix}", accent_amber, vw, vh)
-
-		// Module selector pills (up to 3 tabs)
-		let tab_n = if st.extensions.len() < 3u64 { st.extensions.len() } else { 3u64 }
-		let gap = 6.0f32
-		let tab_w = (rw_box - 16.0f32 - gap * (tab_n.to_f32() - 1.0f32)) / tab_n.to_f32()
-		let max_chars = std.f32.max(10.0f32, (tab_w - 14.0f32) / 7.2f32).to_u64()
-		let active_ext_idx = if st.selected_ext_idx < st.extensions.len() { st.selected_ext_idx } else { 0u64 }
-		for ti in 0u64..tab_n {
-			let tx = rx + 8.0f32 + ti.to_f32() * (tab_w + gap)
-			let t_act = ti == active_ext_idx
-			let t_name = st.extensions[ti].name
-			let t_lab = if t_name.len() > max_chars { t_name[0u64..max_chars].clone() } else { t_name }
-			push_pill_button(mut rw, fonts, tx, ey + 34.0f32, tab_w, 25.0f32, t_lab, t_act, accent_amber, vw, vh)
-		}
-
-		// Active extension metrics card
-		let ext = st.extensions[active_ext_idx]
-		let m_card_y = ey + 65.0f32
-		let m_card_h = 94.0f32
-		render.push_rounded_panel_px(mut rw, rx + 8.0f32, m_card_y, rw_box - 16.0f32, m_card_h, 5.0f32, 1.0f32, render.Color.rgb(0.059f32, 0.075f32, 0.110f32), render.Color.rgb(0.16f32, 0.21f32, 0.30f32), vw, vh)
-		let max_m = if ext.metrics.len() < 4u64 { ext.metrics.len() } else { 4u64 }
-		for mi in 0u64..max_m {
-			let m = ext.metrics[mi]
-			let my = m_card_y + 8.0f32 + mi.to_f32() * 21.0f32
-			let vcol = if m.status == "info" { text_hi } else { accent_color_by_name(m.status) }
-			render.push_text_px(mut rw, fonts.solid, rx + 16.0f32, my, 11.0f32, 0u32, m.label, text_mid, vw, vh)
-			render.push_text_px(mut rw, fonts.solid, rx + rw_box - 16.0f32, my, 11.0f32, 2u32, m.value, vcol, vw, vh)
-		}
-
-		// Active extension command buttons (up to 2 side-by-side)
-		let cmd_n = if ext.commands.len() < 2u64 { ext.commands.len() } else { 2u64 }
-		if cmd_n > 0u64 {
-			let cw = (rw_box - 16.0f32 - gap * (cmd_n.to_f32() - 1.0f32)) / cmd_n.to_f32()
-			for ci in 0u64..cmd_n {
-				let c = ext.commands[ci]
-				let cx = rx + 8.0f32 + ci.to_f32() * (cw + gap)
-				push_pill_button(mut rw, fonts, cx, ey + 166.0f32, cw, 28.0f32, c.label, true, accent_color_by_name(c.accent), vw, vh)
+	// 1. Dynamic module overlays (`box`, `ring`, `line`) from every registered StudioExtension
+	for ei in 0..st.extensions.len() {
+		let ext = st.extensions[ei]
+		for oi in 0..ext.overlays.len() {
+			let ov = ext.overlays[oi]
+			let ink = col_rgba(ov.r, ov.g, ov.b, ov.a)
+			if ov.kind == "box" {
+				let x0 = ov.x0 * w
+				let y0 = ov.y0 * h
+				let x1 = ov.x1 * w
+				let y1 = ov.y1 * h
+				let st_box = ui.canvas.StrokeStyle { width: 2.0, ink }
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st_box)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st_box)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st_box)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st_box)
+			} else if ov.kind == "ring" {
+				let cx = ov.x0 * w
+				let cy = ov.y0 * h
+				let rx = ov.x1 * w
+				let ry = ov.y1 * h
+				let st_ring = ui.canvas.StrokeStyle { width: 2.2, ink }
+				let segs: u32 = 28u32
+				let two_pi = 6.2831853f32
+				for si in 0u32..segs {
+					let a0 = (si.to_f32() / segs.to_f32()) * two_pi
+					let a1 = ((si + 1u32).to_f32() / segs.to_f32()) * two_pi
+					ui.canvas.Ctx.line(
+						mut c,
+						ui.canvas.Pt.new(cx + std.f32.cos(a0) * rx, cy + std.f32.sin(a0) * ry),
+						ui.canvas.Pt.new(cx + std.f32.cos(a1) * rx, cy + std.f32.sin(a1) * ry),
+						st_ring,
+					)
+				}
+			} else if ov.kind == "line" {
+				let st_ln = ui.canvas.StrokeStyle { width: 1.5, ink }
+				ui.canvas.Ctx.line(
+					mut c,
+					ui.canvas.Pt.new(ov.x0 * w, ov.y0 * h),
+					ui.canvas.Pt.new(ov.x1 * w, ov.y1 * h),
+					st_ln,
+				)
 			}
 		}
 	}
 
-	// ---- BOTTOM DOCK: TRANSACTION CONSOLE + LIVE PROFILER (8..1272, 554..712) ----
-	let bx = 8.0f32; let by = 554.0f32; let bw = vw - 16.0f32; let bh = 158.0f32
-	render.push_rounded_panel_px(mut rw, bx, by, bw, bh, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
-	push_rect_px(mut rw, bx + 1.0f32, by + 1.0f32, bw - 2.0f32, 28.0f32, header_bg, vw, vh)
-	render.push_text_px(mut rw, fonts.solid, bx + 12.0f32, by + 8.0f32, 12.0f32, 0u32, "JSON-RPC CONSOLE & TRANSACTION LOG", text_hi, vw, vh)
-	render.push_text_px(mut rw, fonts.solid, bx + 760.0f32, by + 8.0f32, 12.0f32, 0u32, "FRAME PROFILER (us) & SCHEMA TABLES", accent_green, vw, vh)
+	// 2. Interactive 2D/3D Transform Gizmo (X / Y / Z arrows + arrowheads + origin ring)
+	let g = st.gizmo
+	let ox = g.origin_x
+	let oy = g.origin_y
+	let al = g.axis_len
 
-	// Divider between console and profiler
-	push_rect_px(mut rw, bx + 748.0f32, by + 29.0f32, 1.5f32, bh - 30.0f32, border_col, vw, vh)
+	let x_hot = g.hovered_axis == editor.GIZMO_AXIS_X || g.active_axis == editor.GIZMO_AXIS_X
+	let y_hot = g.hovered_axis == editor.GIZMO_AXIS_Y || g.active_axis == editor.GIZMO_AXIS_Y
+	let z_hot = g.hovered_axis == editor.GIZMO_AXIS_Z || g.active_axis == editor.GIZMO_AXIS_Z
 
-	// Console lines (up to 6)
-	let c_start = if st.console_lines.len() > 6u64 { st.console_lines.len() - 6u64 } else { 0u64 }
-	for ci in c_start..st.console_lines.len() {
-		let cy = by + 36.0f32 + (ci - c_start).to_f32() * 19.0f32
-		let line = st.console_lines[ci]
-		let lcol = if line.starts_with("<-") { accent_green } else if line.starts_with("->") { accent_blue } else { text_mid }
-		render.push_text_px(mut rw, fonts.solid, bx + 14.0f32, cy, 11.5f32, 0u32, line, lcol, vw, vh)
+	let col_x = if x_hot { ui.Color.from_rgb(0xffd040u32, 1.0) } else { ui.Color.from_rgb(0xf24b50u32, 1.0) }
+	let col_y = if y_hot { ui.Color.from_rgb(0x70ff98u32, 1.0) } else { ui.Color.from_rgb(0x2fd868u32, 1.0) }
+	let col_z = if z_hot { ui.Color.from_rgb(0x78c4ffu32, 1.0) } else { ui.Color.from_rgb(0x3a88ffu32, 1.0) }
+
+	// X axis (+right)
+	let x_end = ui.canvas.Pt.new(ox + al, oy)
+	ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(ox, oy), x_end, ui.canvas.StrokeStyle { width: if x_hot { 3.5 } else { 2.8 }, ink: col_x })
+	if g.mode == editor.GizmoMode.Scale {
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox + al - 4.0, oy - 5.0), ui.canvas.Pt.new(ox + al + 6.0, oy - 5.0), ui.canvas.Pt.new(ox + al + 6.0, oy + 5.0), col_x, 0u32)
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox + al - 4.0, oy - 5.0), ui.canvas.Pt.new(ox + al + 6.0, oy + 5.0), ui.canvas.Pt.new(ox + al - 4.0, oy + 5.0), col_x, 0u32)
+	} else {
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox + al + 11.0, oy), ui.canvas.Pt.new(ox + al - 2.0, oy - 6.0), ui.canvas.Pt.new(ox + al - 2.0, oy + 6.0), col_x, 0u32)
 	}
 
-	// Frame profiler sparkline bars (right half of bottom dock)
-	let px0 = bx + 764.0f32
-	let py0 = by + 38.0f32
-	let pw = 280.0f32
-	let ph = 84.0f32
-	push_rect_px(mut rw, px0, py0, pw, ph, render.Color.rgb(0.050f32, 0.063f32, 0.094f32), vw, vh)
-	// 16.6ms (60 FPS) budget line
-	let budget_y = py0 + ph * 0.35f32
-	push_rect_px(mut rw, px0, budget_y, pw, 1.2f32, render.Color.rgba(0.98f32, 0.70f32, 0.20f32, 0.55f32), vw, vh)
-	let bar_n = st.profiler_us.len()
-	if bar_n > 0u64 {
-		let bw_bar = (pw - 12.0f32) / bar_n.to_f32()
-		for bi in 0u64..bar_n {
-			let us = st.profiler_us[bi].to_f32()
-			let frac = std.f32.clamp(us / 25000.0f32, 0.08f32, 1.0f32)
-			let bh_bar = (ph - 8.0f32) * frac
-			let bcol = if us <= 16667.0f32 { accent_green } else { accent_amber }
-			push_rect_px(mut rw, px0 + 6.0f32 + bi.to_f32() * bw_bar, py0 + ph - 4.0f32 - bh_bar, std.f32.max(4.0f32, bw_bar - 3.0f32), bh_bar, bcol, vw, vh)
-		}
+	// Y axis (+up)
+	let y_end = ui.canvas.Pt.new(ox, oy - al)
+	ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(ox, oy), y_end, ui.canvas.StrokeStyle { width: if y_hot { 3.5 } else { 2.8 }, ink: col_y })
+	if g.mode == editor.GizmoMode.Scale {
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox - 5.0, oy - al - 6.0), ui.canvas.Pt.new(ox + 5.0, oy - al - 6.0), ui.canvas.Pt.new(ox + 5.0, oy - al + 4.0), col_y, 0u32)
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox - 5.0, oy - al - 6.0), ui.canvas.Pt.new(ox + 5.0, oy - al + 4.0), ui.canvas.Pt.new(ox - 5.0, oy - al + 4.0), col_y, 0u32)
+	} else {
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox, oy - al - 11.0), ui.canvas.Pt.new(ox - 6.0, oy - al + 2.0), ui.canvas.Pt.new(ox + 6.0, oy - al + 2.0), col_y, 0u32)
 	}
-	render.push_text_px(mut rw, fonts.solid, px0, py0 + ph + 8.0f32, 11.0f32, 0u32, "FRAME: ${st.frame_us} us   UNDO: ${st.undo_depth}   REDO: ${st.redo_depth}", text_mid, vw, vh)
 
-	// World schema table badges at far bottom-right
-	let tx_col = px0 + pw + 16.0f32
-	let max_t = if st.schema.tables.len() < 5u64 { st.schema.tables.len() } else { 5u64 }
-	for ti in 0u64..max_t {
-		let tb = st.schema.tables[ti]
-		let ty = py0 + ti.to_f32() * 21.0f32
-		render.push_text_px(mut rw, fonts.solid, tx_col, ty, 11.0f32, 0u32, "${tb.name}", accent_blue, vw, vh)
-		render.push_text_px(mut rw, fonts.solid, bx + bw - 12.0f32, ty, 10.5f32, 2u32, "${tb.policy}", text_dim, vw, vh)
+	// Z axis (diagonal isometric depth when 3D)
+	if g.is_3d {
+		let zx = ox - al * 0.62f32
+		let zy = oy + al * 0.45f32
+		ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(ox, oy), ui.canvas.Pt.new(zx, zy), ui.canvas.StrokeStyle { width: if z_hot { 3.5 } else { 2.8 }, ink: col_z })
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(zx - 9.0, zy + 6.5), ui.canvas.Pt.new(zx + 4.0, zy + 3.0), ui.canvas.Pt.new(zx - 2.0, zy - 5.0), col_z, 0u32)
+	}
+
+	// Center gizmo handle ring
+	ui.canvas.Ctx.ring(mut c, ui.canvas.Pt.new(ox, oy), 7.5f32, 0.0f32, 6.2831853f32, 1.0f32, ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(0xffffffu32, 0.96) })
+}
+
+/// Paints the live frame-time profiler sparkline and 16.6ms (60 FPS) budget line.
+priv fn paint_profiler_canvas(st: studio.State, mut c: ui.canvas.Ctx) {
+	let pw = 256.0f32
+	let ph = 72.0f32
+	// 16.6ms target budget line
+	let budget_y = ph * 0.34f32
+	ui.canvas.Ctx.line(
+		mut c,
+		ui.canvas.Pt.new(2.0, budget_y),
+		ui.canvas.Pt.new(pw - 2.0, budget_y),
+		ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.from_rgb(0xf9b02fu32, 0.65) },
+	)
+	let n = st.profiler_us.len()
+	if n == 0u64 { return () }
+	let step = (pw - 12.0f32) / n.to_f32()
+	let bar_w = std.f32.max(4.0f32, step - 3.0f32)
+	for i in 0u64..n {
+		let us = st.profiler_us[i].to_f32()
+		let frac = std.f32.clamp(us / 25000.0f32, 0.10f32, 0.96f32)
+		let bh = (ph - 8.0f32) * frac
+		let bx = 6.0f32 + i.to_f32() * step
+		let by0 = ph - 4.0f32 - bh
+		let by1 = ph - 4.0f32
+		let ink = if us <= 16667.0f32 { ui.Color.from_rgb(0x32d373u32, 0.92) } else { ui.Color.from_rgb(0xf9b02fu32, 0.95) }
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(bx, by0), ui.canvas.Pt.new(bx + bar_w, by0), ui.canvas.Pt.new(bx + bar_w, by1), ink, 0u32)
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(bx, by0), ui.canvas.Pt.new(bx + bar_w, by1), ui.canvas.Pt.new(bx, by1), ink, 0u32)
 	}
 }
 
-/// Maps a pixel click `(px, py)` in the `1280x720` Studio window to a `studio.Action`.
-pub fn studio.hit_test_click(st: studio.State, px: f32, py: f32) -> studio.Action {
-	if py >= 10.0f32 && py <= 38.0f32 {
-		if px >= 390.0f32 && px <= 456.0f32 { return studio.Action.TogglePause }
-		if px >= 462.0f32 && px <= 518.0f32 { return studio.Action.StepOne }
-		if px >= 532.0f32 && px <= 598.0f32 { return studio.Action.SetGizmoSelect }
-		if px >= 604.0f32 && px <= 662.0f32 { return studio.Action.SetGizmoTranslate }
-		if px >= 668.0f32 && px <= 730.0f32 { return studio.Action.SetGizmoScale }
-		if px >= 744.0f32 && px <= 810.0f32 { return studio.Action.SpawnEntity }
-		if px >= 816.0f32 && px <= 872.0f32 { return studio.Action.Undo }
-		if px >= 878.0f32 && px <= 934.0f32 { return studio.Action.Redo }
-	}
-	// Hierarchy entity rows
-	if px >= 14.0f32 && px <= 262.0f32 && py >= 124.0f32 && py <= 524.0f32 {
-		let idx = ((py - 124.0f32) / 25.0f32).to_u64()
-		if idx < st.entities.len() {
-			return studio.Action.SelectEntity { idx: idx }
-		}
-	}
-	// Module extension tabs & command buttons (right-lower dock)
-	if !st.extensions.is_empty() {
-		let rx = 964.0f32
-		let rw_box = 308.0f32
-		let ey = 342.0f32
-		let gap = 6.0f32
-		let tab_n = if st.extensions.len() < 3u64 { st.extensions.len() } else { 3u64 }
-		if py >= ey + 34.0f32 && py <= ey + 59.0f32 && px >= rx + 8.0f32 && px <= rx + rw_box - 8.0f32 {
-			let tab_w = (rw_box - 16.0f32 - gap * (tab_n.to_f32() - 1.0f32)) / tab_n.to_f32()
-			for ti in 0u64..tab_n {
-				let tx = rx + 8.0f32 + ti.to_f32() * (tab_w + gap)
-				if px >= tx && px <= tx + tab_w {
-					return studio.Action.SelectExtension { idx: ti }
+/// Declarative Blood Native UI view tree (`ui.View<studio.Msg>`) for Bloody Studio.
+pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
+	let bg_root = ui.Color.from_rgb(0x0b0e16u32, 1.0)
+	let bg_bar = ui.Color.from_rgb(0x10141fu32, 1.0)
+	let bg_panel = ui.Color.from_rgb(0x131824u32, 1.0)
+	let bg_header = ui.Color.from_rgb(0x192030u32, 1.0)
+	let bg_card = ui.Color.from_rgb(0x0f1420u32, 1.0)
+	let bg_row_sel = ui.Color.from_rgb(0x213961u32, 1.0)
+	let bg_row_alt = ui.Color.from_rgb(0x151b29u32, 1.0)
+	let border_col = ui.Color.from_rgb(0x2b364du32, 1.0)
+	let accent_blue = ui.Color.from_rgb(0x4691feu32, 1.0)
+	let accent_green = ui.Color.from_rgb(0x32d373u32, 1.0)
+	let accent_amber = ui.Color.from_rgb(0xf9b02fu32, 1.0)
+	let accent_red = ui.Color.from_rgb(0xef4d57u32, 1.0)
+	let text_hi = ui.Color.from_rgb(0xf4f8ffu32, 1.0)
+	let text_mid = ui.Color.from_rgb(0xadbedau32, 1.0)
+	let text_dim = ui.Color.from_rgb(0x7687a5u32, 1.0)
+
+	let root_st = v.style(ui.Style { bg: .Some(bg_root) })
+	let bar_st = v.style(ui.Style { bg: .Some(bg_bar), border: .Some(border_col), border_w: 1.0 })
+	let panel_st = v.style(ui.Style { bg: .Some(bg_panel), border: .Some(border_col), border_w: 1.0, radius: 7.0, clip_children: true })
+	let hdr_st = v.style(ui.Style { bg: .Some(bg_header), pad: ui.Insets.xy(10.0, 6.0) })
+	let card_st = v.style(ui.Style { bg: .Some(bg_card), border: .Some(ui.Color.from_rgb(0x253048u32, 1.0)), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(8.0, 6.0) })
+	let brand_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x201526u32, 1.0)), border: .Some(accent_red), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 4.0) })
+	let dot_red_st = v.style(ui.Style { bg: .Some(accent_red), radius: 5.0 })
+
+	let f_brand = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_BOLD), color: .Some(text_hi) })
+	let f_hdr = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_BOLD), color: .Some(text_hi) })
+	let f_title_amber = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(accent_amber) })
+	let f_mono_dim = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(text_mid) })
+	let f_small_dim = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(text_dim) })
+	let f_row_hi = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(text_hi) })
+	let f_row_mid = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(text_mid) })
+	let f_kv_k = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(text_mid) })
+	let f_kv_v = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(text_hi) })
+	let f_tbl = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(accent_blue) })
+	let f_con_in = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(accent_green) })
+	let f_con_out = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(accent_blue) })
+	let f_con_mid = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(text_mid) })
+	let f_field = v.style(ui.Style {
+		bg: .Some(ui.Color.from_rgb(0x0c101au32, 1.0))
+		border: .Some(border_col)
+		border_w: 1.0
+		radius: 4.0
+		pad: ui.Insets.xy(6.0, 4.0)
+		font: ui.Font.sized(10.5, ui.FACE_MONO)
+		color: .Some(text_hi)
+	})
+
+	let no_mods = ui.Mods {}
+
+	v.col("studio_root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+		// Global keyboard shortcuts handled natively by Blood's `ui`
+		v.key(.Space, no_mods, studio.Msg.TogglePause)
+		v.key(.Char { ch: 113u32 }, no_mods, studio.Msg.SetGizmoSelect)
+		v.key(.Char { ch: 119u32 }, no_mods, studio.Msg.SetGizmoTranslate)
+		v.key(.Char { ch: 101u32 }, no_mods, studio.Msg.SetGizmoScale)
+		v.key(.Char { ch: 122u32 }, no_mods, studio.Msg.Undo)
+		v.key(.Char { ch: 121u32 }, no_mods, studio.Msg.Redo)
+
+		// ==== TOP HEADER BAR ====
+		v.row("top_bar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, style: bar_st, pad: ui.Insets.xy(10.0, 0.0), gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+			v.row("bar_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+				v.row("brand", ui.Box { w: .Hug, h: .Hug, style: brand_st, gap: 6.0, align: .Center }, |mut v| {
+					v.col("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_red_st }, |mut v| { v.decorative() })
+					v.text("brand_txt", "BLOODY STUDIO", f_brand)
+				})
+				let conn_lbl = if st.attached_live { "TCP ${st.endpoint}" } else { "LOCAL SANDBOX" }
+				let conn_tone = if st.attached_live { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Link }
+				ui.kit.badge(mut v, "conn_badge", conn_lbl, conn_tone, .Dark)
+			})
+
+			v.row("bar_tools", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+				let play_lbl = if st.paused { "Play" } else { "Pause" }
+				let play_kind = if st.paused { ui.kit.ButtonKind.Secondary } else { ui.kit.ButtonKind.Primary }
+				ui.kit.button(mut v, "btn_play", play_lbl, ui.kit.ButtonStyle { kind: play_kind, size: .Sm }, .Dark, studio.Msg.TogglePause)
+				ui.kit.button(mut v, "btn_step", "Step", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, studio.Msg.StepOne)
+				ui.kit.divider_oriented(mut v, "div_t1", .Vertical, .Dark)
+				ui.kit.button(mut v, "btn_sel", "Select", ui.kit.ButtonStyle { kind: if st.gizmo.mode == editor.GizmoMode.Select { .Primary } else { .Secondary }, size: .Sm }, .Dark, studio.Msg.SetGizmoSelect)
+				ui.kit.button(mut v, "btn_mov", "Move", ui.kit.ButtonStyle { kind: if st.gizmo.mode == editor.GizmoMode.Translate { .Primary } else { .Secondary }, size: .Sm }, .Dark, studio.Msg.SetGizmoTranslate)
+				ui.kit.button(mut v, "btn_scl", "Scale", ui.kit.ButtonStyle { kind: if st.gizmo.mode == editor.GizmoMode.Scale { .Primary } else { .Secondary }, size: .Sm }, .Dark, studio.Msg.SetGizmoScale)
+				ui.kit.divider_oriented(mut v, "div_t2", .Vertical, .Dark)
+				ui.kit.button(mut v, "btn_spw", "+ Spawn", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, studio.Msg.SpawnEntity)
+				ui.kit.button(mut v, "btn_undo", "Undo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: st.undo_depth == 0u64 }, .Dark, studio.Msg.Undo)
+				ui.kit.button(mut v, "btn_redo", "Redo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: st.redo_depth == 0u64 }, .Dark, studio.Msg.Redo)
+			})
+
+			let fps = if st.frame_us > 0u64 { 1_000_000u64 / st.frame_us } else { 60u64 }
+			v.col("bar_right", ui.Box { w: .Hug, h: .Hug, gap: 1.0, align: .End }, |mut v| {
+				v.text("app_title", st.app_title, f_title_amber)
+				v.text("telemetry", "TICK ${st.tick}  |  ${fps} FPS  |  ENT ${st.entities.len()}  |  TX ${st.tx_count}", f_mono_dim)
+			})
+		})
+
+		// ==== MAIN 3-COLUMN WORKSPACE ====
+		v.row("workspace", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0), gap: 8.0 }, |mut v| {
+			// ---- LEFT DOCK: NATIVE SCROLLABLE HIERARCHY ----
+			v.col("left_dock", ui.Box { w: .Fixed { pt: 244.0 }, h: .Fill, style: panel_st }, |mut v| {
+				v.row("hier_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
+					v.text("h_lbl", "HIERARCHY", f_hdr)
+					ui.kit.badge(mut v, "h_cnt", "${st.entities.len()} LIVE", .Link, .Dark)
+				})
+				v.row("world_meta", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 5.0) }, |mut v| {
+					v.text("w_lbl", "${st.schema.name} (${st.schema.tables.len()} tbl)", f_small_dim)
+				})
+				ui.kit.divider_oriented(mut v, "div_h", .Horizontal, .Dark)
+				v.scroll("hier_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 4.0), gap: 2.0 }, |mut v| {
+					let sel_st = v.style(ui.Style { bg: .Some(bg_row_sel), border: .Some(accent_blue), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(8.0, 5.0) })
+					let alt_st = v.style(ui.Style { bg: .Some(bg_row_alt), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0) })
+					let plain_st = v.style(ui.Style { radius: 4.0, pad: ui.Insets.xy(8.0, 5.0) })
+					for i in 0u64..st.entities.len() {
+						let e = st.entities[i]
+						let is_sel = i == st.selected_idx
+						let rst = if is_sel { sel_st } else if (i & 1u64) == 0u64 { alt_st } else { plain_st }
+						v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: rst, align: .Center, justify: .SpaceBetween }, |mut v| {
+							v.text("e_id", "Entity #${e.index}", if is_sel { f_row_hi } else { f_row_mid })
+							v.text("e_gen", "gen ${e.gen}", f_small_dim)
+						})
+						v.on_click(studio.Msg.SelectEntity { idx: i })
+					}
+				})
+			})
+
+			// ---- CENTER DOCK: LIVE VIEWPORT + VECTOR GIZMOS & OVERLAYS ----
+			v.col("center_dock", ui.Box { w: .Fill, h: .Fill, style: panel_st, justify: .SpaceBetween }, |mut v| {
+				let gname = match st.gizmo.mode {
+					editor.GizmoMode.Select => "GIZMO: SELECT",
+					editor.GizmoMode.Translate => "GIZMO: TRANSLATE (XYZ)",
+					editor.GizmoMode.Scale => "GIZMO: SCALE (XYZ)",
 				}
-			}
-		}
-		let active_ext_idx = if st.selected_ext_idx < st.extensions.len() { st.selected_ext_idx } else { 0u64 }
-		let ext = st.extensions[active_ext_idx]
-		let cmd_n = if ext.commands.len() < 2u64 { ext.commands.len() } else { 2u64 }
-		if cmd_n > 0u64 && py >= ey + 166.0f32 && py <= ey + 194.0f32 && px >= rx + 8.0f32 && px <= rx + rw_box - 8.0f32 {
-			let cw = (rw_box - 16.0f32 - gap * (cmd_n.to_f32() - 1.0f32)) / cmd_n.to_f32()
-			for ci in 0u64..cmd_n {
-				let cx = rx + 8.0f32 + ci.to_f32() * (cw + gap)
-				if px >= cx && px <= cx + cw {
-					return studio.Action.InvokeExtCommand { ext_idx: active_ext_idx, cmd_idx: ci }
+				v.row("vp_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
+					v.text("vp_lbl", "LIVE VIEWPORT  |  ${st.viewport_label}", f_hdr)
+					ui.kit.badge(mut v, "g_badge", gname, .Warn, .Dark)
+				})
+
+				v.col("vp_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(6.0, 4.0) }, |mut v| {
+					let vp_frame_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x070a10u32, 1.0)), border: .Some(border_col), border_w: 1.0, radius: 5.0, clip_children: true })
+					let vp_sz = ui.Size { w: studio.VP_IMG_W, h: studio.VP_IMG_H }
+					v.stack("vp_stack", ui.Box { w: .Fixed { pt: studio.VP_IMG_W }, h: .Fixed { pt: studio.VP_IMG_H }, style: vp_frame_st }, |mut v| {
+						if !st.viewport_image.is_none() {
+							v.image("vp_img", vp_sz, st.viewport_image)
+						}
+						let giz_copy = st.gizmo
+						v.canvas_static("vp_canvas", vp_sz, |mut c| { paint_viewport_canvas(st, mut c) })
+						v.on_input(|move ev| {
+							match ev.kind {
+								ui.InputKind.Down { .. } => {
+									let ax = editor.hit_test_viewport_gizmo(giz_copy, ev.x, ev.y)
+									if ax != editor.GIZMO_AXIS_NONE {
+										.Send(studio.Msg.GizmoPick { axis: ax })
+									} else {
+										.Pass
+									}
+								}
+								_ => .Pass,
+							}
+						})
+
+						// Native Blood UI floating badges & box/ring labels from active extensions
+						for ei in 0..st.extensions.len() {
+							let ext = st.extensions[ei]
+							for oi in 0..ext.overlays.len() {
+								let ov = ext.overlays[oi]
+								if ov.label.is_empty() { continue }
+								let ov_col = col_rgba(ov.r, ov.g, ov.b, 1.0)
+								let px = if ov.kind == "ring" {
+									std.f32.max(6.0f32, ov.x0 * studio.VP_IMG_W - 42.0f32)
+								} else {
+									std.f32.clamp(ov.x0 * studio.VP_IMG_W, 6.0f32, studio.VP_IMG_W - 140.0f32)
+								}
+								let py = if ov.kind == "ring" {
+									std.f32.max(6.0f32, (ov.y0 - ov.y1) * studio.VP_IMG_H - 18.0f32)
+								} else {
+									std.f32.clamp(ov.y0 * studio.VP_IMG_H, 6.0f32, studio.VP_IMG_H - 24.0f32)
+								}
+								let pill_st = v.style(ui.Style {
+									bg: .Some(ui.Color.from_rgb(0x0b0f1au32, 0.88))
+									border: .Some(ov_col)
+									border_w: 1.0
+									radius: 4.0
+									pad: ui.Insets.xy(6.0, 2.0)
+								})
+								let lbl_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_BOLD), color: .Some(ov_col) })
+								v.col("ov_${ei}_${oi}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 } }, |mut v| {
+									v.row("ov_pill", ui.Box { w: .Hug, h: .Hug, style: pill_st, align: .Center }, |mut v| {
+										v.text("ov_txt", ov.label, lbl_st)
+									})
+								})
+							}
+						}
+					})
+				})
+
+				v.row("vp_foot", ui.Box { w: .Fill, h: .Hug, style: hdr_st, gap: 8.0, align: .Center }, |mut v| {
+					ui.kit.kbd(mut v, "k_lmb", "LMB", .Dark)
+					v.text("k_lmb_t", "Gizmo", f_small_dim)
+					ui.kit.kbd(mut v, "k_w", "W", .Dark)
+					v.text("k_w_t", "Move", f_small_dim)
+					ui.kit.kbd(mut v, "k_e", "E", .Dark)
+					v.text("k_e_t", "Scale", f_small_dim)
+					ui.kit.kbd(mut v, "k_sp", "Space", .Dark)
+					v.text("k_sp_t", "Pause", f_small_dim)
+					ui.kit.kbd(mut v, "k_z", "Z/Y", .Dark)
+					v.text("k_z_t", "Undo/Redo", f_small_dim)
+				})
+			})
+
+			// ---- RIGHT DOCK: INSPECTOR (WITH EDITABLE FIELD) + DYNAMIC EXTENSIONS ----
+			v.col("right_dock", ui.Box { w: .Fixed { pt: 326.0 }, h: .Fill, gap: 8.0 }, |mut v| {
+				// Upper Inspector Panel
+				v.col("insp_panel", ui.Box { w: .Fill, h: .Fill, style: panel_st }, |mut v| {
+					let sel_lbl = if st.selected_idx < st.entities.len() {
+						"ENTITY #${st.entities[st.selected_idx].index}"
+					} else {
+						"NO SELECTION"
+					}
+					v.row("insp_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
+						v.text("i_lbl", "INSPECTOR", f_hdr)
+						ui.kit.badge(mut v, "i_sel", sel_lbl, .Ok, .Dark)
+					})
+					v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(7.0), gap: 6.0 }, |mut v| {
+						for ri in 0..st.inspector_rows.len() {
+							let row = st.inspector_rows[ri]
+							let fields = split_json_fields(row.json_value, 6u64)
+							v.col_ix(ri, ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 3.0 }, |mut v| {
+								v.row("tbl_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+									v.text("t_n", row.table_name, f_tbl)
+									v.text("t_i", "tbl #${row.table_idx}", f_small_dim)
+								})
+								ui.kit.divider_oriented(mut v, "t_div", .Horizontal, .Dark)
+								for fi in 0..fields.len() {
+									let (fk, fv) = fields[fi]
+									v.row_ix(fi, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+										v.text("k", fk, f_kv_k)
+										v.text("v", fv, f_kv_v)
+									})
+								}
+							})
+						}
+					})
+					// Native editable JSON patch bar (`v.field` + Apply button)
+					if !st.inspector_rows.is_empty() {
+						ui.kit.divider_oriented(mut v, "patch_div", .Horizontal, .Dark)
+						v.row("patch_bar", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(7.0, 5.0), gap: 5.0, align: .Center }, |mut v| {
+							v.field(
+								"patch_json",
+								"JSON patch",
+								st.edit_json_draft,
+								ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: f_field },
+								|move txt| studio.Msg.EditInspectorJson { value: move txt },
+							)
+							ui.kit.button(mut v, "btn_apply", "Apply", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, studio.Msg.ApplyInspectorPatch)
+						})
+					}
+				})
+
+				// Lower Dynamic Extensions Panel (zero hardcoding in Studio!)
+				if !st.extensions.is_empty() {
+					v.col("ext_panel", ui.Box { w: .Fill, h: .Fixed { pt: 214.0 }, style: panel_st }, |mut v| {
+						let mod_suf = if st.extensions.len() == 1u64 { "MODULE" } else { "MODULES" }
+						v.row("ext_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
+							v.text("e_lbl", "EXTENSIONS", f_hdr)
+							ui.kit.badge(mut v, "e_cnt", "${st.extensions.len()} ${mod_suf}", .Warn, .Dark)
+						})
+						let active_idx = if st.selected_ext_idx < st.extensions.len() { st.selected_ext_idx } else { 0u64 }
+						let tab_labels: Vec<str> = []
+						for ti in 0..st.extensions.len() {
+							tab_labels.push(st.extensions[ti].name.clone())
+						}
+						v.col("ext_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(8.0, 6.0), gap: 6.0, justify: .SpaceBetween }, |mut v| {
+							ui.kit.tabs(mut v, "ext_tabs", tab_labels.view_of(), active_idx, .Pill, .Dark, |idx| studio.Msg.SelectExtension { idx })
+
+							let ext = st.extensions[active_idx]
+							v.col("ext_metrics", ui.Box { w: .Fill, h: .Fill, style: card_st, gap: 3.0 }, |mut v| {
+								let max_m = if ext.metrics.len() < 4u64 { ext.metrics.len() } else { 4u64 }
+								for mi in 0u64..max_m {
+									let m = ext.metrics[mi]
+									let vst = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(status_color(m.status)) })
+									v.row_ix(mi, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+										v.text("mk", m.label, f_kv_k)
+										v.text("mv", m.value, vst)
+									})
+								}
+							})
+
+							if !ext.commands.is_empty() {
+								v.row("ext_cmds", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+									let cmd_n = if ext.commands.len() < 2u64 { ext.commands.len() } else { 2u64 }
+									for ci in 0u64..cmd_n {
+										let c = ext.commands[ci]
+										ui.kit.button(
+											mut v,
+											"cmd_${ci}",
+											c.label,
+											ui.kit.ButtonStyle { kind: button_kind_for_accent(c.accent), size: .Sm, fill: true },
+											.Dark,
+											studio.Msg.InvokeExtCommand { ext_idx: active_idx, cmd_idx: ci },
+										)
+									}
+								})
+							}
+						})
+					})
 				}
-			}
-		}
-	}
-	// Viewport gizmo hit-test
-	let axis = editor.hit_test_viewport_gizmo(st.gizmo, px, py)
-	if axis != editor.GIZMO_AXIS_NONE {
-		return studio.Action.GizmoPick { axis: axis }
-	}
-	studio.Action.None
+			})
+		})
+
+		// ==== BOTTOM DOCK: NATIVE SCROLLABLE CONSOLE + PROFILER & SCHEMA ====
+		v.row("bottom_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 } }, |mut v| {
+			v.row("bottom_dock", ui.Box { w: .Fill, h: .Fill, style: panel_st }, |mut v| {
+				v.col("console_pane", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+					v.row("con_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
+						v.text("c_lbl", "JSON-RPC CONSOLE & TRANSACTION LOG", f_hdr)
+						ui.kit.badge(mut v, "c_cnt", "${st.console_lines.len()} EVENTS", .Neutral, .Dark)
+					})
+					v.scroll("con_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 4.0), gap: 1.0 }, |mut v| {
+						let start_i = if st.console_lines.len() > 6u64 { st.console_lines.len() - 6u64 } else { 0u64 }
+						for ci in start_i..st.console_lines.len() {
+							let line = st.console_lines[ci]
+							let lst = if line.starts_with("<-") { f_con_in } else if line.starts_with("->") { f_con_out } else { f_con_mid }
+							v.row_ix(ci, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+								v.text("l", line, lst)
+							})
+						}
+					})
+				})
+
+				ui.kit.divider_oriented(mut v, "bot_div", .Vertical, .Dark)
+
+				v.col("prof_pane", ui.Box { w: .Fixed { pt: 486.0 }, h: .Fill }, |mut v| {
+					v.row("prof_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
+						v.text("p_lbl", "FRAME PROFILER (us) & SCHEMA TABLES", f_hdr)
+						v.text("p_stat", "FRAME ${st.frame_us} us  |  U:${st.undo_depth} R:${st.redo_depth}", f_mono_dim)
+					})
+					v.row("prof_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 12.0, align: .Center }, |mut v| {
+						let chart_st = v.style(ui.Style { bg: .Some(bg_card), border: .Some(ui.Color.from_rgb(0x232d42u32, 1.0)), border_w: 1.0, radius: 5.0 })
+						v.canvas_static_styled("prof_chart", ui.Size { w: 256.0, h: 72.0 }, chart_st, |mut c| { paint_profiler_canvas(st, mut c) })
+
+						v.col("schema_col", ui.Box { w: .Fill, h: .Fill, gap: 3.0, justify: .Center }, |mut v| {
+							let max_t = if st.schema.tables.len() < 5u64 { st.schema.tables.len() } else { 5u64 }
+							for ti in 0u64..max_t {
+								let tb = st.schema.tables[ti]
+								v.row_ix(ti, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+									v.text("tn", tb.name, f_tbl)
+									v.text("tp", tb.policy, f_small_dim)
+								})
+							}
+						})
+					})
+				})
+			})
+		})
+	})
 }
 
-test "studio ui layout, hit testing, and render world build" {
+test "Blood native ui studio layout renders viewport, gizmos, inspector field, and module extensions headlessly" {
 	let st = studio.State.new("127.0.0.1:7777", "Sandbox")
 	st.attached_live = true
-	st.entities.push(ecs.Entity { index: 0u32, gen: 0u32 })
-	st.entities.push(ecs.Entity { index: 1u32, gen: 0u32 })
-	st.inspector_rows.push(agent_native.EntityRowJson { table_idx: 0u64, table_name: "transforms", json_value: "{\"px\":12.5,\"py\":4.0}" })
+	st.viewport_image = ui.ImageId { raw: 3u32 }
+	st.entities.push(ecs.Entity { index: 0u32, gen: 1u32 })
+	st.entities.push(ecs.Entity { index: 1u32, gen: 1u32 })
+	st.inspector_rows.push(agent_native.EntityRowJson {
+		table_idx: 0u64,
+		table_name: "transforms",
+		json_value: "{\"px\":12.5,\"py\":4.0}",
+	})
+	st.edit_json_draft = "{\"px\":12.5,\"py\":4.0}"
 	st.extensions.push(agent.StudioExtension {
 		id: "bloody.physics3d",
 		name: "Physics 3D",
@@ -589,30 +664,17 @@ test "studio ui layout, hit testing, and render world build" {
 		overlays: [
 			agent.ExtOverlay { kind: "box", x0: 0.2f32, y0: 0.2f32, x1: 0.7f32, y1: 0.7f32, label: "BVH" },
 			agent.ExtOverlay { kind: "ring", x0: 0.5f32, y0: 0.5f32, x1: 0.1f32, y1: 0.15f32, label: "AURA" },
-			agent.ExtOverlay { kind: "badge", x0: 0.04f32, y0: 0.04f32, x1: 0.04f32, y1: 0.04f32, label: "EXT OK" },
 		],
-	})
-	st.extensions.push(agent.StudioExtension {
-		id: "bloody.world_stream",
-		name: "World Partition",
-		version: "0.1",
-		dock: "inspector",
-		commands: [agent.ExtCommand { id: "sync_cells", label: "SYNC CELLS", accent: "green" }],
-		metrics: [agent.ExtMetric { label: "loaded_cells", value: "9", status: "ok" }],
-		overlays: [],
 	})
 	st.console_lines.push("-> world.schema")
 	st.console_lines.push("<- ok: 1 tables")
 
-	assert(studio.hit_test_click(st, 410.0f32, 22.0f32) == studio.Action.TogglePause)
-	assert(studio.hit_test_click(st, 620.0f32, 22.0f32) == studio.Action.SetGizmoTranslate)
-	assert(studio.hit_test_click(st, 830.0f32, 22.0f32) == studio.Action.Undo)
-	assert(studio.hit_test_click(st, 80.0f32, 155.0f32) == studio.Action.SelectEntity { idx: 1u64 })
-	assert(studio.hit_test_click(st, 1180.0f32, 388.0f32) == studio.Action.SelectExtension { idx: 1u64 })
-	assert(studio.hit_test_click(st, 1020.0f32, 520.0f32) == studio.Action.InvokeExtCommand { ext_idx: 0u64, cmd_idx: 0u64 })
-	assert(studio.hit_test_click(st, 650.0f32, 312.0f32) == studio.Action.GizmoPick { axis: editor.GIZMO_AXIS_X })
-
-	let rw = render.RenderWorld.new()
-	studio.build_render_world(st, mut rw, studio.Fonts.fallback())
-	assert(rw.quads_2d.len() > 45u64)
+	let sc = ui.Scene.open<studio.Msg>(512, studio.VIEW_W, studio.VIEW_H)
+	let sh = ui.Window.headless(.Dark)
+	let _ = sc.step_with(st, mut sh, ui.OutlineText {}, studio.draw)
+	assert(sh.core.presented == 1u64)
+	assert(sh.core.fb.images.len() == 1u64 && sh.core.fb.images[0].image == 3u32)
+	assert(sh.core.fb.strokes.len() > 25u64)
+	assert(sh.core.fb.runs.len() > 15u64)
+	assert(sh.core.fb.quads.len() > 20u64)
 }
