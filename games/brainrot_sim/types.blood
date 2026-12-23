@@ -1,0 +1,715 @@
+namespace brainrot_sim;
+
+// ---------------------------------------------------------------------------
+// Brainrot Inferno — Clean-Slate Frozen Shared Types & Constants
+// Pure simulation schema (`caps: []`, zero `unsafe`).
+// ---------------------------------------------------------------------------
+
+// Core simulation & board constants (matching shared/model.ts)
+pub const brainrot_sim.STEP: f32 = 0.016666668f32
+pub const brainrot_sim.BOARD_W: f32 = 1536.0f32
+pub const brainrot_sim.BOARD_H: f32 = 1024.0f32
+pub const brainrot_sim.BOARD_X0: f32 = 88.0f32
+pub const brainrot_sim.BOARD_X1: f32 = 1448.0f32
+pub const brainrot_sim.BOARD_Y0: f32 = 190.0f32
+pub const brainrot_sim.BOARD_Y1: f32 = 909.0f32
+pub const brainrot_sim.BOARD_CX: f32 = 768.0f32
+pub const brainrot_sim.BOARD_CY: f32 = 544.0f32
+pub const brainrot_sim.ISO_SQUASH: f32 = 0.57735027f32
+pub const brainrot_sim.ISO_ROT: f32 = 0.70710678f32
+pub const brainrot_sim.ECLIPSE_RADIUS: f32 = 156.0f32
+pub const brainrot_sim.REVIVE_RANGE: f32 = 108.0f32
+pub const brainrot_sim.DOUBLE_SECONDS: f32 = 1.6f32
+
+// Logical UI viewport and cached terrain RenderTarget defaults
+pub const brainrot_sim.UI_VIEW_W: f32 = 1280.0f32
+pub const brainrot_sim.UI_VIEW_H: f32 = 720.0f32
+pub const brainrot_sim.TERRAIN_RT_ID: u32 = 250u32
+pub const brainrot_sim.TERRAIN_RT_W: f32 = 1536.0f32
+pub const brainrot_sim.TERRAIN_RT_H: f32 = 896.0f32
+pub const brainrot_sim.TERRAIN_RT_SPAN: f32 = 1180.0f32
+
+// Utensils (0..5)
+pub const brainrot_sim.UTENSIL_FORCHETTA: u32 = 0u32
+pub const brainrot_sim.UTENSIL_CUCCHIAIO: u32 = 1u32
+pub const brainrot_sim.UTENSIL_COLTELLO: u32 = 2u32
+pub const brainrot_sim.UTENSIL_ROTELLA: u32 = 3u32
+pub const brainrot_sim.UTENSIL_CAVATAPPI: u32 = 4u32
+pub const brainrot_sim.UTENSIL_SAC_A_POCHE: u32 = 5u32
+
+// Pacts (0..2)
+pub const brainrot_sim.PACT_TUNG: u32 = 0u32
+pub const brainrot_sim.PACT_SATURNITA: u32 = 1u32
+pub const brainrot_sim.PACT_CROCODILO: u32 = 2u32
+
+// Boons / Gods (0..11)
+pub const brainrot_sim.BOON_BELL: u32 = 0u32
+pub const brainrot_sim.BOON_MOON: u32 = 1u32
+pub const brainrot_sim.BOON_LAVA: u32 = 2u32
+pub const brainrot_sim.BOON_SURF: u32 = 3u32
+pub const brainrot_sim.BOON_SPIN: u32 = 4u32
+pub const brainrot_sim.BOON_LION: u32 = 5u32
+pub const brainrot_sim.BOON_SPEED: u32 = 6u32
+pub const brainrot_sim.BOON_STORM: u32 = 7u32
+pub const brainrot_sim.BOON_FROST: u32 = 8u32
+pub const brainrot_sim.BOON_HEAL: u32 = 9u32
+pub const brainrot_sim.BOON_CRIT: u32 = 10u32
+pub const brainrot_sim.BOON_SPIKES: u32 = 11u32
+
+// Breakfasts (0..3)
+pub const brainrot_sim.BREAKFAST_NONE: u32 = 0u32
+pub const brainrot_sim.BREAKFAST_CORNETTO: u32 = 1u32
+pub const brainrot_sim.BREAKFAST_GRANITA: u32 = 2u32
+pub const brainrot_sim.BREAKFAST_PEPERONCINO: u32 = 3u32
+
+// Enemy kinds (0..5 regular, 6..8 realm bosses, 9..11 dogana wardens)
+pub const brainrot_sim.ENEMY_TOMATO: u32 = 0u32
+pub const brainrot_sim.ENEMY_GARLIC: u32 = 1u32
+pub const brainrot_sim.ENEMY_RAVIOLO: u32 = 2u32
+pub const brainrot_sim.ENEMY_GELATO: u32 = 3u32
+pub const brainrot_sim.ENEMY_BASIL: u32 = 4u32
+pub const brainrot_sim.ENEMY_CRAB: u32 = 5u32
+pub const brainrot_sim.ENEMY_KING: u32 = 6u32
+pub const brainrot_sim.ENEMY_JELLY: u32 = 7u32
+pub const brainrot_sim.ENEMY_VOLCANO: u32 = 8u32
+pub const brainrot_sim.ENEMY_TURKEY: u32 = 9u32
+pub const brainrot_sim.ENEMY_LOBSTER: u32 = 10u32
+pub const brainrot_sim.ENEMY_CANNOLO: u32 = 11u32
+
+// Boss rituals (-1 = none, 0..5)
+pub const brainrot_sim.RITUAL_NONE: i32 = -1i32
+pub const brainrot_sim.RITUAL_VINES: i32 = 0i32
+pub const brainrot_sim.RITUAL_TIDE: i32 = 1i32
+pub const brainrot_sim.RITUAL_ERUPTION: i32 = 2i32
+pub const brainrot_sim.RITUAL_DAZIO: i32 = 3i32
+pub const brainrot_sim.RITUAL_CLAWS: i32 = 4i32
+pub const brainrot_sim.RITUAL_OVEN: i32 = 5i32
+
+// Arena run phases
+pub const brainrot_sim.PHASE_BATTLE: u32 = 0u32
+pub const brainrot_sim.PHASE_GIFT: u32 = 1u32
+pub const brainrot_sim.PHASE_ROUTE: u32 = 2u32
+pub const brainrot_sim.PHASE_CROSSING: u32 = 3u32
+pub const brainrot_sim.PHASE_VICTORY: u32 = 4u32
+pub const brainrot_sim.PHASE_DEFEAT: u32 = 5u32
+
+// Screen IDs (16 screens)
+pub const brainrot_sim.SCREEN_TITLE: u32 = 0u32
+pub const brainrot_sim.SCREEN_BAR: u32 = 1u32
+pub const brainrot_sim.SCREEN_PACT: u32 = 2u32
+pub const brainrot_sim.SCREEN_JOURNEY: u32 = 3u32
+pub const brainrot_sim.SCREEN_ARENA: u32 = 4u32
+pub const brainrot_sim.SCREEN_UTENSILS: u32 = 5u32
+pub const brainrot_sim.SCREEN_SHOP: u32 = 6u32
+pub const brainrot_sim.SCREEN_BREAKFAST: u32 = 7u32
+pub const brainrot_sim.SCREEN_DIALOGUE: u32 = 8u32
+pub const brainrot_sim.SCREEN_PAUSE: u32 = 9u32
+pub const brainrot_sim.SCREEN_SETTINGS: u32 = 10u32
+pub const brainrot_sim.SCREEN_VICTORY: u32 = 11u32
+pub const brainrot_sim.SCREEN_DEFEAT: u32 = 12u32
+pub const brainrot_sim.SCREEN_PANTHEON: u32 = 13u32
+pub const brainrot_sim.SCREEN_RECORD: u32 = 14u32
+pub const brainrot_sim.SCREEN_HELP: u32 = 15u32
+
+// Cursor hints (matches platform_wasm.CURSOR_*)
+pub const brainrot_sim.CURSOR_DEFAULT: u32 = 0u32
+pub const brainrot_sim.CURSOR_POINTER: u32 = 1u32
+pub const brainrot_sim.CURSOR_CROSSHAIR: u32 = 2u32
+
+// Music track IDs
+pub const brainrot_sim.TRACK_NONE: u32 = 0u32
+pub const brainrot_sim.TRACK_TITLE: u32 = 1u32
+pub const brainrot_sim.TRACK_BAR: u32 = 2u32
+pub const brainrot_sim.TRACK_ROMA: u32 = 3u32
+pub const brainrot_sim.TRACK_VENEZIA: u32 = 4u32
+pub const brainrot_sim.TRACK_VESUVIO: u32 = 5u32
+pub const brainrot_sim.TRACK_DOGANA: u32 = 6u32
+pub const brainrot_sim.TRACK_BOSS: u32 = 7u32
+
+// Audio SFX cue IDs
+pub const brainrot_sim.SFX_SWING: u32 = 1u32
+pub const brainrot_sim.SFX_HIT: u32 = 2u32
+pub const brainrot_sim.SFX_CRIT: u32 = 3u32
+pub const brainrot_sim.SFX_DASH: u32 = 4u32
+pub const brainrot_sim.SFX_ESPRESSO: u32 = 5u32
+pub const brainrot_sim.SFX_HURT: u32 = 6u32
+pub const brainrot_sim.SFX_KILL: u32 = 7u32
+pub const brainrot_sim.SFX_GIFT: u32 = 8u32
+pub const brainrot_sim.SFX_SHRINE: u32 = 9u32
+pub const brainrot_sim.SFX_BOSS_RITE: u32 = 10u32
+pub const brainrot_sim.SFX_UI_CLICK: u32 = 11u32
+pub const brainrot_sim.SFX_UI_BUY: u32 = 12u32
+pub const brainrot_sim.SFX_VICTORY: u32 = 13u32
+pub const brainrot_sim.SFX_DEFEAT: u32 = 14u32
+
+// UI action IDs
+pub const brainrot_sim.UI_ACT_NONE: u32 = 0u32
+pub const brainrot_sim.UI_ACT_SOLO: u32 = 1u32
+pub const brainrot_sim.UI_ACT_COOP_QUICK: u32 = 2u32
+pub const brainrot_sim.UI_ACT_OPEN_SCREEN: u32 = 3u32
+pub const brainrot_sim.UI_ACT_BACK: u32 = 4u32
+pub const brainrot_sim.UI_ACT_TOGGLE_MUTE: u32 = 5u32
+pub const brainrot_sim.UI_ACT_SELECT_UTENSIL: u32 = 6u32
+pub const brainrot_sim.UI_ACT_BUY_UPGRADE: u32 = 7u32
+pub const brainrot_sim.UI_ACT_TOGGLE_SPICY: u32 = 8u32
+pub const brainrot_sim.UI_ACT_SELECT_BREAKFAST: u32 = 9u32
+pub const brainrot_sim.UI_ACT_SELECT_PACT: u32 = 10u32
+pub const brainrot_sim.UI_ACT_DEPART: u32 = 11u32
+pub const brainrot_sim.UI_ACT_JOURNEY_REALM: u32 = 12u32
+pub const brainrot_sim.UI_ACT_JOURNEY_STAGE: u32 = 13u32
+pub const brainrot_sim.UI_ACT_JOURNEY_PLAY: u32 = 14u32
+pub const brainrot_sim.UI_ACT_DIALOGUE_NEXT: u32 = 15u32
+pub const brainrot_sim.UI_ACT_DIALOGUE_SKIP: u32 = 16u32
+pub const brainrot_sim.UI_ACT_START_SCENE: u32 = 17u32
+pub const brainrot_sim.UI_ACT_PICK_ENDING: u32 = 18u32
+pub const brainrot_sim.UI_ACT_SLIDER: u32 = 19u32
+pub const brainrot_sim.UI_ACT_TOGGLE_OPT: u32 = 20u32
+pub const brainrot_sim.UI_ACT_CHOOSE_GIFT: u32 = 21u32
+pub const brainrot_sim.UI_ACT_REDRAW_GIFT: u32 = 22u32
+pub const brainrot_sim.UI_ACT_CHOOSE_ROUTE: u32 = 23u32
+pub const brainrot_sim.UI_ACT_PAUSE_RESUME: u32 = 24u32
+pub const brainrot_sim.UI_ACT_RESTART_RUN: u32 = 25u32
+pub const brainrot_sim.UI_ACT_ABANDON_TO_BAR: u32 = 26u32
+pub const brainrot_sim.UI_ACT_SELECT_GOD: u32 = 27u32
+pub const brainrot_sim.UI_ACT_BAR_WALK_TO: u32 = 28u32
+pub const brainrot_sim.UI_ACT_ARENA_PAUSE: u32 = 29u32
+pub const brainrot_sim.UI_ACT_RESET_PROFILE: u32 = 30u32
+pub const brainrot_sim.UI_ACT_OPEN_PAUSE_SETTINGS: u32 = 31u32
+
+// Profile serialization constants (32 x u32 = 128 bytes)
+pub const brainrot_sim.PROFILE_MAGIC: u32 = 0x4252_4932u32 // "BRI2"
+pub const brainrot_sim.PROFILE_WORDS: u32 = 32u32
+
+// ---------------------------------------------------------------------------
+// Art Atlas, Realm Palettes, Tile Layouts, Dialogue Lines
+// ---------------------------------------------------------------------------
+
+pub struct brainrot_sim.ArtAtlas {
+	pub has_art: bool = false
+	pub voragini: u32 = 0u32
+	pub scorci: u32 = 0u32
+	pub cotto: u32 = 0u32
+	pub moka: u32 = 0u32
+	pub squadra: u32 = 0u32
+	pub brigata: u32 = 0u32
+	pub mantelli: u32 = 0u32
+	pub utensili: u32 = 0u32
+	pub demoni: u32 = 0u32
+	pub dogana: u32 = 0u32
+	pub ostacoli: u32 = 0u32
+	pub archi: u32 = 0u32
+	pub reliquie: u32 = 0u32
+	pub colazione: u32 = 0u32
+	pub icone: u32 = 0u32
+	pub doni: u32 = 0u32
+	pub inferno_ampio: u32 = 0u32
+	pub verticale: u32 = 0u32
+	pub marchio: u32 = 0u32
+	pub azioni: u32 = 0u32
+	pub bar: u32 = 0u32
+	pub bar_verticale: u32 = 0u32
+	pub bottegai: u32 = 0u32
+	pub clienti: u32 = 0u32
+	pub compagni: u32 = 0u32
+	pub dei: u32 = 0u32
+	pub evocazioni: u32 = 0u32
+	pub storie: u32 = 0u32
+	pub colosseo: u32 = 0u32
+	pub abissi: u32 = 0u32
+	pub vesuvio: u32 = 0u32
+	pub portico: u32 = 0u32
+	pub laguna: u32 = 0u32
+	pub fucina: u32 = 0u32
+	pub font_display: render.FontAtlas = render.FontAtlas.fallback()
+	pub font_ui: render.FontAtlas = render.FontAtlas.fallback()
+	pub font_ui_solid: render.FontAtlas = render.FontAtlas.fallback()
+}
+
+pub fn brainrot_sim.ArtAtlas.none() -> brainrot_sim.ArtAtlas {
+	brainrot_sim.ArtAtlas {
+		font_display: render.FontAtlas.fallback(),
+		font_ui: render.FontAtlas.fallback(),
+		font_ui_solid: render.FontAtlas.fallback(),
+	}
+}
+
+@derive(Copy, std.Show)
+pub struct brainrot_sim.RealmPalette {
+	pub air: render.Color
+	pub edge: render.Color
+	pub glint: render.Color
+	pub light: render.Color
+	pub flame: render.Color
+	pub floor_tint: render.Color
+	pub cliff_s: render.Color
+	pub cliff_e: render.Color
+	pub dusk: render.Color
+}
+
+pub struct brainrot_sim.TileLayout {
+	pub stage: u32
+	pub realm: u32
+	pub step: u32
+	pub cols: u32
+	pub rows: u32
+	pub tile: f32
+	pub x0: f32
+	pub y0: f32
+	pub waves: u32
+	pub is_boss: bool
+	pub is_warden: bool
+	pub title: str
+	pub subtitle: str
+	pub grid: Vec<str>
+}
+
+pub struct brainrot_sim.DialogueLine {
+	pub speaker: str
+	pub portrait: u32
+	pub text: str
+}
+
+// ---------------------------------------------------------------------------
+// ECS Components & World (`@derive(ecs.Columns)` + `@derive(ecs.World)`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.Hero {
+	pub slot: u32 = 0u32
+	pub x: f32 = 768.0f32
+	pub y: f32 = 680.0f32
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub angle: f32 = -1.5708f32
+	pub hp: f32 = 100.0f32
+	pub max_hp: f32 = 100.0f32
+	pub weapon: u32 = 0u32
+	pub pact: u32 = 0u32
+	pub breakfast: u32 = 0u32
+	pub cornetto_used: bool = false
+	pub upg_hp: u32 = 0u32
+	pub upg_dmg: u32 = 0u32
+	pub upg_cd: u32 = 0u32
+	pub talent_weapon: u32 = 0u32
+	pub talent_pact: u32 = 0u32
+	pub talent_support: u32 = 0u32
+	pub boons_packed: u32 = 1u32
+	pub combo: u32 = 0u32
+	pub chain_t: f32 = 0.0f32
+	pub attack_cd: f32 = 0.0f32
+	pub swing_t: f32 = 0.0f32
+	pub dash_t: f32 = 0.0f32
+	pub dash_cd: f32 = 0.0f32
+	pub dash_vx: f32 = 0.0f32
+	pub dash_vy: f32 = 0.0f32
+	pub dodged_this_dash: bool = false
+	pub surf_hit_mask: u64 = 0u64
+	pub immune_t: f32 = 0.0f32
+	pub hurt_t: f32 = 0.0f32
+	pub special_cd: f32 = 0.0f32
+	pub aura_t: f32 = 0.0f32
+	pub gong_stage: u32 = 0u32
+	pub lava_timer: f32 = 1.4f32
+	pub moon_heal_cd: f32 = 0.0f32
+	pub coins: u32 = 0u32
+	pub kills: u32 = 0u32
+	pub rescues: u32 = 0u32
+	pub revive_progress: f32 = 0.0f32
+	pub dead: bool = false
+	pub redraws: u32 = 1u32
+	pub route_vote: i32 = -1i32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.Enemy {
+	pub kind: u32 = 0u32
+	pub x: f32 = 768.0f32
+	pub y: f32 = 340.0f32
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub hp: f32 = 62.0f32
+	pub max_hp: f32 = 62.0f32
+	pub radius: f32 = 24.0f32
+	pub speed: f32 = 116.0f32
+	pub elite: bool = false
+	pub boss: bool = false
+	pub miniboss: bool = false
+	pub phase2: bool = false
+	pub double_rite_done: bool = false
+	pub move_idx: u32 = 0u32
+	pub cast_kind: u32 = 0u32
+	pub cast_t: f32 = 0.0f32
+	pub rush_t: f32 = 0.0f32
+	pub rest_t: f32 = 0.0f32
+	pub cd_t: f32 = 0.8f32
+	pub aim_angle: f32 = 1.5708f32
+	pub stun_t: f32 = 0.0f32
+	pub chill_t: f32 = 0.0f32
+	pub chill_factor: f32 = 0.0f32
+	pub hurt_t: f32 = 0.0f32
+	pub moon_icd: f32 = 0.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.Projectile {
+	pub owner_slot: u32 = 0u32
+	pub friendly: bool = true
+	pub kind: u32 = 0u32
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub radius: f32 = 16.0f32
+	pub life: f32 = 0.8f32
+	pub damage: f32 = 24.0f32
+	pub direct_hit: bool = true
+	pub crit: bool = false
+	pub piercing: bool = false
+	pub returning: bool = false
+	pub hit_mask: u64 = 0u64
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.HazardArea {
+	pub owner_slot: u32 = 0u32
+	pub friendly: bool = false
+	pub kind: u32 = 0u32
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub radius: f32 = 100.0f32
+	pub delay_t: f32 = 0.8f32
+	pub max_delay: f32 = 0.8f32
+	pub damage: f32 = 16.0f32
+	pub stun_t: f32 = 0.0f32
+	pub granita_shards: bool = false
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.Prop {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub radius: f32 = 46.0f32
+	pub art: u32 = 0u32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.Vfx {
+	pub kind: u32 = 0u32
+	pub x0: f32 = 0.0f32
+	pub y0: f32 = 0.0f32
+	pub x1: f32 = 0.0f32
+	pub y1: f32 = 0.0f32
+	pub radius: f32 = 60.0f32
+	pub life: f32 = 0.25f32
+	pub max_life: f32 = 0.25f32
+	pub r: f32 = 1.0f32
+	pub g: f32 = 0.8f32
+	pub b: f32 = 0.3f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.DamageNum {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub value: i32 = 0i32
+	pub life: f32 = 0.61f32
+	pub max_life: f32 = 0.61f32
+	pub kind: u32 = 0u32
+	pub big: bool = false
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct brainrot_sim.RunState {
+	pub stage: u32 = 1u32
+	pub realm: u32 = 0u32
+	pub step: u32 = 1u32
+	pub wave: u32 = 1u32
+	pub waves: u32 = 2u32
+	pub phase: u32 = 0u32
+	pub spicy: bool = false
+	pub elite_room: bool = false
+	pub red_stamps: u32 = 0u32
+	pub relics: u32 = 0u32
+	pub clock: f32 = 0.0f32
+	pub room_time: f32 = 0.0f32
+	pub hazard_timer: f32 = 5.0f32
+	pub party_kills: u32 = 0u32
+	pub took_damage_room: bool = false
+	pub rng_state: u64 = 0xCAFE_BABE_1337_0001u64
+	pub arena_x0: f32 = 192.0f32
+	pub arena_x1: f32 = 1344.0f32
+	pub arena_y0: f32 = 160.0f32
+	pub arena_y1: f32 = 928.0f32
+	pub tile_size: f32 = 192.0f32
+	pub has_rift: bool = false
+	pub rift_x0: f32 = 0.0f32
+	pub rift_x1: f32 = 0.0f32
+	pub rift_y0: f32 = 0.0f32
+	pub rift_y1: f32 = 0.0f32
+	pub shrine_x: f32 = 768.0f32
+	pub shrine_y: f32 = 544.0f32
+	pub shrine_kind: u32 = 0u32
+	pub shrine_charge: f32 = 0.0f32
+	pub shrine_used: bool = false
+	pub seal0_x: f32 = 420.0f32
+	pub seal0_y: f32 = 420.0f32
+	pub seal0_prog: f32 = 0.0f32
+	pub seal1_x: f32 = 768.0f32
+	pub seal1_y: f32 = 320.0f32
+	pub seal1_prog: f32 = 0.0f32
+	pub seal2_x: f32 = 1116.0f32
+	pub seal2_y: f32 = 420.0f32
+	pub seal2_prog: f32 = 0.0f32
+	pub order_kind: u32 = 0u32
+	pub order_done: bool = false
+	pub order_mask: u32 = 0u32
+	pub order_target_count: u32 = 0u32
+	pub order0_x: f32 = 460.0f32
+	pub order0_y: f32 = 640.0f32
+	pub order1_x: f32 = 768.0f32
+	pub order1_y: f32 = 390.0f32
+	pub order2_x: f32 = 1080.0f32
+	pub order2_y: f32 = 640.0f32
+	pub cart_x: f32 = 340.0f32
+	pub cart_y: f32 = 544.0f32
+	pub cart_start_x: f32 = 340.0f32
+	pub cart_end_x: f32 = 1200.0f32
+	pub cart_fraction: f32 = 0.0f32
+	pub arch_left_x: f32 = 540.0f32
+	pub arch_left_y: f32 = 215.0f32
+	pub arch_right_x: f32 = 996.0f32
+	pub arch_right_y: f32 = 215.0f32
+	pub two_arches: bool = true
+	pub ritual_kind: i32 = -1i32
+	pub ritual_time: f32 = 0.0f32
+	pub ritual_x: f32 = 768.0f32
+	pub ritual_y: f32 = 544.0f32
+	pub ritual_angle: f32 = 0.0f32
+	pub ritual_gap: f32 = 544.0f32
+	pub ritual_borrowed: bool = false
+	pub espresso_by: i32 = -1i32
+	pub espresso_until: f32 = 0.0f32
+	pub double_espresso_count: u32 = 0u32
+	pub perfect_dodge_count: u32 = 0u32
+	pub shake_t: f32 = 0.0f32
+	pub paused: bool = false
+	pub gift_opt0: u32 = 0u32
+	pub gift_opt1: u32 = 1u32
+	pub gift_opt2: u32 = 2u32
+	pub gift_is_talent: bool = false
+	pub wave_intermission: f32 = 0.0f32
+	pub crossing_t: f32 = 0.0f32
+	pub banner_kind: u32 = 0u32
+	pub banner_t: f32 = 0.0f32
+	pub elapsed: f32 = 0.0f32
+}
+
+@derive(ecs.World)
+pub struct brainrot_sim.InfernoWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=all")
+	pub heroes: brainrot_sim.Hero.Columns
+	@ecs.World(policy: "replicate=interest")
+	pub enemies: brainrot_sim.Enemy.Columns
+	@ecs.World(policy: "replicate=interest")
+	pub projectiles: brainrot_sim.Projectile.Columns
+	@ecs.World(policy: "replicate=all")
+	pub areas: brainrot_sim.HazardArea.Columns
+	@ecs.World(policy: "replicate=all")
+	pub props: brainrot_sim.Prop.Columns
+	pub vfx: brainrot_sim.Vfx.Columns
+	pub dmg_nums: brainrot_sim.DamageNum.Columns
+	@ecs.World(policy: "replicate=all")
+	pub run: brainrot_sim.RunState.Columns
+}
+
+// ---------------------------------------------------------------------------
+// UI Shell & Profile Persistence Schema
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub struct brainrot_sim.UiHitRect {
+	pub x: f32
+	pub y: f32
+	pub w: f32
+	pub h: f32
+	pub action: u32
+	pub param: u32
+}
+
+@derive(Copy, std.Show)
+pub struct brainrot_sim.Ember {
+	pub x: f32
+	pub y: f32
+	pub speed: f32
+	pub radius: f32
+	pub phase: f32
+	pub warm_alt: bool
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct brainrot_sim.PlayerProfile {
+	pub gold: u32 = 60u32
+	pub xp: u32 = 0u32
+	pub wins: u32 = 0u32
+	pub spicy_wins: u32 = 0u32
+	pub attempts: u32 = 0u32
+	pub best_stage: u32 = 1u32
+	pub total_kills: u32 = 0u32
+	pub fastest_sec: u32 = 0u32
+	pub weapon: u32 = 0u32
+	pub pact: u32 = 0u32
+	pub breakfast: u32 = 0u32
+	pub orders_mask: u32 = 1u32
+	pub relics_mask: u32 = 0u32
+	pub endings_mask: u32 = 0u32
+	pub favor: u32 = 0u32
+	pub scenes_mask: u32 = 0u32
+	pub pairs_mask: u32 = 0u32
+	pub visited_mask: u32 = 1u32
+	pub upg_hp: u32 = 0u32
+	pub upg_dmg: u32 = 0u32
+	pub upg_cd: u32 = 0u32
+	pub found_gods_mask: u32 = 7u32
+	pub sound_on: bool = true
+	pub vol_master: u32 = 84u32
+	pub vol_speech: u32 = 100u32
+	pub vol_music: u32 = 78u32
+	pub vol_sfx: u32 = 82u32
+	pub captions: bool = true
+	pub auto_attack: bool = false
+	pub reduce_motion: bool = false
+	pub spicy: bool = false
+	pub pending_epilogue: bool = false
+	pub has_resume: bool = false
+	pub resume_stage: u32 = 1u32
+}
+
+pub struct brainrot_sim.GameShell {
+	pub screen: u32 = 0u32
+	pub return_screen: u32 = 0u32
+	pub profile: brainrot_sim.PlayerProfile = brainrot_sim.PlayerProfile {}
+	pub profile_dirty: bool = false
+	pub world: brainrot_sim.InfernoWorld
+	pub run_active: bool = false
+	pub run_coop_ally: bool = false
+	pub run_credited: bool = false
+	pub run_damage_dealt: u32 = 0u32
+	pub run_coins_earned: u32 = 0u32
+	pub run_xp_earned: u32 = 0u32
+	pub run_new_relics: u32 = 0u32
+	pub run_new_orders: u32 = 0u32
+	pub ui_clock: f32 = 0.0f32
+	pub bar_hero_x: f32 = 50.0f32
+	pub bar_hero_y: f32 = 69.0f32
+	pub bar_target_x: f32 = 50.0f32
+	pub bar_target_y: f32 = 69.0f32
+	pub bar_hero_facing_left: bool = false
+	pub bar_walk_t: f32 = 0.0f32
+	pub bar_nearby_station: i32 = -1i32
+	pub journey_realm: u32 = 0u32
+	pub journey_stage: u32 = 1u32
+	pub scene_id: u32 = 0u32
+	pub scene_line: u32 = 0u32
+	pub scene_return: u32 = 1u32
+	pub selected_god: u32 = 0u32
+	pub ptr_x: f32 = 640.0f32
+	pub ptr_y: f32 = 360.0f32
+	pub ptr_buttons: u32 = 0u32
+	pub prev_ptr_buttons: u32 = 0u32
+	pub prev_action_mask: u32 = 0u32
+	pub hover_action: u32 = 0u32
+	pub hover_param: u32 = 0u32
+	pub drag_slider: i32 = -1i32
+	pub caption_t: f32 = 0.0f32
+	pub caption_speaker: u32 = 0u32
+	pub hit_rects: Vec<brainrot_sim.UiHitRect>
+	pub embers: Vec<brainrot_sim.Ember>
+	pub audio_dirty: bool = true
+}
+
+// ---------------------------------------------------------------------------
+// Core Pure Helpers
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.new_world() -> brainrot_sim.InfernoWorld {
+	let w = brainrot_sim.InfernoWorld {
+		entities: ecs.Entities.new(),
+		heroes: brainrot_sim.Hero.Columns.with_capacity(4u64),
+		enemies: brainrot_sim.Enemy.Columns.with_capacity(48u64),
+		projectiles: brainrot_sim.Projectile.Columns.with_capacity(96u64),
+		areas: brainrot_sim.HazardArea.Columns.with_capacity(32u64),
+		props: brainrot_sim.Prop.Columns.with_capacity(16u64),
+		vfx: brainrot_sim.Vfx.Columns.with_capacity(64u64),
+		dmg_nums: brainrot_sim.DamageNum.Columns.with_capacity(48u64),
+		run: brainrot_sim.RunState.Columns.with_capacity(1u64),
+	}
+	let re = w.entities.spawn()
+	w.run.insert(re, brainrot_sim.RunState {}, 0u64)
+	w
+}
+
+pub fn brainrot_sim.rng_next(mut w: brainrot_sim.InfernoWorld) -> u64 {
+	if w.run.len() == 0u64 { return 1u64 }
+	let rng = spatial.SeededRng { state: w.run.rng_state[0] }
+	let v = rng.next_u64()
+	w.run.rng_state[0] = rng.state
+	v
+}
+
+pub fn brainrot_sim.rng_f32(mut w: brainrot_sim.InfernoWorld) -> f32 {
+	let v = brainrot_sim.rng_next(mut w)
+	((v >> 40u64).to_f32()) / 16777216.0f32
+}
+
+pub fn brainrot_sim.hero_boon_rank(h: brainrot_sim.Hero, boon: u32) -> u32 {
+	if boon >= 12u32 { return 0u32 }
+	(h.boons_packed >> (boon * 2u32)) & 3u32
+}
+
+pub fn brainrot_sim.hero_set_boon_rank(mut h: brainrot_sim.Hero, boon: u32, rank: u32) {
+	if boon >= 12u32 { return () }
+	let clamped = if rank > 3u32 { 3u32 } else { rank }
+	let shift = boon * 2u32
+	let cleared = h.boons_packed & (0xFFFF_FFFFu32 ^ (3u32 << shift))
+	h.boons_packed = cleared | (clamped << shift)
+}
+
+pub fn brainrot_sim.hero_has_duo(h: brainrot_sim.Hero, boon_a: u32, boon_b: u32) -> bool {
+	brainrot_sim.hero_boon_rank(h, boon_a) >= 1u32 && brainrot_sim.hero_boon_rank(h, boon_b) >= 1u32
+}
+
+pub fn brainrot_sim.profile_level(p: brainrot_sim.PlayerProfile) -> u32 {
+	1u32 + p.xp / 150u32
+}
+
+pub fn brainrot_sim.profile_level_progress(p: brainrot_sim.PlayerProfile) -> f32 {
+	(p.xp % 150u32).to_f32() / 150.0f32
+}
+
+pub fn brainrot_sim.utensil_unlocked(p: brainrot_sim.PlayerProfile, id: u32) -> bool {
+	match id {
+		0u32 => true,
+		1u32 => true,
+		4u32 => true,
+		2u32 => (p.relics_mask & 1u32) != 0u32,
+		3u32 => (p.relics_mask & 2u32) != 0u32,
+		5u32 => (p.relics_mask & 4u32) != 0u32,
+		_ => false,
+	}
+}
+
+pub fn brainrot_sim.breakfast_unlocked(p: brainrot_sim.PlayerProfile, id: u32) -> bool {
+	if id == 0u32 { return true }
+	if id > 3u32 { return false }
+	let bit = 1u32 << (id - 1u32)
+	(p.orders_mask & bit) != 0u32
+}
+
+pub fn brainrot_sim.shell_push_hit(mut shell: brainrot_sim.GameShell, x: f32, y: f32, w: f32, h: f32, action: u32, param: u32) {
+	shell.hit_rects.push(brainrot_sim.UiHitRect { x: x, y: y, w: w, h: h, action: action, param: param })
+}
+
+pub fn brainrot_sim.shell_is_hovered(shell: brainrot_sim.GameShell, action: u32, param: u32) -> bool {
+	shell.hover_action == action && shell.hover_param == param
+}

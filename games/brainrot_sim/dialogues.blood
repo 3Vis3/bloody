@@ -1,0 +1,18 @@
+namespace brainrot_sim;
+
+// Clean-slate skeleton for dialogues.blood (owned by Wave 2 Nano Impl B).
+
+pub fn brainrot_sim.scene_count() -> u32 { 9u32 }
+pub fn brainrot_sim.scene_kicker(scene_id: u32) -> str { let _ = scene_id; "PROLOGO · BAR SOSPESO" }
+pub fn brainrot_sim.scene_title(scene_id: u32) -> str { let _ = scene_id; "UN MINUTO ALLE SEI" }
+pub fn brainrot_sim.scene_line_count(scene_id: u32) -> u32 { let _ = scene_id; 1u32 }
+
+pub fn brainrot_sim.scene_line(scene_id: u32, line_idx: u32) -> brainrot_sim.DialogueLine {
+	let _ = scene_id
+	let _ = line_idx
+	brainrot_sim.DialogueLine {
+		speaker: "NONNA ADA",
+		portrait: 0u32,
+		text: "Moka. Sono le cinque e cinquantanove. Da martedi.",
+	}
+}

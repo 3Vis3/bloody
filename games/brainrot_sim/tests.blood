@@ -1,0 +1,9 @@
+namespace brainrot_sim;
+
+// Clean-slate skeleton for tests.blood (owned by Wave 2 Nano Impl F).
+
+test "brainrot_sim clean-slate skeleton compiles" {
+	let shell = brainrot_sim.shell_new()
+	assert(shell.screen == brainrot_sim.SCREEN_TITLE)
+	assert(shell.profile.gold == 60u32)
+}

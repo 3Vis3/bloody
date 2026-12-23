@@ -1,0 +1,22 @@
+namespace brainrot_sim;
+
+// Clean-slate skeleton for render_screens.blood (owned by Wave 2 Flash Impl D).
+
+pub fn brainrot_sim.extract_shell_frame(
+	mut shell: brainrot_sim.GameShell,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	view_w: f32,
+	view_h: f32,
+	terrain_rt_id: u32,
+	rt_w: f32,
+	rt_h: f32,
+	rt_span: f32,
+) {
+	shell.hit_rects.clear()
+	if shell.screen == brainrot_sim.SCREEN_ARENA {
+		brainrot_sim.extract_arena_frame(shell.world, mut rw, atlas, view_w, view_h, terrain_rt_id, rt_w, rt_h, rt_span)
+	} else {
+		rw.clear_color = gpu_api.ClearColor { r: 0.031f32, g: 0.043f32, b: 0.086f32, a: 1.0f32 }
+	}
+}

@@ -1,0 +1,31 @@
+namespace brainrot_sim;
+
+// Clean-slate skeleton for render_arena.blood (owned by Wave 2 Flash Impl D).
+
+pub fn brainrot_sim.extract_stage_terrain_baked(
+	w: brainrot_sim.InfernoWorld,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	rt_w: f32,
+	rt_h: f32,
+	half_u: f32,
+) {
+	let _ = w; let _ = atlas; let _ = rt_w; let _ = rt_h; let _ = half_u
+	rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+}
+
+pub fn brainrot_sim.extract_arena_frame(
+	w: brainrot_sim.InfernoWorld,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	view_w: f32,
+	view_h: f32,
+	cached_terrain_tex: u32,
+	rt_w: f32,
+	rt_h: f32,
+	half_u: f32,
+) {
+	let _ = w; let _ = atlas; let _ = view_w; let _ = view_h
+	let _ = cached_terrain_tex; let _ = rt_w; let _ = rt_h; let _ = half_u
+	rw.clear_color = gpu_api.ClearColor { r: 0.031f32, g: 0.043f32, b: 0.086f32, a: 1.0f32 }
+}
