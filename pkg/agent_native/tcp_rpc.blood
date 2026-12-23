@@ -445,8 +445,12 @@ test "agent_native live non-blocking TCP JSON-RPC server and client attach" {
 		// Send request directly over client fd, poll server, then read response cleanly
 		let req1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "world.spawn", params_json: "{}" })}\n"
 		std.sys.Net.send(cli.fd, req1)?
-		let n1 = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
-		assert(n1 == 1u64)
+		// On macOS the first nonblocking read can precede loopback delivery.
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served > 0u64 { break }
+		}
+		assert(srv.requests_served == 1u64)
 		assert(w.entities.live_count == 1u64)
 
 		// Read spawn response from client buffer
@@ -466,13 +470,17 @@ test "agent_native live non-blocking TCP JSON-RPC server and client attach" {
 		let step_p = std.json.encode(agent.StepParams { ticks: 5u64 })
 		let req4 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 4u64, method: "sim.step", params_json: step_p })}\n"
 		std.sys.Net.send(cli.fd, "${req2}${req3}${req4}")?
-		let n2 = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move ctrl, mut t =>
-			match ctrl {
-				agent.ControlAction.Step { ticks } => { t = t + ticks }
-				agent.ControlAction.InjectInput { .. } => {}
+		// TCP may split the three requests across several reads.
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut session, mut w, mut tick, 16667u64) { mut _w, move ctrl, mut t =>
+				match ctrl {
+					agent.ControlAction.Step { ticks } => { t = t + ticks }
+					agent.ControlAction.InjectInput { .. } => {}
+				}
 			}
+			if srv.requests_served >= 4u64 { break }
 		}
-		assert(n2 == 3u64)
+		assert(srv.requests_served == 4u64)
 		assert(tick == 15u64)
 		assert(ecs.Reflect.get_json(w, 0u64, e0) == .Some("{\"x\":42,\"y\":99}"))
 	}

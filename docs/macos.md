@@ -31,6 +31,24 @@ Keep the repository root as the working directory so Brainrot can find its sprit
 
 The native macOS window supports keyboard and mouse input. The gamepad backend currently reads physical controllers only on Linux.
 
+## Attach Bloody Studio
+
+Build the games above first. In one terminal, run:
+
+```sh
+blood build studio.main -o target/studio
+target/skybreak render-quickbuild target/skybreak.png
+target/skybreak serve-rpc 7777
+```
+
+In another terminal at the repository root, run:
+
+```sh
+target/studio attach 7777 --viewport target/skybreak.png
+```
+
+Studio reads entity data over TCP. The viewport displays the supplied PNG and does not refresh when the simulation advances. The game runs in a separate inspection session. Close Studio and stop the server with Control+C when you finish.
+
 ## Verify the port
 
 ```sh
