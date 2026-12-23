@@ -1,0 +1,402 @@
+namespace studio;
+
+// ---------------------------------------------------------------------------
+// Bloody Studio — Game-Agnostic Desktop IDE UI (FreeType + Flexbox + Gizmos)
+// Attaches over live TCP JSON-RPC (`pkg/agent_native`) to any running Bloody
+// game (2D, 3D, or headless server) or runs standalone against a PBR sandbox.
+// ---------------------------------------------------------------------------
+
+pub const studio.VIEW_W: f32 = 1280.0f32
+pub const studio.VIEW_H: f32 = 720.0f32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum studio.Action {
+	None
+	TogglePause
+	StepOne
+	SetGizmoSelect
+	SetGizmoTranslate
+	SetGizmoScale
+	SpawnEntity
+	DespawnSelected
+	Undo
+	Redo
+	SelectEntity { pub idx: u64 }
+	GizmoPick { pub axis: u32 }
+}
+
+pub struct studio.Fonts {
+	pub ui: render.FontAtlas
+	pub display: render.FontAtlas
+	pub solid: render.FontAtlas
+}
+
+pub fn studio.Fonts.fallback() -> studio.Fonts {
+	studio.Fonts {
+		ui: render.FontAtlas.fallback(),
+		display: render.FontAtlas.fallback(),
+		solid: render.FontAtlas.fallback(),
+	}
+}
+
+pub struct studio.State {
+	pub attached_live: bool
+	pub endpoint: str
+	pub app_title: str
+	pub tick: u64
+	pub paused: bool
+	pub tx_count: u64
+	pub undo_depth: u64
+	pub redo_depth: u64
+	pub frame_us: u64
+	pub schema: ecs.WorldSchema
+	pub entities: Vec<ecs.Entity>
+	pub selected_idx: u64
+	pub inspector_rows: Vec<agent_native.EntityRowJson>
+	pub console_lines: Vec<str>
+	pub profiler_us: Vec<u64>
+	pub gizmo: editor.ViewportGizmo
+	pub viewport_tex_id: u32
+	pub viewport_label: str
+}
+
+pub fn studio.State.new(endpoint: str, app_title: str) -> studio.State {
+	studio.State {
+		attached_live: false,
+		endpoint: endpoint.clone(),
+		app_title: app_title.clone(),
+		tick: 0u64,
+		paused: false,
+		tx_count: 0u64,
+		undo_depth: 0u64,
+		redo_depth: 0u64,
+		frame_us: 16200u64,
+		schema: ecs.WorldSchema { name: app_title.clone(), tables: [] },
+		entities: [],
+		selected_idx: 0u64,
+		inspector_rows: [],
+		console_lines: [],
+		profiler_us: [15800u64, 16100u64, 15900u64, 16400u64, 15500u64, 16200u64, 15700u64, 16050u64, 16600u64, 15950u64, 15800u64, 16120u64],
+		gizmo: editor.ViewportGizmo {
+			origin_x: 618.0f32,
+			origin_y: 312.0f32,
+			axis_len: 72.0f32,
+			mode: .Translate,
+			hovered_axis: editor.GIZMO_AXIS_X,
+			active_axis: 0u32,
+			is_3d: true,
+		},
+		viewport_tex_id: 0u32,
+		viewport_label: "VULKAN 1280x720",
+	}
+}
+
+priv fn px_to_ndc(px: f32, py: f32, w: f32, h: f32) -> (f32, f32) {
+	((px / w) * 2.0f32 - 1.0f32, 1.0f32 - (py / h) * 2.0f32)
+}
+
+priv fn push_rect_px(mut rw: render.RenderWorld, x: f32, y: f32, w: f32, h: f32, col: render.Color, vw: f32, vh: f32) {
+	let (x0, y0) = px_to_ndc(x, y, vw, vh)
+	let (x1, y1) = px_to_ndc(x + w, y + h, vw, vh)
+	rw.push_poly_2d(x0, y0, x1, y0, x1, y1, x0, y1, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, false)
+}
+
+priv fn push_pill_button(
+	mut rw: render.RenderWorld,
+	fonts: studio.Fonts,
+	x: f32, y: f32, w: f32, h: f32,
+	label: str,
+	active: bool,
+	accent: render.Color,
+	vw: f32, vh: f32,
+) {
+	let bg = if active {
+		render.Color.rgba(accent.r * 0.28f32 + 0.06f32, accent.g * 0.28f32 + 0.08f32, accent.b * 0.28f32 + 0.12f32, 0.98f32)
+	} else {
+		render.Color.rgba(0.11f32, 0.14f32, 0.20f32, 0.96f32)
+	}
+	let bd = if active { accent } else { render.Color.rgb(0.22f32, 0.27f32, 0.37f32) }
+	let tc = if active { render.Color.rgb(0.98f32, 0.99f32, 1.0f32) } else { render.Color.rgb(0.80f32, 0.85f32, 0.93f32) }
+	render.push_rounded_panel_px(mut rw, x, y, w, h, 5.0f32, 1.2f32, bg, bd, vw, vh)
+	render.push_text_px(mut rw, fonts.solid, x + w * 0.5f32, y + 7.0f32, 12.5f32, 1u32, label, tc, vw, vh)
+}
+
+/// Formats a flat JSON object (`{"a":1,"b":"foo"}`) into clean `key: val` pairs for the inspector.
+priv fn split_json_fields(raw: str, max_rows: u64) -> Vec<(str, str)> {
+	let out: Vec<(str, str)> = []
+	let trimmed = raw.trim()
+	if trimmed.len() < 2u64 {
+		out.push(("value", trimmed))
+		return out
+	}
+	let inner = if trimmed.starts_with("{") && trimmed.ends_with("}") {
+		trimmed[1u64..(trimmed.len() - 1u64)].clone()
+	} else {
+		trimmed.clone()
+	}
+	let parts = inner.split(",")
+	for i in 0..parts.len() {
+		if out.len() >= max_rows { break }
+		let p = parts[i].trim()
+		if p.is_empty() { continue }
+		let colon = try { p.find(":")? } catch { std.NotFound => 999999u64 }
+		if colon < p.len() {
+			let k = p[0u64..colon].trim().replace("\"", "")
+			let v = p[(colon + 1u64)..p.len()].trim().replace("\"", "")
+			let k_short = if k.len() > 14u64 { k[0u64..14u64].clone() } else { k }
+			let v_short = if v.len() > 16u64 { v[0u64..16u64].clone() } else { v }
+			out.push((k_short, v_short))
+		}
+	}
+	if out.is_empty() {
+		let s = if trimmed.len() > 26u64 { trimmed[0u64..26u64].clone() } else { trimmed.clone() }
+		out.push(("data", s))
+	}
+	out
+}
+
+/// Builds the complete `1280x720` Bloody Studio desktop UI into `rw`.
+pub fn studio.build_render_world(st: studio.State, mut rw: render.RenderWorld, fonts: studio.Fonts) {
+	let vw = studio.VIEW_W
+	let vh = studio.VIEW_H
+	rw.clear_color = gpu_api.ClearColor { r: 0.043f32, g: 0.055f32, b: 0.086f32, a: 1.0f32 }
+
+	let panel_bg = render.Color.rgba(0.075f32, 0.094f32, 0.137f32, 0.98f32)
+	let header_bg = render.Color.rgba(0.102f32, 0.129f32, 0.188f32, 0.99f32)
+	let border_col = render.Color.rgb(0.184f32, 0.227f32, 0.318f32)
+	let accent_blue = render.Color.rgb(0.275f32, 0.569f32, 0.996f32)
+	let accent_green = render.Color.rgb(0.196f32, 0.827f32, 0.451f32)
+	let accent_amber = render.Color.rgb(0.976f32, 0.690f32, 0.184f32)
+	let accent_red = render.Color.rgb(0.937f32, 0.302f32, 0.341f32)
+	let text_hi = render.Color.rgb(0.957f32, 0.973f32, 0.996f32)
+	let text_mid = render.Color.rgb(0.678f32, 0.745f32, 0.855f32)
+	let text_dim = render.Color.rgb(0.478f32, 0.549f32, 0.675f32)
+
+	// ---- TOP STUDIO BAR (0..48) ----
+	push_rect_px(mut rw, 0.0f32, 0.0f32, vw, 48.0f32, render.Color.rgb(0.063f32, 0.078f32, 0.114f32), vw, vh)
+	push_rect_px(mut rw, 0.0f32, 47.0f32, vw, 1.5f32, border_col, vw, vh)
+
+	// Brand badge
+	render.push_rounded_panel_px(mut rw, 10.0f32, 9.0f32, 166.0f32, 30.0f32, 6.0f32, 1.2f32, render.Color.rgb(0.12f32, 0.09f32, 0.16f32), accent_red, vw, vh)
+	let (bdx, bdy) = px_to_ndc(24.0f32, 24.0f32, vw, vh)
+	rw.push_circle_2d(bdx, bdy, 5.5f32 / (vw * 0.5f32), 5.5f32 / (vh * 0.5f32), accent_red)
+	render.push_text_px(mut rw, fonts.display, 37.0f32, 16.0f32, 15.0f32, 0u32, "BLOODY STUDIO", text_hi, vw, vh)
+
+	// Live TCP attach pill
+	let conn_col = if st.attached_live { accent_green } else { accent_blue }
+	let conn_txt = if st.attached_live { "TCP ${st.endpoint}" } else { "LOCAL SANDBOX" }
+	render.push_rounded_panel_px(mut rw, 184.0f32, 10.0f32, 186.0f32, 28.0f32, 6.0f32, 1.2f32, render.Color.rgb(0.08f32, 0.13f32, 0.12f32), conn_col, vw, vh)
+	let (cdx, cdy) = px_to_ndc(197.0f32, 24.0f32, vw, vh)
+	rw.push_circle_2d(cdx, cdy, 4.5f32 / (vw * 0.5f32), 4.5f32 / (vh * 0.5f32), conn_col)
+	render.push_text_px(mut rw, fonts.solid, 208.0f32, 17.0f32, 12.0f32, 0u32, conn_txt, text_hi, vw, vh)
+
+	// Center Transport & Gizmo Toolbar
+	let play_lab = if st.paused { "PLAY" } else { "PAUSE" }
+	push_pill_button(mut rw, fonts, 390.0f32, 10.0f32, 66.0f32, 28.0f32, play_lab, !st.paused, accent_green, vw, vh)
+	push_pill_button(mut rw, fonts, 462.0f32, 10.0f32, 56.0f32, 28.0f32, "STEP", false, accent_blue, vw, vh)
+	push_pill_button(mut rw, fonts, 532.0f32, 10.0f32, 66.0f32, 28.0f32, "SELECT", st.gizmo.mode == editor.GizmoMode.Select, accent_amber, vw, vh)
+	push_pill_button(mut rw, fonts, 604.0f32, 10.0f32, 58.0f32, 28.0f32, "MOVE", st.gizmo.mode == editor.GizmoMode.Translate, accent_amber, vw, vh)
+	push_pill_button(mut rw, fonts, 668.0f32, 10.0f32, 62.0f32, 28.0f32, "SCALE", st.gizmo.mode == editor.GizmoMode.Scale, accent_amber, vw, vh)
+	push_pill_button(mut rw, fonts, 744.0f32, 10.0f32, 66.0f32, 28.0f32, "+SPAWN", false, accent_blue, vw, vh)
+	push_pill_button(mut rw, fonts, 816.0f32, 10.0f32, 56.0f32, 28.0f32, "UNDO", st.undo_depth > 0u64, accent_blue, vw, vh)
+	push_pill_button(mut rw, fonts, 878.0f32, 10.0f32, 56.0f32, 28.0f32, "REDO", st.redo_depth > 0u64, accent_blue, vw, vh)
+
+	// Top-right target badge + telemetry
+	let fps = if st.frame_us > 0u64 { 1_000_000u64 / st.frame_us } else { 60u64 }
+	render.push_text_px(mut rw, fonts.solid, vw - 14.0f32, 11.0f32, 13.0f32, 2u32, "${st.app_title}", accent_amber, vw, vh)
+	render.push_text_px(mut rw, fonts.solid, vw - 14.0f32, 28.0f32, 11.0f32, 2u32, "TICK ${st.tick}  |  ${fps} FPS  |  ENT ${st.entities.len()}  |  TX ${st.tx_count}", text_mid, vw, vh)
+
+	// ---- LEFT DOCK: HIERARCHY (8..268, 56..546) ----
+	let lx = 8.0f32; let ly = 56.0f32; let lw = 260.0f32; let lh = 490.0f32
+	render.push_rounded_panel_px(mut rw, lx, ly, lw, lh, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
+	push_rect_px(mut rw, lx + 1.0f32, ly + 1.0f32, lw - 2.0f32, 30.0f32, header_bg, vw, vh)
+	render.push_text_px(mut rw, fonts.solid, lx + 12.0f32, ly + 9.0f32, 12.5f32, 0u32, "HIERARCHY", text_hi, vw, vh)
+	render.push_text_px(mut rw, fonts.solid, lx + lw - 12.0f32, ly + 9.0f32, 11.5f32, 2u32, "${st.entities.len()} LIVE", accent_blue, vw, vh)
+
+	// Schema summary strip inside hierarchy
+	push_rect_px(mut rw, lx + 8.0f32, ly + 38.0f32, lw - 16.0f32, 24.0f32, render.Color.rgb(0.055f32, 0.071f32, 0.106f32), vw, vh)
+	render.push_text_px(mut rw, fonts.solid, lx + 14.0f32, ly + 44.0f32, 11.0f32, 0u32, "WORLD: ${st.schema.name} (${st.schema.tables.len()} tbl)", text_dim, vw, vh)
+
+	let max_vis: u64 = 16u64
+	let shown = if st.entities.len() < max_vis { st.entities.len() } else { max_vis }
+	for i in 0u64..shown {
+		let e = st.entities[i]
+		let ry = ly + 68.0f32 + i.to_f32() * 25.0f32
+		let is_sel = i == st.selected_idx
+		let rbg = if is_sel { render.Color.rgb(0.145f32, 0.235f32, 0.396f32) } else if (i & 1u64) == 0u64 { render.Color.rgb(0.082f32, 0.102f32, 0.149f32) } else { panel_bg }
+		push_rect_px(mut rw, lx + 6.0f32, ry, lw - 12.0f32, 23.0f32, rbg, vw, vh)
+		if is_sel {
+			push_rect_px(mut rw, lx + 6.0f32, ry, 3.5f32, 23.0f32, accent_blue, vw, vh)
+		}
+		let tag_col = if is_sel { text_hi } else { text_mid }
+		render.push_text_px(mut rw, fonts.solid, lx + 16.0f32, ry + 5.0f32, 12.0f32, 0u32, "Entity #${e.index}", tag_col, vw, vh)
+		render.push_text_px(mut rw, fonts.solid, lx + lw - 14.0f32, ry + 5.0f32, 11.0f32, 2u32, "gen ${e.gen}", text_dim, vw, vh)
+	}
+
+	// ---- CENTER DOCK: LIVE 2D/3D VIEWPORT (276..956, 56..546) ----
+	let vx = 276.0f32; let vy = 56.0f32; let vw_box = 680.0f32; let vh_box = 490.0f32
+	render.push_rounded_panel_px(mut rw, vx, vy, vw_box, vh_box, 7.0f32, 1.2f32, render.Color.rgb(0.039f32, 0.047f32, 0.075f32), border_col, vw, vh)
+	push_rect_px(mut rw, vx + 1.0f32, vy + 1.0f32, vw_box - 2.0f32, 30.0f32, header_bg, vw, vh)
+	render.push_text_px(mut rw, fonts.solid, vx + 12.0f32, vy + 9.0f32, 12.5f32, 0u32, "LIVE VIEWPORT  |  ${st.viewport_label}", text_hi, vw, vh)
+	let gname = match st.gizmo.mode {
+		editor.GizmoMode.Select => "GIZMO: SELECT",
+		editor.GizmoMode.Translate => "GIZMO: TRANSLATE (XYZ)",
+		editor.GizmoMode.Scale => "GIZMO: SCALE (XYZ)",
+	}
+	render.push_text_px(mut rw, fonts.solid, vx + vw_box - 12.0f32, vy + 9.0f32, 11.5f32, 2u32, gname, accent_amber, vw, vh)
+
+	// Viewport content area (16:9 letterboxed inside center dock)
+	let img_x = vx + 10.0f32
+	let img_w = vw_box - 20.0f32
+	let img_h = img_w * (9.0f32 / 16.0f32)
+	let img_y = vy + 38.0f32 + ((vh_box - 74.0f32) - img_h) * 0.5f32
+	let (ix0, iy0) = px_to_ndc(img_x, img_y, vw, vh)
+	let (ix1, iy1) = px_to_ndc(img_x + img_w, img_y + img_h, vw, vh)
+	if st.viewport_tex_id > 0u32 {
+		rw.push_poly_2d(ix0, iy0, ix1, iy0, ix1, iy1, ix0, iy1, st.viewport_tex_id, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false)
+	} else {
+		rw.push_poly_2d(ix0, iy0, ix1, iy0, ix1, iy1, ix0, iy1, render.TEX_NEON_GRID, 0.0f32, 0.0f32, 8.0f32, 4.5f32, render.Color.rgb(0.20f32, 0.28f32, 0.42f32), false)
+	}
+
+	// Interactive 2D/3D Transform Gizmo overlay inside live viewport!
+	editor.draw_viewport_gizmo(mut rw, st.gizmo, fonts.ui, vw, vh)
+
+	// Bottom viewport status strip
+	push_rect_px(mut rw, vx + 1.0f32, vy + vh_box - 28.0f32, vw_box - 2.0f32, 27.0f32, render.Color.rgba(0.06f32, 0.075f32, 0.11f32, 0.96f32), vw, vh)
+	render.push_text_px(mut rw, fonts.solid, vx + 12.0f32, vy + vh_box - 20.0f32, 11.0f32, 0u32, "LMB Pick/Drag Gizmo  |  W Move  E Scale  Space Pause  Z Undo  Y Redo", text_dim, vw, vh)
+
+	// ---- RIGHT DOCK: LIVE COMPONENT INSPECTOR (964..1272, 56..546) ----
+	let rx = 964.0f32; let ry = 56.0f32; let rw_box = 308.0f32; let rh_box = 490.0f32
+	render.push_rounded_panel_px(mut rw, rx, ry, rw_box, rh_box, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
+	push_rect_px(mut rw, rx + 1.0f32, ry + 1.0f32, rw_box - 2.0f32, 30.0f32, header_bg, vw, vh)
+	render.push_text_px(mut rw, fonts.solid, rx + 12.0f32, ry + 9.0f32, 12.5f32, 0u32, "INSPECTOR", text_hi, vw, vh)
+	let sel_label = if st.selected_idx < st.entities.len() {
+		"ENTITY #${st.entities[st.selected_idx].index}"
+	} else {
+		"NO SELECTION"
+	}
+	render.push_text_px(mut rw, fonts.solid, rx + rw_box - 12.0f32, ry + 9.0f32, 11.5f32, 2u32, sel_label, accent_green, vw, vh)
+
+	let cur_y = ry + 38.0f32
+	for ri in 0..st.inspector_rows.len() {
+		if cur_y > ry + rh_box - 42.0f32 { break }
+		let row = st.inspector_rows[ri]
+		let fields = split_json_fields(row.json_value, 6u64)
+		let card_h = 26.0f32 + fields.len().to_f32() * 19.0f32 + 6.0f32
+		if cur_y + card_h > ry + rh_box - 8.0f32 {
+			card_h = (ry + rh_box - 8.0f32) - cur_y
+		}
+		render.push_rounded_panel_px(mut rw, rx + 8.0f32, cur_y, rw_box - 16.0f32, card_h, 5.0f32, 1.0f32, render.Color.rgb(0.059f32, 0.075f32, 0.110f32), render.Color.rgb(0.16f32, 0.21f32, 0.30f32), vw, vh)
+		push_rect_px(mut rw, rx + 9.0f32, cur_y + 1.0f32, rw_box - 18.0f32, 22.0f32, render.Color.rgb(0.11f32, 0.15f32, 0.23f32), vw, vh)
+		render.push_text_px(mut rw, fonts.solid, rx + 16.0f32, cur_y + 6.0f32, 11.5f32, 0u32, row.table_name, accent_blue, vw, vh)
+		render.push_text_px(mut rw, fonts.solid, rx + rw_box - 16.0f32, cur_y + 6.0f32, 10.5f32, 2u32, "tbl #${row.table_idx}", text_dim, vw, vh)
+
+		let fy = cur_y + 27.0f32
+		for fi in 0..fields.len() {
+			if fy > cur_y + card_h - 14.0f32 { break }
+			let (fk, fv) = fields[fi]
+			render.push_text_px(mut rw, fonts.solid, rx + 16.0f32, fy, 11.0f32, 0u32, fk, text_mid, vw, vh)
+			render.push_text_px(mut rw, fonts.solid, rx + rw_box - 16.0f32, fy, 11.0f32, 2u32, fv, text_hi, vw, vh)
+			fy = fy + 19.0f32
+		}
+		cur_y = cur_y + card_h + 8.0f32
+	}
+
+	// ---- BOTTOM DOCK: TRANSACTION CONSOLE + LIVE PROFILER (8..1272, 554..712) ----
+	let bx = 8.0f32; let by = 554.0f32; let bw = vw - 16.0f32; let bh = 158.0f32
+	render.push_rounded_panel_px(mut rw, bx, by, bw, bh, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
+	push_rect_px(mut rw, bx + 1.0f32, by + 1.0f32, bw - 2.0f32, 28.0f32, header_bg, vw, vh)
+	render.push_text_px(mut rw, fonts.solid, bx + 12.0f32, by + 8.0f32, 12.0f32, 0u32, "JSON-RPC CONSOLE & TRANSACTION LOG", text_hi, vw, vh)
+	render.push_text_px(mut rw, fonts.solid, bx + 760.0f32, by + 8.0f32, 12.0f32, 0u32, "FRAME PROFILER (us) & SCHEMA TABLES", accent_green, vw, vh)
+
+	// Divider between console and profiler
+	push_rect_px(mut rw, bx + 748.0f32, by + 29.0f32, 1.5f32, bh - 30.0f32, border_col, vw, vh)
+
+	// Console lines (up to 6)
+	let c_start = if st.console_lines.len() > 6u64 { st.console_lines.len() - 6u64 } else { 0u64 }
+	for ci in c_start..st.console_lines.len() {
+		let cy = by + 36.0f32 + (ci - c_start).to_f32() * 19.0f32
+		let line = st.console_lines[ci]
+		let lcol = if line.starts_with("<-") { accent_green } else if line.starts_with("->") { accent_blue } else { text_mid }
+		render.push_text_px(mut rw, fonts.solid, bx + 14.0f32, cy, 11.5f32, 0u32, line, lcol, vw, vh)
+	}
+
+	// Frame profiler sparkline bars (right half of bottom dock)
+	let px0 = bx + 764.0f32
+	let py0 = by + 38.0f32
+	let pw = 280.0f32
+	let ph = 84.0f32
+	push_rect_px(mut rw, px0, py0, pw, ph, render.Color.rgb(0.050f32, 0.063f32, 0.094f32), vw, vh)
+	// 16.6ms (60 FPS) budget line
+	let budget_y = py0 + ph * 0.35f32
+	push_rect_px(mut rw, px0, budget_y, pw, 1.2f32, render.Color.rgba(0.98f32, 0.70f32, 0.20f32, 0.55f32), vw, vh)
+	let bar_n = st.profiler_us.len()
+	if bar_n > 0u64 {
+		let bw_bar = (pw - 12.0f32) / bar_n.to_f32()
+		for bi in 0u64..bar_n {
+			let us = st.profiler_us[bi].to_f32()
+			let frac = std.f32.clamp(us / 25000.0f32, 0.08f32, 1.0f32)
+			let bh_bar = (ph - 8.0f32) * frac
+			let bcol = if us <= 16667.0f32 { accent_green } else { accent_amber }
+			push_rect_px(mut rw, px0 + 6.0f32 + bi.to_f32() * bw_bar, py0 + ph - 4.0f32 - bh_bar, std.f32.max(4.0f32, bw_bar - 3.0f32), bh_bar, bcol, vw, vh)
+		}
+	}
+	render.push_text_px(mut rw, fonts.solid, px0, py0 + ph + 8.0f32, 11.0f32, 0u32, "FRAME: ${st.frame_us} us   UNDO: ${st.undo_depth}   REDO: ${st.redo_depth}", text_mid, vw, vh)
+
+	// World schema table badges at far bottom-right
+	let tx_col = px0 + pw + 16.0f32
+	let max_t = if st.schema.tables.len() < 5u64 { st.schema.tables.len() } else { 5u64 }
+	for ti in 0u64..max_t {
+		let tb = st.schema.tables[ti]
+		let ty = py0 + ti.to_f32() * 21.0f32
+		render.push_text_px(mut rw, fonts.solid, tx_col, ty, 11.0f32, 0u32, "${tb.name}", accent_blue, vw, vh)
+		render.push_text_px(mut rw, fonts.solid, bx + bw - 12.0f32, ty, 10.5f32, 2u32, "${tb.policy}", text_dim, vw, vh)
+	}
+}
+
+/// Maps a pixel click `(px, py)` in the `1280x720` Studio window to a `studio.Action`.
+pub fn studio.hit_test_click(st: studio.State, px: f32, py: f32) -> studio.Action {
+	if py >= 10.0f32 && py <= 38.0f32 {
+		if px >= 390.0f32 && px <= 456.0f32 { return studio.Action.TogglePause }
+		if px >= 462.0f32 && px <= 518.0f32 { return studio.Action.StepOne }
+		if px >= 532.0f32 && px <= 598.0f32 { return studio.Action.SetGizmoSelect }
+		if px >= 604.0f32 && px <= 662.0f32 { return studio.Action.SetGizmoTranslate }
+		if px >= 668.0f32 && px <= 730.0f32 { return studio.Action.SetGizmoScale }
+		if px >= 744.0f32 && px <= 810.0f32 { return studio.Action.SpawnEntity }
+		if px >= 816.0f32 && px <= 872.0f32 { return studio.Action.Undo }
+		if px >= 878.0f32 && px <= 934.0f32 { return studio.Action.Redo }
+	}
+	// Hierarchy entity rows
+	if px >= 14.0f32 && px <= 262.0f32 && py >= 124.0f32 && py <= 524.0f32 {
+		let idx = ((py - 124.0f32) / 25.0f32).to_u64()
+		if idx < st.entities.len() {
+			return studio.Action.SelectEntity { idx: idx }
+		}
+	}
+	// Viewport gizmo hit-test
+	let axis = editor.hit_test_viewport_gizmo(st.gizmo, px, py)
+	if axis != editor.GIZMO_AXIS_NONE {
+		return studio.Action.GizmoPick { axis: axis }
+	}
+	studio.Action.None
+}
+
+test "studio ui layout, hit testing, and render world build" {
+	let st = studio.State.new("127.0.0.1:7777", "Sandbox")
+	st.attached_live = true
+	st.entities.push(ecs.Entity { index: 0u32, gen: 0u32 })
+	st.entities.push(ecs.Entity { index: 1u32, gen: 0u32 })
+	st.inspector_rows.push(agent_native.EntityRowJson { table_idx: 0u64, table_name: "transforms", json_value: "{\"px\":12.5,\"py\":4.0}" })
+	st.console_lines.push("-> world.schema")
+	st.console_lines.push("<- ok: 1 tables")
+
+	assert(studio.hit_test_click(st, 410.0f32, 22.0f32) == studio.Action.TogglePause)
+	assert(studio.hit_test_click(st, 620.0f32, 22.0f32) == studio.Action.SetGizmoTranslate)
+	assert(studio.hit_test_click(st, 830.0f32, 22.0f32) == studio.Action.Undo)
+	assert(studio.hit_test_click(st, 80.0f32, 155.0f32) == studio.Action.SelectEntity { idx: 1u64 })
+	assert(studio.hit_test_click(st, 650.0f32, 312.0f32) == studio.Action.GizmoPick { axis: editor.GIZMO_AXIS_X })
+
+	let rw = render.RenderWorld.new()
+	studio.build_render_world(st, mut rw, studio.Fonts.fallback())
+	assert(rw.quads_2d.len() > 25u64)
+}

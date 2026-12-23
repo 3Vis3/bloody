@@ -60,6 +60,42 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 						let adev = audio_native.device_init(cmd == "play")
 						defer audio_native.device_shutdown(adev)
 
+						if cmd == "serve-rpc" {
+							let port_u64 = if args.len() > 1u64 {
+								try { std.num.parse_u64(args[1])? } catch { std.Malformed => 7777u64, std.Overflow => 7777u64 }
+							} else { 7777u64 }
+							let max_reqs = if args.len() > 2u64 {
+								try { std.num.parse_u64(args[2])? } catch { std.Malformed => 1000000u64, std.Overflow => 1000000u64 }
+							} else { 1000000u64 }
+							provide { audio_native.Audio.Native(adev) } {
+								provide { std.sys.Net.Live } {
+									let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+									let srv = agent_native.RpcServer.bind_loopback(port_u64.to_u16(), "Skybreak 3D")?
+									defer agent_native.RpcServer.close(move srv)
+									let session = agent.AgentSession.new()
+									let tick: u64 = 12u64
+									std.sys.Stdio.write_out("skybreak_native: rpc_listening=127.0.0.1:${srv.port}\n")?
+									while srv.requests_served < max_reqs {
+										let _ = srv.poll_once(mut session, mut w, mut tick, 15100u64) { mut world, move ctrl, mut t =>
+											match ctrl {
+												agent.ControlAction.Step { ticks } => {
+													for _ in 0u64..ticks {
+														t += 1u64
+														skybreak_sim.step_tick(mut world, input.InputFrame.empty(t), skybreak_sim.STEP, t)
+													}
+												}
+												agent.ControlAction.InjectInput { frame } => {
+													t += 1u64
+													skybreak_sim.step_tick(mut world, frame, skybreak_sim.STEP, t)
+												}
+											}
+										}
+									}
+									return 0u8
+								}
+							}
+						}
+
 						if cmd == "tui" {
 							provide { audio_native.Audio.Native(adev) } {
 								let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)

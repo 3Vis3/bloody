@@ -13,6 +13,8 @@ Package {
 		Dep { name: "render" }
 		Dep { name: "net" }
 		Dep { name: "server_native" }
+		Dep { name: "agent" }
+		Dep { name: "agent_native" }
 		Dep { name: "editor" }
 	]
 }

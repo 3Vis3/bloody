@@ -5,8 +5,10 @@ Bloody is a zero-unsafe, agent-first game engine written in [Blood](https://bloo
 | Skybreak (3D Quick Build Workshop) | Skybreak (Cinder Crown) |
 | :---: | :---: |
 | ![Skybreak Quick Build Workshop on Bloody Vulkan](docs/images/skybreak-quickbuild.webp) | ![Skybreak Cinder Crown on Bloody Vulkan](docs/images/skybreak-cindercrown.webp) |
-| **Brainrot Inferno (Chiuse di mezzanotte)** | **Hardware GGX PBR, PCF Shadows, and HDR Bloom** |
-| ![Brainrot Inferno Chiuse di mezzanotte on Bloody Vulkan](docs/images/brainrot-chiuse.webp) | ![Bloody GGX PBR, PCF directional shadows, point lights, and ACES HDR bloom](docs/images/pbr-shadows.webp) |
+| **Brainrot Inferno (Chiuse di mezzanotte)** | **Bloody Studio (live TCP attach to Skybreak 3D)** |
+| ![Brainrot Inferno Chiuse di mezzanotte on Bloody Vulkan](docs/images/brainrot-chiuse.webp) | ![Bloody Studio attached over TCP JSON-RPC to Skybreak 3D](docs/images/studio-skybreak.webp) |
+| **Hardware GGX PBR, PCF Shadows, and HDR Bloom** | **Bloody Studio (PBR 3D Sandbox)** |
+| ![Bloody GGX PBR, PCF directional shadows, point lights, and ACES HDR bloom](docs/images/pbr-shadows.webp) | ![Bloody Studio PBR 3D Sandbox with XYZ transform gizmo](docs/images/studio-pbr.webp) |
 
 ## Core design
 
@@ -55,7 +57,7 @@ All 31 packages live under `pkg/` and follow a strict split between the lean cor
 
 - **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 Vulkan/Metal, swapchains, compute, readback), `pkg/platform_native` (X11 windows, Linux `evdev` 4-controller hot-plug and `FF_RUMBLE` haptics, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice ALSA synth and sampled PCM/DSP mixer), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer` over OS sockets).
 - **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge, WebGPU host executor, browser `navigator.getGamepads()` and dual-rumble bridge), `pkg/wasm_smoke`.
-- **Agent and editor tooling**: `pkg/agent`, `pkg/agent_native`, `pkg/inspect_cli`, `pkg/editor`, `pkg/test_runner`.
+- **Agent and editor tooling**: `pkg/agent`, `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server and client), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D/3D viewport transform gizmos), `pkg/studio` (standalone game-agnostic desktop Studio app that attaches over TCP to any running Bloody game), `pkg/test_runner`.
 
 ## Example games
 
@@ -103,6 +105,17 @@ node games/skybreak_wasm/host.mjs /tmp/skybreak.wasm
 
 blood build brainrot_wasm --target wasm32-unknown-unknown --emit cdylib -o /tmp/brainrot.wasm
 node games/brainrot_wasm/host.mjs /tmp/brainrot.wasm
+```
+
+5. Launch Bloody Studio standalone or attach it over live TCP JSON-RPC to a running game:
+
+```sh
+blood build studio.main -o /tmp/bloody_studio
+/tmp/bloody_studio demo /tmp/studio_pbr.png
+
+# Attach Bloody Studio to a live Skybreak 3D process over 127.0.0.1:7777
+/tmp/skybreak_native serve-rpc 7777 &
+/tmp/bloody_studio attach 7777
 ```
 
 ## Documentation
