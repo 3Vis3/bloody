@@ -1,0 +1,115 @@
+namespace brainrot_sim;
+
+// ---------------------------------------------------------------------------
+// Campaign, Multi-Screen State Machine, Bar Hub, Story & Profile Persistence
+// (Contract stubs — implemented in full by Wave 2 Impl B)
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.shell_new() -> brainrot_sim.GameShell {
+	brainrot_sim.GameShell {
+		world: brainrot_sim.new_world(),
+		hit_rects: Vec.with_capacity<brainrot_sim.UiHitRect>(64u64),
+		embers: Vec.with_capacity<brainrot_sim.Ember>(96u64),
+	}
+}
+
+pub fn brainrot_sim.shell_step(
+	mut shell: brainrot_sim.GameShell,
+	axis_x: f32,
+	axis_y: f32,
+	action_mask: u32,
+	ptr_nx: f32,
+	ptr_ny: f32,
+	ptr_buttons: u32,
+	dt: f32,
+	tick: u64,
+) needs { audio_api.Audio } {
+	let _ = axis_x; let _ = axis_y; let _ = action_mask
+	let _ = ptr_nx; let _ = ptr_ny; let _ = ptr_buttons
+	let _ = tick
+	shell.ui_clock += dt
+}
+
+pub fn brainrot_sim.shell_dispatch_action(
+	mut shell: brainrot_sim.GameShell,
+	action: u32,
+	param: u32,
+	tick: u64,
+) needs { audio_api.Audio } {
+	let _ = shell; let _ = action; let _ = param; let _ = tick
+}
+
+pub fn brainrot_sim.shell_start_run(
+	mut shell: brainrot_sim.GameShell,
+	start_stage: u32,
+	coop_ally: bool,
+	tick: u64,
+) needs { audio_api.Audio } {
+	let _ = shell; let _ = start_stage; let _ = coop_ally; let _ = tick
+}
+
+pub fn brainrot_sim.shell_desired_cursor(shell: brainrot_sim.GameShell) -> u32 {
+	if shell.hover_action != brainrot_sim.UI_ACT_NONE {
+		brainrot_sim.CURSOR_POINTER
+	} else if shell.screen == brainrot_sim.SCREEN_ARENA {
+		brainrot_sim.CURSOR_CROSSHAIR
+	} else {
+		brainrot_sim.CURSOR_DEFAULT
+	}
+}
+
+pub fn brainrot_sim.shell_desired_music_track(shell: brainrot_sim.GameShell) -> u32 {
+	if shell.screen == brainrot_sim.SCREEN_TITLE {
+		brainrot_sim.TRACK_TITLE
+	} else if shell.screen == brainrot_sim.SCREEN_ARENA {
+		brainrot_sim.TRACK_ROMA
+	} else {
+		brainrot_sim.TRACK_BAR
+	}
+}
+
+pub fn brainrot_sim.shell_serialize_profile(p: brainrot_sim.PlayerProfile) -> Vec<u32> {
+	let out: Vec<u32> = Vec.with_capacity<u32>(32u64)
+	out.push(brainrot_sim.PROFILE_MAGIC)
+	out.push(p.gold)
+	while out.len() < 32u64 { out.push(0u32) }
+	out
+}
+
+pub fn brainrot_sim.shell_deserialize_profile(words: [u32]) -> brainrot_sim.PlayerProfile {
+	let p = brainrot_sim.PlayerProfile {}
+	if words.len() >= 2u64 && words[0] == brainrot_sim.PROFILE_MAGIC {
+		p.gold = words[1]
+	}
+	p
+}
+
+pub fn brainrot_sim.story_scene_title(scene_id: u32) -> str {
+	let _ = scene_id
+	"IL CAFFE SOSPESO"
+}
+
+pub fn brainrot_sim.story_scene_kicker(scene_id: u32) -> str {
+	let _ = scene_id
+	"PROLOGO · BAR SOSPESO"
+}
+
+pub fn brainrot_sim.story_scene_len(scene_id: u32) -> u32 {
+	let _ = scene_id
+	1u32
+}
+
+pub fn brainrot_sim.story_line_speaker(scene_id: u32, line_idx: u32) -> u32 {
+	let _ = scene_id; let _ = line_idx
+	0u32
+}
+
+pub fn brainrot_sim.story_speaker_name(speaker_id: u32) -> str {
+	let _ = speaker_id
+	"NONNA ADA"
+}
+
+pub fn brainrot_sim.story_line_text(scene_id: u32, line_idx: u32) -> str {
+	let _ = scene_id; let _ = line_idx
+	"Le 05:59 non passano da martedi. Porta i tre ingredienti."
+}

@@ -1,0 +1,23 @@
+namespace brainrot_sim;
+
+// ---------------------------------------------------------------------------
+// 1:1 Multi-Screen GPU Renderer & Interactive UI Extraction
+// (Contract stub — implemented in full by Wave 2 Impl C)
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.extract_shell_frame(
+	mut shell: brainrot_sim.GameShell,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	view_w: f32,
+	view_h: f32,
+	terrain_rt_id: u32,
+	rt_w: f32,
+	rt_h: f32,
+	rt_span: f32,
+) {
+	shell.hit_rects.clear()
+	brainrot_sim.extract_isometric_with_atlas_cached(
+		shell.world, mut rw, atlas, view_w, view_h, false, terrain_rt_id, rt_w, rt_h, rt_span,
+	)
+}

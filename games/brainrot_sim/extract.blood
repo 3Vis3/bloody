@@ -11,6 +11,7 @@ pub const brainrot_sim.RISE: f32 = 0.40824829f32 // SQRT1_2 * ISO_SQUASH
 @derive(std.Show)
 pub struct brainrot_sim.ArtAtlas {
 	pub has_art: bool = false
+	// Original 16 arena sheets (slots 100..115)
 	pub voragini: u32 = 0u32
 	pub scorci: u32 = 0u32
 	pub cotto: u32 = 0u32
@@ -27,6 +28,26 @@ pub struct brainrot_sim.ArtAtlas {
 	pub colazione: u32 = 0u32
 	pub icone: u32 = 0u32
 	pub doni: u32 = 0u32
+	// Remaining 18 full-game sheets (slots 116..133)
+	pub inferno_ampio: u32 = 0u32
+	pub verticale: u32 = 0u32
+	pub marchio: u32 = 0u32
+	pub azioni: u32 = 0u32
+	pub bar: u32 = 0u32
+	pub bar_verticale: u32 = 0u32
+	pub bottegai: u32 = 0u32
+	pub clienti: u32 = 0u32
+	pub compagni: u32 = 0u32
+	pub dei: u32 = 0u32
+	pub evocazioni: u32 = 0u32
+	pub storie: u32 = 0u32
+	pub colosseo: u32 = 0u32
+	pub abissi: u32 = 0u32
+	pub vesuvio: u32 = 0u32
+	pub portico: u32 = 0u32
+	pub laguna: u32 = 0u32
+	pub fucina: u32 = 0u32
+	// Font atlases (slots 200..202)
 	pub font_display: render.FontAtlas = render.FontAtlas.fallback()
 	pub font_ui: render.FontAtlas = render.FontAtlas.fallback()
 	pub font_ui_solid: render.FontAtlas = render.FontAtlas.fallback()
