@@ -51,6 +51,18 @@ pub fn audio_api.AudioPlugin.new() -> audio_api.AudioPlugin {
 	}
 }
 
+/// Applies mixer gains and 3D spatial attenuation from `AudioPlugin` directly into the provided `service Audio` layer.
+pub fn audio_api.AudioPlugin.flush_audio(mut p: audio_api.AudioPlugin) needs { audio_api.Audio } {
+	let gain = if p.muted { 0.0f32 } else { p.master_gain }
+	audio_api.Audio.set_master_gain(gain)
+	for bi in 0u64..p.bus_gains.len() {
+		if bi < 4u64 {
+			audio_api.Audio.set_bus_gain(bi.to_u32(), p.bus_gains[bi])
+		}
+	}
+	audio_api.step_spatial_audio(mut p.sources, p.listener)
+}
+
 impl plugin.Plugin for audio_api.AudioPlugin {
 	fn meta(_p: audio_api.AudioPlugin) -> plugin.PluginMeta {
 		plugin.PluginMeta {

@@ -606,14 +606,28 @@ pub fn spatial.FixedClock.new(hz: u32) -> spatial.FixedClock {
 }
 
 pub fn spatial.FixedClock.advance(mut c: spatial.FixedClock, frame_dt_sec: f64, max_steps: u64) -> u64 {
-	c.accumulator_sec = c.accumulator_sec + frame_dt_sec
+	if frame_dt_sec > 0.0 {
+		c.accumulator_sec = c.accumulator_sec + frame_dt_sec
+	}
 	let steps: u64 = 0u64
 	while c.accumulator_sec >= c.dt_sec && steps < max_steps {
 		c.accumulator_sec = c.accumulator_sec - c.dt_sec
 		c.tick += 1u64
 		steps += 1u64
 	}
+	// Drop spiral-of-death leftover backlog once the per-frame step cap is hit.
+	if steps == max_steps && c.accumulator_sec >= c.dt_sec {
+		c.accumulator_sec = 0.0
+	}
 	steps
+}
+
+/// Returns the sub-step interpolation fraction `[0.0, 1.0)` for smooth rendering between fixed ticks.
+pub fn spatial.FixedClock.alpha(c: spatial.FixedClock) -> f32 {
+	if c.dt_sec <= 0.0 {
+		return 0.0f32
+	}
+	std.f32.clamp((c.accumulator_sec / c.dt_sec).to_f32(), 0.0f32, 1.0f32)
 }
 
 /// Deterministic SplitMix64 PRNG for repeatable simulation randomness.

@@ -293,6 +293,45 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 	agent.dispatch_rpc(mut session, mut w, req_line, tick)
 }
 
+/// Unified bridge connecting a live TCP `RpcServer` directly to a `@derive(plugin.App)` `AppLoop`:
+/// syncs `paused` state, polls incoming JSON-RPC requests against `w`, forwards queued
+/// `studio.plugin_event` / `studio.ext_invoke` events straight into `app`'s plugins, and refreshes
+/// `srv.extensions` and `srv.media_catalog` directly from `app`'s live `StudioContribution`s.
+pub fn agent_native.RpcServer.poll_with_app<A: plugin.AppRunner, W: ecs.Reflect>(
+	mut srv: agent_native.RpcServer,
+	mut lp: plugin.AppLoop,
+	mut app: A,
+	mut session: agent.AgentSession,
+	mut w: W,
+	frame_us: u64,
+) -> u64 needs { std.sys.Net } {
+	let query = agent.StudioQuery { tick: lp.ctx.tick, paused: srv.paused }
+	// Keep server registry & media catalog up to date before serving requests
+	plugin.AppRunner.sync_studio_all(app, query, mut srv.extensions, mut srv.media_catalog)
+	for i in 0u64..lp.media_catalog.entries.len() {
+		srv.media_catalog.upsert(lp.media_catalog.entries[i].clone())
+	}
+
+	let tick = lp.ctx.tick
+	let handled = srv.poll_once(mut session, mut w, mut tick, frame_us) { mut _w, move ctrl, mut t =>
+		match ctrl {
+			agent.ControlAction.Step { ticks } => { t = t + ticks }
+			agent.ControlAction.InjectInput { .. } => {}
+		}
+	}
+	lp.ctx.tick = tick
+	lp.ctx.paused = srv.paused
+
+	// Drain Studio/agent plugin events from the single server registry directly into `app`
+	let evs = srv.drain_plugin_events()
+	if !evs.is_empty() {
+		let _ = plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx)
+		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
+		plugin.AppRunner.sync_studio_all(app, post_q, mut srv.extensions, mut srv.media_catalog)
+	}
+	handled
+}
+
 /// Non-blockingly accepts incoming Studio/agent TCP connections and processes any ready
 /// newline-delimited JSON-RPC requests without stalling the host frame loop.
 pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
@@ -813,5 +852,91 @@ test "agent_native studio.media_catalog RPC serves MediaCatalog with bearer auth
 			if srv.requests_served >= 3u64 { break }
 		}
 		assert(srv.requests_served == 3u64)
+	}
+}
+
+@derive(Copy)
+priv struct RpcBridgePlugin {
+	pub gain: f32
+	pub enabled: bool
+	pub commands_seen: u64
+}
+
+impl plugin.Plugin for RpcBridgePlugin {
+	fn meta(_p: RpcBridgePlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "bridge.demo", name: "Bridge Demo", version: "1.0" }
+	}
+	fn init(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn update(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: RpcBridgePlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(p: RpcBridgePlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: "bridge.demo",
+			name: "Bridge Demo",
+			version: "1.0",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: [
+				agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+				agent.StudioWidget.Metric { label: "commands", value: "${p.commands_seen}", status: "ok" },
+			],
+		})
+	}
+	fn on_studio_event(mut p: RpcBridgePlugin, ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					p.enabled = value_json == "true"
+					p.commands_seen += 1u64
+					true
+				} else { false }
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(Copy, plugin.App)
+priv struct RpcBridgeApp {
+	@plugin.App(order: "10")
+	pub demo: RpcBridgePlugin
+}
+
+test "agent_native RpcServer.poll_with_app unifies Studio TCP events, paused state, and contributions with plugin.AppLoop" {
+	provide { std.sys.Net.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "LivePluginGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let session = agent.AgentSession.new()
+		let app = RpcBridgeApp { demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64 } }
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		// 1. Send studio.pause and studio.plugin_event over real loopback TCP
+		let pause_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.pause" })}\n"
+		let ev_p = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "bridge.demo",
+			event: agent.StudioEvent.WidgetChanged { widget_id: "enabled", value_json: "false" },
+		})
+		let ev_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.plugin_event", params_json: ev_p })}\n"
+		std.sys.Net.send(cli.fd, "${pause_req}${ev_req}")?
+
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, mut session, mut w, 16000u64)
+			if srv.requests_served >= 2u64 { break }
+		}
+		assert(srv.requests_served >= 2u64)
+		// Single source of truth: paused flag AND plugin widget state updated immediately on the live App!
+		assert(srv.paused && lp.ctx.paused)
+		assert(!app.demo.enabled && app.demo.commands_seen == 1u64)
+
+		// Verify server's registry reflects the updated contribution
+		assert(srv.extensions.contributions.len() == 1u64)
+		assert(srv.extensions.contributions[0].widgets[0] == agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: false })
 	}
 }

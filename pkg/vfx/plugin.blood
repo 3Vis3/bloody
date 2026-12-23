@@ -24,6 +24,7 @@ pub struct vfx.VfxPlugin {
 	pub particles: vfx.Particle.Columns
 	pub enabled: bool = true
 	pub show_cones: bool = true
+	pub auto_serial_step: bool = true
 	pub view_w: f32 = 20.0f32
 	pub view_h: f32 = 20.0f32
 }
@@ -34,6 +35,18 @@ pub fn vfx.VfxPlugin.new() -> vfx.VfxPlugin {
 		emitters: vfx.ParticleEmitter.Columns.new(),
 		particles: vfx.Particle.Columns.new(),
 	}
+}
+
+/// Steps emitters and particles using the caller-provided `vfx.VfxKern` layer (`Serial` or `Pool`).
+/// Set `p.auto_serial_step = false` when driving `VfxPlugin` through `VfxKern.Pool`.
+pub fn vfx.VfxPlugin.step_with_kern(mut p: vfx.VfxPlugin, dt: f32, tick: u64) needs { vfx.VfxKern } {
+	if !p.enabled || dt <= 0.0f32 {
+		return ()
+	}
+	let origin = spatial.WorldPos.new(0.0, 0.0, 0.0)
+	let _ = vfx.spawn_from_emitters(mut p.entities, mut p.emitters, mut p.particles, origin, dt, tick)
+	vfx.step_particles(mut p.particles, dt, tick)
+	let _ = vfx.compact_dead_particles(mut p.entities, mut p.particles, tick)
 }
 
 impl plugin.Plugin for vfx.VfxPlugin {
@@ -53,15 +66,12 @@ impl plugin.Plugin for vfx.VfxPlugin {
 	fn fixed_update(mut _p: vfx.VfxPlugin, mut _ctx: plugin.PluginCtx) {}
 
 	fn update(mut p: vfx.VfxPlugin, mut ctx: plugin.PluginCtx) {
-		if !p.enabled || ctx.dt <= 0.0f32 {
+		if !p.enabled || !p.auto_serial_step || ctx.paused || ctx.dt <= 0.0f32 {
 			return ()
 		}
-		let origin = spatial.WorldPos.new(0.0, 0.0, 0.0)
-		let _ = vfx.spawn_from_emitters(mut p.entities, mut p.emitters, mut p.particles, origin, ctx.dt, ctx.tick)
 		provide { vfx.VfxKern.Serial } {
-			vfx.step_particles(mut p.particles, ctx.dt, ctx.tick)
+			p.step_with_kern(ctx.dt, ctx.tick)
 		}
-		let _ = vfx.compact_dead_particles(mut p.entities, mut p.particles, ctx.tick)
 	}
 
 	fn post_update(mut _p: vfx.VfxPlugin, mut _ctx: plugin.PluginCtx) {}

@@ -2,8 +2,8 @@ namespace plugin;
 
 // ---------------------------------------------------------------------------
 // Bloody Compile-Time Plugin System (`pkg/plugin`, `caps: []`)
-// Zero-unsafe, zero-dyn-Trait plugin lifecycle, cross-plugin context,
-// dependency and conflict validator (model-checked via `verify.spec`),
+// Zero-unsafe, zero-dyn-Trait plugin lifecycle, epoch-cached WorldView inside
+// PluginCtx, strict execution-order & dependency validator, stage_mask gating,
 // and generic fixed-timestep `AppLoop` for `@derive(plugin.App)` apps.
 // ---------------------------------------------------------------------------
 
@@ -40,15 +40,81 @@ pub struct plugin.PluginMessage {
 	pub tick: u64 = 0u64
 }
 
+/// Epoch-cached reflection view of the game's `World`, synchronized automatically by
+/// `@derive(plugin.App)` before each stage so any plugin can read and mutate world tables.
+pub struct plugin.WorldView {
+	pub bound: bool
+	pub schema: ecs.WorldSchema
+	pub entities: Vec<ecs.Entity>
+	pub table_epochs: Vec<u64>
+	pub tables: Map<str, Map<u64, str>>
+	pub table_entities: Map<str, Vec<ecs.Entity>>
+	pub synced_count: u64
+}
+
+pub fn plugin.WorldView.empty() -> plugin.WorldView {
+	plugin.WorldView {
+		bound: false,
+		schema: ecs.WorldSchema { name: "", tables: [] },
+		entities: [],
+		table_epochs: [],
+		tables: Map.new<str, Map<u64, str>>(),
+		table_entities: Map.new<str, Vec<ecs.Entity>>(),
+		synced_count: 0u64,
+	}
+}
+
+/// Refreshes `view` from `w: W`, skipping any table whose `table_epoch` has not changed.
+pub fn plugin.sync_world_view<W: ecs.Reflect>(w: W, mut view: plugin.WorldView) {
+	view.bound = true
+	view.schema = ecs.Reflect.world_schema(w)
+	view.entities = ecs.Reflect.live_entities(w)
+	let tc = ecs.Reflect.table_count(w)
+	let needs_init = view.table_epochs.len() != tc
+	if needs_init {
+		view.table_epochs = Vec.with_capacity<u64>(tc)
+		for _ in 0u64..tc {
+			view.table_epochs.push(0xFFFF_FFFF_FFFF_FFFFu64)
+		}
+		view.tables = Map.new<str, Map<u64, str>>()
+		view.table_entities = Map.new<str, Vec<ecs.Entity>>()
+	}
+	for ti in 0u64..tc {
+		let ep = ecs.Reflect.table_epoch(w, ti)
+		if !needs_init && view.table_epochs[ti] == ep {
+			continue
+		}
+		view.table_epochs[ti] = ep
+		let tname = match ecs.Reflect.table_info(w, ti) {
+			.Some(info) => info.name,
+			.None => "table_${ti}",
+		}
+		let row_map = Map.new<u64, str>()
+		let row_ents: Vec<ecs.Entity> = []
+		for ei in 0u64..view.entities.len() {
+			let e = view.entities[ei]
+			if ecs.Reflect.get_json(w, ti, e) is .Some(val) {
+				let _ = row_map.insert(e.to_u64(), val)
+				row_ents.push(e)
+			}
+		}
+		let _ = view.tables.insert(tname.clone(), move row_map)
+		let _ = view.table_entities.insert(tname, move row_ents)
+	}
+	view.synced_count += 1u64
+}
+
 /// Shared execution context passed into every plugin lifecycle hook.
 pub struct plugin.PluginCtx {
 	pub tick: u64
 	pub dt: f32
 	pub fixed_dt: f32
+	pub alpha: f32
 	pub elapsed_s: f64
 	pub paused: bool
 	pub input: input.InputFrame
 	pub hid: input.HidKeys
+	pub world: plugin.WorldView
 	pub commands: ecs.CommandBuffer
 	pub messages: Vec<plugin.PluginMessage>
 	pub next_messages: Vec<plugin.PluginMessage>
@@ -61,16 +127,97 @@ pub fn plugin.PluginCtx.new(fixed_dt: f32) -> plugin.PluginCtx {
 		tick: 0u64,
 		dt: fixed_dt,
 		fixed_dt: fixed_dt,
+		alpha: 0.0f32,
 		elapsed_s: 0.0,
 		paused: false,
 		input: input.InputFrame.empty(0u64),
 		hid: input.HidKeys.empty(),
+		world: plugin.WorldView.empty(),
 		commands: ecs.CommandBuffer.new(),
 		messages: [],
 		next_messages: [],
 		logs: [],
 		media_entries: [],
 	}
+}
+
+/// Returns live entity count in the bound game `World`.
+pub fn plugin.PluginCtx.world_entity_count(ctx: plugin.PluginCtx) -> u64 {
+	ctx.world.entities.len()
+}
+
+/// Returns a copy of live entity handles in the bound game `World`.
+pub fn plugin.PluginCtx.world_entities(ctx: plugin.PluginCtx) -> Vec<ecs.Entity> {
+	ctx.world.entities.clone()
+}
+
+/// Returns `true` if `table_name` exists in the bound `World`.
+pub fn plugin.PluginCtx.world_has_table(ctx: plugin.PluginCtx, table_name: str) -> bool {
+	ctx.world.tables.lookup(table_name).is_some()
+}
+
+/// Reads the JSON payload for `(table_name, e)` from the synced `WorldView`.
+pub fn plugin.PluginCtx.world_get_json(ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity) -> Option<str> {
+	match ctx.world.tables.lookup(table_name) {
+		.Some(row_map) => row_map.lookup(e.to_u64()),
+		.None => .None,
+	}
+}
+
+/// Reads and decodes a typed component value `T` from the bound `World`.
+pub fn plugin.PluginCtx.world_get<T: std.Json>(ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity) -> Option<T> {
+	let .Some(js) = ctx.world_get_json(table_name, e) else { return .None }
+	try { .Some(std.json.decode<T>(js)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Lists all `(Entity, json)` rows currently present in `table_name`.
+pub fn plugin.PluginCtx.world_table_rows(ctx: plugin.PluginCtx, table_name: str) -> Vec<(ecs.Entity, str)> {
+	let out: Vec<(ecs.Entity, str)> = []
+	let .Some(ents) = ctx.world.table_entities.lookup(table_name) else { return out }
+	let .Some(row_map) = ctx.world.tables.lookup(table_name) else { return out }
+	for i in 0u64..ents.len() {
+		let e = ents[i]
+		if row_map.lookup(e.to_u64()) is .Some(js) {
+			out.push((e, js))
+		}
+	}
+	out
+}
+
+/// Queues a JSON write to `(table_name, e)` AND updates `ctx.world` immediately so later plugins
+/// in the same stage observe the write right away.
+pub fn plugin.PluginCtx.world_set_json(mut ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity, json: str) {
+	ctx.commands.set_json(table_name, e, json)
+	let row_map = match ctx.world.tables.remove(table_name) {
+		.Some(m) => m,
+		.None => Map.new<u64, str>(),
+	}
+	let existed = row_map.lookup(e.to_u64()).is_some()
+	let _ = row_map.insert(e.to_u64(), json.clone())
+	let _ = ctx.world.tables.insert(table_name.clone(), move row_map)
+	if !existed {
+		let ents = match ctx.world.table_entities.remove(table_name) {
+			.Some(v) => v,
+			.None => [],
+		}
+		ents.push(e)
+		let _ = ctx.world.table_entities.insert(table_name.clone(), move ents)
+	}
+}
+
+/// Encodes and writes a typed component value `T` into `(table_name, e)` with immediate read-after-write visibility.
+pub fn plugin.PluginCtx.world_set<T: std.Json>(mut ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity, val: T) {
+	ctx.world_set_json(table_name, e, std.json.encode(val))
+}
+
+/// Queues spawning a new entity in `app.world`, returning a placeholder `ecs.Entity` usable with `world_set`.
+pub fn plugin.PluginCtx.world_spawn(mut ctx: plugin.PluginCtx) -> ecs.Entity {
+	ctx.commands.spawn()
+}
+
+/// Queues despawning `e` in `app.world`.
+pub fn plugin.PluginCtx.world_despawn(mut ctx: plugin.PluginCtx, e: ecs.Entity) {
+	ctx.commands.despawn(e)
 }
 
 /// Publishes a decoupled message visible to plugins on the next stage or tick.
@@ -125,10 +272,12 @@ pub trait plugin.AppRunner {
 	fn shutdown_all(mut app: Self, mut ctx: plugin.PluginCtx);
 }
 
-/// Result of validating a set of plugin manifests for duplicates, missing deps, conflicts, and cycles.
+/// Result of validating a set of plugin manifests for duplicates, missing deps, conflicts, cycles,
+/// and compile-time execution order adherence.
 @derive(std.Eq, std.Show, std.Json)
 pub struct plugin.ValidationReport {
 	pub ok: bool
+	pub order_valid: bool = true
 	pub errors: Vec<str>
 	pub resolved_order: Vec<str>
 }
@@ -143,7 +292,7 @@ priv fn find_manifest_index(manifests: [plugin.PluginMeta], id: str) -> Option<u
 }
 
 /// Validates plugin manifests and computes a deterministic topological execution order
-/// honoring both `requires` and `after` edges while rejecting duplicates, missing requirements,
+/// honoring both `deps` and `after` edges while rejecting duplicates, missing requirements,
 /// conflicts, and dependency cycles.
 pub fn plugin.validate_manifests(manifests: [plugin.PluginMeta]) -> plugin.ValidationReport {
 	let n = manifests.len()
@@ -219,7 +368,7 @@ pub fn plugin.validate_manifests(manifests: [plugin.PluginMeta]) -> plugin.Valid
 		}
 	}
 
-	// Deterministic Kahn's topological sort (always picks smallest ready index to preserve declaration order)
+	// Deterministic Kahn's topological sort
 	let emitted: Vec<bool> = Vec.with_capacity<bool>(n)
 	for _ in 0u64..n { emitted.push(false) }
 	let order: Vec<str> = Vec.with_capacity<str>(n)
@@ -248,15 +397,61 @@ pub fn plugin.validate_manifests(manifests: [plugin.PluginMeta]) -> plugin.Valid
 
 	plugin.ValidationReport {
 		ok: errors.is_empty(),
+		order_valid: true,
 		errors: errors,
 		resolved_order: order,
 	}
 }
 
-/// Helper invoked by `@derive(plugin.App)` to flush deferred `ctx.commands` into the app's `World`.
+/// Validates both graph integrity AND that the actual compile-time execution sequence `manifests[0..n]`
+/// respects every declared `deps` and `after` ordering constraint.
+pub fn plugin.validate_execution_order(manifests: [plugin.PluginMeta]) -> plugin.ValidationReport {
+	let rep = plugin.validate_manifests(manifests)
+	let order_ok = true
+	for i in 0u64..manifests.len() {
+		let m = manifests[i]
+		for ri in 0u64..m.deps.len() {
+			let dep = m.deps[ri]
+			if find_manifest_index(manifests, dep) is .Some(dep_idx) {
+				if dep_idx >= i {
+					order_ok = false
+					rep.errors.push("order_violation:${m.id} runs before required dep ${dep}")
+				}
+			}
+		}
+		for ai in 0u64..m.after.len() {
+			let target = m.after[ai]
+			if find_manifest_index(manifests, target) is .Some(t_idx) {
+				if t_idx >= i {
+					order_ok = false
+					rep.errors.push("order_violation:${m.id} runs before after-target ${target}")
+				}
+			}
+		}
+	}
+	rep.order_valid = order_ok
+	rep.ok = rep.errors.is_empty()
+	rep
+}
+
+/// Checks whether a plugin's `stage_mask` enables `stage_bit`.
+pub fn plugin.stage_enabled(meta: plugin.PluginMeta, stage_bit: u64) -> bool {
+	(meta.stage_mask.to_u64() & stage_bit) != 0u64
+}
+
+/// Helper invoked by `@derive(plugin.App)` to flush deferred `ctx.commands` into the app's `World`
+/// and refresh the `WorldView` epochs.
 pub fn plugin.flush_world_commands<W: ecs.Reflect>(mut w: W, mut ctx: plugin.PluginCtx) {
 	if !ctx.commands.is_empty() {
 		let _ = ecs.apply_commands(mut w, mut ctx.commands, ctx.tick)
+		plugin.sync_world_view(w, mut ctx.world)
+	}
+}
+
+/// Clears unflushed commands for apps that declare no `@plugin.App(kind: "world")` field.
+pub fn plugin.clear_unflushed_commands(mut ctx: plugin.PluginCtx) {
+	if !ctx.commands.is_empty() {
+		ctx.commands.clear()
 	}
 }
 
@@ -310,12 +505,12 @@ pub fn plugin.AppLoop.new(fixed_hz: u32) -> plugin.AppLoop {
 		clock: spatial.FixedClock.new(hz),
 		ctx: plugin.PluginCtx.new(fdt),
 		extensions: agent.ExtensionRegistry.new(),
-		media_catalog: assets.MediaCatalog.default_engine_catalog(),
+		media_catalog: assets.MediaCatalog.new(),
 		initialized: false,
 	}
 }
 
-/// Validates and initializes all plugins on `app`. Returns the validation report.
+/// Validates execution order and dependencies, then initializes all plugins on `app`.
 pub fn plugin.AppLoop.startup<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut app: A) -> plugin.ValidationReport {
 	let report = plugin.AppRunner.validate(app)
 	if report.ok {
@@ -326,8 +521,9 @@ pub fn plugin.AppLoop.startup<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut a
 	report
 }
 
-/// Advances one variable-timestep frame: drains pending Studio events, runs fixed steps via `FixedClock`,
-/// runs `update` and `post_update`, and returns the number of fixed steps executed.
+/// Advances one variable-timestep frame: drains pending Studio events, runs fixed steps via `FixedClock`
+/// when unpaused, always runs `update` and `post_update` (so cameras, UI, and gizmos stay alive while
+/// paused), and returns the number of fixed steps executed.
 pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
 	mut lp: plugin.AppLoop,
 	mut app: A,
@@ -347,19 +543,24 @@ pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
 
 	let fixed_steps: u32 = 0u32
 	if !lp.ctx.paused {
+		let prev_tick = lp.clock.tick
 		let steps = lp.clock.advance(frame_dt.to_f64(), 8u64)
 		fixed_steps = steps.to_u32()
-		for _ in 0u64..steps {
-			lp.ctx.tick += 1u64
+		for s in 0u64..steps {
+			lp.ctx.tick = prev_tick + s + 1u64
 			lp.ctx.elapsed_s += lp.ctx.fixed_dt.to_f64()
 			plugin.AppRunner.step_fixed_all(mut app, mut lp.ctx)
 			lp.ctx.swap_messages()
 		}
-		plugin.AppRunner.step_update_all(mut app, mut lp.ctx)
-		lp.ctx.swap_messages()
-		plugin.AppRunner.step_post_update_all(mut app, mut lp.ctx)
-		lp.ctx.swap_messages()
+		lp.ctx.tick = lp.clock.tick
 	}
+	lp.ctx.alpha = lp.clock.alpha()
+
+	// Always run variable-timestep update & post_update so cameras, UI, and diagnostics stay responsive when paused.
+	plugin.AppRunner.step_update_all(mut app, mut lp.ctx)
+	lp.ctx.swap_messages()
+	plugin.AppRunner.step_post_update_all(mut app, mut lp.ctx)
+	lp.ctx.swap_messages()
 
 	// Merge any newly registered plugin media entries into the catalog
 	let new_media = std.mem.take(mut lp.ctx.media_entries)
@@ -397,5 +598,5 @@ pub fn plugin.vec_push_meta(mut v: Vec<plugin.PluginMeta>, move item: plugin.Plu
 }
 
 pub fn plugin.validate_meta_vec(v: Vec<plugin.PluginMeta>) -> plugin.ValidationReport {
-	plugin.validate_manifests(v.view_of())
+	plugin.validate_execution_order(v.view_of())
 }

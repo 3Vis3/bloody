@@ -11,6 +11,7 @@ pub struct nav.NavPlugin {
 	pub agents: nav.NavAgent.Columns
 	pub obstacles: Vec<nav.DynamicObstacle> = []
 	pub show_corridors: bool = true
+	pub auto_serial_step: bool = true
 	pub goal_handle_x: f32 = 0.5f32
 	pub goal_handle_y: f32 = 0.5f32
 	pub time_horizon: f32 = 1.5f32
@@ -22,10 +23,20 @@ pub fn nav.NavPlugin.new(move mesh: nav.NavMesh) -> nav.NavPlugin {
 		agents: nav.NavAgent.Columns.new(),
 		obstacles: [],
 		show_corridors: true,
+		auto_serial_step: true,
 		goal_handle_x: 0.5f32,
 		goal_handle_y: 0.5f32,
 		time_horizon: 1.5f32,
 	}
+}
+
+/// Steps ORCA crowd avoidance using the caller-provided `nav.CrowdAvoidKern` layer (`Serial` or `Pool`).
+/// Set `p.auto_serial_step = false` when driving `NavPlugin` through `CrowdAvoidKern.Pool`.
+pub fn nav.NavPlugin.step_with_kern(mut p: nav.NavPlugin, dt: f32, tick: u64) needs { nav.CrowdAvoidKern } {
+	if dt <= 0.0f32 || p.agents.len() == 0u64 {
+		return ()
+	}
+	nav.step_crowd(mut p.agents, p.time_horizon, dt, tick)
 }
 
 priv fn parse_bool_nav(raw: str) -> Option<bool> {
@@ -95,12 +106,12 @@ impl plugin.Plugin for nav.NavPlugin {
 	}
 
 	fn fixed_update(mut p: nav.NavPlugin, mut ctx: plugin.PluginCtx) {
-		if ctx.fixed_dt <= 0.0f32 || p.agents.len() == 0u64 {
+		if !p.auto_serial_step || ctx.fixed_dt <= 0.0f32 || p.agents.len() == 0u64 {
 			return ()
 		}
 		nav.update_preferred_velocities(mut p.agents, ctx.fixed_dt, ctx.tick)
 		provide { nav.CrowdAvoidKern.Serial } {
-			nav.step_crowd(mut p.agents, p.time_horizon, ctx.fixed_dt, ctx.tick)
+			p.step_with_kern(ctx.fixed_dt, ctx.tick)
 		}
 	}
 

@@ -5,5 +5,8 @@ Package {
 	deps: [
 		Dep { name: "ecs" }
 		Dep { name: "agent" }
+		Dep { name: "plugin" }
+		Dep { name: "render" }
+		Dep { name: "input" }
 	]
 }

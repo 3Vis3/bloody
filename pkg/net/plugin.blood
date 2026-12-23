@@ -33,6 +33,7 @@ pub struct net.NetPlugin {
 	pub lag_history: net.LagCompensationHistory
 	pub tick_rate_hz: u32 = 20u32
 	pub enabled: bool = true
+	pub last_epochs: Vec<u64> = []
 }
 
 pub fn net.NetPlugin.new() -> net.NetPlugin {
@@ -43,7 +44,42 @@ pub fn net.NetPlugin.new() -> net.NetPlugin {
 		lag_history: net.LagCompensationHistory.new(64u64),
 		tick_rate_hz: 20u32,
 		enabled: true,
+		last_epochs: [],
 	}
+}
+
+/// Replicates a `WorldDelta` from `w` to `peer_id` over the provided `net.Transport` layer and
+/// applies any incoming `WorldDelta` packets received from `net.Transport`.
+pub fn net.NetPlugin.flush_transport<W: ecs.Reflect>(
+	mut p: net.NetPlugin,
+	mut w: W,
+	peer_id: u64,
+	zone_id: u32,
+	tick: u64,
+) -> (u64, u64) needs { net.Transport } {
+	if !p.enabled {
+		return (0u64, 0u64)
+	}
+	let sent: u64 = 0u64
+	let delta = net.build_world_delta(w, zone_id, tick, mut p.last_epochs)
+	if !delta.tables.is_empty() {
+		let packed = ecs.pack_value(delta)
+		let frame = net.ws_encode_binary_frame(packed.view_of())
+		net.Transport.send(peer_id, frame.view_of())
+		sent = frame.len()
+	}
+	let applied: u64 = 0u64
+	for _ in 0u32..32u32 {
+		let .Some(pkt) = net.Transport.recv() else { break }
+		if net.ws_decode_binary_frame(pkt.payload.view_of()) is .Some(raw) {
+			if ecs.unpack_value<net.WorldDelta>(raw.view_of()) is .Some(in_delta) {
+				if net.apply_world_delta(mut w, in_delta) {
+					applied += 1u64
+				}
+			}
+		}
+	}
+	(sent, applied)
 }
 
 impl plugin.Plugin for net.NetPlugin {

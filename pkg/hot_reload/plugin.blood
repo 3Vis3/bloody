@@ -38,6 +38,18 @@ pub fn hot_reload.HotReloadPlugin.default() -> hot_reload.HotReloadPlugin {
 	hot_reload.HotReloadPlugin.new(0u64)
 }
 
+/// Polls the active `hot_reload.FileWatcher` layer into a `ChangeBatch` when `auto_reload` is enabled.
+pub fn hot_reload.HotReloadPlugin.poll_watcher(mut p: hot_reload.HotReloadPlugin) -> hot_reload.ChangeBatch needs { hot_reload.FileWatcher } {
+	if !p.auto_reload {
+		return hot_reload.ChangeBatch.new([])
+	}
+	let batch = hot_reload.poll_batch()
+	if !batch.is_empty() {
+		p.reloads_triggered += batch.len()
+	}
+	batch
+}
+
 impl plugin.Plugin for hot_reload.HotReloadPlugin {
 	fn meta(_p: hot_reload.HotReloadPlugin) -> plugin.PluginMeta {
 		plugin.PluginMeta {

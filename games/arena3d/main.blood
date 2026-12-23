@@ -91,7 +91,7 @@ pub fn arena3d.new_world() -> arena3d.World {
 	w
 }
 
-pub fn arena3d.step(mut w: arena3d.World, dt: f32, tick: u64) {
+priv fn arena3d_step_direct(mut w: arena3d.World, dt: f32, tick: u64) {
 	// Rotate core and advance child satellites relative to their ChildOf parent's 64-bit WorldPos
 	if w.bodies.len() > 0u64 {
 		w.bodies.yaw[0] = w.bodies.yaw[0] + 0.4f32 * dt
@@ -253,6 +253,40 @@ impl plugin.Plugin for arena3d.OrbitPlugin {
 			}
 		}
 		p.last_pulse = pulse
+		// Advance Arena3D world bodies & orbits directly through ctx.world (no external step loop needed!)
+		let ents = ctx.world_entities()
+		let dt = ctx.fixed_dt
+		if !ents.is_empty() {
+			let core_e = ents[0]
+			if ctx.world_get<arena3d.Body3D>("bodies", core_e) is .Some(core_b) {
+				let next_core = arena3d.Body3D {
+					px: core_b.px, py: core_b.py, pz: core_b.pz,
+					yaw: core_b.yaw + 0.4f32 * p.speed_scale * dt,
+					pitch: core_b.pitch, scale: core_b.scale,
+					cr: core_b.cr, cg: core_b.cg, cb: core_b.cb,
+				}
+				ctx.world_set<arena3d.Body3D>("bodies", core_e, next_core)
+				for i in 1u64..ents.len() {
+					let sat_e = ents[i]
+					if ctx.world_get<arena3d.Orbit>("orbits", sat_e) is .Some(orb) {
+						if ctx.world_get<arena3d.Body3D>("bodies", sat_e) is .Some(sb) {
+							let next_phase = orb.phase + orb.speed * p.speed_scale * dt
+							ctx.world_set<arena3d.Orbit>("orbits", sat_e, arena3d.Orbit {
+								radius: orb.radius, speed: orb.speed, phase: next_phase, height: orb.height,
+							})
+							ctx.world_set<arena3d.Body3D>("bodies", sat_e, arena3d.Body3D {
+								px: next_core.px + orb.radius * std.f32.cos(next_phase).to_f64(),
+								py: next_core.py + orb.height,
+								pz: next_core.pz + orb.radius * std.f32.sin(next_phase).to_f64(),
+								yaw: next_phase * 1.5f32,
+								pitch: sb.pitch, scale: sb.scale,
+								cr: sb.cr, cg: sb.cg, cb: sb.cb,
+							})
+						}
+					}
+				}
+			}
+		}
 		ctx.emit_message("arena3d.orbit.pulse", "arena3d.orbit", "{\"tick\":${ctx.tick},\"pulse\":${pulse}}")
 	}
 	fn update(mut p: arena3d.OrbitPlugin, mut _ctx: plugin.PluginCtx) {
@@ -451,24 +485,41 @@ impl plugin.Plugin for arena3d.TelemetryPlugin {
 	}
 }
 
-/// Composed Arena3D application driven by `@derive(plugin.App)` and `plugin.AppLoop`.
+/// Composed Arena3D application driven by `@derive(plugin.App)` and `plugin.AppLoop`,
+/// combining four first-party engine plugins with Arena3D's game plugins.
 @derive(plugin.App)
 pub struct arena3d.ArenaApp {
 	@plugin.App(kind: "world")
 	pub world: arena3d.World
 
 	@plugin.App(order: "10")
-	pub orbit: arena3d.OrbitPlugin
+	pub physics: physics3d.Physics3DPlugin
+
+	@plugin.App(order: "15")
+	pub nav_mod: nav.NavPlugin
 
 	@plugin.App(order: "20")
+	pub orbit: arena3d.OrbitPlugin
+
+	@plugin.App(order: "30")
+	pub scripts: scripting.ScriptingPlugin
+
+	@plugin.App(order: "40")
 	pub telemetry: arena3d.TelemetryPlugin
+
+	@plugin.App(order: "50")
+	pub diag: diagnostics.DiagnosticsPlugin
 }
 
 pub fn arena3d.ArenaApp.new() -> arena3d.ArenaApp {
 	arena3d.ArenaApp {
 		world: arena3d.new_world(),
+		physics: physics3d.Physics3DPlugin.new(),
+		nav_mod: nav.NavPlugin.new(nav.NavMesh.new()),
 		orbit: arena3d.OrbitPlugin.new(),
+		scripts: scripting.ScriptingPlugin.new(),
 		telemetry: arena3d.TelemetryPlugin.new(),
+		diag: diagnostics.DiagnosticsPlugin.new(),
 	}
 }
 
@@ -485,7 +536,6 @@ pub fn arena3d.main() -> u8 {
 			}
 			for t in 1..=45u64 {
 				let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32, input.InputFrame.empty(t), input.HidKeys.empty())
-				arena3d.step(mut app.world, 1.0f32 / 60.0f32, t)
 			}
 			let ok = try {
 				let dev = gpu_native.device_init(false)?
@@ -515,7 +565,7 @@ pub fn arena3d.main() -> u8 {
 test "arena3d preserves 64-bit WorldPos hierarchy and replicates via multi-zone server" {
 	let w = arena3d.new_world()
 	for t in 1..=30u64 {
-		arena3d.step(mut w, 1.0f32 / 60.0f32, t)
+		arena3d_step_direct(mut w, 1.0f32 / 60.0f32, t)
 	}
 	let bvh = spatial.Bvh3D.new()
 	for i in 0..w.bodies.len() {
@@ -725,16 +775,30 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 
 	let rep_a = lp_a.startup(mut app_a)
 	let rep_b = lp_b.startup(mut app_b)
-	assert(rep_a.ok && rep_b.ok)
-	assert(rep_a.resolved_order.len() == 2u64)
-	assert(rep_a.resolved_order[0] == "arena3d.orbit" && rep_a.resolved_order[1] == "arena3d.telemetry")
+	assert(rep_a.ok && rep_a.order_valid && rep_b.ok)
+	assert(rep_a.resolved_order.len() == 6u64)
+	assert(rep_a.resolved_order[0] == "bloody.physics3d")
+	assert(rep_a.resolved_order[1] == "bloody.nav")
+	assert(rep_a.resolved_order[2] == "arena3d.orbit")
+	assert(rep_a.resolved_order[3] == "bloody.scripting")
+	assert(rep_a.resolved_order[4] == "arena3d.telemetry")
+	assert(rep_a.resolved_order[5] == "bloody.diagnostics")
 	assert(app_a.orbit.initialized && app_a.telemetry.initialized)
-	assert(lp_a.ctx.logs[0] == "init:arena3d.orbit" && lp_a.ctx.logs[1] == "init:arena3d.telemetry")
+
+	// Verify actual runtime init order logged `arena3d.orbit` before `arena3d.telemetry`
+	let init_orbit_idx: i64 = -1i64
+	let init_telem_idx: i64 = -1i64
+	for li in 0u64..lp_a.ctx.logs.len() {
+		if lp_a.ctx.logs[li] == "init:arena3d.orbit" { init_orbit_idx = li.to_i64() }
+		if lp_a.ctx.logs[li] == "init:arena3d.telemetry" { init_telem_idx = li.to_i64() }
+	}
+	assert(init_orbit_idx >= 0i64 && init_telem_idx > init_orbit_idx)
 
 	// Deferred spawn command from OrbitPlugin.init flushed into app_a.world (9 -> 10 bodies)
 	assert(app_a.world.entities.live_count == 10u64)
 	assert(app_a.world.bodies.len() == 10u64)
 	assert(app_a.orbit.spawned_drones == 1u64)
+	let initial_core_yaw = app_a.world.bodies.yaw[0]
 
 	// Step 3 deterministic fixed ticks on both instances
 	let dt = 1.0f32 / 60.0f32 + 0.0001f32
@@ -744,20 +808,21 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 		assert(sa == 1u32 && sb == 1u32)
 	}
 
-	// Verify bit-identical state across both runs
+	// Verify OrbitPlugin actually advanced app_a.world inside FixedClock (no external step!) and matches app_b bit-identically
+	assert(app_a.world.bodies.yaw[0] > initial_core_yaw)
 	assert(app_a.world.bodies == app_b.world.bodies)
 	assert(app_a.orbit.fixed_ticks == 3u64 && app_b.orbit.fixed_ticks == 3u64)
 	assert(app_a.orbit.last_pulse == app_b.orbit.last_pulse)
 	assert(app_a.telemetry.pulse_messages_seen == 3u64 && app_b.telemetry.pulse_messages_seen == 3u64)
 
-	// Sync StudioContributions into ExtensionRegistry
+	// Sync StudioContributions from all 6 plugins into ExtensionRegistry
 	lp_a.sync_studio(app_a, agent.StudioQuery { tick: lp_a.ctx.tick })
-	assert(lp_a.extensions.contributions.len() == 2u64)
-	assert(lp_a.extensions.contributions[0].id == "arena3d.orbit")
-	assert(lp_a.extensions.contributions[0].handles.len() == 1u64)
-	assert(lp_a.extensions.contributions[0].handles[0].id == "orbit_focus")
-	assert(lp_a.extensions.contributions[0].widgets.len() == 5u64)
-	assert(lp_a.extensions.contributions[1].id == "arena3d.telemetry")
+	assert(lp_a.extensions.contributions.len() == 6u64)
+	assert(lp_a.extensions.contributions[2].id == "arena3d.orbit")
+	assert(lp_a.extensions.contributions[2].handles.len() == 1u64)
+	assert(lp_a.extensions.contributions[2].handles[0].id == "orbit_focus")
+	assert(lp_a.extensions.contributions[2].widgets.len() == 5u64)
+	assert(lp_a.extensions.contributions[4].id == "arena3d.telemetry")
 
 	// Dispatch HandleDragged, WidgetChanged, and Command StudioEvents via JSON-RPC
 	let drag_p = std.json.encode(agent.PluginEventEnvelope {
@@ -803,10 +868,14 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 	assert(rw.draws_3d.len() == 1u64)
 	assert(rw.hud_lines.is_empty())
 
-	// Reverse-order shutdown (`arena3d.telemetry` before `arena3d.orbit`)
+	// Reverse-order shutdown (`arena3d.telemetry` shuts down before `arena3d.orbit`)
 	lp_a.shutdown(mut app_a)
 	assert(app_a.orbit.shut_down && app_a.telemetry.shut_down)
-	let nlogs = lp_a.ctx.logs.len()
-	assert(lp_a.ctx.logs[nlogs - 2u64] == "shutdown:arena3d.telemetry")
-	assert(lp_a.ctx.logs[nlogs - 1u64] == "shutdown:arena3d.orbit")
+	let shut_telem_idx: i64 = -1i64
+	let shut_orbit_idx: i64 = -1i64
+	for li in 0u64..lp_a.ctx.logs.len() {
+		if lp_a.ctx.logs[li] == "shutdown:arena3d.telemetry" { shut_telem_idx = li.to_i64() }
+		if lp_a.ctx.logs[li] == "shutdown:arena3d.orbit" { shut_orbit_idx = li.to_i64() }
+	}
+	assert(shut_telem_idx >= 0i64 && shut_orbit_idx > shut_telem_idx)
 }

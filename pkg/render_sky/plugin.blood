@@ -1,0 +1,95 @@
+namespace render_sky;
+
+/// First-party `plugin.Plugin` wrapper for `pkg/render_sky` procedural sky dome and composite controls.
+@derive(Copy)
+pub struct render_sky.RenderSkyPlugin {
+	pub sun_elevation: f32
+	pub cloud_density: f32
+	pub aurora_intensity: f32
+	pub fog_density: f32
+	pub enabled: bool
+	pub time_s: f32
+}
+
+pub fn render_sky.RenderSkyPlugin.new() -> render_sky.RenderSkyPlugin {
+	render_sky.RenderSkyPlugin {
+		sun_elevation: 0.35f32,
+		cloud_density: 0.55f32,
+		aurora_intensity: 0.25f32,
+		fog_density: 0.15f32,
+		enabled: true,
+		time_s: 0.0f32,
+	}
+}
+
+impl plugin.Plugin for render_sky.RenderSkyPlugin {
+	fn meta(_p: render_sky.RenderSkyPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.render_sky",
+			name: "Procedural Sky",
+			version: "0.1",
+			stage_mask: plugin.STAGE_UPDATE | plugin.STAGE_EXTRACT,
+		}
+	}
+	fn init(mut _p: render_sky.RenderSkyPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("render_sky.init")
+	}
+	fn fixed_update(mut _p: render_sky.RenderSkyPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn update(mut p: render_sky.RenderSkyPlugin, mut ctx: plugin.PluginCtx) {
+		if p.enabled && !ctx.paused {
+			p.time_s += ctx.dt
+		}
+	}
+	fn post_update(mut _p: render_sky.RenderSkyPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: render_sky.RenderSkyPlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(p: render_sky.RenderSkyPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: "bloody.render_sky",
+			name: "Procedural Sky",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: [
+				agent.StudioWidget.Toggle { id: "enabled", label: "Sky Enabled", value: p.enabled },
+				agent.StudioWidget.Slider { id: "sun_elevation", label: "Sun Elevation", value: p.sun_elevation, min: -0.2f32, max: 1.5f32, step: 0.05f32 },
+				agent.StudioWidget.Slider { id: "cloud_density", label: "Clouds", value: p.cloud_density, min: 0.0f32, max: 1.0f32, step: 0.05f32 },
+				agent.StudioWidget.Slider { id: "aurora_intensity", label: "Aurora", value: p.aurora_intensity, min: 0.0f32, max: 1.0f32, step: 0.05f32 },
+			],
+		})
+	}
+	fn on_studio_event(mut p: render_sky.RenderSkyPlugin, ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					p.enabled = value_json == "true"
+					true
+				} else if widget_id == "cloud_density" {
+					p.cloud_density = try { std.json.decode<f32>(value_json)? } catch { std.json.Bad { .. } => p.cloud_density }
+					true
+				} else if widget_id == "sun_elevation" {
+					p.sun_elevation = try { std.json.decode<f32>(value_json)? } catch { std.json.Bad { .. } => p.sun_elevation }
+					true
+				} else if widget_id == "aurora_intensity" {
+					p.aurora_intensity = try { std.json.decode<f32>(value_json)? } catch { std.json.Bad { .. } => p.aurora_intensity }
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut p: render_sky.RenderSkyPlugin, mut _ctx: plugin.PluginCtx) {
+		p.enabled = false
+	}
+}
+
+test "render_sky RenderSkyPlugin updates time and responds to StudioEvent changes" {
+	let p = render_sky.RenderSkyPlugin.new()
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+	plugin.Plugin.update(mut p, mut ctx)
+	assert(p.time_s > 0.0f32)
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "cloud_density", value_json: "0.8" }, mut ctx))
+	assert(p.cloud_density > 0.79f32)
+	assert(plugin.Plugin.studio_view(p, agent.StudioQuery {}).is_some())
+}

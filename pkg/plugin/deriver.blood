@@ -2,8 +2,9 @@ namespace plugin;
 
 // ---------------------------------------------------------------------------
 // @derive(plugin.App) -> compile-time plugin runner & Studio wiring generator
-// Zero dyn Trait, zero Any, zero unsafe. Routes every lifecycle call through
-// `plugin.Plugin` trait methods in deterministic compile-time `order`.
+// Zero dyn Trait, zero Any, zero unsafe. Enforces compile-time `order`,
+// validates `deps` and `after` against actual order, honors `stage_mask`,
+// syncs `ctx.world` (`WorldView`), and flushes or clears `ctx.commands`.
 // ---------------------------------------------------------------------------
 
 @deriver(
@@ -40,6 +41,9 @@ namespace plugin;
 		plugin.flush_world_commands,        // 14
 		plugin.collect_studio_contribution, // 15
 		plugin.dispatch_events_for_plugin,  // 16
+		plugin.sync_world_view,             // 17
+		plugin.stage_enabled,               // 18
+		plugin.clear_unflushed_commands,    // 19
 	],
 )
 pub trait plugin.App {}
@@ -89,22 +93,43 @@ priv fn build_stage_body(
 	p1: std.meta.Expr,
 	u_plugin: std.meta.Def,
 	u_flush_cmds: std.meta.Def,
+	u_sync_world: std.meta.Def,
+	u_stage_enabled: std.meta.Def,
+	u_clear_cmds: std.meta.Def,
 	world_field: str,
 	world_ty: std.meta.Ty,
 	method_name: str,
-	flush_cmds: bool,
+	stage_bit: u32,
+	sync_and_flush: bool,
 	reverse: bool,
 ) -> std.meta.Expr {
 	let stmts: Vec<std.meta.Expr> = []
+	if sync_and_flush && world_field != "" {
+		let wf = std.meta.field_expr(mut b, p0, world_field)
+		let ctx_world = std.meta.field_expr(mut b, p1, "world")
+		stmts.push(fn_call_typed(mut b, u_sync_world, [world_ty], [std.meta.read_arg(wf), std.meta.inout_arg(ctx_world)]))
+	}
 	let n = plugins.len()
 	for k in 0..n {
 		let idx = if reverse { n - 1u64 - k } else { k }
 		let pf = std.meta.field_expr(mut b, p0, plugins[idx].name)
-		stmts.push(std.meta.trait_call(mut b, u_plugin, method_name, [std.meta.inout_arg(pf), std.meta.inout_arg(p1)]))
+		let call = std.meta.trait_call(mut b, u_plugin, method_name, [std.meta.inout_arg(pf), std.meta.inout_arg(p1)])
+		if stage_bit != 0u32 {
+			let mcall = std.meta.trait_call(mut b, u_plugin, "meta", [std.meta.read_arg(pf)])
+			let bit_lit = std.meta.u64_lit(mut b, stage_bit.to_u64())
+			let cond = std.meta.fn_call(mut b, u_stage_enabled, [std.meta.read_arg(mcall), std.meta.read_arg(bit_lit)])
+			stmts.push(std.meta.if_expr(mut b, cond, call, std.meta.unit(mut b)))
+		} else {
+			stmts.push(call)
+		}
 	}
-	if flush_cmds && world_field != "" {
-		let wf = std.meta.field_expr(mut b, p0, world_field)
-		stmts.push(fn_call_typed(mut b, u_flush_cmds, [world_ty], [std.meta.inout_arg(wf), std.meta.inout_arg(p1)]))
+	if sync_and_flush {
+		if world_field != "" {
+			let wf = std.meta.field_expr(mut b, p0, world_field)
+			stmts.push(fn_call_typed(mut b, u_flush_cmds, [world_ty], [std.meta.inout_arg(wf), std.meta.inout_arg(p1)]))
+		} else {
+			stmts.push(std.meta.fn_call(mut b, u_clear_cmds, [std.meta.inout_arg(p1)]))
+		}
 	}
 	std.meta.block_stmts(mut b, stmts)
 }
@@ -159,6 +184,9 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 	let u_flush_cmds = s.uses[14]
 	let u_collect_studio = s.uses[15]
 	let u_dispatch_p = s.uses[16]
+	let u_sync_world = s.uses[17]
+	let u_stage_enabled = s.uses[18]
+	let u_clear_cmds = s.uses[19]
 
 	let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
 	let u64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 })
@@ -222,7 +250,7 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 	let p2 = std.meta.param(mut b, 2u32)
 	let p3 = std.meta.param(mut b, 3u32)
 
-	// Helper: build `manifests` body
+	// Helper: build `manifests` body (in compile-time execution order)
 	let man_stmts: Vec<std.meta.Expr> = []
 	let man_var = std.meta.local(mut b, "__manifests")
 	for i in 0..plugins.len() {
@@ -238,7 +266,7 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 		std.meta.block_tail(mut b, man_stmts, man_var),
 	)
 
-	// Helper: build `validate` body
+	// Helper: build `validate` body (checks deps, conflicts, cycles, AND actual compile-time execution order)
 	let val_stmts: Vec<std.meta.Expr> = []
 	let val_var = std.meta.local(mut b, "__vmanifests")
 	for i in 0..plugins.len() {
@@ -258,17 +286,20 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 		),
 	)
 
-	let init_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, world_field, world_ty, "init", true, false)
-	let fixed_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, world_field, world_ty, "fixed_update", true, false)
-	let update_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, world_field, world_ty, "update", true, false)
-	let post_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, world_field, world_ty, "post_update", true, false)
-	let shutdown_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, world_field, world_ty, "shutdown", false, true)
+	let init_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "init", 0u32, true, false)
+	let fixed_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "fixed_update", 1u32, true, false)
+	let update_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "update", 2u32, true, false)
+	let post_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "post_update", 4u32, true, false)
+	let shutdown_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "shutdown", 0u32, false, true)
 
-	// extract(app, mut rw)
+	// extract(app, mut rw) gated by STAGE_EXTRACT (8)
 	let ext_stmts: Vec<std.meta.Expr> = []
 	for i in 0..plugins.len() {
 		let pf = std.meta.field_expr(mut b, p0, plugins[i].name)
-		ext_stmts.push(std.meta.trait_call(mut b, u_plugin, "extract", [std.meta.read_arg(pf), std.meta.inout_arg(p1)]))
+		let mcall = std.meta.trait_call(mut b, u_plugin, "meta", [std.meta.read_arg(pf)])
+		let cond = std.meta.fn_call(mut b, u_stage_enabled, [std.meta.read_arg(mcall), std.meta.read_arg(std.meta.u64_lit(mut b, 8u64))])
+		let call = std.meta.trait_call(mut b, u_plugin, "extract", [std.meta.read_arg(pf), std.meta.inout_arg(p1)])
+		ext_stmts.push(std.meta.if_expr(mut b, cond, call, std.meta.unit(mut b)))
 	}
 	let extract_body = std.meta.block_stmts(mut b, ext_stmts)
 
@@ -298,19 +329,20 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 		)
 		total_acc = std.meta.bin(mut b, std.meta.BinOp.Add, total_acc, dcall)
 	}
+	let res_var = std.meta.local(mut b, "__disp_n")
 	if world_field != "" {
 		let wf = std.meta.field_expr(mut b, p0, world_field)
-		let res_var = std.meta.local(mut b, "__disp_n")
 		disp_stmts.push(fn_call_typed(mut b, u_flush_cmds, [world_ty], [std.meta.inout_arg(wf), std.meta.inout_arg(p2)]))
-		total_acc = std.meta.let_expr(
-			mut b,
-			"__disp_n",
-			u64_ty,
-			total_acc,
-			std.meta.block_tail(mut b, disp_stmts, res_var),
-		)
+	} else {
+		disp_stmts.push(std.meta.fn_call(mut b, u_clear_cmds, [std.meta.inout_arg(p2)]))
 	}
-	let dispatch_body = total_acc
+	let dispatch_body = std.meta.let_expr(
+		mut b,
+		"__disp_n",
+		u64_ty,
+		total_acc,
+		std.meta.block_tail(mut b, disp_stmts, res_var),
+	)
 
 	let fn_manifests = std.meta.Item.Fn {
 		name: "${target_info.name}.plugin_manifests",
@@ -420,7 +452,6 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 		body: shutdown_body,
 	}
 
-	// Item 10: impl plugin.AppRunner for {T} (delegating directly to the emitted functions)
 	let d_manifests = std.meta.emitted_def(0u64)
 	let d_validate = std.meta.emitted_def(1u64)
 	let d_init = std.meta.emitted_def(2u64)
