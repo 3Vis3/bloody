@@ -169,31 +169,131 @@ pub fn brainrot_sim.layout_solid_floor(lay: brainrot_sim.TileLayout, col: i32, r
 }
 
 pub fn brainrot_sim.is_in_rift(w: brainrot_sim.InfernoWorld, x: f32, y: f32) -> bool {
-	if w.run.len() == 0u64 { return false }
+	if w.run.len() == 0u64 || !w.run.has_rift[0] { return false }
+	if w.run.rift_x1[0] > w.run.rift_x0[0] && w.run.rift_y1[0] > w.run.rift_y0[0] {
+		if x >= w.run.rift_x0[0] && x <= w.run.rift_x1[0] && y >= w.run.rift_y0[0] && y <= w.run.rift_y1[0] {
+			return true
+		}
+	}
 	let lay = brainrot_sim.stage_layout(w.run.stage[0])
 	let ci = std.f32.floor((x - lay.x0) / lay.tile).to_i32()
 	let ri = std.f32.floor((y - lay.y0) / lay.tile).to_i32()
 	!brainrot_sim.layout_solid_floor(lay, ci, ri)
 }
 
+priv fn push_out_of_rift_rect(x: f32, y: f32, rad: f32, x0: f32, x1: f32, y0: f32, y1: f32) -> (f32, f32) {
+	let qx = std.f32.clamp(x, x0, x1)
+	let qy = std.f32.clamp(y, y0, y1)
+	let inside = x >= x0 && x <= x1 && y >= y0 && y <= y1
+	if inside {
+		let dl = x - x0
+		let dr = x1 - x
+		let dt = y - y0
+		let db = y1 - y
+		let nearest = std.f32.min(std.f32.min(dl, dr), std.f32.min(dt, db))
+		if nearest == dl { return (x0 - rad, y) }
+		if nearest == dr { return (x1 + rad, y) }
+		if nearest == dt { return (x, y0 - rad) }
+		return (x, y1 + rad)
+	}
+	let dx = x - qx
+	let dy = y - qy
+	let d2 = dx * dx + dy * dy
+	if d2 < rad * rad && d2 > 0.000001f32 {
+		let d = std.f32.sqrt(d2)
+		return (qx + (dx / d) * rad, qy + (dy / d) * rad)
+	}
+	(x, y)
+}
+
 pub fn brainrot_sim.clamp_walkable(w: brainrot_sim.InfernoWorld, x: f32, y: f32, rad: f32) -> (f32, f32) {
 	if w.run.len() == 0u64 { return (x, y) }
 	let nx = std.f32.clamp(x, w.run.arena_x0[0] + rad, w.run.arena_x1[0] - rad)
 	let ny = std.f32.clamp(y, w.run.arena_y0[0] + rad, w.run.arena_y1[0] - rad)
+	if !w.run.has_rift[0] {
+		for i in 0..w.props.len() {
+			let dx = nx - w.props.x[i]
+			let dy = ny - w.props.y[i]
+			let min_d = w.props.radius[i] + rad
+			let d2 = dx * dx + dy * dy
+			if d2 < min_d * min_d {
+				let d = std.f32.sqrt(d2)
+				if d > 0.001f32 {
+					nx = w.props.x[i] + (dx / d) * min_d
+					ny = w.props.y[i] + (dy / d) * min_d
+				} else {
+					nx = w.props.x[i] + min_d
+				}
+			}
+		}
+		return (nx, ny)
+	}
 
-	// Push out of solid pillars/braziers
-	for i in 0..w.props.len() {
-		let dx = nx - w.props.x[i]
-		let dy = ny - w.props.y[i]
-		let min_d = w.props.radius[i] + rad
-		let d2 = dx * dx + dy * dy
-		if d2 < min_d * min_d {
-			let d = std.f32.sqrt(d2)
-			if d > 0.001f32 {
-				nx = w.props.x[i] + (dx / d) * min_d
-				ny = w.props.y[i] + (dy / d) * min_d
-			} else {
-				nx = w.props.x[i] + min_d
+	let lay = brainrot_sim.stage_layout(w.run.stage[0])
+	for _ in 0u32..4u32 {
+		if w.run.rift_x1[0] > w.run.rift_x0[0] && w.run.rift_y1[0] > w.run.rift_y0[0] {
+			let (rx, ry) = push_out_of_rift_rect(nx, ny, rad, w.run.rift_x0[0], w.run.rift_x1[0], w.run.rift_y0[0], w.run.rift_y1[0])
+			nx = std.f32.clamp(rx, w.run.arena_x0[0] + rad, w.run.arena_x1[0] - rad)
+			ny = std.f32.clamp(ry, w.run.arena_y0[0] + rad, w.run.arena_y1[0] - rad)
+		}
+
+		for r in 0u32..lay.rows {
+			for c in 0u32..lay.cols {
+				if brainrot_sim.layout_cell(lay, c.to_i32(), r.to_i32()) != 45u8 { continue }
+				let x0 = lay.x0 + c.to_f32() * lay.tile
+				let y0 = lay.y0 + r.to_f32() * lay.tile
+				let x1 = x0 + lay.tile
+				let y1 = y0 + lay.tile
+				let inside = nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1
+				if inside {
+					let best_d = 1.0e20f32
+					let best_x = nx
+					let best_y = ny
+					if brainrot_sim.layout_solid_floor(lay, c.to_i32() - 1i32, r.to_i32()) {
+						let px = x0 - rad
+						let py = std.f32.clamp(ny, y0 + rad, y1 - rad)
+						let dd = (px - nx) * (px - nx) + (py - ny) * (py - ny)
+						if dd < best_d { best_d = dd; best_x = px; best_y = py }
+					}
+					if brainrot_sim.layout_solid_floor(lay, c.to_i32() + 1i32, r.to_i32()) {
+						let px = x1 + rad
+						let py = std.f32.clamp(ny, y0 + rad, y1 - rad)
+						let dd = (px - nx) * (px - nx) + (py - ny) * (py - ny)
+						if dd < best_d { best_d = dd; best_x = px; best_y = py }
+					}
+					if brainrot_sim.layout_solid_floor(lay, c.to_i32(), r.to_i32() - 1i32) {
+						let px = std.f32.clamp(nx, x0 + rad, x1 - rad)
+						let py = y0 - rad
+						let dd = (px - nx) * (px - nx) + (py - ny) * (py - ny)
+						if dd < best_d { best_d = dd; best_x = px; best_y = py }
+					}
+					if brainrot_sim.layout_solid_floor(lay, c.to_i32(), r.to_i32() + 1i32) {
+						let px = std.f32.clamp(nx, x0 + rad, x1 - rad)
+						let py = y1 + rad
+						let dd = (px - nx) * (px - nx) + (py - ny) * (py - ny)
+						if dd < best_d { best_d = dd; best_x = px; best_y = py }
+					}
+					if best_d < 1.0e19f32 { nx = best_x; ny = best_y }
+				} else {
+					let (px, py) = push_out_of_rift_rect(nx, ny, rad, x0, x1, y0, y1)
+					nx = px; ny = py
+				}
+			}
+		}
+
+		for i in 0..w.props.len() {
+			let dx = nx - w.props.x[i]
+			let dy = ny - w.props.y[i]
+			let min_d = w.props.radius[i] + rad
+			let d2 = dx * dx + dy * dy
+			if d2 < min_d * min_d {
+				let d = std.f32.sqrt(d2)
+				if d > 0.001f32 {
+					nx = w.props.x[i] + (dx / d) * min_d
+					ny = w.props.y[i] + (dy / d) * min_d
+				} else {
+					nx = w.props.x[i] + min_d
+				}
 			}
 		}
 	}
@@ -344,6 +444,7 @@ pub fn brainrot_sim.setup_stage(
 	while w.areas.len() > 0u64 { let e = w.areas.entities[0]; w.areas.remove(e, tick) }
 	while w.props.len() > 0u64 { let e = w.props.entities[0]; w.props.remove(e, tick) }
 	while w.vfx.len() > 0u64 { let e = w.vfx.entities[0]; w.vfx.remove(e, tick) }
+	while w.dmg_nums.len() > 0u64 { let e = w.dmg_nums.entities[0]; w.dmg_nums.remove(e, tick) }
 
 	let waves = match step {
 		1u32 => if clamped_stage == 1u32 { 2u32 } else { 3u32 },
@@ -365,11 +466,17 @@ pub fn brainrot_sim.setup_stage(
 	w.run.elite_room[0] = elite_room
 	w.run.room_time[0] = 0.0f32
 	w.run.hazard_timer[0] = 5.0f32
+	w.run.wave_intermission[0] = 0.0f32
+	w.run.crossing_t[0] = 0.0f32
+	w.run.paused[0] = false
 	w.run.took_damage_room[0] = false
 	w.run.ritual_kind[0] = brainrot_sim.RITUAL_NONE
 	w.run.ritual_time[0] = 0.0f32
 	w.run.ritual_borrowed[0] = false
 	w.run.two_arches[0] = step != brainrot_sim.STEP_DOGANA && step != brainrot_sim.STEP_GUARDIANO
+	w.run.gift_is_talent[0] = false
+	w.run.banner_kind[0] = if step == brainrot_sim.STEP_DOGANA || step == brainrot_sim.STEP_GUARDIANO { 2u32 } else { 1u32 }
+	w.run.banner_t[0] = 1.05f32
 
 	w.run.arena_x0[0] = lay.x0
 	w.run.arena_x1[0] = lay.x0 + lay.cols.to_f32() * lay.tile
@@ -377,6 +484,10 @@ pub fn brainrot_sim.setup_stage(
 	w.run.arena_y1[0] = lay.y0 + lay.rows.to_f32() * lay.tile
 	w.run.tile_size[0] = lay.tile
 	w.run.has_rift[0] = false
+	w.run.rift_x0[0] = 0.0f32
+	w.run.rift_x1[0] = 0.0f32
+	w.run.rift_y0[0] = 0.0f32
+	w.run.rift_y1[0] = 0.0f32
 
 	let entry_x = brainrot_sim.BOARD_CX
 	let entry_y = 780.0f32
@@ -389,6 +500,7 @@ pub fn brainrot_sim.setup_stage(
 			let ch = brainrot_sim.layout_cell(lay, c.to_i32(), r.to_i32())
 			let cx = lay.x0 + (c.to_f32() + 0.5f32) * lay.tile
 			let cy = lay.y0 + (r.to_f32() + 0.5f32) * lay.tile
+			if ch == 45u8 { w.run.has_rift[0] = true }
 			if ch == 120u8 || ch == 121u8 || ch == 122u8 { // 'x', 'y', 'z'
 				let sub = if ch == 120u8 { 0u32 } else if ch == 121u8 { 1u32 } else { 2u32 }
 				let pe = w.entities.spawn()

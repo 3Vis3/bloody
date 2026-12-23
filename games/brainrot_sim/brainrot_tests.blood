@@ -197,3 +197,211 @@ test "deterministic 60 Hz replay, live TCP socket replication, and graphical GPU
 		assert(rgba.len() == 64u64 * 36u64 * 4u64)
 	}
 }
+
+priv fn clear_test_enemies(mut w: brainrot_sim.InfernoWorld, tick: u64) {
+	while w.enemies.len() > 0u64 {
+		let e = w.enemies.entities[0]
+		w.enemies.remove(e, tick)
+	}
+}
+
+test "explicit aim controls attacks and lock-on stays inside range and cone" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+		brainrot_sim.clear_test_enemies(mut w, 2u64)
+		let _ = brainrot_sim.spawn_enemy(mut w, brainrot_sim.ENEMY_TOMATO, 900.0f32, 544.0f32, false, 2u64)
+		w.heroes.x[0] = 768.0f32
+		w.heroes.y[0] = 544.0f32
+		w.enemies.hp[0] = 1000.0f32
+		w.enemies.max_hp[0] = 1000.0f32
+		w.enemies.speed[0] = 0.0f32
+		w.enemies.stun_t[0] = 999.0f32
+
+		let f = input.InputFrame.empty(3u64)
+		f.axis2_x = 0.0f32
+		f.axis2_y = -1.0f32
+		f.set_action(brainrot_sim.ACT_ATTACK)
+		brainrot_sim.step_tick(mut w, [f.clone()], brainrot_sim.STEP, 3u64)
+		assert(std.f32.abs(w.heroes.angle[0] + std.f32.PI * 0.5f32) < 0.001f32)
+
+		w.enemies.x[0] = 1200.0f32
+		w.enemies.y[0] = 544.0f32
+		w.heroes.attack_cd[0] = 0.0f32
+		let far = input.InputFrame.empty(4u64)
+		far.set_action(brainrot_sim.ACT_ATTACK)
+		brainrot_sim.step_tick(mut w, [far], brainrot_sim.STEP, 4u64)
+		assert(std.f32.abs(w.heroes.angle[0] + std.f32.PI * 0.5f32) < 0.001f32)
+
+		w.enemies.x[0] = 900.0f32
+		w.heroes.attack_cd[0] = 0.0f32
+		let right = input.InputFrame.empty(5u64)
+		right.axis2_x = 1.0f32
+		right.set_action(brainrot_sim.ACT_ATTACK)
+		brainrot_sim.step_tick(mut w, [right], brainrot_sim.STEP, 5u64)
+		assert(std.f32.abs(w.heroes.angle[0]) < 0.001f32)
+	}
+}
+
+test "gift offer choice redraw pause and route input flow" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+		w.run.phase[0] = brainrot_sim.PHASE_GIFT
+		brainrot_sim.offer_gift(mut w)
+		let a = w.run.gift_opt0[0]
+		let b = w.run.gift_opt1[0]
+		let c = w.run.gift_opt2[0]
+		assert(a < 12u32 && b < 12u32 && c < 12u32)
+		assert(a != b && a != c && b != c)
+		assert(!w.run.gift_is_talent[0])
+		assert(brainrot_sim.redraw_gift(mut w))
+		assert(w.heroes.redraws[0] == 0u32)
+		assert(w.run.gift_opt0[0] != a && w.run.gift_opt0[0] != b && w.run.gift_opt0[0] != c)
+		assert(w.run.gift_opt1[0] != a && w.run.gift_opt1[0] != b && w.run.gift_opt1[0] != c)
+		assert(w.run.gift_opt2[0] != a && w.run.gift_opt2[0] != b && w.run.gift_opt2[0] != c)
+		assert(!brainrot_sim.redraw_gift(mut w))
+
+		let chosen = w.run.gift_opt1[0]
+		let old_hero = match w.heroes.get(w.heroes.entities[0]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+		let old_rank = brainrot_sim.hero_boon_rank(old_hero, chosen)
+		assert(brainrot_sim.choose_gift(mut w, 1u32))
+		assert(w.run.phase[0] == brainrot_sim.PHASE_ROUTE)
+		let new_hero = match w.heroes.get(w.heroes.entities[0]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+		let new_rank = brainrot_sim.hero_boon_rank(new_hero, chosen)
+		assert(new_rank == old_rank + 1u32)
+
+		brainrot_sim.toggle_pause(mut w)
+		let paused_clock = w.run.clock[0]
+		let paused_x = w.heroes.x[0]
+		let walk_input = input.InputFrame.empty(8u64)
+		walk_input.axis_x = 1.0f32
+		brainrot_sim.step_tick(mut w, [walk_input], brainrot_sim.STEP, 8u64)
+		assert(w.run.clock[0] == paused_clock && w.heroes.x[0] == paused_x)
+		brainrot_sim.toggle_pause(mut w)
+		let route = input.InputFrame.empty(9u64)
+		route.set_action(brainrot_sim.ACT_OPT1)
+		brainrot_sim.step_tick(mut w, [route], brainrot_sim.STEP, 9u64)
+		assert(w.run.stage[0] == 2u32 && w.run.phase[0] == brainrot_sim.PHASE_BATTLE)
+
+		brainrot_sim.setup_stage(mut w, 5u32, false, 10u64)
+		w.run.phase[0] = brainrot_sim.PHASE_GIFT
+		brainrot_sim.offer_gift(mut w)
+		assert(w.run.gift_is_talent[0])
+		assert(w.run.gift_opt0[0] == 0u32 && w.run.gift_opt1[0] == 1u32 && w.run.gift_opt2[0] == 2u32)
+		assert(brainrot_sim.choose_gift(mut w, 0u32))
+		assert(w.heroes.talent_weapon[0] == 1u32)
+
+		w.run.stage[0] = 18u32
+		w.run.phase[0] = brainrot_sim.PHASE_GIFT
+		assert(brainrot_sim.choose_gift(mut w, 0u32))
+		assert(w.run.phase[0] == brainrot_sim.PHASE_VICTORY)
+	}
+}
+
+test "rift collision pushes circles out with their radius margin" {
+	let w = brainrot_sim.new_world()
+	let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+	brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+	w.run.has_rift[0] = true
+	w.run.rift_x0[0] = 700.0f32
+	w.run.rift_x1[0] = 800.0f32
+	w.run.rift_y0[0] = 500.0f32
+	w.run.rift_y1[0] = 600.0f32
+	assert(brainrot_sim.is_in_rift(w, 750.0f32, 550.0f32))
+	let (x0, y0) = brainrot_sim.clamp_walkable(w, 750.0f32, 550.0f32, 12.0f32)
+	assert(!brainrot_sim.is_in_rift(w, x0, y0))
+	assert(x0 <= 688.001f32 || x0 >= 811.999f32 || y0 <= 487.999f32 || y0 >= 612.001f32)
+	let (x1, y1) = brainrot_sim.clamp_walkable(w, 690.0f32, 550.0f32, 12.0f32)
+	assert(!brainrot_sim.is_in_rift(w, x1, y1))
+	assert(x1 <= 688.001f32 || x1 >= 811.999f32 || y1 <= 487.999f32 || y1 >= 612.001f32)
+}
+
+test "combat emits real damage numbers healing numbers and slash arcs" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+		brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+		brainrot_sim.clear_test_enemies(mut w, 2u64)
+		let _ = brainrot_sim.spawn_enemy(mut w, brainrot_sim.ENEMY_TOMATO, w.heroes.x[0] + 90.0f32, w.heroes.y[0], false, 2u64)
+		w.enemies.hp[0] = 1000.0f32
+		w.enemies.max_hp[0] = 1000.0f32
+		w.enemies.speed[0] = 0.0f32
+		w.enemies.stun_t[0] = 999.0f32
+		w.heroes.angle[0] = 0.0f32
+		brainrot_sim.perform_attack(mut w, 0u64, 3u64)
+		assert(w.dmg_nums.len() > 0u64)
+		let real_number = false
+		for i in 0..w.dmg_nums.len() {
+			if w.dmg_nums.value[i] > 0i32 && (w.dmg_nums.kind[i] == 0u32 || w.dmg_nums.kind[i] == 1u32) { real_number = true }
+		}
+		assert(real_number)
+		let slash = false
+		for i in 0..w.vfx.len() {
+			if w.vfx.kind[i] == 4u32 && w.vfx.life[i] == 0.17f32 && w.vfx.max_life[i] == 0.17f32 && w.vfx.y1[i] == 1.0f32 { slash = true }
+		}
+		assert(slash)
+
+		w.heroes.immune_t[0] = 0.0f32
+		w.heroes.dash_t[0] = 0.0f32
+		let _ = brainrot_sim.damage_hero(mut w, 0u64, 10.0f32, 4u64)
+		let red = false
+		for i in 0..w.dmg_nums.len() {
+			if w.dmg_nums.kind[i] == 4u32 && w.dmg_nums.value[i] < 0i32 { red = true }
+		}
+		assert(red)
+		w.heroes.hp[0] = 50.0f32
+		brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_HEAL)
+		let green = false
+		for i in 0..w.dmg_nums.len() {
+			if w.dmg_nums.kind[i] == 3u32 && w.dmg_nums.value[i] == 18i32 { green = true }
+		}
+		assert(green)
+
+		while w.projectiles.len() > 0u64 { let pe = w.projectiles.entities[0]; w.projectiles.remove(pe, 5u64) }
+		w.heroes.immune_t[0] = 999.0f32
+		for t in 6u64..46u64 {
+			brainrot_sim.step_tick(mut w, [], brainrot_sim.STEP, t)
+		}
+		assert(w.dmg_nums.len() == 0u64)
+	}
+}
+
+test "extraction batches contiguous texture and additive runs" {
+	let w = brainrot_sim.new_world()
+	let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_CAVATAPPI, brainrot_sim.PACT_SATURNITA, brainrot_sim.BREAKFAST_GRANITA, 2u32, 2u32, 1u32, 0u64)
+	let _ = brainrot_sim.spawn_hero(mut w, 1u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_STORM)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_FROST)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_HEAL)
+	brainrot_sim.setup_stage(mut w, 7u32, false, 1u64)
+	let atlas = brainrot_sim.ArtAtlas {
+		has_art: true,
+		voragini: 100u32, scorci: 101u32, cotto: 102u32,
+		moka: 103u32, squadra: 104u32, brigata: 105u32, mantelli: 106u32,
+		utensili: 107u32, demoni: 108u32, dogana: 109u32,
+		ostacoli: 110u32, archi: 111u32, reliquie: 112u32,
+		colazione: 113u32, icone: 114u32, doni: 115u32,
+	}
+	let rw = render.RenderWorld.new()
+	brainrot_sim.extract_isometric_with_atlas(w, mut rw, atlas, 1280.0f32, 720.0f32, false)
+	let runs = 0u32
+	if rw.quads_2d.len() > 0u64 {
+		runs = 1u32
+		for i in 1..rw.quads_2d.len() {
+			if rw.quads_2d[i].texture_id != rw.quads_2d[i - 1u64].texture_id || rw.quads_2d[i].additive != rw.quads_2d[i - 1u64].additive {
+				runs += 1u32
+			}
+		}
+	}
+	assert(runs > 0u32)
+	assert(runs <= 45u32)
+}

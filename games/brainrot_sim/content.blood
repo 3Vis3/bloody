@@ -85,6 +85,10 @@ pub const brainrot_sim.PHASE_ROUTE: u32 = 2u32
 pub const brainrot_sim.PHASE_VICTORY: u32 = 3u32
 pub const brainrot_sim.PHASE_DEFEAT: u32 = 4u32
 
+// Additional input actions for gift redraw and pause.
+pub const brainrot_sim.ACT_REDRAW: u64 = 6u64
+pub const brainrot_sim.ACT_PAUSE: u64 = 7u64
+
 // Step kinds inside each 6-stage act
 pub const brainrot_sim.STEP_SCONTRO: u32 = 1u32
 pub const brainrot_sim.STEP_SIGILLI: u32 = 2u32
