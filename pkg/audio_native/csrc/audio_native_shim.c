@@ -21,7 +21,7 @@
 #include <unistd.h>
 #include <alsa/asoundlib.h>
 #elif defined(__APPLE__)
-#include <AudioToolbox/AudioToolbox.h>
+#include <AudioToolbox/AudioQueue.h>
 #endif
 
 /*
@@ -30,7 +30,7 @@
  *   0 = headless (software mix_block only)
  *   1 = Linux PipeWire / PulseAudio (runtime-loaded libpulse-simple.so.0)
  *   2 = Linux ALSA (snd_pcm)
- *   3 = macOS CoreAudio (AudioQueue)
+ *   3 = macOS CoreAudio (Audio Queue Services)
  *   4 = Windows waveOut / WASAPI
  *
  * Implements audio_api.Audio with 64 voices, sampled PCM clips (up to 64 clips),
@@ -171,8 +171,7 @@ typedef struct BanDevice {
     ban_pa_simple *pa_stream;
     snd_pcm_t *pcm;
 #elif defined(__APPLE__)
-    AudioQueueRef aq;
-    AudioQueueBufferRef aq_bufs[3];
+    AudioQueueRef queue;
 #endif
     uint32_t sample_rate;
     uint32_t next_voice;
@@ -494,23 +493,50 @@ static void *ban_alsa_thread(void *arg) {
     }
     return NULL;
 }
-
 #elif defined(__APPLE__)
 
-static void ban_coreaudio_cb(void *userdata, AudioQueueRef aq, AudioQueueBufferRef buf) {
-    BanDevice *d = (BanDevice *)userdata;
-    if (!d || !d->running) return;
-    float *out = (float *)buf->mAudioData;
-    uint64_t frames = buf->mAudioDataBytesCapacity / (2u * sizeof(float));
-    ban_mutex_lock(&d->mu);
-    ban_mix_locked(d, d->sample_rate, out, frames);
-    ban_mutex_unlock(&d->mu);
-    for (uint64_t i = 0; i < frames * 2u; ++i) {
-        if (out[i] > 1.0f) out[i] = 1.0f;
-        if (out[i] < -1.0f) out[i] = -1.0f;
+static void ban_output(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer) {
+    BanDevice *d = (BanDevice *)context;
+    float *samples = (float *)buffer->mAudioData;
+    /* Avoid waiting for game code to finish a clip upload on the audio thread. */
+    if (pthread_mutex_trylock(&d->mu) == 0) {
+        ban_mix_locked(d, BAN_SAMPLE_RATE, samples, BAN_PERIOD_FRAMES);
+        pthread_mutex_unlock(&d->mu);
+        for (unsigned i = 0; i < BAN_PERIOD_FRAMES * 2u; i++) {
+            samples[i] = fmaxf(-1.0f, fminf(1.0f, samples[i]));
+        }
+    } else {
+        memset(samples, 0, buffer->mAudioDataBytesCapacity);
     }
-    buf->mAudioDataByteSize = (UInt32)(frames * 2u * sizeof(float));
-    AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
+    buffer->mAudioDataByteSize = BAN_PERIOD_FRAMES * 2u * (UInt32)sizeof(float);
+    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+}
+
+static int ban_start_queue(BanDevice *d) {
+    AudioStreamBasicDescription format = {
+        .mSampleRate = BAN_SAMPLE_RATE,
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
+        .mBytesPerPacket = sizeof(float) * 2u,
+        .mFramesPerPacket = 1u,
+        .mBytesPerFrame = sizeof(float) * 2u,
+        .mChannelsPerFrame = 2u,
+        .mBitsPerChannel = 32u,
+    };
+    if (AudioQueueNewOutput(&format, ban_output, d, NULL, NULL, 0, &d->queue)) return 0;
+    for (int i = 0; i < 3; i++) {
+        AudioQueueBufferRef buffer;
+        UInt32 size = BAN_PERIOD_FRAMES * format.mBytesPerFrame;
+        if (AudioQueueAllocateBuffer(d->queue, size, &buffer)) goto failed;
+        memset(buffer->mAudioData, 0, size);
+        buffer->mAudioDataByteSize = size;
+        if (AudioQueueEnqueueBuffer(d->queue, buffer, 0, NULL)) goto failed;
+    }
+    if (AudioQueueStart(d->queue, NULL) == noErr) return 1;
+failed:
+    AudioQueueDispose(d->queue, true);
+    d->queue = NULL;
+    return 0;
 }
 
 #elif defined(_WIN32)
@@ -589,7 +615,6 @@ uint64_t ban_init(uint32_t open_hw) {
                 memset(&d->pa, 0, sizeof(d->pa));
             }
         }
-
         /* Fallback to ALSA if PipeWire/PulseAudio was unavailable */
         if (!d->has_hw) {
             snd_pcm_t *pcm = NULL;
@@ -614,38 +639,9 @@ uint64_t ban_init(uint32_t open_hw) {
         }
 
 #elif defined(__APPLE__)
-        AudioStreamBasicDescription fmt;
-        memset(&fmt, 0, sizeof(fmt));
-        fmt.mSampleRate = (Float64)BAN_SAMPLE_RATE;
-        fmt.mFormatID = kAudioFormatLinearPCM;
-        fmt.mFormatFlags = kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked;
-        fmt.mFramesPerPacket = 1;
-        fmt.mChannelsPerFrame = 2;
-        fmt.mBitsPerChannel = 32;
-        fmt.mBytesPerFrame = 8;
-        fmt.mBytesPerPacket = 8;
-
-        if (AudioQueueNewOutput(&fmt, ban_coreaudio_cb, d, NULL, NULL, 0, &d->aq) == noErr && d->aq) {
-            d->running = 1;
-            UInt32 buf_bytes = BAN_PERIOD_FRAMES * 2u * (UInt32)sizeof(float);
-            int ok = 1;
-            for (int i = 0; i < 3; ++i) {
-                if (AudioQueueAllocateBuffer(d->aq, buf_bytes, &d->aq_bufs[i]) != noErr) {
-                    ok = 0;
-                    break;
-                }
-                memset(d->aq_bufs[i]->mAudioData, 0, buf_bytes);
-                d->aq_bufs[i]->mAudioDataByteSize = buf_bytes;
-                AudioQueueEnqueueBuffer(d->aq, d->aq_bufs[i], 0, NULL);
-            }
-            if (ok && AudioQueueStart(d->aq, NULL) == noErr) {
-                d->has_hw = 1;
-                d->backend_code = BAN_BACKEND_COREAUDIO;
-            } else {
-                d->running = 0;
-                AudioQueueDispose(d->aq, true);
-                d->aq = NULL;
-            }
+        if (ban_start_queue(d)) {
+            d->has_hw = 1;
+            d->backend_code = BAN_BACKEND_COREAUDIO;
         }
 
 #elif defined(_WIN32)
@@ -713,11 +709,10 @@ void ban_shutdown(uint64_t dev_h) {
         d->pcm = NULL;
     }
 #elif defined(__APPLE__)
-    if (d->aq) {
-        d->running = 0;
-        AudioQueueStop(d->aq, true);
-        AudioQueueDispose(d->aq, true);
-        d->aq = NULL;
+    if (d->queue) {
+        AudioQueueStop(d->queue, true);
+        AudioQueueDispose(d->queue, true);
+        d->queue = NULL;
     }
 #elif defined(_WIN32)
     if (d->running) {

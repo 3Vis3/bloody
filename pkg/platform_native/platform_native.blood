@@ -7,6 +7,7 @@ pub extern service WindowShim {
 	fn backend_kind(win: u64) -> u32 = "bpn_window_backend_kind"
 	fn handle_a(win: u64) -> u64 = "bpn_window_handle_a"
 	fn handle_b(win: u64) -> u64 = "bpn_window_handle_b"
+	fn metal_layer(win: u64) -> u64 = "bpn_window_metal_layer"
 	fn x11_display(win: u64) -> u64 = "bpn_window_x11_display"
 	fn x11_window(win: u64) -> u64 = "bpn_window_x11_window"
 	fn width(win: u64) -> u32 = "bpn_window_width"
@@ -55,7 +56,7 @@ pub fn platform_native.open_headless(width: u32, height: u32) -> platform_native
 	platform_native.RawWindowHandle.Headless { width: width, height: height }
 }
 
-/// Opens a native OS window (Wayland/X11 on Linux, Cocoa/Metal on macOS, Win32 on Windows)
+/// Opens a native OS window (Wayland/X11 on Linux, AppKit/Metal on macOS, Win32 on Windows)
 /// when `config.headless` is false and a display server is available; falls back cleanly to
 /// `RawWindowHandle.Headless` on headless hosts.
 pub fn platform_native.open_window(config: platform_native.WindowConfig) -> platform_native.NativeWindow needs { platform_native.WindowShim } {
@@ -82,7 +83,14 @@ pub fn platform_native.open_window(config: platform_native.WindowConfig) -> plat
 		2u32 => platform_native.RawWindowHandle.X11 { display: ha, window: hb, width: w, height: h },
 		3u32 => platform_native.RawWindowHandle.Metal { layer: ha, width: w, height: h },
 		4u32 => platform_native.RawWindowHandle.Win32 { hinstance: ha, hwnd: hb, width: w, height: h },
-		_ => platform_native.RawWindowHandle.Headless { width: w, height: h },
+		_ => {
+			let layer_ptr = platform_native.WindowShim.metal_layer(raw)
+			if layer_ptr != 0u64 {
+				platform_native.RawWindowHandle.Metal { layer: layer_ptr, width: w, height: h }
+			} else {
+				platform_native.RawWindowHandle.Headless { width: w, height: h }
+			}
+		}
 	}
 	platform_native.NativeWindow {
 		raw: raw,
@@ -107,6 +115,7 @@ pub fn platform_native.set_cursor_grab(win: platform_native.NativeWindow, grabbe
 @derive(std.Eq, std.Show)
 pub struct platform_native.PollResult {
 	pub should_close: bool
+	pub occluded: bool = false
 	pub resized: bool
 	pub width: u32
 	pub height: u32
@@ -119,7 +128,8 @@ pub fn platform_native.poll_input(win: platform_native.NativeWindow, tick: u64) 
 	if win.raw == 0u64 {
 		return platform_native.PollResult { should_close: false, resized: false, width: 0u32, height: 0u32, frame: f }
 	}
-	let should_close = platform_native.WindowShim.poll(win.raw) != 0u32
+	// Poll status: 0 drawable, 1 closed, 2 still open but fully covered.
+	let status = platform_native.WindowShim.poll(win.raw)
 	let resized = platform_native.WindowShim.resized(win.raw) != 0u32
 	let w = platform_native.WindowShim.width(win.raw)
 	let h = platform_native.WindowShim.height(win.raw)
@@ -164,7 +174,7 @@ pub fn platform_native.poll_input(win: platform_native.NativeWindow, tick: u64) 
 	f.mouse_dy = platform_native.WindowShim.mouse_dy(win.raw)
 	f.scroll_delta = platform_native.WindowShim.scroll_delta(win.raw)
 
-	platform_native.PollResult { should_close: should_close, resized: resized, width: w, height: h, frame: f }
+	platform_native.PollResult { should_close: status == 1u32, occluded: status == 2u32, resized: resized, width: w, height: h, frame: f }
 }
 
 /// Native filesystem `AssetSource` layer loading assets from `root_dir` on disk.

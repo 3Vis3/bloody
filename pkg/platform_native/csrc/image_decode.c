@@ -3,12 +3,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <png.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
 #endif
 
 /*
- * Native PNG (libpng) and WebP (libwebp.so.7 via dlopen) RGBA8 image decoder for Bloody.
+ * Native PNG and WebP RGBA8 image decoder for Bloody.
  */
 
 typedef struct BpnImage {
@@ -100,9 +100,13 @@ static int g_webp_probed = 0;
 static void ensure_webp_loaded(void) {
     if (g_webp_probed) return;
     g_webp_probed = 1;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
+#ifdef __APPLE__
+    void *h = dlopen("/opt/homebrew/opt/webp/lib/libwebp.dylib", RTLD_LAZY);
+#else
     void *h = dlopen("libwebp.so.7", RTLD_LAZY);
     if (!h) h = dlopen("libwebp.so", RTLD_LAZY);
+#endif
     if (h) {
         g_webp_decode = (WebPDecodeRGBAFn)dlsym(h, "WebPDecodeRGBA");
         g_webp_free = (WebPFreeFn)dlsym(h, "WebPFree");

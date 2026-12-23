@@ -1421,6 +1421,11 @@ uint64_t bpn_window_handle_b(uint64_t win_h) {
 #endif
 }
 
+uint64_t bpn_window_metal_layer(uint64_t win_h) {
+    (void)win_h;
+    return 0u;
+}
+
 uint64_t bpn_window_x11_display(uint64_t win_h) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
 #ifdef __linux__

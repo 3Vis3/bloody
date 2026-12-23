@@ -322,7 +322,16 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 						let _ = srv.poll_once(mut session, mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} }
 						let q_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "world.set_by_name", params_json: std.json.encode(agent.SetByNameParams { table_name: "transforms", entity: e0, json: "{\"px\":0.25,\"py\":0.65,\"pz\":0.0,\"scale\":1.1}" }) })}\n"
 						std.sys.Net.send(cli.fd, q_req)?
-						let _ = srv.poll_once(mut session, mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} }
+						// The demo drives both ends of the connection on this thread.
+						// Only block on the client after the server has sent a response.
+						for _ in 0u32..4096u32 {
+							let _ = srv.poll_once(mut session, mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} }
+							if srv.requests_served > 0u64 { break }
+						}
+						if srv.requests_served == 0u64 {
+							std.sys.Stdio.write_out("Studio demo timed out waiting for loopback delivery.\n")?
+							return 1u8
+						}
 						let sink = std.bytes.Bytes.new()
 						let _ = std.sys.Net.recv(cli.fd, mut sink)?
 

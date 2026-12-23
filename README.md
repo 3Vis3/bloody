@@ -65,6 +65,8 @@ Seven game packages under `games/` exercise every engine layer without encoding 
 
 ## Quick start
 
+For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The native demos use AppKit, Metal and Audio Queue Services.
+
 Prerequisites: Blood `v0.0.19` on `PATH`, Clang 16+, `lld` (`ld.lld` and `wasm-ld`), and `wgpu-native` v29 in `/usr/local` for native GPU builds.
 
 1. Check all packages and run the full test suite:
@@ -104,6 +106,7 @@ blood build studio.main -o /tmp/bloody_studio
 ## Documentation
 
 - [Architecture RFC](docs/rfc-0001-architecture.md)
+- [Apple Silicon macOS setup](docs/macos.md)
 - [Bevy parity audit](docs/bevy-parity-gaps.md)
 - [Godot 4 parity audit](docs/godot-parity-gaps.md)
 - [Unity 6 parity audit](docs/unity-parity-gaps.md)

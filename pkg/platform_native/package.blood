@@ -13,10 +13,11 @@ Package {
 			libs: ["X11", "png16", "dl"]
 		}
 		macos: Link {
-			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c", "csrc/gamepad_native.c"]
-			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+			c_sources: ["csrc/window_mac.m", "csrc/image_decode.c", "csrc/font_raster.c", "csrc/gamepad_native.c"]
+			c_flags: ["-I/opt/homebrew/include", "-I/opt/homebrew/include/freetype2", "-std=c11", "-Wall", "-Wextra"]
+			frameworks: ["AppKit", "QuartzCore", "Metal", "CoreGraphics"]
+			ld_flags: ["-L/opt/homebrew/lib"]
 			libs: ["png"]
-			frameworks: ["Cocoa", "QuartzCore", "Foundation", "CoreGraphics", "CoreFoundation"]
 		}
 		windows: Link {
 			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c", "csrc/gamepad_native.c"]

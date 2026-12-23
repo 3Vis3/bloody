@@ -1,4 +1,5 @@
 .blood/
+.wgpu
 *.wasm
 *.o
 *.a
