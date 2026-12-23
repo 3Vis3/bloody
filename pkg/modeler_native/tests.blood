@@ -1,0 +1,236 @@
+namespace modeler_native;
+
+// ---------------------------------------------------------------------------
+// Tests for pkg/modeler_native: validation, GLB round-trip, 3x2 contact sheet
+// compositing, headless GPU SSAA rendering, and live TCP Studio RPC server.
+// ---------------------------------------------------------------------------
+
+priv fn sample_prop_doc() -> modeler.ModelDocument {
+	modeler.ModelDocument {
+		name: "lantern_test",
+		units: "mm",
+		materials: [
+			modeler.ModelMaterial {
+				name: "enamel_blue",
+				base_hex: "#28588C",
+				metallic: 0.1f32,
+				roughness: 0.25f32,
+				clearcoat: 0.85f32,
+				clearcoat_roughness: 0.08f32,
+			},
+			modeler.ModelMaterial {
+				name: "brass",
+				base_hex: "#C9A24B",
+				metallic: 0.92f32,
+				roughness: 0.22f32,
+			},
+			modeler.ModelMaterial {
+				name: "glow",
+				base_hex: "#FFF0CC",
+				metallic: 0.0f32,
+				roughness: 0.2f32,
+				emissive_hex: "#FFAA44",
+				emissive_strength: 3.0f32,
+			},
+		],
+		nodes: [
+			modeler.NodeSpec {
+				id: "base",
+				name: "Base",
+				pos: spatial.Vec3.new(0.0f32, 20.0f32, 0.0f32),
+				material: "brass",
+				geometry: modeler.GeometrySpec { kind: "cylinder", radius: 60.0f32, length: 40.0f32, segs: 20u32, bevel: 4.0f32, bevel_segs: 2u32 },
+				sockets: [modeler.SocketSpec { name: "handle_mount", pos: spatial.Vec3.new(0.0f32, 20.0f32, 0.0f32) }],
+			},
+			modeler.NodeSpec {
+				id: "core",
+				name: "GlowCore",
+				parent: "base",
+				pos: spatial.Vec3.new(0.0f32, 70.0f32, 0.0f32),
+				material: "glow",
+				geometry: modeler.GeometrySpec { kind: "cylinder", radius: 36.0f32, length: 100.0f32, segs: 16u32 },
+			},
+			modeler.NodeSpec {
+				id: "cap",
+				name: "EnamelCap",
+				parent: "base",
+				pos: spatial.Vec3.new(0.0f32, 135.0f32, 0.0f32),
+				material: "enamel_blue",
+				geometry: modeler.GeometrySpec { kind: "cylinder", radius: 68.0f32, radius_top: 24.0f32, length: 30.0f32, segs: 20u32, bevel: 3.0f32, bevel_segs: 2u32 },
+				joint: .Some(modeler.JointSpec {
+					kind: "hinge",
+					axis: spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+					min_deg: 0.0f32,
+					max_deg: 90.0f32,
+				}),
+			},
+		],
+		audit: modeler.AuditExpectation {
+			expected_components: 1u32,
+			require_floor_contact: true,
+			floor_tol: 5.0f32,
+			contact_tolerance: 5.0f32,
+		},
+	}
+}
+
+test "modeler_native validates, exports verified GLB, and composites 3x2 contact sheet" {
+	let doc = sample_prop_doc()
+	let val = modeler_native.validate_doc(doc)
+	assert(val.ok)
+	assert(val.nodes == 3u64)
+	assert(val.unique_meshes == 3u64)
+	assert(val.materials == 3u64)
+	assert(val.triangles > 100u64)
+	assert(val.bounds_mm.size[1u64] > 150.0f32 && val.bounds_mm.size[1u64] < 180.0f32)
+
+	let sc = modeler.evaluate_document(doc)
+	let (glb, exp) = modeler_native.export_glb_verified(sc, true, "/tmp/test.glb")
+	assert(exp.ok && exp.verified && exp.round_trip_ok)
+	assert(glb.len() > 256u64)
+	assert(exp.nodes == 4u64) // 3 nodes + 1 socket node
+	assert(exp.materials == 3u64)
+
+	// Composite 6 synthetic 4x4 colored tiles into a 3x2 contact sheet with 2px border
+	let tiles: Vec<Vec<u8>> = []
+	for t in 0u8..6u8 {
+		let tile: Vec<u8> = []
+		for _ in 0u32..16u32 {
+			tile.push(40u8 + t * 30u8)
+			tile.push(80u8 + t * 20u8)
+			tile.push(120u8)
+			tile.push(255u8)
+		}
+		tiles.push(move tile)
+	}
+	let (sheet, sw, sh) = modeler_native.composite_contact_sheet_3x2(tiles, 4u32, 4u32, 2u32)
+	assert(sw == 20u32 && sh == 14u32)
+	assert(sheet.len() == 20u64 * 14u64 * 4u64)
+	// Top-left border pixel (0,0) is dark charcoal (20,21,24,255)
+	assert(sheet[0u64] == 20u8 && sheet[1u64] == 21u8 && sheet[2u64] == 24u8)
+	// First tile pixel at (2,2) has tile 0 color (40,80,120,255)
+	let off0 = (2u64 * 20u64 + 2u64) * 4u64
+	assert(sheet[off0] == 40u8 && sheet[off0 + 1u64] == 80u8 && sheet[off0 + 2u64] == 120u8)
+	// Bottom-right tile (tile 5) starts at x = 2 + 2*(4+2) = 14, y = 2 + 1*(4+2) = 8
+	let off5 = (8u64 * 20u64 + 14u64) * 4u64
+	assert(sheet[off5] == 190u8 && sheet[off5 + 1u64] == 180u8 && sheet[off5 + 2u64] == 120u8)
+}
+
+test "modeler_native renders headless PBR ortho SSAA and serves live ModelerPlugin over TCP RPC" {
+	let doc = sample_prop_doc()
+	let app = modeler_native.ModelerApp.new()
+	app.modeler.preview_width = 160u32
+	app.modeler.preview_height = 120u32
+	let lp = plugin.AppLoop.new(60u32)
+	let rep = lp.startup(mut app)
+	assert(rep.ok)
+	defer lp.shutdown(mut app)
+
+	// Render offscreen via real GPU device + SSAA 2x and verify non-empty PNG + 0 GPU errors
+	let rendered_png: Vec<u8> = []
+	provide { gpu_native.NativeShim } {
+		let ok = try {
+			let dev = gpu_native.device_init(false)?
+			defer gpu_native.device_shutdown(dev)
+			provide { gpu_native.Gpu.Native(dev) } {
+				let cache = render.GpuCache.init()?
+				defer render.GpuCache.destroy(move cache)
+				let sc = modeler.evaluate_document(doc)
+				let pbr = sc.build_pbr_scene(modeler.ViewConfig {
+					preset: "front_3q",
+					shading: "pbr",
+					ortho: true,
+					aspect: 160.0f32 / 120.0f32,
+					cyclorama: true,
+				})
+				let rgba = render.render_pbr_offscreen_ssaa(mut cache, pbr, 160u32, 120u32, 2u32)?
+				assert(rgba.len() == 160u64 * 120u64 * 4u64)
+				rendered_png = render.encode_png_rgba8(160u32, 120u32, rgba.view_of())
+				assert(gpu_native.device_error_count(dev) == 0u32)
+			}
+			true
+		} catch {
+			gpu_api.Error.InvalidHandle => false,
+			gpu_api.Error.BadState => false,
+			gpu_api.Error.SwapchainOutdated => false,
+			gpu_api.Error.DeviceError(_) => false,
+		}
+		assert(ok)
+	}
+	assert(rendered_png.len() > 64u64)
+
+	// Live TCP RpcServer round-trip: load_document, preview publish, contributions, and quit
+	provide { std.sys.Net.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Bloody Modeler")?
+		defer agent_native.RpcServer.close(move srv)
+		let session = agent.AgentSession.new()
+		srv.set_plugin_preview_png("modeler.viewport", 160u32, 120u32, rendered_png.view_of())
+		srv.set_viewport_png(rendered_png.view_of())
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		// Send load_document via studio.plugin_event
+		let load_env = agent.PluginEventEnvelope {
+			plugin_id: "bloody.modeler",
+			event: agent.StudioEvent.Command {
+				command_id: "load_document",
+				params_json: doc.to_json(),
+			},
+		}
+		let req1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.plugin_event", params_json: std.json.encode(load_env) })}\n"
+		std.sys.Net.send(cli.fd, req1)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, mut session, 1000u64)
+			if app.modeler.dirty { break }
+		}
+		assert(app.modeler.dirty)
+		assert(app.modeler.scene.is_some())
+
+		// Drain response 1
+		let r1_buf = std.bytes.Bytes.new()
+		for _ in 0u32..512u32 {
+			let n = std.sys.Net.recv(cli.fd, mut r1_buf)?
+			if n == 0u64 { break }
+			let v = r1_buf.view_of()
+			if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 { break }
+		}
+		let r1 = std.json.decode<agent.RpcResponse>(r1_buf.to_str()?.trim())?
+		assert(r1.ok)
+
+		// Query studio.plugin_preview for "modeler.viewport"
+		let req2 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.plugin_preview", params_json: std.json.encode(agent.PluginPreviewParams { image_key: "modeler.viewport" }) })}\n"
+		std.sys.Net.send(cli.fd, req2)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, mut session, 1000u64)
+			if srv.requests_served >= 2u64 { break }
+		}
+		let r2_buf = std.bytes.Bytes.new()
+		for _ in 0u32..512u32 {
+			let n = std.sys.Net.recv(cli.fd, mut r2_buf)?
+			if n == 0u64 { break }
+			let v = r2_buf.view_of()
+			if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 { break }
+		}
+		let r2 = std.json.decode<agent.RpcResponse>(r2_buf.to_str()?.trim())?
+		assert(r2.ok)
+		let prev = std.json.decode<agent.PluginPreviewResult>(r2.result_json)?
+		assert(prev.has_image && prev.width == 160u32 && prev.height == 120u32 && !prev.data_b64.is_empty())
+
+		// Send graceful quit command
+		let quit_env = agent.PluginEventEnvelope {
+			plugin_id: "bloody.modeler",
+			event: agent.StudioEvent.Command {
+				command_id: "quit",
+				params_json: "{}",
+			},
+		}
+		let req3 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.plugin_event", params_json: std.json.encode(quit_env) })}\n"
+		std.sys.Net.send(cli.fd, req3)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, mut session, 1000u64)
+			if app.modeler.quit_requested { break }
+		}
+		assert(app.modeler.quit_requested)
+	}
+}

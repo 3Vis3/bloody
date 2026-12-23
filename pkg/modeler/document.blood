@@ -76,13 +76,8 @@ pub fn modeler.hex_to_linear(hex: str) -> spatial.Vec3 {
 	)
 }
 
-/// Converts an sRGB hex string into a `render.Color` in sRGB `[0, 1]` (matching `render.PbrMaterial.albedo`).
-pub fn modeler.hex_to_srgb_color(hex: str, alpha: f32) -> render.Color {
-	let s = modeler.hex_to_srgb(hex)
-	render.Color.rgba(s.x, s.y, s.z, std.f32.clamp(alpha, 0.0f32, 1.0f32))
-}
-
-/// Converts an sRGB hex string into a linear-light `render.Color` scaled by `strength` (for HDR emissive).
+/// Converts an sRGB hex string into a linear-light `render.Color` scaled by `strength`
+/// (matching linear `render.PbrMaterial.albedo` when `strength == 1.0` and HDR `emissive`).
 pub fn modeler.hex_to_linear_color(hex: str, strength: f32) -> render.Color {
 	let l = modeler.hex_to_linear(hex)
 	render.Color.rgba(l.x * strength, l.y * strength, l.z * strength, 1.0f32)

@@ -13,6 +13,8 @@ pub struct modeler.ViewConfig {
 	pub elevation_deg: f32 = 22.0f32
 	pub distance_scale: f32 = 1.0f32
 	pub fov_deg: f32 = 40.0f32
+	pub ortho: bool = false
+	pub aspect: f32 = 0.0f32
 	pub shading: str = "pbr"
 	pub focus_node: str = ""
 	pub focus_visibility: str = "show"
@@ -61,6 +63,7 @@ pub struct modeler.EvaluatedNode {
 	pub material_idx: u32 = 0u32
 	pub visible: bool = true
 	pub world_bounds: Option<spatial.Aabb3D> = .None
+	pub joint: Option<modeler.JointSpec> = .None
 	pub sockets: Vec<modeler.SocketSpec> = []
 }
 
@@ -381,6 +384,17 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 			})
 		}
 
+		let scaled_joint: Option<modeler.JointSpec> = match spec.joint {
+			.Some(j) => .Some(modeler.JointSpec {
+				kind: j.kind.clone(),
+				axis: j.axis,
+				min_deg: j.min_deg,
+				max_deg: j.max_deg,
+				pivot: j.pivot.scale(unit_scale),
+			}),
+			.None => .None,
+		}
+
 		let lmat = spatial.Mat4.from_trs(local_pos, local_rot, local_scale)
 		eval_nodes.push(modeler.EvaluatedNode {
 			id: nid,
@@ -399,6 +413,7 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 			material_idx: mat_idx,
 			visible: spec.visible,
 			world_bounds: .None,
+			joint: scaled_joint,
 			sockets: scaled_sockets,
 		})
 	}
@@ -507,21 +522,30 @@ priv struct GltfMeshMatKey {
 /// with local TRS transforms, parent/child links, shared meshes, linear PBR materials,
 /// and socket empty child nodes.
 pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> assets.GltfSceneData {
-	// 1. Convert materials (glTF 2.0 expects linear RGB baseColorFactor and emissiveFactor)
+	// 1. Convert materials (glTF 2.0 expects linear RGB baseColorFactor and [0,1] emissiveFactor
+	//    with KHR_materials_emissive_strength and KHR_materials_clearcoat extensions)
 	let gltf_mats: Vec<assets.GltfMaterial> = Vec.with_capacity<assets.GltfMaterial>(sc.materials.len())
 	for i in 0u64..sc.materials.len() {
 		let m = sc.materials[i]
 		let lin_base = modeler.hex_to_linear(m.base_hex)
-		let lin_em = modeler.hex_to_linear(m.emissive_hex).scale(m.emissive_strength)
+		let raw_em = modeler.hex_to_linear(m.emissive_hex)
+		let has_em = m.emissive_strength > 0.0f32 && (raw_em.x > 0.0f32 || raw_em.y > 0.0f32 || raw_em.z > 0.0f32)
+		let em_factor = if has_em { raw_em } else { spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32) }
+		let em_strength = if has_em { m.emissive_strength } else { 1.0f32 }
+		let cc_factor = std.f32.clamp(m.clearcoat, 0.0f32, 1.0f32)
+		let cc_rough = if cc_factor > 0.0f32 { std.f32.clamp(m.clearcoat_roughness, 0.0f32, 1.0f32) } else { 0.0f32 }
 		gltf_mats.push(assets.GltfMaterial {
 			name: m.name.clone(),
 			base_color_factor: spatial.Vec4 { x: lin_base.x, y: lin_base.y, z: lin_base.z, w: 1.0f32 },
 			metallic_factor: std.f32.clamp(m.metallic, 0.0f32, 1.0f32),
 			roughness_factor: std.f32.clamp(m.roughness, 0.045f32, 1.0f32),
-			emissive_factor: lin_em,
+			emissive_factor: em_factor,
 			alpha_mode: assets.GltfAlphaMode.Opaque,
 			alpha_cutoff: 0.5f32,
 			double_sided: m.double_sided,
+			emissive_strength: em_strength,
+			clearcoat_factor: cc_factor,
+			clearcoat_roughness_factor: cc_rough,
 		})
 	}
 
@@ -558,6 +582,10 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 		} else {
 			.None
 		}
+		let node_extras = match n.joint {
+			.Some(j) => "{\"joint\":${std.json.encode(j)}}",
+			.None => "",
+		}
 		gltf_nodes.push(assets.GltfNode {
 			name: n.name.clone(),
 			parent: n.parent_idx,
@@ -566,6 +594,7 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 			translation: n.local_pos,
 			rotation: n.local_rot,
 			scale: n.local_scale,
+			extras_json: node_extras,
 		})
 	}
 
@@ -584,6 +613,7 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 				translation: sk.pos,
 				rotation: quat_from_deg_xyz(sk.rot_deg),
 				scale: sk.scale,
+				extras_json: "{\"socket\":true}",
 			})
 			gltf_nodes[i].children.push(sock_node_idx)
 		}
@@ -655,7 +685,7 @@ priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f
 	modeler.evaluate_to_mesh_data(em, 65.0f32)
 }
 
-/// Deterministic high-contrast golden-ratio HSV color palette for `"part_id"` diagnostic mode.
+/// Deterministic high-contrast golden-ratio HSV color palette (linear RGB) for `"part_id"` diagnostic mode.
 priv fn part_id_color(idx: u64) -> render.Color {
 	let h = std.f32.rem_euclid(idx.to_f32() * 0.61803398875f32 + 0.12f32, 1.0f32)
 	let s = 0.72f32
@@ -666,19 +696,24 @@ priv fn part_id_color(idx: u64) -> render.Color {
 	let q = v * (1.0f32 - f * s)
 	let t = v * (1.0f32 - (1.0f32 - f) * s)
 	let m = sector % 6i32
-	if m == 0i32 {
-		render.Color.rgb(v, t, p)
+	let (sr, sg, sb) = if m == 0i32 {
+		(v, t, p)
 	} else if m == 1i32 {
-		render.Color.rgb(q, v, p)
+		(q, v, p)
 	} else if m == 2i32 {
-		render.Color.rgb(p, v, t)
+		(p, v, t)
 	} else if m == 3i32 {
-		render.Color.rgb(p, q, v)
+		(p, q, v)
 	} else if m == 4i32 {
-		render.Color.rgb(t, p, v)
+		(t, p, v)
 	} else {
-		render.Color.rgb(v, p, q)
+		(v, p, q)
 	}
+	render.Color.rgb(
+		modeler.srgb_to_linear_channel(sr),
+		modeler.srgb_to_linear_channel(sg),
+		modeler.srgb_to_linear_channel(sb),
+	)
 }
 
 /// Checks if `node_idx` equals `target_idx` or is a descendant of `target_idx`.
@@ -751,8 +786,6 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 	let el = deg_to_rad(std.f32.clamp(el_deg, -89.0f32, 89.0f32))
 	let fov_rad = deg_to_rad(std.f32.clamp(view.fov_deg, 15.0f32, 95.0f32))
 	let dscale = std.f32.clamp(view.distance_scale, 0.25f32, 6.0f32)
-	let sin_half = std.f32.max(std.f32.sin(fov_rad * 0.5f32), 0.1f32)
-	let dist = (radius / sin_half) * 1.18f32 * dscale
 
 	let target = spatial.Vec3.new(cx, cy, cz)
 	let ce = std.f32.cos(el)
@@ -761,12 +794,35 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		std.f32.sin(el),
 		std.f32.cos(az) * ce,
 	).normalize()
-	let eye = target.add(cam_dir.scale(dist))
 	let cam_up = if std.f32.abs(el_deg) > 84.0f32 {
 		spatial.Vec3.new(-std.f32.sin(az), 0.0f32, -std.f32.cos(az)).normalize()
 	} else {
 		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
 	}
+
+	// Project framed AABB half-extents onto the camera orthonormal basis for tight framing
+	let cam_right = cam_up.cross(cam_dir).normalize()
+	let cam_true_up = cam_dir.cross(cam_right).normalize()
+	let proj_half_w = std.f32.abs(cam_right.x) * ex + std.f32.abs(cam_right.y) * ey + std.f32.abs(cam_right.z) * ez
+	let proj_half_h = std.f32.abs(cam_true_up.x) * ex + std.f32.abs(cam_true_up.y) * ey + std.f32.abs(cam_true_up.z) * ez
+	let proj_half_d = std.f32.abs(cam_dir.x) * ex + std.f32.abs(cam_dir.y) * ey + std.f32.abs(cam_dir.z) * ez
+	let eff_aspect = if view.aspect > 0.05f32 { view.aspect } else { 1.0f32 }
+	let req_half_h = std.f32.max(proj_half_h, proj_half_w / eff_aspect)
+
+	let ortho_height = if view.ortho {
+		std.f32.max(req_half_h * 2.0f32 * 1.16f32 * dscale, 0.05f32)
+	} else {
+		0.0f32
+	}
+
+	let tan_half_v = std.f32.max(std.f32.tan(fov_rad * 0.5f32), 0.1f32)
+	let persp_dist = (req_half_h / tan_half_v) * 1.16f32 * dscale + proj_half_d
+	let dist = if view.ortho {
+		std.f32.max(proj_half_d * 2.5f32 + radius * 2.0f32, 0.5f32)
+	} else {
+		std.f32.max(persp_dist, proj_half_d * 1.6f32 + 0.1f32)
+	}
+	let eye = target.add(cam_dir.scale(dist))
 
 	pbr.camera = render.Camera3D {
 		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
@@ -774,45 +830,59 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		target: target,
 		up: cam_up,
 		fov_y_rad: fov_rad,
-		z_near: std.f32.max(dist * 0.02f32, 0.005f32),
-		z_far: std.f32.max(dist * 12.0f32, 40.0f32),
+		z_near: std.f32.max(dist * 0.01f32, 0.005f32),
+		z_far: std.f32.max(dist * 8.0f32 + radius * 8.0f32, 40.0f32),
+		ortho_height: ortho_height,
 	}
 
-	// 2. 4-point studio lighting + AgX tonemapping
-	let key_dir = spatial.Vec3.new(0.45f32, 0.78f32, 0.55f32).normalize()
+	// 2. 4-point studio lighting + fitted 2048px shadows + softbox IBL (PBR) + AgX tonemapping
+	let is_pbr = view.shading != "clay" && view.shading != "normals" && view.shading != "part_id"
+	// Upper-left 3/4 key light creates cross-modeling and visible grounding shadows from front_3q
+	let key_dir = spatial.Vec3.new(-0.52f32, 0.78f32, 0.36f32).normalize()
 	pbr.sun_dir = key_dir
-	pbr.sun_color = render.Color.rgb(1.0f32, 0.96f32, 0.90f32)
-	pbr.sun_intensity = 2.8f32
-	pbr.ambient = render.Color.rgb(0.22f32, 0.24f32, 0.28f32)
-	pbr.exposure = 1.08f32
-	pbr.bloom_strength = 0.18f32
+	pbr.sun_color = render.Color.rgb(1.0f32, 0.96f32, 0.91f32)
+	pbr.sun_intensity = if is_pbr { 2.7f32 } else { 2.4f32 }
+	pbr.ambient = if is_pbr {
+		render.Color.rgb(0.08f32, 0.09f32, 0.11f32)
+	} else {
+		render.Color.rgb(0.16f32, 0.18f32, 0.20f32)
+	}
+	pbr.exposure = 0.95f32
+	pbr.bloom_strength = if is_pbr { 0.14f32 } else { 0.03f32 }
 	pbr.tonemap = render.TONEMAP_AGX
 	pbr.fxaa = true
-	pbr.vignette = 0.12f32
+	pbr.vignette = 0.08f32
 	pbr.csm_split_dist = std.f32.max(radius * 4.0f32, 4.0f32)
+	pbr.shadow_center = target
+	pbr.shadow_bounds_radius = std.f32.max(radius, 0.05f32)
+	if is_pbr {
+		let probe = render.build_studio_softbox_probe()
+		probe.env_intensity = 0.62f32
+		pbr.reflection_probe = .Some(move probe)
+	}
 
 	let light_r = std.f32.max(radius * 3.2f32, 2.0f32)
 	let light_reach = light_r * 3.5f32
-	let intensity_scale = light_r * light_r * 0.75f32
+	let intensity_scale = light_r * light_r * (if is_pbr { 0.30f32 } else { 0.50f32 })
 	// Fill light (cool soft fill opposite key)
 	pbr.add_light(render.PointLight {
-		pos: target.add(spatial.Vec3.new(-light_r * 0.9f32, light_r * 0.45f32, light_r * 0.75f32)),
-		color: render.Color.rgb(0.80f32, 0.88f32, 1.0f32),
-		intensity: intensity_scale * 0.85f32,
+		pos: target.add(spatial.Vec3.new(light_r * 0.95f32, light_r * 0.45f32, light_r * 0.65f32)),
+		color: render.Color.rgb(0.82f32, 0.90f32, 1.0f32),
+		intensity: intensity_scale * 0.65f32,
 		radius: light_reach,
 	})
 	// Rim/back light (crisp silhouette separation)
 	pbr.add_light(render.PointLight {
-		pos: target.add(spatial.Vec3.new(-light_r * 0.35f32, light_r * 0.85f32, -light_r * 1.15f32)),
+		pos: target.add(spatial.Vec3.new(light_r * 0.35f32, light_r * 0.85f32, -light_r * 1.15f32)),
 		color: render.Color.rgb(0.95f32, 0.97f32, 1.0f32),
-		intensity: intensity_scale * 1.35f32,
+		intensity: intensity_scale * 1.15f32,
 		radius: light_reach,
 	})
 	// Soft studio bounce / under-fill light
 	pbr.add_light(render.PointLight {
-		pos: target.add(spatial.Vec3.new(light_r * 0.6f32, -light_r * 0.35f32, light_r * 0.85f32)),
+		pos: target.add(spatial.Vec3.new(-light_r * 0.5f32, -light_r * 0.35f32, light_r * 0.85f32)),
 		color: render.Color.rgb(0.92f32, 0.90f32, 0.88f32),
-		intensity: intensity_scale * 0.42f32,
+		intensity: intensity_scale * 0.25f32,
 		radius: light_reach,
 	})
 
@@ -822,7 +892,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		reg_mesh_ids.push(pbr.register_mesh(sc.meshes[i].clone()))
 	}
 
-	// 4. Optional curved studio cyclorama backdrop
+	// 4. Optional curved studio cyclorama backdrop (linear neutral mid-grey)
 	if view.cyclorama {
 		let floor_y = if has_any_bounds { sc.scene_bounds.min_y.to_f32() - 0.001f32 } else { -0.001f32 }
 		let full_cx = if has_any_bounds { ((sc.scene_bounds.min_x + sc.scene_bounds.max_x) * 0.5).to_f32() } else { 0.0f32 }
@@ -840,7 +910,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		pbr.add_draw(render.PbrMeshDraw {
 			mesh_id: cyc_id,
 			material: render.PbrMaterial {
-				albedo: render.Color.rgb(0.36f32, 0.38f32, 0.42f32),
+				albedo: render.Color.rgb(0.14f32, 0.15f32, 0.17f32),
 				metallic: 0.0f32,
 				roughness: 0.92f32,
 				double_sided: true,
@@ -875,7 +945,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 
 		let pbr_mat = if !in_focus && view.focus_visibility == "ghost" {
 			render.PbrMaterial {
-				albedo: render.Color.rgba(0.62f32, 0.72f32, 0.85f32, 0.22f32),
+				albedo: render.Color.rgba(0.35f32, 0.48f32, 0.68f32, 0.22f32),
 				metallic: 0.0f32,
 				roughness: 0.65f32,
 				alpha_mode: render.AlphaMode.Blend,
@@ -883,19 +953,22 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 			}
 		} else if view.shading == "clay" {
 			render.PbrMaterial {
-				albedo: render.Color.rgb(0.82f32, 0.80f32, 0.77f32),
+				albedo: render.Color.rgb(0.58f32, 0.55f32, 0.51f32),
 				metallic: 0.0f32,
 				roughness: 0.78f32,
 				double_sided: src_mat.double_sided,
 			}
 		} else if view.shading == "normals" {
-			// Diagnostic normal-oriented tint derived from node's world +Y/+Z orientation
+			// Diagnostic normal-oriented tint derived from node's world +Y orientation
 			let wy = spatial.Vec3.new(n.world_mat.m[4], n.world_mat.m[5], n.world_mat.m[6]).normalize()
+			let nr = modeler.srgb_to_linear_channel(wy.x * 0.5f32 + 0.5f32)
+			let ng = modeler.srgb_to_linear_channel(wy.y * 0.5f32 + 0.5f32)
+			let nb = modeler.srgb_to_linear_channel(wy.z * 0.5f32 + 0.5f32)
 			render.PbrMaterial {
-				albedo: render.Color.rgb(wy.x * 0.5f32 + 0.5f32, wy.y * 0.5f32 + 0.5f32, wy.z * 0.5f32 + 0.5f32),
+				albedo: render.Color.rgb(nr, ng, nb),
 				metallic: 0.0f32,
 				roughness: 0.85f32,
-				emissive: render.Color.rgb((wy.x * 0.5f32 + 0.5f32) * 0.18f32, (wy.y * 0.5f32 + 0.5f32) * 0.18f32, (wy.z * 0.5f32 + 0.5f32) * 0.18f32),
+				emissive: render.Color.rgb(nr * 0.14f32, ng * 0.14f32, nb * 0.14f32),
 				double_sided: src_mat.double_sided,
 			}
 		} else if view.shading == "part_id" {
@@ -904,17 +977,20 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 				albedo: pc,
 				metallic: 0.0f32,
 				roughness: 0.62f32,
-				emissive: render.Color.rgb(pc.r * 0.08f32, pc.g * 0.08f32, pc.b * 0.08f32),
+				emissive: render.Color.rgb(pc.r * 0.06f32, pc.g * 0.06f32, pc.b * 0.06f32),
 				double_sided: src_mat.double_sided,
 			}
 		} else {
-			// Default "pbr"
+			// Default "pbr" (unconditionally linear albedo + clearcoat + HDR emissive)
+			let cc = std.f32.clamp(src_mat.clearcoat, 0.0f32, 1.0f32)
 			render.PbrMaterial {
-				albedo: modeler.hex_to_srgb_color(src_mat.base_hex, 1.0f32),
+				albedo: modeler.hex_to_linear_color(src_mat.base_hex, 1.0f32),
 				metallic: std.f32.clamp(src_mat.metallic, 0.0f32, 1.0f32),
 				roughness: std.f32.clamp(src_mat.roughness, 0.045f32, 1.0f32),
 				emissive: modeler.hex_to_linear_color(src_mat.emissive_hex, src_mat.emissive_strength),
 				double_sided: src_mat.double_sided,
+				clearcoat: cc,
+				clearcoat_roughness: std.f32.clamp(src_mat.clearcoat_roughness, 0.045f32, 1.0f32),
 			}
 		}
 

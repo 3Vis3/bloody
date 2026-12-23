@@ -22,6 +22,7 @@ pub struct modeler.ModelerPlugin {
 	pub preview_width: u32
 	pub preview_height: u32
 	pub dirty: bool
+	pub quit_requested: bool
 	pub version_seq: u64
 }
 
@@ -35,6 +36,7 @@ pub fn modeler.ModelerPlugin.new() -> modeler.ModelerPlugin {
 		preview_width: 640u32,
 		preview_height: 480u32,
 		dirty: false,
+		quit_requested: false,
 		version_seq: 0u64,
 	}
 }
@@ -66,7 +68,11 @@ pub fn modeler.ModelerPlugin.build_pbr_scene(p: modeler.ModelerPlugin) -> Option
 	let .Some(sc) = p.scene else {
 		return .None
 	}
-	.Some(sc.build_pbr_scene(p.view))
+	let v = p.view.clone()
+	if v.aspect <= 0.0f32 && p.preview_width > 0u32 && p.preview_height > 0u32 {
+		v.aspect = p.preview_width.to_f32() / p.preview_height.to_f32()
+	}
+	.Some(sc.build_pbr_scene(v))
 }
 
 /// Builds a hierarchical `assets.GltfSceneData` for the active model.
@@ -261,10 +267,11 @@ impl plugin.Plugin for modeler.ModelerPlugin {
 			comp_val = "${rep.component_count}"
 		}
 
+		let proj_lbl = if p.view.ortho { "ortho" } else { "persp" }
 		let caption = if !p.view.focus_node.is_empty() {
-			"${p.view.preset} | ${p.view.shading} | focus: ${p.view.focus_node}"
+			"${p.view.preset} | ${p.view.shading} | ${proj_lbl} | focus: ${p.view.focus_node}"
 		} else {
-			"${p.view.preset} | ${p.view.shading}"
+			"${p.view.preset} | ${p.view.shading} | ${proj_lbl}"
 		}
 
 		let p_opts = preset_options()
@@ -297,6 +304,11 @@ impl plugin.Plugin for modeler.ModelerPlugin {
 				label: "Unfocused",
 				options: f_opts.clone(),
 				selected_idx: option_index(f_opts, p.view.focus_visibility),
+			},
+			agent.StudioWidget.Toggle {
+				id: "ortho",
+				label: "Orthographic",
+				value: p.view.ortho,
 			},
 			agent.StudioWidget.Toggle {
 				id: "cyclorama",
@@ -384,6 +396,13 @@ impl plugin.Plugin for modeler.ModelerPlugin {
 				} else if widget_id == "focus_visibility" {
 					if decode_select_option(focus_vis_options(), value_json) is .Some(fv) {
 						p.view.focus_visibility = fv
+						p.dirty = true
+						return true
+					}
+					false
+				} else if widget_id == "ortho" {
+					if decode_bool_json(value_json) is .Some(v) {
+						p.view.ortho = v
 						p.dirty = true
 						return true
 					}
@@ -481,6 +500,10 @@ impl plugin.Plugin for modeler.ModelerPlugin {
 				} else if command_id == "clear" {
 					p.clear()
 					ctx.log("modeler:cleared")
+					true
+				} else if command_id == "quit" {
+					p.quit_requested = true
+					ctx.log("modeler:quit")
 					true
 				} else {
 					false

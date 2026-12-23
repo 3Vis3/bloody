@@ -743,6 +743,30 @@ priv fn render_native_ui_png(
 	sh.screenshot(out_path)
 }
 
+/// Renders one headless attached frame, syncing both live RPC plugin `PreviewImage`s and GPU workspace previews.
+priv fn render_native_ui_png_attached(
+	mut cli: agent_native.RpcClient,
+	mut st: studio.State,
+	mut cache: render.GpuCache,
+	vp_rgba: [u8],
+	vp_w: u64,
+	vp_h: u64,
+	out_path: str,
+) -> bool needs { std.sys.Net, ui.WindowHost, gpu_api.Gpu, platform_native.WindowShim } fails { gpu_api.Error } {
+	let sh = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+	defer sh.close()
+	if !sh.is_open() { return false }
+	if vp_w > 0u64 && vp_h > 0u64 && vp_rgba.len >= vp_w * vp_h * 4u64 {
+		st.viewport_image = sh.upload_image(vp_rgba, vp_w, vp_h)
+	}
+	sync_plugin_previews(mut cli, mut st, mut sh)
+	sync_workspace_gpu_previews(mut st, mut sh, mut cache)?
+	let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
+	let kind = sc.step_host_text_with(st, mut sh, sh.host_text(), studio.draw)
+	let _ = sh.flush_offscreen(sc.slab.v.decl.bytes.view_of(), kind, false)
+	sh.screenshot(out_path)
+}
+
 pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 	provide { std.sys.Host } {
 		provide { std.sys.Net.Live } {
@@ -907,7 +931,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								let ok = provide { gpu_native.Gpu.Native(dev) } {
 									let cache = render.GpuCache.init()?
 									defer render.GpuCache.destroy(move cache)
-									render_native_ui_png(mut st, mut cache, vp_bytes.view_of(), vp_w, vp_h, out_path)?
+									render_native_ui_png_attached(mut cli, mut st, mut cache, vp_bytes.view_of(), vp_w, vp_h, out_path)?
 								}
 								let errs = gpu_native.device_error_count(dev)
 								let ws_disp = if ws_id == studio.WS_PLUGIN && !st.active_plugin_ws.is_empty() {

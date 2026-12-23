@@ -433,16 +433,34 @@ test "modeler evaluator handles units=mm, span struts, prototypes, mirror_of, gl
 	assert(gltf.scenes.len() == 1u64)
 	assert(gltf.nodes.len() == 6u64)
 	assert(gltf.nodes[5u64].name == "sit_socket" && gltf.nodes[5u64].mesh.is_none() && gltf.nodes[5u64].parent == 0i32)
+	assert(gltf.nodes[5u64].extras_json == "{\"socket\":true}")
 	assert(gltf.materials.len() == 2u64)
 	// Shared prototype mesh deduplicated in glTF too
 	assert(gltf.nodes[3u64].mesh == gltf.nodes[4u64].mesh)
 
-	// PBR scene builder across shading & focus visibility modes
+	// GLB encode + decode round-trip preserves hierarchy, materials, and extras
+	let glb_bytes = assets.encode_glb_scene(gltf)
+	assert(glb_bytes.len() > 64u64)
+	let .Some(rt_gltf) = assets.decode_gltf_scene(glb_bytes.view_of()) else { assert(false); return () }
+	assert(rt_gltf.nodes.len() == 6u64)
+	assert(rt_gltf.materials.len() == 2u64)
+	assert(rt_gltf.nodes[5u64].extras_json.contains("\"socket\":true"))
+
+	// PBR scene builder across shading, ortho, fitted shadows, studio probe & focus visibility modes
 	let pbr_full = sc.build_pbr_scene(modeler.ViewConfig { preset: "front_3q", shading: "pbr", cyclorama: true })
 	assert(pbr_full.tonemap == render.TONEMAP_AGX)
+	assert(pbr_full.fxaa)
+	assert(pbr_full.reflection_probe.is_some())
+	assert(pbr_full.shadow_bounds_radius > 0.0f32)
+	assert(pbr_full.camera.ortho_height == 0.0f32)
 	assert(pbr_full.lights.len() == 3u64)
 	// 5 model draws + 1 cyclorama draw = 6
 	assert(pbr_full.draws.len() == 6u64)
+
+	let pbr_ortho = sc.build_pbr_scene(modeler.ViewConfig { preset: "front", shading: "clay", ortho: true, aspect: 1.0f32, cyclorama: false })
+	assert(pbr_ortho.camera.ortho_height > 0.5f32)
+	assert(pbr_ortho.reflection_probe.is_none())
+	assert(pbr_ortho.shadow_bounds_radius > 0.0f32)
 
 	let pbr_hide = sc.build_pbr_scene(modeler.ViewConfig { preset: "side", shading: "clay", focus_node: "pad_L", focus_visibility: "hide", cyclorama: false })
 	assert(pbr_hide.draws.len() == 1u64)
@@ -674,6 +692,20 @@ test "modeler ModelerPlugin implements Studio Workspace and handles UI widgets a
 
 	assert(plugin.Plugin.on_studio_event(
 		mut p,
+		agent.StudioEvent.WidgetChanged { widget_id: "ortho", value_json: "true" },
+		mut ctx,
+	))
+	assert(p.view.ortho)
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.WidgetChanged { widget_id: "shading_mode", value_json: "3" },
+		mut ctx,
+	))
+	assert(p.view.shading == "part_id")
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
 		agent.StudioEvent.WidgetChanged { widget_id: "azimuth_deg", value_json: "120.0" },
 		mut ctx,
 	))
@@ -716,4 +748,70 @@ test "modeler ModelerPlugin implements Studio Workspace and handles UI widgets a
 		mut ctx,
 	))
 	assert(p.scene.is_none() && p.doc.is_none())
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.Command { command_id: "quit", params_json: "{}" },
+		mut ctx,
+	))
+	assert(p.quit_requested)
+}
+
+test "modeler exports clearcoat, emissive_strength, linear albedo, and joint extras to glTF and PBR" {
+	let doc = modeler.ModelDocument {
+		name: "coat_joint_prop",
+		units: "m",
+		materials: [
+			modeler.ModelMaterial {
+				name: "enamel",
+				base_hex: "#804020",
+				metallic: 0.1f32,
+				roughness: 0.3f32,
+				clearcoat: 0.9f32,
+				clearcoat_roughness: 0.08f32,
+				emissive_hex: "#FF6600",
+				emissive_strength: 3.5f32,
+			},
+		],
+		nodes: [
+			modeler.NodeSpec {
+				id: "hinged_door",
+				name: "HingedDoor",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				material: "enamel",
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.4f32, 1.0f32, 0.1f32) },
+				joint: .Some(modeler.JointSpec {
+					kind: "hinge",
+					axis: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+					min_deg: 0.0f32,
+					max_deg: 120.0f32,
+					pivot: spatial.Vec3.new(-0.2f32, 0.0f32, 0.0f32),
+				}),
+			},
+		],
+	}
+	let sc = modeler.evaluate_document(doc)
+	let gltf = sc.to_gltf_scene_data()
+	assert(gltf.materials.len() == 1u64)
+	assert(approx(gltf.materials[0u64].clearcoat_factor, 0.9f32, 0.001f32))
+	assert(approx(gltf.materials[0u64].clearcoat_roughness_factor, 0.08f32, 0.001f32))
+	assert(approx(gltf.materials[0u64].emissive_strength, 3.5f32, 0.001f32))
+	assert(gltf.nodes[0u64].extras_json.contains("\"joint\""))
+	assert(gltf.nodes[0u64].extras_json.contains("\"hinge\""))
+
+	let glb = assets.encode_glb_scene(gltf)
+	let .Some(rt) = assets.decode_gltf_scene(glb.view_of()) else { assert(false); return () }
+	assert(approx(rt.materials[0u64].clearcoat_factor, 0.9f32, 0.001f32))
+	assert(approx(rt.materials[0u64].clearcoat_roughness_factor, 0.08f32, 0.001f32))
+	assert(approx(rt.materials[0u64].emissive_strength, 3.5f32, 0.001f32))
+	assert(rt.nodes[0u64].extras_json.contains("\"hinge\""))
+
+	let pbr = sc.build_pbr_scene(modeler.ViewConfig { shading: "pbr", cyclorama: false })
+	assert(pbr.draws.len() == 1u64)
+	let m = pbr.draws[0u64].material
+	// #804020 linear red is ~(128/255)^2.2 ~ 0.216 (NOT sRGB 0.502!)
+	assert(m.albedo.r > 0.20f32 && m.albedo.r < 0.24f32)
+	assert(approx(m.clearcoat, 0.9f32, 0.001f32))
+	assert(approx(m.clearcoat_roughness, 0.08f32, 0.001f32))
+	assert(m.emissive.r > 3.4f32)
 }
