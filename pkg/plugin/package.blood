@@ -1,0 +1,15 @@
+Package {
+	name: "plugin"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "input" }
+		Dep { name: "assets" }
+		Dep { name: "render" }
+		Dep { name: "agent" }
+	]
+	test_deps: [
+		Dep { name: "verify", source: .Blood }
+	]
+}

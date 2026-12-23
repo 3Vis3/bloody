@@ -141,9 +141,25 @@ pub fn agent_native.RpcServer.register_extension(mut srv: agent_native.RpcServer
 	srv.extensions.upsert(move ext)
 }
 
+/// Registers or updates a rich declarative `StudioContribution` on this live RPC server.
+pub fn agent_native.RpcServer.register_contribution(mut srv: agent_native.RpcServer, move contrib: agent.StudioContribution) {
+	srv.extensions.upsert_contribution(move contrib)
+}
+
+/// Publishes a live PNG preview frame for a plugin widget (`StudioWidget.PreviewImage`).
+pub fn agent_native.RpcServer.set_plugin_preview_png(mut srv: agent_native.RpcServer, image_key: str, width: u32, height: u32, png_bytes: [u8]) {
+	let b64 = std.enc.base64_str(png_bytes, std.enc.Base64.Standard)
+	srv.extensions.set_plugin_preview(image_key, "png", width, height, b64)
+}
+
 /// Drains queued module extension commands invoked by Bloody Studio or coding agents.
 pub fn agent_native.RpcServer.drain_ext_invocations(mut srv: agent_native.RpcServer) -> Vec<agent.ExtInvocation> {
 	srv.extensions.drain_invocations()
+}
+
+/// Drains typed `StudioEvent` envelopes queued via `studio.plugin_event` or `studio.ext_invoke`.
+pub fn agent_native.RpcServer.drain_plugin_events(mut srv: agent_native.RpcServer) -> Vec<agent.PluginEventEnvelope> {
+	srv.extensions.drain_plugin_events()
 }
 
 pub fn agent_native.RpcServer.close(move srv: agent_native.RpcServer) needs { std.sys.Net } {
@@ -558,6 +574,25 @@ pub fn agent_native.RpcClient.fetch_extensions(mut cli: agent_native.RpcClient) 
 	let .Some(resp) = cli.call("studio.extensions", "{}") else { return [] }
 	if !resp.ok { return [] }
 	try { std.json.decode<Vec<agent.StudioExtension>>(resp.result_json)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn agent_native.RpcClient.fetch_contributions(mut cli: agent_native.RpcClient) -> Vec<agent.StudioContribution> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.contributions", "{}") else { return [] }
+	if !resp.ok { return [] }
+	try { std.json.decode<Vec<agent.StudioContribution>>(resp.result_json)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn agent_native.RpcClient.send_plugin_event(mut cli: agent_native.RpcClient, plugin_id: str, event: agent.StudioEvent) -> bool needs { std.sys.Net } {
+	let env = agent.PluginEventEnvelope { plugin_id: plugin_id.clone(), event: event.clone(), tick: 0u64 }
+	let .Some(resp) = cli.call("studio.plugin_event", std.json.encode(env)) else { return false }
+	resp.ok
+}
+
+pub fn agent_native.RpcClient.fetch_plugin_preview(mut cli: agent_native.RpcClient, image_key: str) -> Option<agent.PluginPreviewResult> needs { std.sys.Net } {
+	let params = std.json.encode(agent.PluginPreviewParams { image_key: image_key.clone() })
+	let .Some(resp) = cli.call("studio.plugin_preview", params) else { return .None }
+	if !resp.ok { return .None }
+	try { .Some(std.json.decode<agent.PluginPreviewResult>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
 }
 
 pub fn agent_native.RpcClient.invoke_extension(mut cli: agent_native.RpcClient, ext_id: str, command_id: str, params_json: str) -> bool needs { std.sys.Net } {

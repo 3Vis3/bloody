@@ -1,0 +1,24 @@
+Package {
+	name: "plugin_native"
+	deps: [
+		Dep { name: "plugin" }
+		Dep { name: "agent" }
+		Dep { name: "render" }
+	]
+	ffi: Ffi {
+		symbols: ["bpn_dyn_*"]
+		linux: Link {
+			c_sources: ["csrc/plugin_loader.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+			libs: ["dl"]
+		}
+		macos: Link {
+			c_sources: ["csrc/plugin_loader.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+		}
+		windows: Link {
+			c_sources: ["csrc/plugin_loader.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+		}
+	}
+}

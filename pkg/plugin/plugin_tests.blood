@@ -1,0 +1,247 @@
+namespace plugin;
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+priv struct PluginTestPos {
+	pub x: f32
+	pub y: f32
+}
+
+@derive(ecs.World)
+priv struct PluginTestWorld {
+	pub entities: ecs.Entities
+	pub positions: PluginTestPos.Columns
+}
+
+priv struct CounterPlugin {
+	pub id: str
+	pub dep: str
+	pub gain: f32
+	pub enabled: bool
+	pub fixed_ticks: u64
+	pub updates: u64
+	pub posts: u64
+	pub initialized: bool
+	pub shut_down: bool
+	pub last_handle_x: f32
+}
+
+impl plugin.Plugin for CounterPlugin {
+	fn meta(p: CounterPlugin) -> plugin.PluginMeta {
+		let reqs: Vec<str> = if p.dep.is_empty() { [] } else { [p.dep.clone()] }
+		plugin.PluginMeta {
+			id: p.id.clone(),
+			name: "Counter ${p.id}",
+			version: "1.0",
+			deps: reqs,
+		}
+	}
+	fn init(mut p: CounterPlugin, mut ctx: plugin.PluginCtx) {
+		p.initialized = true
+		ctx.log("init:${p.id}")
+		// Queue a deferred entity spawn through PluginCtx.commands
+		if p.id == "core.a" {
+			let ph = ctx.commands.spawn()
+			ctx.commands.set_json("positions", ph, "{\"x\":3.5,\"y\":7.0}")
+		}
+	}
+	fn fixed_update(mut p: CounterPlugin, mut ctx: plugin.PluginCtx) {
+		p.fixed_ticks += 1u64
+		ctx.emit_message("tick.pulse", p.id, "{\"tick\":${ctx.tick}}")
+	}
+	fn update(mut p: CounterPlugin, mut ctx: plugin.PluginCtx) {
+		p.updates += 1u64
+		let _ = ctx.messages.len()
+	}
+	fn post_update(mut p: CounterPlugin, mut _ctx: plugin.PluginCtx) {
+		p.posts += 1u64
+	}
+	fn extract(p: CounterPlugin, mut rw: render.RenderWorld) {
+		if p.enabled {
+			rw.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32) })
+		}
+	}
+	fn studio_view(p: CounterPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: p.id.clone(),
+			name: "Counter ${p.id}",
+			version: "1.0",
+			slot: agent.StudioSlot.InspectorSection { component_table: "positions" },
+			widgets: [
+				agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+				agent.StudioWidget.Slider { id: "gain", label: "Gain", value: p.gain, min: 0.0f32, max: 2.0f32, step: 0.1f32 },
+			],
+			overlays: [],
+			handles: [agent.ExtHandle { id: "anchor", x: p.last_handle_x, y: 0.5f32, label: "Anchor" }],
+			media_entries: [],
+		})
+	}
+	fn on_studio_event(mut p: CounterPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					p.enabled = value_json == "true"
+					ctx.log("toggle:${p.id}=${p.enabled}")
+					true
+				} else if widget_id == "gain" {
+					p.gain = 1.5f32
+					true
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.HandleDragged { handle_id, nx, .. } => {
+				if handle_id == "anchor" {
+					p.last_handle_x = nx
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut p: CounterPlugin, mut ctx: plugin.PluginCtx) {
+		p.shut_down = true
+		ctx.log("shutdown:${p.id}")
+	}
+}
+
+@derive(plugin.App)
+priv struct SamplePluginApp {
+	@plugin.App(kind: "world")
+	pub world: PluginTestWorld
+
+	// Intentionally declared out of order to prove compile-time `@plugin.App(order: ...)` sorting
+	@plugin.App(order: "20")
+	pub second: CounterPlugin
+
+	@plugin.App(order: "10")
+	pub first: CounterPlugin
+}
+
+test "plugin @derive(plugin.App) executes in declared order, flushes world commands, and syncs Studio contributions and events" {
+	let app = SamplePluginApp {
+		world: PluginTestWorld { entities: ecs.Entities.new(), positions: PluginTestPos.Columns.new() },
+		second: CounterPlugin { id: "game.b", dep: "core.a", gain: 1.0f32, enabled: true, fixed_ticks: 0u64, updates: 0u64, posts: 0u64, initialized: false, shut_down: false, last_handle_x: 0.5f32 },
+		first: CounterPlugin { id: "core.a", dep: "", gain: 1.0f32, enabled: true, fixed_ticks: 0u64, updates: 0u64, posts: 0u64, initialized: false, shut_down: false, last_handle_x: 0.5f32 },
+	}
+
+	let lp = plugin.AppLoop.new(60u32)
+	let rep = lp.startup(mut app)
+	assert(rep.ok)
+	assert(rep.resolved_order.len() == 2u64)
+	assert(rep.resolved_order[0] == "core.a" && rep.resolved_order[1] == "game.b")
+	assert(app.first.initialized && app.second.initialized)
+	// Init ran `core.a` before `game.b` because order 10 < order 20
+	assert(lp.ctx.logs[0] == "init:core.a" && lp.ctx.logs[1] == "init:game.b")
+	// Deferred command flushed into `app.world`
+	assert(app.world.entities.live_count == 1u64)
+	assert(app.world.positions.len() == 1u64 && app.world.positions.x[0] == 3.5f32)
+
+	// Step 2 fixed ticks
+	let steps = lp.step_frame(mut app, 2.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	assert(steps == 2u32)
+	assert(app.first.fixed_ticks == 2u64 && app.second.fixed_ticks == 2u64)
+	assert(app.first.updates == 1u64 && app.second.posts == 1u64)
+
+	// Sync Studio contributions and dispatch typed StudioEvent over JSON-RPC
+	lp.sync_studio(app, agent.StudioQuery { tick: lp.ctx.tick })
+	assert(lp.extensions.contributions.len() == 2u64)
+
+	let ev_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "game.b",
+		event: agent.StudioEvent.HandleDragged { handle_id: "anchor", nx: 0.72f32, ny: 0.4f32, dx: 0.1f32, dy: 0.0f32 },
+	})
+	let .Some(resp) = lp.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.plugin_event", params_json: ev_p }, 3u64) else { assert(false); return () }
+	assert(resp.ok)
+
+	let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(2u64), input.HidKeys.empty())
+	assert(app.second.last_handle_x == 0.72f32)
+
+	// Extract render quads from plugins
+	let rw = render.RenderWorld.new()
+	lp.extract(app, mut rw)
+	assert(rw.quads_2d.len() == 2u64)
+
+	// Shutdown runs in reverse order (`game.b` before `core.a`)
+	lp.shutdown(mut app)
+	assert(app.first.shut_down && app.second.shut_down)
+	let nlogs = lp.ctx.logs.len()
+	assert(lp.ctx.logs[nlogs - 2u64] == "shutdown:game.b" && lp.ctx.logs[nlogs - 1u64] == "shutdown:core.a")
+}
+
+test "plugin validate_manifests rejects missing deps, duplicates, conflicts, and cycles" {
+	let missing = plugin.validate_manifests([
+		plugin.PluginMeta { id: "a", name: "A", deps: ["ghost"] },
+	])
+	assert(!missing.ok && missing.errors.len() == 1u64)
+
+	let dup = plugin.validate_manifests([
+		plugin.PluginMeta { id: "a", name: "A1" },
+		plugin.PluginMeta { id: "a", name: "A2" },
+	])
+	assert(!dup.ok)
+
+	let conflict = plugin.validate_manifests([
+		plugin.PluginMeta { id: "a", name: "A", conflicts: ["b"] },
+		plugin.PluginMeta { id: "b", name: "B" },
+	])
+	assert(!conflict.ok)
+
+	let cycle = plugin.validate_manifests([
+		plugin.PluginMeta { id: "a", name: "A", deps: ["b"] },
+		plugin.PluginMeta { id: "b", name: "B", deps: ["a"] },
+	])
+	assert(!cycle.ok)
+}
+
+test "plugin dependency topological order exhaustively verifies every directed edge for all 64 3-node graphs" {
+	let acyclic_count: u64 = 0u64
+	let cyclic_count: u64 = 0u64
+	for mask in 0u32..64u32 {
+		let e01 = (mask & 1u32) != 0u32
+		let e02 = (mask & 2u32) != 0u32
+		let e10 = (mask & 4u32) != 0u32
+		let e12 = (mask & 8u32) != 0u32
+		let e20 = (mask & 16u32) != 0u32
+		let e21 = (mask & 32u32) != 0u32
+
+		let r0: Vec<str> = []
+		if e10 { r0.push("p1") }
+		if e20 { r0.push("p2") }
+		let r1: Vec<str> = []
+		if e01 { r1.push("p0") }
+		if e21 { r1.push("p2") }
+		let r2: Vec<str> = []
+		if e02 { r2.push("p0") }
+		if e12 { r2.push("p1") }
+
+		let rep = plugin.validate_manifests([
+			plugin.PluginMeta { id: "p0", name: "P0", deps: r0 },
+			plugin.PluginMeta { id: "p1", name: "P1", deps: r1 },
+			plugin.PluginMeta { id: "p2", name: "P2", deps: r2 },
+		])
+		if rep.ok {
+			acyclic_count += 1u64
+			assert(rep.resolved_order.len() == 3u64)
+			let pos0: u64 = 0u64
+			let pos1: u64 = 0u64
+			let pos2: u64 = 0u64
+			for i in 0u64..3u64 {
+				if rep.resolved_order[i] == "p0" { pos0 = i }
+				if rep.resolved_order[i] == "p1" { pos1 = i }
+				if rep.resolved_order[i] == "p2" { pos2 = i }
+			}
+			if e10 { assert(pos1 < pos0) }
+			if e20 { assert(pos2 < pos0) }
+			if e01 { assert(pos0 < pos1) }
+			if e21 { assert(pos2 < pos1) }
+			if e02 { assert(pos0 < pos2) }
+			if e12 { assert(pos1 < pos2) }
+		} else {
+			cyclic_count += 1u64
+		}
+	}
+	// Exact mathematical count of labeled 3-node DAGs is 25, leaving 39 cyclic graphs.
+	assert(acyclic_count == 25u64 && cyclic_count == 39u64)
+}

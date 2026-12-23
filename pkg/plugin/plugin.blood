@@ -1,0 +1,401 @@
+namespace plugin;
+
+// ---------------------------------------------------------------------------
+// Bloody Compile-Time Plugin System (`pkg/plugin`, `caps: []`)
+// Zero-unsafe, zero-dyn-Trait plugin lifecycle, cross-plugin context,
+// dependency and conflict validator (model-checked via `verify.spec`),
+// and generic fixed-timestep `AppLoop` for `@derive(plugin.App)` apps.
+// ---------------------------------------------------------------------------
+
+pub const plugin.STAGE_FIXED: u32 = 1u32
+pub const plugin.STAGE_UPDATE: u32 = 2u32
+pub const plugin.STAGE_POST_UPDATE: u32 = 4u32
+pub const plugin.STAGE_EXTRACT: u32 = 8u32
+pub const plugin.STAGE_ALL: u32 = 15u32
+
+/// Field options for `@plugin.App(...)` inside `@derive(plugin.App)` structs.
+pub struct plugin.AppAttrs {
+	pub kind: str = ""
+	pub order: str = "0"
+}
+
+/// Static manifest describing a plugin's identity, dependencies, ordering, and conflicts.
+@derive(std.Eq, std.Show, std.Json)
+pub struct plugin.PluginMeta {
+	pub id: str
+	pub name: str
+	pub version: str = "0.1"
+	pub deps: Vec<str> = []
+	pub after: Vec<str> = []
+	pub conflicts: Vec<str> = []
+	pub stage_mask: u32 = plugin.STAGE_ALL
+}
+
+/// Topic-addressed JSON message exchanged between decoupled plugins via `PluginCtx`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct plugin.PluginMessage {
+	pub topic: str
+	pub sender_id: str
+	pub payload_json: str = "{}"
+	pub tick: u64 = 0u64
+}
+
+/// Shared execution context passed into every plugin lifecycle hook.
+pub struct plugin.PluginCtx {
+	pub tick: u64
+	pub dt: f32
+	pub fixed_dt: f32
+	pub elapsed_s: f64
+	pub paused: bool
+	pub input: input.InputFrame
+	pub hid: input.HidKeys
+	pub commands: ecs.CommandBuffer
+	pub messages: Vec<plugin.PluginMessage>
+	pub next_messages: Vec<plugin.PluginMessage>
+	pub logs: Vec<str>
+	pub media_entries: Vec<assets.MediaAssetEntry>
+}
+
+pub fn plugin.PluginCtx.new(fixed_dt: f32) -> plugin.PluginCtx {
+	plugin.PluginCtx {
+		tick: 0u64,
+		dt: fixed_dt,
+		fixed_dt: fixed_dt,
+		elapsed_s: 0.0,
+		paused: false,
+		input: input.InputFrame.empty(0u64),
+		hid: input.HidKeys.empty(),
+		commands: ecs.CommandBuffer.new(),
+		messages: [],
+		next_messages: [],
+		logs: [],
+		media_entries: [],
+	}
+}
+
+/// Publishes a decoupled message visible to plugins on the next stage or tick.
+pub fn plugin.PluginCtx.emit_message(mut ctx: plugin.PluginCtx, topic: str, sender_id: str, payload_json: str) {
+	ctx.next_messages.push(plugin.PluginMessage {
+		topic: topic.clone(),
+		sender_id: sender_id.clone(),
+		payload_json: payload_json.clone(),
+		tick: ctx.tick,
+	})
+}
+
+/// Flushes queued `next_messages` into `messages` so plugins read messages from the previous stage.
+pub fn plugin.PluginCtx.swap_messages(mut ctx: plugin.PluginCtx) {
+	ctx.messages = std.mem.take(mut ctx.next_messages)
+}
+
+/// Appends a diagnostic log line to the context buffer.
+pub fn plugin.PluginCtx.log(mut ctx: plugin.PluginCtx, line: str) {
+	ctx.logs.push(line.clone())
+}
+
+/// Registers a media asset entry contributed by a plugin for Bloody Studio's `Assets` workspace.
+pub fn plugin.PluginCtx.register_media(mut ctx: plugin.PluginCtx, move entry: assets.MediaAssetEntry) {
+	ctx.media_entries.push(move entry)
+}
+
+/// Non-generic plugin contract implemented by every engine module, bundle, script runtime, or native SDK adapter.
+pub trait plugin.Plugin {
+	fn meta(p: Self) -> plugin.PluginMeta;
+	fn init(mut p: Self, mut ctx: plugin.PluginCtx);
+	fn fixed_update(mut p: Self, mut ctx: plugin.PluginCtx);
+	fn update(mut p: Self, mut ctx: plugin.PluginCtx);
+	fn post_update(mut p: Self, mut ctx: plugin.PluginCtx);
+	fn extract(p: Self, mut rw: render.RenderWorld);
+	fn studio_view(p: Self, query: agent.StudioQuery) -> Option<agent.StudioContribution>;
+	fn on_studio_event(mut p: Self, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool;
+	fn shutdown(mut p: Self, mut ctx: plugin.PluginCtx);
+}
+
+/// Non-generic runner trait generated automatically by `@derive(plugin.App)`.
+pub trait plugin.AppRunner {
+	fn manifests(app: Self) -> Vec<plugin.PluginMeta>;
+	fn validate(app: Self) -> plugin.ValidationReport;
+	fn init_all(mut app: Self, mut ctx: plugin.PluginCtx);
+	fn step_fixed_all(mut app: Self, mut ctx: plugin.PluginCtx);
+	fn step_update_all(mut app: Self, mut ctx: plugin.PluginCtx);
+	fn step_post_update_all(mut app: Self, mut ctx: plugin.PluginCtx);
+	fn extract_all(app: Self, mut rw: render.RenderWorld);
+	fn sync_studio_all(app: Self, query: agent.StudioQuery, mut reg: agent.ExtensionRegistry, mut catalog: assets.MediaCatalog);
+	fn dispatch_events_all(mut app: Self, events: [agent.PluginEventEnvelope], mut ctx: plugin.PluginCtx) -> u64;
+	fn shutdown_all(mut app: Self, mut ctx: plugin.PluginCtx);
+}
+
+/// Result of validating a set of plugin manifests for duplicates, missing deps, conflicts, and cycles.
+@derive(std.Eq, std.Show, std.Json)
+pub struct plugin.ValidationReport {
+	pub ok: bool
+	pub errors: Vec<str>
+	pub resolved_order: Vec<str>
+}
+
+priv fn find_manifest_index(manifests: [plugin.PluginMeta], id: str) -> Option<u64> {
+	for i in 0u64..manifests.len() {
+		if manifests[i].id == id {
+			return .Some(i)
+		}
+	}
+	.None
+}
+
+/// Validates plugin manifests and computes a deterministic topological execution order
+/// honoring both `requires` and `after` edges while rejecting duplicates, missing requirements,
+/// conflicts, and dependency cycles.
+pub fn plugin.validate_manifests(manifests: [plugin.PluginMeta]) -> plugin.ValidationReport {
+	let n = manifests.len()
+	let errors: Vec<str> = []
+
+	// 1. Check empty and duplicate IDs
+	for i in 0u64..n {
+		let id_i = manifests[i].id
+		if id_i.is_empty() {
+			errors.push("empty_plugin_id:${i}")
+		}
+		for j in (i + 1u64)..n {
+			if manifests[j].id == id_i {
+				errors.push("duplicate_plugin_id:${id_i}")
+			}
+		}
+	}
+
+	// 2. Check missing required dependencies and declared conflicts
+	for i in 0u64..n {
+		let m = manifests[i]
+		for ri in 0u64..m.deps.len() {
+			let dep = m.deps[ri]
+			if dep == m.id {
+				errors.push("self_dependency:${m.id}")
+			} else if find_manifest_index(manifests, dep).is_none() {
+				errors.push("missing_requirement:${m.id}->${dep}")
+			}
+		}
+		for ci in 0u64..m.conflicts.len() {
+			let conf = m.conflicts[ci]
+			if find_manifest_index(manifests, conf).is_some() {
+				errors.push("plugin_conflict:${m.id}<->${conf}")
+			}
+		}
+	}
+
+	// 3. Build directed edges: dep -> dependent (from `deps` and present `after`)
+	let indeg: Vec<u64> = Vec.with_capacity<u64>(n)
+	let adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+	for _ in 0u64..n {
+		indeg.push(0u64)
+		adj.push([])
+	}
+
+	for i in 0u64..n {
+		let m = manifests[i]
+		for ri in 0u64..m.deps.len() {
+			if find_manifest_index(manifests, m.deps[ri]) is .Some(dep_idx) {
+				if dep_idx != i {
+					let already = for k in 0u64..adj[dep_idx].len() {
+						if adj[dep_idx][k] == i { break true }
+					} else { false }
+					if !already {
+						adj[dep_idx].push(i)
+						indeg[i] += 1u64
+					}
+				}
+			}
+		}
+		for ai in 0u64..m.after.len() {
+			if find_manifest_index(manifests, m.after[ai]) is .Some(dep_idx) {
+				if dep_idx != i {
+					let already = for k in 0u64..adj[dep_idx].len() {
+						if adj[dep_idx][k] == i { break true }
+					} else { false }
+					if !already {
+						adj[dep_idx].push(i)
+						indeg[i] += 1u64
+					}
+				}
+			}
+		}
+	}
+
+	// Deterministic Kahn's topological sort (always picks smallest ready index to preserve declaration order)
+	let emitted: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0u64..n { emitted.push(false) }
+	let order: Vec<str> = Vec.with_capacity<str>(n)
+	for _ in 0u64..n {
+		let next_idx: Option<u64> = .None
+		for i in 0u64..n {
+			if !emitted[i] && indeg[i] == 0u64 {
+				next_idx = .Some(i)
+				break
+			}
+		}
+		let .Some(u) = next_idx else { break }
+		emitted[u] = true
+		order.push(manifests[u].id.clone())
+		for k in 0u64..adj[u].len() {
+			let v = adj[u][k]
+			if indeg[v] > 0u64 {
+				indeg[v] -= 1u64
+			}
+		}
+	}
+
+	if order.len() < n {
+		errors.push("dependency_cycle_detected")
+	}
+
+	plugin.ValidationReport {
+		ok: errors.is_empty(),
+		errors: errors,
+		resolved_order: order,
+	}
+}
+
+/// Helper invoked by `@derive(plugin.App)` to flush deferred `ctx.commands` into the app's `World`.
+pub fn plugin.flush_world_commands<W: ecs.Reflect>(mut w: W, mut ctx: plugin.PluginCtx) {
+	if !ctx.commands.is_empty() {
+		let _ = ecs.apply_commands(mut w, mut ctx.commands, ctx.tick)
+	}
+}
+
+/// Helper invoked by `@derive(plugin.App)` to upsert an optional plugin `StudioContribution`
+/// into `ExtensionRegistry` and merge its custom media entries into `MediaCatalog`.
+pub fn plugin.collect_studio_contribution(
+	contrib_opt: Option<agent.StudioContribution>,
+	mut reg: agent.ExtensionRegistry,
+	mut catalog: assets.MediaCatalog,
+) {
+	if contrib_opt is .Some(contrib) {
+		for i in 0u64..contrib.media_entries.len() {
+			catalog.upsert(contrib.media_entries[i].clone())
+		}
+		reg.upsert_contribution(contrib.clone())
+	}
+}
+
+/// Helper invoked by `@derive(plugin.App)` to route events targeting a specific plugin ID (or `"*"` broadcast).
+pub fn plugin.dispatch_events_for_plugin<P: plugin.Plugin>(
+	mut p: P,
+	events: [agent.PluginEventEnvelope],
+	mut ctx: plugin.PluginCtx,
+) -> u64 {
+	let pid = plugin.Plugin.meta(p).id
+	let handled: u64 = 0u64
+	for i in 0u64..events.len() {
+		let env = events[i]
+		if env.plugin_id == pid || env.plugin_id == "*" {
+			if plugin.Plugin.on_studio_event(mut p, env.event, mut ctx) {
+				handled += 1u64
+			}
+		}
+	}
+	handled
+}
+
+/// Generic fixed-timestep application runner driving any `@derive(plugin.App)` struct.
+pub struct plugin.AppLoop {
+	pub clock: spatial.FixedClock
+	pub ctx: plugin.PluginCtx
+	pub extensions: agent.ExtensionRegistry
+	pub media_catalog: assets.MediaCatalog
+	pub initialized: bool
+}
+
+pub fn plugin.AppLoop.new(fixed_hz: u32) -> plugin.AppLoop {
+	let hz = if fixed_hz > 0u32 { fixed_hz } else { 60u32 }
+	let fdt = 1.0f32 / hz.to_f32()
+	plugin.AppLoop {
+		clock: spatial.FixedClock.new(hz),
+		ctx: plugin.PluginCtx.new(fdt),
+		extensions: agent.ExtensionRegistry.new(),
+		media_catalog: assets.MediaCatalog.default_engine_catalog(),
+		initialized: false,
+	}
+}
+
+/// Validates and initializes all plugins on `app`. Returns the validation report.
+pub fn plugin.AppLoop.startup<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut app: A) -> plugin.ValidationReport {
+	let report = plugin.AppRunner.validate(app)
+	if report.ok {
+		plugin.AppRunner.init_all(mut app, mut lp.ctx)
+		lp.ctx.swap_messages()
+		lp.initialized = true
+	}
+	report
+}
+
+/// Advances one variable-timestep frame: drains pending Studio events, runs fixed steps via `FixedClock`,
+/// runs `update` and `post_update`, and returns the number of fixed steps executed.
+pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
+	mut lp: plugin.AppLoop,
+	mut app: A,
+	frame_dt: f32,
+	frame_input: input.InputFrame,
+	hid: input.HidKeys,
+) -> u32 {
+	lp.ctx.dt = frame_dt
+	lp.ctx.input = frame_input.clone()
+	lp.ctx.hid = hid
+
+	// Deliver queued Studio/agent events before stepping simulation
+	let pending = lp.extensions.drain_plugin_events()
+	if !pending.is_empty() {
+		let _ = plugin.AppRunner.dispatch_events_all(mut app, pending.view_of(), mut lp.ctx)
+	}
+
+	let fixed_steps: u32 = 0u32
+	if !lp.ctx.paused {
+		let steps = lp.clock.advance(frame_dt.to_f64(), 8u64)
+		fixed_steps = steps.to_u32()
+		for _ in 0u64..steps {
+			lp.ctx.tick += 1u64
+			lp.ctx.elapsed_s += lp.ctx.fixed_dt.to_f64()
+			plugin.AppRunner.step_fixed_all(mut app, mut lp.ctx)
+			lp.ctx.swap_messages()
+		}
+		plugin.AppRunner.step_update_all(mut app, mut lp.ctx)
+		lp.ctx.swap_messages()
+		plugin.AppRunner.step_post_update_all(mut app, mut lp.ctx)
+		lp.ctx.swap_messages()
+	}
+
+	// Merge any newly registered plugin media entries into the catalog
+	let new_media = std.mem.take(mut lp.ctx.media_entries)
+	for i in 0u64..new_media.len() {
+		lp.media_catalog.upsert(new_media[i].clone())
+	}
+
+	fixed_steps
+}
+
+/// Extracts render data from all active plugins into `rw`.
+pub fn plugin.AppLoop.extract<A: plugin.AppRunner>(lp: plugin.AppLoop, app: A, mut rw: render.RenderWorld) {
+	let _ = lp.initialized
+	plugin.AppRunner.extract_all(app, mut rw)
+}
+
+/// Synchronizes every plugin's `StudioContribution` into `lp.extensions` and `lp.media_catalog`.
+pub fn plugin.AppLoop.sync_studio<A: plugin.AppRunner>(mut lp: plugin.AppLoop, app: A, query: agent.StudioQuery) {
+	plugin.AppRunner.sync_studio_all(app, query, mut lp.extensions, mut lp.media_catalog)
+}
+
+/// Shuts down all plugins in reverse order.
+pub fn plugin.AppLoop.shutdown<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut app: A) {
+	plugin.AppRunner.shutdown_all(mut app, mut lp.ctx)
+	lp.initialized = false
+}
+
+// Generic helper wrappers for `@derive(plugin.App)`
+pub fn plugin.vec_new_meta() -> Vec<plugin.PluginMeta> {
+	Vec.new<plugin.PluginMeta>()
+}
+
+pub fn plugin.vec_push_meta(mut v: Vec<plugin.PluginMeta>, move item: plugin.PluginMeta) {
+	v.push(move item)
+}
+
+pub fn plugin.validate_meta_vec(v: Vec<plugin.PluginMeta>) -> plugin.ValidationReport {
+	plugin.validate_manifests(v.view_of())
+}

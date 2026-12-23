@@ -66,18 +66,164 @@ pub struct agent.ExtInvocation {
 	pub tick: u64
 }
 
-/// Mutable registry of active module extensions hosted by an engine process.
+/// Placement slot for a declarative plugin Studio contribution.
+@derive(std.Eq, std.Show, std.Json)
+pub enum agent.StudioSlot {
+	Workspace { pub tab_label: str }
+	InspectorSection { pub component_table: str }
+	DockPanel { pub dock: str }
+	ToolbarGroup
+}
+
+/// Tree item for `StudioWidget.TreeList` (skeletons, nav islands, script modules, dialogue nodes).
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.TreeItem {
+	pub id: str
+	pub label: str
+	pub depth: u32 = 0u32
+	pub badge: str = ""
+	pub selected: bool = false
+}
+
+/// Declarative, pure-data UI widget rendered natively by Bloody Studio (`pkg/ui`)
+/// and readable/actionable as JSON by coding agents.
+@derive(std.Eq, std.Show, std.Json)
+pub enum agent.StudioWidget {
+	SectionHeader { pub title: str, pub meta: str }
+	Metric { pub label: str, pub value: str, pub status: str }
+	Button { pub id: str, pub label: str, pub accent: str }
+	Toggle { pub id: str, pub label: str, pub value: bool }
+	Slider { pub id: str, pub label: str, pub value: f32, pub min: f32, pub max: f32, pub step: f32 }
+	Select { pub id: str, pub label: str, pub options: Vec<str>, pub selected_idx: u64 }
+	TextInput { pub id: str, pub label: str, pub value: str, pub placeholder: str }
+	ProgressBar { pub label: str, pub fraction: f32, pub value_text: str }
+	Sparkline { pub label: str, pub values: Vec<f32>, pub budget_line: f32, pub unit: str }
+	TreeList { pub id: str, pub items: Vec<agent.TreeItem> }
+	CodeEditor { pub id: str, pub title: str, pub source: str, pub read_only: bool }
+	PreviewImage { pub image_key: str, pub width: u32, pub height: u32, pub caption: str }
+}
+
+/// Interactive draggable handle rendered in normalized `0..1` viewport coordinates.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.ExtHandle {
+	pub id: str
+	pub x: f32
+	pub y: f32
+	pub radius: f32 = 8.0f32
+	pub label: str = ""
+	pub r: f32 = 0.96f32
+	pub g: f32 = 0.70f32
+	pub b: f32 = 0.24f32
+	pub a: f32 = 0.95f32
+}
+
+/// Full declarative Studio contribution emitted by any `caps: []` plugin.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.StudioContribution {
+	pub id: str
+	pub name: str
+	pub version: str = "0.1"
+	pub slot: agent.StudioSlot = agent.StudioSlot.DockPanel { dock: "right" }
+	pub widgets: Vec<agent.StudioWidget> = []
+	pub overlays: Vec<agent.ExtOverlay> = []
+	pub handles: Vec<agent.ExtHandle> = []
+	pub media_entries: Vec<assets.MediaAssetEntry> = []
+}
+
+/// Query passed to `plugin.Plugin.studio_view` describing current Studio selection and state.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.StudioQuery {
+	pub selected_entity: Option<ecs.Entity> = .None
+	pub selected_tables: Vec<str> = []
+	pub selected_asset: str = ""
+	pub tick: u64 = 0u64
+	pub paused: bool = false
+}
+
+/// Typed interaction sent from Bloody Studio or a coding agent back to a plugin.
+@derive(std.Eq, std.Show, std.Json)
+pub enum agent.StudioEvent {
+	Command { pub command_id: str, pub params_json: str }
+	WidgetChanged { pub widget_id: str, pub value_json: str }
+	EntitySelected { pub entity: ecs.Entity, pub table_names: Vec<str> }
+	HandleDragged { pub handle_id: str, pub nx: f32, pub ny: f32, pub dx: f32, pub dy: f32 }
+	ViewportClick { pub nx: f32, pub ny: f32, pub button: u32 }
+	AssetSelected { pub asset_path: str, pub kind: str }
+	PlayStateChanged { pub paused: bool, pub tick: u64 }
+}
+
+/// JSON-RPC payload for `studio.plugin_event`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.PluginEventEnvelope {
+	pub plugin_id: str
+	pub event: agent.StudioEvent
+	pub tick: u64 = 0u64
+}
+
+/// JSON-RPC request parameters for `studio.plugin_preview`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.PluginPreviewParams {
+	pub image_key: str
+}
+
+/// JSON-RPC result for `studio.plugin_preview`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.PluginPreviewResult {
+	pub has_image: bool = false
+	pub image_key: str = ""
+	pub format: str = "png"
+	pub width: u32 = 0u32
+	pub height: u32 = 0u32
+	pub seq: u64 = 0u64
+	pub data_b64: str = ""
+}
+
+/// Converts a legacy `StudioExtension` into a `DockPanel` `StudioContribution`.
+pub fn agent.StudioExtension.into_contribution(ext: agent.StudioExtension) -> agent.StudioContribution {
+	let widgets: Vec<agent.StudioWidget> = []
+	for i in 0..ext.metrics.len() {
+		let m = ext.metrics[i]
+		widgets.push(agent.StudioWidget.Metric { label: m.label.clone(), value: m.value.clone(), status: m.status.clone() })
+	}
+	for i in 0..ext.commands.len() {
+		let c = ext.commands[i]
+		widgets.push(agent.StudioWidget.Button { id: c.id.clone(), label: c.label.clone(), accent: c.accent.clone() })
+	}
+	agent.StudioContribution {
+		id: ext.id.clone(),
+		name: ext.name.clone(),
+		version: ext.version.clone(),
+		slot: agent.StudioSlot.DockPanel { dock: ext.dock.clone() },
+		widgets: widgets,
+		overlays: ext.overlays.clone(),
+		handles: [],
+		media_entries: [],
+	}
+}
+
+/// Mutable registry of active module extensions and rich Studio contributions hosted by an engine process.
 pub struct agent.ExtensionRegistry {
 	pub extensions: Vec<agent.StudioExtension>
 	pub pending: Vec<agent.ExtInvocation>
+	pub contributions: Vec<agent.StudioContribution>
+	pub pending_events: Vec<agent.PluginEventEnvelope>
+	pub previews: Map<str, agent.PluginPreviewResult>
 }
 
 pub fn agent.ExtensionRegistry.new() -> agent.ExtensionRegistry {
-	agent.ExtensionRegistry { extensions: [], pending: [] }
+	agent.ExtensionRegistry {
+		extensions: [],
+		pending: [],
+		contributions: [],
+		pending_events: [],
+		previews: Map.new<str, agent.PluginPreviewResult>(),
+	}
 }
 
 /// Registers a new module extension or replaces an existing extension with the same `id`.
 pub fn agent.ExtensionRegistry.upsert(mut reg: agent.ExtensionRegistry, move ext: agent.StudioExtension) {
+	let contrib = ext.into_contribution()
+	reg.upsert_contribution(move contrib)
 	for i in 0..reg.extensions.len() {
 		if reg.extensions[i].id == ext.id {
 			reg.extensions[i] = move ext
@@ -87,12 +233,56 @@ pub fn agent.ExtensionRegistry.upsert(mut reg: agent.ExtensionRegistry, move ext
 	reg.extensions.push(move ext)
 }
 
+/// Registers or replaces a full `StudioContribution` by `id` (and keeps legacy `extensions` synced for dock panels).
+pub fn agent.ExtensionRegistry.upsert_contribution(mut reg: agent.ExtensionRegistry, move contrib: agent.StudioContribution) {
+	for i in 0..reg.contributions.len() {
+		if reg.contributions[i].id == contrib.id {
+			reg.contributions[i] = move contrib
+			return ()
+		}
+	}
+	reg.contributions.push(move contrib)
+}
+
+/// Publishes a live PNG or RGBA preview image keyed by `image_key` for `studio.plugin_preview`.
+pub fn agent.ExtensionRegistry.set_plugin_preview(
+	mut reg: agent.ExtensionRegistry,
+	image_key: str,
+	format: str,
+	width: u32,
+	height: u32,
+	data_b64: str,
+) {
+	let next_seq = match reg.previews.lookup(image_key) {
+		.Some(prev) => prev.seq + 1u64,
+		.None => 1u64,
+	}
+	let _ = reg.previews.insert(
+		image_key.clone(),
+		agent.PluginPreviewResult {
+			has_image: !data_b64.is_empty(),
+			image_key: image_key.clone(),
+			format: format.clone(),
+			width: width,
+			height: height,
+			seq: next_seq,
+			data_b64: data_b64.clone(),
+		},
+	)
+}
+
 /// Drains all commands invoked by Bloody Studio or coding agents since the previous tick.
 pub fn agent.ExtensionRegistry.drain_invocations(mut reg: agent.ExtensionRegistry) -> Vec<agent.ExtInvocation> {
 	std.mem.take(mut reg.pending)
 }
 
-/// Handles `studio.extensions` and `studio.ext_invoke` JSON-RPC requests.
+/// Drains all typed `StudioEvent` envelopes queued via `studio.plugin_event` or `studio.ext_invoke`.
+pub fn agent.ExtensionRegistry.drain_plugin_events(mut reg: agent.ExtensionRegistry) -> Vec<agent.PluginEventEnvelope> {
+	std.mem.take(mut reg.pending_events)
+}
+
+/// Handles `studio.extensions`, `studio.ext_invoke`, `studio.contributions`, `studio.plugin_event`,
+/// and `studio.plugin_preview` JSON-RPC requests.
 pub fn agent.ExtensionRegistry.handle_rpc(
 	mut reg: agent.ExtensionRegistry,
 	req: agent.RpcRequest,
@@ -104,6 +294,78 @@ pub fn agent.ExtensionRegistry.handle_rpc(
 			id: req.id,
 			ok: true,
 			result_json: std.json.encode(reg.extensions),
+			error: "",
+		})
+	}
+	if req.method == "studio.contributions" {
+		return .Some(agent.RpcResponse {
+			jsonrpc: "2.0",
+			id: req.id,
+			ok: true,
+			result_json: std.json.encode(reg.contributions),
+			error: "",
+		})
+	}
+	if req.method == "studio.plugin_preview" {
+		let p = try { std.json.decode<agent.PluginPreviewParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return .Some(agent.RpcResponse {
+				jsonrpc: "2.0",
+				id: req.id,
+				ok: false,
+				result_json: "",
+				error: "bad_plugin_preview_params",
+			}),
+		}
+		let res = match reg.previews.lookup(p.image_key) {
+			.Some(found) => found,
+			.None => agent.PluginPreviewResult { has_image: false, image_key: p.image_key },
+		}
+		return .Some(agent.RpcResponse {
+			jsonrpc: "2.0",
+			id: req.id,
+			ok: true,
+			result_json: std.json.encode(res),
+			error: "",
+		})
+	}
+	if req.method == "studio.plugin_event" {
+		let env = try { std.json.decode<agent.PluginEventEnvelope>(req.params_json)? } catch {
+			std.json.Bad { .. } => return .Some(agent.RpcResponse {
+				jsonrpc: "2.0",
+				id: req.id,
+				ok: false,
+				result_json: "",
+				error: "bad_plugin_event_params",
+			}),
+		}
+		let known = env.plugin_id == "*" || for i in 0..reg.contributions.len() {
+			if reg.contributions[i].id == env.plugin_id { break true }
+		} else {
+			for j in 0..reg.extensions.len() {
+				if reg.extensions[j].id == env.plugin_id { break true }
+			} else {
+				false
+			}
+		}
+		if !known {
+			return .Some(agent.RpcResponse {
+				jsonrpc: "2.0",
+				id: req.id,
+				ok: false,
+				result_json: "",
+				error: "unknown_plugin:${env.plugin_id}",
+			})
+		}
+		reg.pending_events.push(agent.PluginEventEnvelope {
+			plugin_id: env.plugin_id.clone(),
+			event: env.event,
+			tick: tick,
+		})
+		return .Some(agent.RpcResponse {
+			jsonrpc: "2.0",
+			id: req.id,
+			ok: true,
+			result_json: "{\"queued\":true,\"plugin_id\":\"${env.plugin_id}\"}",
 			error: "",
 		})
 	}
@@ -122,7 +384,13 @@ pub fn agent.ExtensionRegistry.handle_rpc(
 				break true
 			}
 		} else {
-			false
+			for j in 0..reg.contributions.len() {
+				if reg.contributions[j].id == p.ext_id {
+					break true
+				}
+			} else {
+				false
+			}
 		}
 		if !found {
 			return .Some(agent.RpcResponse {
@@ -137,6 +405,11 @@ pub fn agent.ExtensionRegistry.handle_rpc(
 			ext_id: p.ext_id.clone(),
 			command_id: p.command_id.clone(),
 			params_json: p.params_json.clone(),
+			tick: tick,
+		})
+		reg.pending_events.push(agent.PluginEventEnvelope {
+			plugin_id: p.ext_id.clone(),
+			event: agent.StudioEvent.Command { command_id: p.command_id.clone(), params_json: p.params_json.clone() },
 			tick: tick,
 		})
 		return .Some(agent.RpcResponse {

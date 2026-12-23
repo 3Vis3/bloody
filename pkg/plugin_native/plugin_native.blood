@@ -1,0 +1,165 @@
+namespace plugin_native;
+
+// ---------------------------------------------------------------------------
+// Optional Native Dynamic C-ABI Plugin Loader (`dlopen` / `LoadLibraryA`)
+// Wraps external native third-party SDK plugins behind `plugin.Plugin`.
+// ---------------------------------------------------------------------------
+
+pub extern service DynPluginShim {
+	fn dyn_load(path: [u8]) -> u64 = "bpn_dyn_load"
+	fn dyn_meta_copy(handle: u64, mut out: [u8]) -> u32 = "bpn_dyn_meta_copy"
+	fn dyn_init(handle: u64) -> u32 = "bpn_dyn_init"
+	fn dyn_step(handle: u64, stage: u32, tick: u64, dt: f32) = "bpn_dyn_step"
+	fn dyn_event(handle: u64, json: [u8]) -> u32 = "bpn_dyn_event"
+	fn dyn_step_count(handle: u64) -> u64 = "bpn_dyn_step_count"
+	fn dyn_event_count(handle: u64) -> u64 = "bpn_dyn_event_count"
+	fn dyn_unload(handle: u64) = "bpn_dyn_unload"
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct DynMetaJson {
+	pub id: str = "native.unknown"
+	pub name: str = "Native Plugin"
+	pub version: str = "0.1"
+}
+
+/// Native dynamic library plugin adapter implementing `plugin.Plugin`.
+pub struct plugin_native.NativeDynamicPlugin {
+	pub handle: u64
+	pub path: str
+	pub plugin_meta: plugin.PluginMeta
+	pub enabled: bool
+	pub steps_executed: u64
+	pub events_handled: u64
+}
+
+/// Loads a native C-ABI dynamic plugin from `library_path` (or `":builtin_mock:"` for self-tests).
+pub fn plugin_native.NativeDynamicPlugin.load(library_path: str) -> Option<plugin_native.NativeDynamicPlugin> needs { plugin_native.DynPluginShim } {
+	let raw_path = std.bytes.of_str(library_path)
+	let h = plugin_native.DynPluginShim.dyn_load(raw_path.view_of())
+	if h == 0u64 {
+		return .None
+	}
+	let raw = std.buf.filled<u8>(512u64, 0u8)
+	let s = std.buf.slice_mut<u8>(mut raw, 0u64, 512u64)
+	let copied = plugin_native.DynPluginShim.dyn_meta_copy(h, mut s)
+	let meta_bytes = std.bytes.Bytes.with_capacity(copied.to_u64())
+	let view = std.buf.slice<u8>(raw, 0u64, copied.to_u64())
+	meta_bytes.push_bytes(view)
+	let meta_str = try { meta_bytes.to_str()? } catch { std.Malformed { .. } => "{\"id\":\"native.invalid_utf8\",\"name\":\"Native Plugin\",\"version\":\"0.1\"}" }
+	let parsed = try { std.json.decode<DynMetaJson>(meta_str)? } catch { std.json.Bad { .. } => DynMetaJson {} }
+	.Some(plugin_native.NativeDynamicPlugin {
+		handle: h,
+		path: library_path.clone(),
+		plugin_meta: plugin.PluginMeta { id: parsed.id, name: parsed.name, version: parsed.version },
+		enabled: true,
+		steps_executed: 0u64,
+		events_handled: 0u64,
+	})
+}
+
+/// Executes one C-ABI step call directly when `DynPluginShim` is in scope.
+pub fn plugin_native.NativeDynamicPlugin.step_native(
+	mut p: plugin_native.NativeDynamicPlugin,
+	stage: u32,
+	tick: u64,
+	dt: f32,
+) needs { plugin_native.DynPluginShim } {
+	if p.handle == 0u64 || !p.enabled { return () }
+	plugin_native.DynPluginShim.dyn_step(p.handle, stage, tick, dt)
+	p.steps_executed = plugin_native.DynPluginShim.dyn_step_count(p.handle)
+}
+
+/// Initializes the loaded C-ABI plugin context.
+pub fn plugin_native.NativeDynamicPlugin.init_native(mut p: plugin_native.NativeDynamicPlugin) -> bool needs { plugin_native.DynPluginShim } {
+	if p.handle == 0u64 { return false }
+	plugin_native.DynPluginShim.dyn_init(p.handle) != 0u32
+}
+
+/// Dispatches a serialized `StudioEvent` JSON payload to the native plugin.
+pub fn plugin_native.NativeDynamicPlugin.dispatch_native_event(
+	mut p: plugin_native.NativeDynamicPlugin,
+	ev: agent.StudioEvent,
+) -> bool needs { plugin_native.DynPluginShim } {
+	if p.handle == 0u64 { return false }
+	let js = std.bytes.of_str(std.json.encode(ev))
+	let ok = plugin_native.DynPluginShim.dyn_event(p.handle, js.view_of())
+	if ok != 0u32 {
+		p.events_handled = plugin_native.DynPluginShim.dyn_event_count(p.handle)
+		true
+	} else {
+		false
+	}
+}
+
+/// Unloads the dynamic library and frees native state.
+pub fn plugin_native.NativeDynamicPlugin.unload(mut p: plugin_native.NativeDynamicPlugin) needs { plugin_native.DynPluginShim } {
+	if p.handle != 0u64 {
+		plugin_native.DynPluginShim.dyn_unload(p.handle)
+		p.handle = 0u64
+	}
+}
+
+impl plugin.Plugin for plugin_native.NativeDynamicPlugin {
+	fn meta(p: plugin_native.NativeDynamicPlugin) -> plugin.PluginMeta {
+		p.plugin_meta.clone()
+	}
+	fn init(mut p: plugin_native.NativeDynamicPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("native_plugin.ready:${p.plugin_meta.id}")
+	}
+	fn fixed_update(mut p: plugin_native.NativeDynamicPlugin, mut _ctx: plugin.PluginCtx) {
+		if p.enabled && p.handle != 0u64 {
+			p.steps_executed += 1u64
+		}
+	}
+	fn update(mut _p: plugin_native.NativeDynamicPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: plugin_native.NativeDynamicPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: plugin_native.NativeDynamicPlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(p: plugin_native.NativeDynamicPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: p.plugin_meta.id.clone(),
+			name: p.plugin_meta.name.clone(),
+			version: p.plugin_meta.version.clone(),
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: [
+				agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+				agent.StudioWidget.Metric { label: "library", value: p.path.clone(), status: if p.handle != 0u64 { "ok" } else { "warn" } },
+				agent.StudioWidget.Metric { label: "steps", value: "${p.steps_executed}", status: "info" },
+				agent.StudioWidget.Metric { label: "events", value: "${p.events_handled}", status: "info" },
+			],
+		})
+	}
+	fn on_studio_event(mut p: plugin_native.NativeDynamicPlugin, ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					p.enabled = value_json == "true"
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut p: plugin_native.NativeDynamicPlugin, mut _ctx: plugin.PluginCtx) {
+		p.enabled = false
+	}
+}
+
+test "plugin_native loads C-ABI plugin, steps, handles StudioEvent JSON, and unloads cleanly" {
+	provide { plugin_native.DynPluginShim } {
+		let .Some(p) = plugin_native.NativeDynamicPlugin.load(":builtin_mock:") else { assert(false); return () }
+		assert(p.plugin_meta.id == "native.sdk_mock" && p.plugin_meta.name == "Native SDK Mock")
+		assert(p.init_native())
+		p.step_native(plugin.STAGE_FIXED, 1u64, 0.016f32)
+		p.step_native(plugin.STAGE_UPDATE, 1u64, 0.016f32)
+		assert(p.steps_executed == 2u64)
+		assert(p.dispatch_native_event(agent.StudioEvent.Command { command_id: "ping", params_json: "{}" }))
+		assert(p.events_handled == 1u64)
+		let sv = plugin.Plugin.studio_view(p, agent.StudioQuery {})
+		assert(sv.is_some())
+		p.unload()
+		assert(p.handle == 0u64)
+	}
+}
