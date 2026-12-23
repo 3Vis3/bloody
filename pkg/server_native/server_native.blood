@@ -649,7 +649,21 @@ pub layer Transport.UdpPeer(peer_id: u64, fd: std.os.Fd, remote: std.sys.SocketA
 	}
 	fn recv() -> Option<net.NetPacket> {
 		let st = server_native.UdpPeerState.new()
-		st.poll_recv(peer_id, fd, 1000u64)
+		if st.poll_recv(peer_id, fd, 1000u64) is .Some(pkt) {
+			return .Some(pkt)
+		}
+		if st.pending.is_empty() {
+			return .None
+		}
+		for attempt in 1u64..128u64 {
+			if st.poll_recv(peer_id, fd, 1000u64 + attempt) is .Some(pkt) {
+				return .Some(pkt)
+			}
+			if st.pending.is_empty() {
+				break
+			}
+		}
+		.None
 	}
 }
 
@@ -974,8 +988,17 @@ test "server_native UDP non-blocking recv returns None immediately and replicate
 		}
 
 		let client_w = ZoneWorld { entities: ecs.Entities.new(), actors: RepActor.Columns.new() }
-		provide { server_native.Transport.UdpPeer(7u64, cli_fd, srv_addr) } {
-			let .Some(pkt) = net.Transport.recv() else { assert(false); return () }
+		let cli_box = server_native.udp_peer_state_new()
+		defer server_native.udp_peer_state_drop(cli_box)
+		provide { server_native.Transport.UdpReliablePeer(7u64, cli_fd, srv_addr, cli_box) } {
+			let got_pkt: Option<net.NetPacket> = .None
+			for _ in 0u32..4096u32 {
+				if net.Transport.recv() is .Some(p) {
+					got_pkt = .Some(p)
+					break
+				}
+			}
+			let .Some(pkt) = got_pkt else { assert(false); return () }
 			assert(pkt.peer == 7u64)
 			assert(pkt.payload.len() > server_native.UDP_MAX_PAYLOAD * 3u64)
 			let .Some(raw) = net.ws_decode_binary_frame(pkt.payload.view_of()) else { assert(false); return () }
