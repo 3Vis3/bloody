@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 const port = Number(process.env.PORT || process.argv[2] || 4173);
-const wasmPath = process.env.WASM_PATH || process.argv[3] || '/tmp/bloody-proofs/brainrot_web.wasm';
+const wasmPath = process.env.WASM_PATH || process.argv[3] || '/tmp/bloody-proofs/brainrot_web_v2.wasm';
 const artDir = path.join(repoRoot, 'games/brainrot_native/assets/art');
+const webEngineDir = path.join(repoRoot, 'pkg/platform_wasm/web');
 const indexHtml = path.join(__dirname, 'index.html');
 
 const MIME = {
@@ -29,6 +30,9 @@ const server = http.createServer((req, res) => {
   } else if (urlPath.startsWith('/art/')) {
     const base = path.basename(urlPath);
     filePath = path.join(artDir, base);
+  } else if (urlPath.startsWith('/engine/')) {
+    const base = path.basename(urlPath);
+    filePath = path.join(webEngineDir, base);
   }
   if (!filePath || !fs.existsSync(filePath)) {
     res.writeHead(404, { 'Content-Type': 'text/plain' });

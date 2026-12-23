@@ -120,13 +120,12 @@ pub fn render.render_2d_swapchain_batched(rw: render.RenderWorld, mut scratch: r
 		let i: u64 = 0u64
 		while i < n {
 			let q = rw.quads_2d[i]
-			let tex = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
+			let tex = q.texture_id
 			let add = q.additive
 			let start_q = i
 			while i < n {
 				let qn = rw.quads_2d[i]
-				let tn = if qn.shape == render.SHAPE_TEXTURED { qn.texture_id } else { render.TEX_WHITE }
-				if tn != tex || qn.additive != add { break }
+				if qn.texture_id != tex || qn.additive != add { break }
 				i += 1u64
 			}
 			let first_vert = (start_q * 6u64).to_u32()

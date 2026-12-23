@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { performance } from 'node:perf_hooks';
 
-const wasmPath = process.argv[2] || '/tmp/bloody-proofs/brainrot.wasm';
+const wasmPath = process.argv[2] || '/tmp/bloody-proofs/brainrot_web_v2.wasm';
+const benchFrames = Number(process.argv[3] || 300);
 const bytes = fs.readFileSync(wasmPath);
 const mod = new WebAssembly.Module(bytes);
 const imports = WebAssembly.Module.imports(mod);
@@ -12,14 +14,36 @@ const ex = inst.exports;
 if (typeof ex.__wasm_call_ctors === 'function') ex.__wasm_call_ctors();
 assert.equal(ex.init() >>> 0, 1, 'brainrot_wasm init failed');
 
-const OP_CLEAR = 1, OP_WRITE_BUF = 2, OP_DRAW = 3, OP_DRAW_INDEXED = 4, OP_SUBMIT = 5;
+const OP_CLEAR = 1;
+const OP_WRITE_BUF = 2;
+const OP_DRAW = 3;
+const OP_DRAW_INDEXED = 4;
+const OP_SUBMIT = 5;
+const OP_SET_BLEND = 6;
+const OP_SET_TEX = 7;
+const OP_SET_SCISSOR = 8;
+const OP_DEFINE_TEX = 9;
+const OP_WRITE_TEX = 10;
 
-let lastLen = 0;
-for (let f = 0; f < 45; f++) {
-  const buttons = (f % 10 === 0 ? 1 : 0) | (f === 15 ? 2 : 0) | (f === 25 ? 4 : 0);
-  lastLen = ex.step_frame(0.7, 0.25, buttons) >>> 0;
+// Warm-up 10 frames
+for (let w = 0; w < 10; w++) {
+  ex.step_frame(0.5, 0.25, w % 4 === 0 ? 1 : 0);
 }
 
+const memBefore = ex.memory.buffer.byteLength;
+const frameTimes = new Float64Array(benchFrames);
+let lastLen = 0;
+let audioEventFrames = 0;
+
+for (let f = 0; f < benchFrames; f++) {
+  const buttons = (f % 10 === 0 ? 1 : 0) | (f % 60 === 15 ? 2 : 0) | (f % 90 === 25 ? 4 : 0);
+  const t0 = performance.now();
+  lastLen = ex.step_frame(0.7, 0.25, buttons) >>> 0;
+  frameTimes[f] = performance.now() - t0;
+  if ((ex.audio_len() >>> 0) > 0) audioEventFrames++;
+}
+
+const memAfter = ex.memory.buffer.byteLength;
 const ptr = ex.cmd_ptr() >>> 0;
 const len = ex.cmd_len() >>> 0;
 assert.equal(len, lastLen);
@@ -27,39 +51,70 @@ assert.ok(ptr > 0 && len > 64);
 
 const dv = new DataView(ex.memory.buffer, ptr, len);
 let off = 0;
-const ops = [];
 let drawVerts = 0;
+let drawCalls = 0;
+let texSwitches = 0;
+let blendSwitches = 0;
+let writeBufBytes = 0;
+let hasClear = false;
+let hasSubmit = false;
+
 while (off < len) {
   const op = dv.getUint32(off, true);
   const plen = dv.getUint32(off + 4, true);
   off += 8;
   if (op === OP_CLEAR) {
-    ops.push('CLEAR');
+    hasClear = true;
   } else if (op === OP_WRITE_BUF) {
-    ops.push(`WRITE_BUF(${dv.getUint32(off + 8, true)})`);
+    writeBufBytes += dv.getUint32(off + 8, true);
   } else if (op === OP_DRAW) {
-    const verts = dv.getUint32(off, true);
-    drawVerts += verts;
-    ops.push(`DRAW(${verts})`);
+    drawVerts += dv.getUint32(off, true);
+    drawCalls++;
   } else if (op === OP_DRAW_INDEXED) {
-    ops.push(`DRAW_INDEXED(${dv.getUint32(off, true)})`);
+    drawCalls++;
+  } else if (op === OP_SET_BLEND) {
+    blendSwitches++;
+  } else if (op === OP_SET_TEX) {
+    texSwitches++;
+  } else if (op === OP_SET_SCISSOR || op === OP_DEFINE_TEX || op === OP_WRITE_TEX) {
+    // valid pull-ABI opcodes
   } else if (op === OP_SUBMIT) {
-    ops.push('SUBMIT');
+    hasSubmit = true;
   } else {
     throw new Error(`Unknown pull-ABI opcode ${op} at offset ${off - 8}`);
   }
   off += plen;
 }
 assert.equal(off, len, 'command framing mismatch');
+assert.ok(hasClear && hasSubmit, 'missing CLEAR or SUBMIT');
 assert.ok(drawVerts >= 600, `expected rich isometric vertices, got ${drawVerts}`);
+assert.ok(drawCalls <= 45, `expected <= 45 batched draw runs, got ${drawCalls}`);
+assert.ok(audioEventFrames > 0, 'expected Audio.Wasm events during active combat');
+
+const sorted = Array.from(frameTimes).sort((a, b) => a - b);
+const sum = sorted.reduce((a, b) => a + b, 0);
+const avgMs = sum / benchFrames;
+const p95Ms = sorted[Math.min(benchFrames - 1, Math.floor(benchFrames * 0.95))];
+const p99Ms = sorted[Math.min(benchFrames - 1, Math.floor(benchFrames * 0.99))];
 
 console.log(JSON.stringify({
   wasmPath,
   wasmBytes: bytes.length,
   imports: imports.length,
-  framesStepped: 45,
+  benchFrames,
+  avgMsPerFrame: Number(avgMs.toFixed(4)),
+  p95MsPerFrame: Number(p95Ms.toFixed(4)),
+  p99MsPerFrame: Number(p99Ms.toFixed(4)),
   stage: ex.stage_num() >>> 0,
-  lastFrameCommandBytes: len,
+  drawRuns: drawCalls,
+  lastRunsExport: ex.last_runs() >>> 0,
   drawVertices: drawVerts,
-  ops,
+  texSwitches,
+  blendSwitches,
+  writeBufBytes,
+  lastFrameCommandBytes: len,
+  audioPlays: ex.audio_plays() >>> 0,
+  audioEventFrames,
+  memBytes: memAfter,
+  memDeltaBytes: memAfter - memBefore,
 }, null, 2));

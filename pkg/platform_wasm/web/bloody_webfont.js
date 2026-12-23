@@ -7,101 +7,95 @@ const ATLAS_COLS = 16;
 const ATLAS_ROWS = 6;
 const DESC_BYTES = 800;
 
-// Slot mapping: ASCII 32..126 -> slots 0..94, middle dot (U+00B7) -> slot 95
-function slotForCodePoint(cp) {
-  if (cp >= 32 && cp <= 126) return cp - 32;
-  if (cp === 0x00B7) return 95;
-  return 0;
-}
-
 /**
  * Build a proportional font atlas using Canvas2D measureText().
- * Returns { canvas, desc, cellW, cellH, cols, rows, pixelSize }.
+ * Aligns each glyph to the cell origin so render.push_text_px kerns proportionally without clipping.
  */
 export function buildWebFontAtlas({
-  family = "monospace",
-  weight = "normal",
+  family = "system-ui, sans-serif",
+  weight = "700",
   style = "normal",
-  pixelSize = 16,
-  outlinePx = 0,
-  outlineColor = "#000000",
+  pixelSize = 44,
+  outlinePx = 3,
+  outlineColor = "rgba(9, 10, 21, 0.96)",
 } = {}) {
   const fontStr = `${style} ${weight} ${pixelSize}px ${family}`;
 
-  // Measure to find cell dimensions
   const measureCanvas = document.createElement("canvas");
   const mctx = measureCanvas.getContext("2d");
   mctx.font = fontStr;
 
-  let maxAdvance = 0;
-  let maxHeight = pixelSize;
+  let maxRight = pixelSize * 0.6;
+  let maxLeft = 0;
+  let maxAscent = pixelSize * 0.82;
+  let maxDescent = pixelSize * 0.24;
   const advances = new Float32Array(GLYPH_COUNT);
   const bearings = new Float32Array(GLYPH_COUNT);
 
   for (let slot = 0; slot < GLYPH_COUNT; slot++) {
-    let ch;
-    if (slot < 95) {
-      ch = String.fromCharCode(32 + slot);
-    } else {
-      ch = "\u00B7"; // middle dot
-    }
+    const ch = slot < 95 ? String.fromCharCode(32 + slot) : "\u00B7";
     const m = mctx.measureText(ch);
     const adv = m.width;
+    const left = Math.max(0, m.actualBoundingBoxLeft || 0);
+    const right = Math.max(adv, m.actualBoundingBoxRight || adv);
+    const asc = m.actualBoundingBoxAscent || pixelSize * 0.80;
+    const desc = m.actualBoundingBoxDescent || pixelSize * 0.22;
+
     advances[slot] = adv / pixelSize;
-    bearings[slot] = (m.actualBoundingBoxLeft || 0) / pixelSize;
-    if (adv > maxAdvance) maxAdvance = adv;
-    const h = (m.actualBoundingBoxAscent || pixelSize * 0.8) + (m.actualBoundingBoxDescent || pixelSize * 0.2);
-    if (h > maxHeight) maxHeight = h;
+    bearings[slot] = left / pixelSize;
+
+    if (left > maxLeft) maxLeft = left;
+    if (right > maxRight) maxRight = right;
+    if (asc > maxAscent) maxAscent = asc;
+    if (desc > maxDescent) maxDescent = desc;
   }
 
-  const cellW = Math.ceil(maxAdvance) + outlinePx * 2 + 2;
-  const cellH = Math.ceil(maxHeight) + outlinePx * 2 + 2;
-  const atlasW = cellW * ATLAS_COLS;
-  const atlasH = cellH * ATLAS_ROWS;
+  const pad = Math.ceil(outlinePx) + 3;
+  const originX = Math.ceil(maxLeft) + pad;
+  const cellW = originX + Math.ceil(maxRight) + pad;
+  const baselineY = Math.ceil(maxAscent) + pad;
+  const cellH = baselineY + Math.ceil(maxDescent) + pad + 1;
 
   const canvas = document.createElement("canvas");
-  canvas.width = atlasW;
-  canvas.height = atlasH;
+  canvas.width = cellW * ATLAS_COLS;
+  canvas.height = cellH * ATLAS_ROWS;
   const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.font = fontStr;
+  ctx.textAlign = "left";
   ctx.textBaseline = "alphabetic";
-  ctx.fillStyle = "#ffffff";
-
-  const baselineRatio = 0.80;
-  const baselineY = cellH * baselineRatio;
+  ctx.lineJoin = "round";
+  ctx.miterLimit = 2;
 
   for (let slot = 0; slot < GLYPH_COUNT; slot++) {
-    let ch;
-    if (slot < 95) {
-      ch = String.fromCharCode(32 + slot);
-    } else {
-      ch = "\u00B7";
-    }
+    const ch = slot < 95 ? String.fromCharCode(32 + slot) : "\u00B7";
     const col = slot % ATLAS_COLS;
     const row = Math.floor(slot / ATLAS_COLS);
-    const cx = col * cellW;
-    const cy = row * cellH;
+    const gx = col * cellW + originX;
+    const gy = row * cellH + baselineY;
 
     if (outlinePx > 0) {
       ctx.strokeStyle = outlineColor;
       ctx.lineWidth = outlinePx * 2;
-      ctx.lineJoin = "round";
-      ctx.strokeText(ch, cx + cellW / 2, cy + baselineY + 1);
+      ctx.strokeText(ch, gx, gy + 1);
     }
-    ctx.fillText(ch, cx + cellW / 2, cy + baselineY);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(ch, gx, gy);
   }
 
-  // Pack 800-byte LE descriptor
+  const baselineRatio = baselineY / cellH;
+  const originXRatio = originX / cellW;
+
   const desc = new ArrayBuffer(DESC_BYTES);
   const dv = new DataView(desc);
-  dv.setUint32(0, 0, true);                    // reserved/tex_id (0 = use argument)
-  dv.setUint32(4, ATLAS_COLS, true);           // cols
-  dv.setUint32(8, ATLAS_ROWS, true);           // rows
-  dv.setFloat32(12, cellW, true);              // cell_w
-  dv.setFloat32(16, cellH, true);              // cell_h
-  dv.setFloat32(20, pixelSize, true);          // pixel_size
-  dv.setFloat32(24, baselineRatio, true);      // baseline_ratio
-  dv.setFloat32(28, 0.0, true);                // origin_x_ratio
+  dv.setUint32(0, 0, true);
+  dv.setUint32(4, ATLAS_COLS, true);
+  dv.setUint32(8, ATLAS_ROWS, true);
+  dv.setFloat32(12, cellW, true);
+  dv.setFloat32(16, cellH, true);
+  dv.setFloat32(20, pixelSize, true);
+  dv.setFloat32(24, baselineRatio, true);
+  dv.setFloat32(28, originXRatio, true);
   for (let i = 0; i < GLYPH_COUNT; i++) {
     dv.setFloat32(32 + i * 4, advances[i], true);
   }
@@ -123,16 +117,11 @@ export function buildWebFontAtlas({
 }
 
 /**
- * Write a font descriptor into Wasm linear memory.
- * @param {WebAssembly.Memory} memory
- * @param {number} ptr - Byte offset in Wasm memory
- * @param {Uint8Array} desc - 800-byte descriptor from buildWebFontAtlas
- * @param {number} texId - Texture slot id (overrides descriptor's stored id)
+ * Write an 800-byte font descriptor into Wasm linear memory.
  */
 export function writeFontDescToWasm(memory, ptr, desc, texId) {
   const u8 = new Uint8Array(memory.buffer);
   u8.set(desc, ptr);
-  // Patch tex_id at offset 0
   const dv = new DataView(memory.buffer);
   dv.setUint32(ptr, texId >>> 0, true);
 }

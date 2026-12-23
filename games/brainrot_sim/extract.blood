@@ -944,6 +944,15 @@ priv fn quad_batch_rank(q: render.Quad2D, mode: u32, atlas: brainrot_sim.ArtAtla
 		if tex == render.TEX_RADIAL_GLOW { return if q.additive { 1011u32 } else { 1010u32 } }
 		return 1020u32
 	}
+	if mode == 2u32 {
+		if tex == render.TEX_WHITE && (q.shape == render.SHAPE_CIRCLE || q.shape == render.SHAPE_RING || q.shape == render.SHAPE_DASHED_RING) {
+			return 0u32
+		}
+		if tex >= 100u32 { return 1u32 }
+		if tex == render.TEX_WHITE { return if q.additive { 3u32 } else { 2u32 } }
+		if tex == render.TEX_RADIAL_GLOW { return if q.additive { 5u32 } else { 4u32 } }
+		return 6u32
+	}
 	if tex >= 100u32 { return 0u32 }
 	if tex == render.TEX_WHITE { return if q.additive { 2u32 } else { 1u32 } }
 	if tex == render.TEX_RADIAL_GLOW { return if q.additive { 4u32 } else { 3u32 } }
@@ -1506,7 +1515,7 @@ pub fn brainrot_sim.extract_isometric_with_atlas(
 	let actor_end = rw.quads_2d.len()
 	brainrot_sim.batch_quad_range(mut rw, actor_start, actor_end, 2u32, atlas, floor_tex, cliff_tex)
 	let foreground_start = actor_start
-	while foreground_start < actor_end && brainrot_sim.quad_batch_rank(rw.quads_2d[foreground_start], 2u32, atlas, floor_tex, cliff_tex) == 0u32 {
+	while foreground_start < actor_end && brainrot_sim.quad_batch_rank(rw.quads_2d[foreground_start], 2u32, atlas, floor_tex, cliff_tex) <= 1u32 {
 		foreground_start += 1u64
 	}
 	// Pass 5 batches actor overlays with combat VFX, projectiles, and world text.
