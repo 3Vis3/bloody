@@ -488,3 +488,129 @@ test "ui_layout overflow_clip intersection, z_index hit test, UiText measurement
 	}
 	assert(saw_scissored)
 }
+
+test "ui_layout AccessKit accessibility tree building, role inference, hidden subtree pruning, diffing, actions, and JSON" {
+	let es = ecs.Entities.new()
+	let nodes = ui_layout.UiNode.Columns.new()
+	let texts = ui_layout.UiTextTable.new()
+	let states = ui_layout.UiWidgetStates.new()
+	let meta = ui_layout.A11yMetaTable.new()
+	let rel = ecs.Relation.new<ecs.ChildOf>()
+
+	let root = es.spawn()
+	let heading = es.spawn()
+	let btn = es.spawn()
+	let cb = es.spawn()
+	let slider = es.spawn()
+	let input = es.spawn()
+	let hidden_panel = es.spawn()
+	let hidden_child = es.spawn()
+	let disabled_btn = es.spawn()
+
+	nodes.insert(root, ui_layout.UiNode { dir: ui_layout.FLEX_COL, width: 600.0f32, height: 400.0f32, visible: true }, 1u64)
+	nodes.insert(heading, ui_layout.UiNode { width: 300.0f32, height: 32.0f32, visible: true }, 1u64)
+	nodes.insert(btn, ui_layout.UiNode { width: 120.0f32, height: 36.0f32, focusable: true, visible: true }, 1u64)
+	nodes.insert(cb, ui_layout.UiNode { width: 24.0f32, height: 24.0f32, focusable: true, visible: true }, 1u64)
+	nodes.insert(slider, ui_layout.UiNode { width: 200.0f32, height: 24.0f32, focusable: true, visible: true }, 1u64)
+	nodes.insert(input, ui_layout.UiNode { width: 240.0f32, height: 30.0f32, focusable: true, visible: true }, 1u64)
+	nodes.insert(hidden_panel, ui_layout.UiNode { width: 100.0f32, height: 50.0f32, visible: false }, 1u64)
+	nodes.insert(hidden_child, ui_layout.UiNode { width: 80.0f32, height: 30.0f32, focusable: true, visible: true }, 1u64)
+	nodes.insert(disabled_btn, ui_layout.UiNode { width: 100.0f32, height: 30.0f32, focusable: true, visible: true }, 1u64)
+
+	texts.insert(heading, ui_layout.UiText { text: "Audio Settings", font_size: 24.0f32 }, 1u64)
+	texts.insert(btn, ui_layout.UiText { text: "Apply", font_size: 16.0f32 }, 1u64)
+	texts.insert(cb, ui_layout.UiText { text: "Mute", font_size: 16.0f32 }, 1u64)
+
+	states.insert(btn, ui_layout.UiWidgetState { widget_kind: ui_layout.WIDGET_BUTTON, focused: true }, 1u64)
+	states.insert(cb, ui_layout.UiWidgetState.checkbox(false), 1u64)
+	states.insert(slider, ui_layout.UiWidgetState.slider(50.0f32, 0.0f32, 100.0f32), 1u64)
+	states.insert(input, ui_layout.UiWidgetState.text_input("Player1"), 1u64)
+	states.insert(disabled_btn, ui_layout.UiWidgetState { widget_kind: ui_layout.WIDGET_BUTTON, disabled: true }, 1u64)
+
+	meta.set(heading, ui_layout.A11yRole.Heading, "Audio Settings", "Top settings section", ui_layout.A11yLive.Polite)
+	meta.set(slider, ui_layout.A11yRole.Slider, "Master Volume", "Controls master gain", ui_layout.A11yLive.Off)
+
+	assert(rel.add_acyclic(heading, root, 1u64))
+	assert(rel.add_acyclic(btn, root, 1u64))
+	assert(rel.add_acyclic(cb, root, 1u64))
+	assert(rel.add_acyclic(slider, root, 1u64))
+	assert(rel.add_acyclic(input, root, 1u64))
+	assert(rel.add_acyclic(hidden_panel, root, 1u64))
+	assert(rel.add_acyclic(hidden_child, hidden_panel, 1u64))
+	assert(rel.add_acyclic(disabled_btn, root, 1u64))
+
+	let rects = ui_layout.compute_layout(nodes, rel, root, 1280.0f32, 720.0f32)
+	let tree1 = ui_layout.build_a11y_tree(nodes, rects, states, texts, meta, rel, root)
+
+	// Root window + 6 visible children = 7 nodes (hidden_panel and hidden_child are omitted!)
+	assert(tree1.root_id == root.to_u64())
+	assert(tree1.focus_id == .Some(btn.to_u64()))
+	assert(tree1.nodes.len() == 7u64)
+	assert(tree1.find_node(hidden_panel.to_u64()).is_none())
+	assert(tree1.find_node(hidden_child.to_u64()).is_none())
+
+	// Check inferred and overridden roles, labels, bounds, and widget state fields
+	let .Some(n_root) = tree1.find_node(root.to_u64()) else { assert(false); return () }
+	assert(n_root.role == ui_layout.A11yRole.Window && n_root.children.len() == 6u64)
+
+	let .Some(n_head) = tree1.find_node(heading.to_u64()) else { assert(false); return () }
+	assert(n_head.role == ui_layout.A11yRole.Heading)
+	assert(n_head.label == "Audio Settings" && n_head.description == "Top settings section")
+	assert(n_head.live == ui_layout.A11yLive.Polite)
+	assert(n_head.parent == .Some(root.to_u64()))
+
+	let .Some(n_btn) = tree1.find_node(btn.to_u64()) else { assert(false); return () }
+	assert(n_btn.role == ui_layout.A11yRole.Button && n_btn.label == "Apply" && n_btn.focused && n_btn.focusable)
+	assert(approx(n_btn.w, 120.0f32) && approx(n_btn.h, 36.0f32))
+
+	let .Some(n_cb) = tree1.find_node(cb.to_u64()) else { assert(false); return () }
+	assert(n_cb.role == ui_layout.A11yRole.Checkbox && n_cb.checked == .Some(false) && n_cb.value == "false")
+
+	let .Some(n_sl) = tree1.find_node(slider.to_u64()) else { assert(false); return () }
+	assert(n_sl.role == ui_layout.A11yRole.Slider && n_sl.label == "Master Volume")
+	assert(n_sl.numeric_value == .Some(50.0f32) && n_sl.min_value == .Some(0.0f32) && n_sl.max_value == .Some(100.0f32))
+
+	let .Some(n_in) = tree1.find_node(input.to_u64()) else { assert(false); return () }
+	assert(n_in.role == ui_layout.A11yRole.TextInput && n_in.value == "Player1")
+
+	let .Some(n_dis) = tree1.find_node(disabled_btn.to_u64()) else { assert(false); return () }
+	assert(n_dis.disabled && !n_dis.focusable)
+
+	// Dispatch assistive actions: Focus -> input, Click -> cb (toggles), SetValue -> input, Increment -> slider, disabled rejected
+	assert(!ui_layout.dispatch_a11y_action(ui_layout.A11yAction.Click, disabled_btn, mut states, 2u64))
+	assert(ui_layout.dispatch_a11y_action(ui_layout.A11yAction.Focus, input, mut states, 2u64))
+	assert(ui_layout.dispatch_a11y_action(ui_layout.A11yAction.Click, cb, mut states, 2u64))
+	assert(ui_layout.dispatch_a11y_action(ui_layout.A11yAction.SetValue("Hero42"), input, mut states, 2u64))
+	assert(ui_layout.dispatch_a11y_action(ui_layout.A11yAction.Increment, slider, mut states, 2u64))
+	assert(ui_layout.dispatch_a11y_action(ui_layout.A11yAction.Decrement, slider, mut states, 2u64))
+	assert(ui_layout.dispatch_a11y_action(ui_layout.A11yAction.Increment, slider, mut states, 2u64))
+	assert(ui_layout.dispatch_a11y_action(ui_layout.A11yAction.ScrollIntoView, slider, mut states, 2u64))
+
+	// Reveal hidden_panel (adds hidden_panel + hidden_child) and hide disabled_btn (removes disabled_btn)
+	nodes.insert(hidden_panel, ui_layout.UiNode { width: 100.0f32, height: 50.0f32, visible: true }, 2u64)
+	nodes.insert(disabled_btn, ui_layout.UiNode { width: 100.0f32, height: 30.0f32, focusable: true, visible: false }, 2u64)
+	let rects2 = ui_layout.compute_layout(nodes, rel, root, 1280.0f32, 720.0f32)
+	let tree2 = ui_layout.build_a11y_tree(nodes, rects2, states, texts, meta, rel, root)
+
+	// Diff prev -> next: verify added, updated, removed, and focus_changed!
+	let diff = ui_layout.diff_a11y_trees(tree1, tree2)
+	assert(diff.focus_changed)
+	assert(diff.focus_id == .Some(input.to_u64()))
+	assert(diff.added.len() == 2u64)   // hidden_panel + hidden_child
+	assert(diff.removed.len() == 1u64 && diff.removed[0] == disabled_btn.to_u64())
+	// Updated nodes include root (children changed), btn (unfocused), cb (checked=true), slider (60.0), input (focused + Hero42)
+	assert(diff.updated.len() >= 5u64)
+
+	let .Some(n_cb2) = tree2.find_node(cb.to_u64()) else { assert(false); return () }
+	assert(n_cb2.checked == .Some(true) && n_cb2.value == "true")
+	let .Some(n_sl2) = tree2.find_node(slider.to_u64()) else { assert(false); return () }
+	assert(n_sl2.numeric_value == .Some(60.0f32))
+	let .Some(n_in2) = tree2.find_node(input.to_u64()) else { assert(false); return () }
+	assert(n_in2.focused && n_in2.value == "Hero42")
+
+	// JSON serialization round-trip
+	let json = ui_layout.a11y_tree_to_json(tree2)
+	assert(json.len() > 50u64)
+	let decoded = std.json.decode<ui_layout.A11yTree>(json)?
+	assert(decoded == tree2)
+}

@@ -1,0 +1,559 @@
+namespace ui_layout;
+
+// ---------------------------------------------------------------------------
+// AccessKit-Style Accessibility Tree (Semantic Roles, Incremental Diffing,
+// Assistive Technology Action Dispatch, and JSON Serialization)
+// ---------------------------------------------------------------------------
+
+/// Semantic accessibility role attached to a UI node (AccessKit / ARIA aligned).
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ui_layout.A11yRole {
+	Window
+	Region
+	Button
+	Checkbox
+	Slider
+	TextInput
+	Label
+	Heading
+	List
+	ListItem
+	ScrollView
+	Image
+	Dialog
+	Generic
+}
+
+/// Live-region politeness level for dynamic announcements.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ui_layout.A11yLive {
+	Off
+	Polite
+	Assertive
+}
+
+/// Assistive technology or automated testing action dispatched against a UI entity.
+@derive(std.Eq, std.Show, std.Json)
+pub enum ui_layout.A11yAction {
+	Focus
+	Click
+	SetValue(str)
+	Increment
+	Decrement
+	ScrollIntoView
+}
+
+/// Snapshot of a single node in the AccessKit-style accessibility tree.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ui_layout.A11yNode {
+	pub id: u64 = 0u64
+	pub role: ui_layout.A11yRole = ui_layout.A11yRole.Generic
+	pub label: str = ""
+	pub value: str = ""
+	pub description: str = ""
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub w: f32 = 0.0f32
+	pub h: f32 = 0.0f32
+	pub focusable: bool = false
+	pub focused: bool = false
+	pub disabled: bool = false
+	pub checked: Option<bool> = .None
+	pub numeric_value: Option<f32> = .None
+	pub min_value: Option<f32> = .None
+	pub max_value: Option<f32> = .None
+	pub live: ui_layout.A11yLive = ui_layout.A11yLive.Off
+	pub parent: Option<u64> = .None
+	pub children: Vec<u64> = []
+}
+
+/// Metadata override attaching explicit role, label, description, and live-region mode to an entity.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ui_layout.A11yMeta {
+	pub role: ui_layout.A11yRole = ui_layout.A11yRole.Generic
+	pub label: str = ""
+	pub description: str = ""
+	pub live: ui_layout.A11yLive = ui_layout.A11yLive.Off
+}
+
+/// Table mapping raw `entity.to_u64()` IDs to semantic accessibility metadata overrides.
+pub struct ui_layout.A11yMetaTable {
+	pub entries: Map<u64, ui_layout.A11yMeta> = Map.new<u64, ui_layout.A11yMeta>()
+}
+
+pub fn ui_layout.A11yMetaTable.new() -> ui_layout.A11yMetaTable {
+	ui_layout.A11yMetaTable { entries: Map.new<u64, ui_layout.A11yMeta>() }
+}
+
+pub fn ui_layout.A11yMetaTable.set(
+	mut tbl: ui_layout.A11yMetaTable,
+	e: ecs.Entity,
+	role: ui_layout.A11yRole,
+	label: str,
+	description: str,
+	live: ui_layout.A11yLive,
+) {
+	tbl.entries.insert(
+		e.to_u64(),
+		ui_layout.A11yMeta {
+			role: role,
+			label: label.clone(),
+			description: description.clone(),
+			live: live,
+		},
+	)
+}
+
+pub fn ui_layout.A11yMetaTable.set_id(
+	mut tbl: ui_layout.A11yMetaTable,
+	id: u64,
+	role: ui_layout.A11yRole,
+	label: str,
+	description: str,
+	live: ui_layout.A11yLive,
+) {
+	tbl.entries.insert(
+		id,
+		ui_layout.A11yMeta {
+			role: role,
+			label: label.clone(),
+			description: description.clone(),
+			live: live,
+		},
+	)
+}
+
+pub fn ui_layout.A11yMetaTable.get(tbl: ui_layout.A11yMetaTable, e: ecs.Entity) -> Option<ui_layout.A11yMeta> {
+	tbl.entries.lookup(e.to_u64())
+}
+
+pub fn ui_layout.A11yMetaTable.get_id(tbl: ui_layout.A11yMetaTable, id: u64) -> Option<ui_layout.A11yMeta> {
+	tbl.entries.lookup(id)
+}
+
+pub fn ui_layout.A11yMetaTable.len(tbl: ui_layout.A11yMetaTable) -> u64 {
+	tbl.entries.len()
+}
+
+/// Complete AccessKit-style accessibility tree snapshot.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ui_layout.A11yTree {
+	pub root_id: u64 = 0u64
+	pub focus_id: Option<u64> = .None
+	pub nodes: Vec<ui_layout.A11yNode> = []
+}
+
+/// Incremental tree update produced by `ui_layout.diff_a11y_trees`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ui_layout.A11yTreeUpdate {
+	pub added: Vec<ui_layout.A11yNode> = []
+	pub updated: Vec<ui_layout.A11yNode> = []
+	pub removed: Vec<u64> = []
+	pub focus_changed: bool = false
+	pub focus_id: Option<u64> = .None
+}
+
+pub fn ui_layout.A11yTree.find_node(tree: ui_layout.A11yTree, id: u64) -> Option<ui_layout.A11yNode> {
+	for i in 0..tree.nodes.len() {
+		if tree.nodes[i].id == id {
+			return .Some(tree.nodes[i].clone())
+		}
+	}
+	.None
+}
+
+priv fn infer_a11y_role(
+	is_root: bool,
+	node: ui_layout.UiNode,
+	st_opt: Option<ui_layout.UiWidgetState>,
+	has_text: bool,
+	meta_opt: Option<ui_layout.A11yMeta>,
+) -> ui_layout.A11yRole {
+	if meta_opt is .Some(m) {
+		return m.role
+	}
+	if st_opt is .Some(st) {
+		if st.widget_kind == ui_layout.WIDGET_BUTTON { return ui_layout.A11yRole.Button }
+		if st.widget_kind == ui_layout.WIDGET_CHECKBOX { return ui_layout.A11yRole.Checkbox }
+		if st.widget_kind == ui_layout.WIDGET_SLIDER { return ui_layout.A11yRole.Slider }
+		if st.widget_kind == ui_layout.WIDGET_TEXT_INPUT { return ui_layout.A11yRole.TextInput }
+	}
+	if is_root { return ui_layout.A11yRole.Window }
+	if has_text { return ui_layout.A11yRole.Label }
+	if node.overflow_clip || node.scroll_x != 0.0f32 || node.scroll_y != 0.0f32 {
+		return ui_layout.A11yRole.ScrollView
+	}
+	ui_layout.A11yRole.Generic
+}
+
+priv fn build_a11y_dfs(
+	nodes: ui_layout.UiNode.Columns,
+	rects: ui_layout.UiRect.Columns,
+	states: ui_layout.UiWidgetStates,
+	texts: ui_layout.UiTextTable,
+	meta: ui_layout.A11yMetaTable,
+	rel: ecs.Relation<ecs.ChildOf>,
+	e: ecs.Entity,
+	parent_id: Option<u64>,
+	is_root: bool,
+	depth: u32,
+	mut out_nodes: Vec<ui_layout.A11yNode>,
+	mut focus_out: Option<u64>,
+) {
+	if depth >= 64u32 {
+		return ()
+	}
+	let .Some(ui_node) = nodes.get(e) else {
+		return ()
+	}
+	if !ui_node.visible {
+		return ()
+	}
+
+	let id = e.to_u64()
+	let st_opt = states.get(e)
+	let txt_opt = texts.get(e)
+	let meta_opt = meta.get_id(id)
+	let has_text = txt_opt.is_some()
+
+	let role = infer_a11y_role(is_root, ui_node, st_opt, has_text, meta_opt)
+
+	let label = match meta_opt {
+		.Some(m) => {
+			if m.label.len() > 0u64 {
+				m.label.clone()
+			} else {
+				match txt_opt {
+					.Some(t) => t.text.clone(),
+					.None => "",
+				}
+			}
+		}
+		.None => match txt_opt {
+			.Some(t) => t.text.clone(),
+			.None => "",
+		}
+	}
+
+	let description = match meta_opt {
+		.Some(m) => m.description.clone(),
+		.None => "",
+	}
+
+	let live = match meta_opt {
+		.Some(m) => m.live,
+		.None => ui_layout.A11yLive.Off,
+	}
+
+	let (bx, by, bw, bh) = match rects.get(e) {
+		.Some(r) => (r.x, r.y, r.w, r.h),
+		.None => (0.0f32, 0.0f32, ui_node.width, ui_node.height),
+	}
+
+	let disabled = match st_opt {
+		.Some(st) => st.disabled,
+		.None => false,
+	}
+	let focused = match st_opt {
+		.Some(st) => st.focused && !st.disabled,
+		.None => false,
+	}
+	if focused {
+		focus_out = .Some(id)
+	}
+	let focusable = ui_node.focusable && !disabled
+
+	let checked: Option<bool> = match st_opt {
+		.Some(st) => {
+			if st.widget_kind == ui_layout.WIDGET_CHECKBOX || role == ui_layout.A11yRole.Checkbox {
+				.Some(st.checked)
+			} else {
+				.None
+			}
+		}
+		.None => .None,
+	}
+
+	let (numeric_value, min_value, max_value): (Option<f32>, Option<f32>, Option<f32>) = match st_opt {
+		.Some(st) => {
+			if st.widget_kind == ui_layout.WIDGET_SLIDER || role == ui_layout.A11yRole.Slider {
+				(.Some(st.slider_value), .Some(st.slider_min), .Some(st.slider_max))
+			} else {
+				(.None, .None, .None)
+			}
+		}
+		.None => (.None, .None, .None),
+	}
+
+	let value = match st_opt {
+		.Some(st) => {
+			if st.widget_kind == ui_layout.WIDGET_TEXT_INPUT {
+				st.text.clone()
+			} else if st.widget_kind == ui_layout.WIDGET_SLIDER {
+				"${st.slider_value}"
+			} else if st.widget_kind == ui_layout.WIDGET_CHECKBOX {
+				if st.checked { "true" } else { "false" }
+			} else {
+				""
+			}
+		}
+		.None => "",
+	}
+
+	// Collect visible direct children in ChildOf order
+	let raw_kids = rel.subjects_of(e)
+	let vis_kids: Vec<ecs.Entity> = []
+	let child_ids: Vec<u64> = []
+	for i in 0..raw_kids.len() {
+		let kid = raw_kids[i]
+		if nodes.get(kid) is .Some(kn) {
+			if kn.visible {
+				vis_kids.push(kid)
+				child_ids.push(kid.to_u64())
+			}
+		}
+	}
+
+	out_nodes.push(ui_layout.A11yNode {
+		id: id,
+		role: role,
+		label: label,
+		value: value,
+		description: description,
+		x: bx,
+		y: by,
+		w: bw,
+		h: bh,
+		focusable: focusable,
+		focused: focused,
+		disabled: disabled,
+		checked: checked,
+		numeric_value: numeric_value,
+		min_value: min_value,
+		max_value: max_value,
+		live: live,
+		parent: parent_id,
+		children: child_ids,
+	})
+
+	for i in 0..vis_kids.len() {
+		build_a11y_dfs(
+			nodes, rects, states, texts, meta, rel,
+			vis_kids[i], .Some(id), false, depth + 1u32,
+			mut out_nodes, mut focus_out,
+		)
+	}
+}
+
+/// Walks the live `ChildOf` UI hierarchy starting at `root_entity` and builds an AccessKit-style
+/// accessibility tree, inferring roles from `UiWidgetStates`/`UiTextTable`, syncing bounds/focus/values,
+/// and omitting `visible == false` subtrees.
+pub fn ui_layout.build_a11y_tree(
+	nodes: ui_layout.UiNode.Columns,
+	rects: ui_layout.UiRect.Columns,
+	states: ui_layout.UiWidgetStates,
+	texts: ui_layout.UiTextTable,
+	meta: ui_layout.A11yMetaTable,
+	rel: ecs.Relation<ecs.ChildOf>,
+	root_entity: ecs.Entity,
+) -> ui_layout.A11yTree {
+	let out_nodes: Vec<ui_layout.A11yNode> = []
+	let focus_id: Option<u64> = .None
+	build_a11y_dfs(
+		nodes, rects, states, texts, meta, rel,
+		root_entity, .None, true, 0u32,
+		mut out_nodes, mut focus_id,
+	)
+	ui_layout.A11yTree {
+		root_id: root_entity.to_u64(),
+		focus_id: focus_id,
+		nodes: out_nodes,
+	}
+}
+
+/// Computes an incremental AccessKit-style update (`added`, `updated`, `removed`, `focus_changed`)
+/// between two `A11yTree` snapshots.
+pub fn ui_layout.diff_a11y_trees(
+	prev: ui_layout.A11yTree,
+	next: ui_layout.A11yTree,
+) -> ui_layout.A11yTreeUpdate {
+	let prev_idx = Map.new<u64, u64>()
+	for i in 0..prev.nodes.len() {
+		prev_idx.insert(prev.nodes[i].id, i)
+	}
+
+	let next_idx = Map.new<u64, u64>()
+	let added: Vec<ui_layout.A11yNode> = []
+	let updated: Vec<ui_layout.A11yNode> = []
+
+	for i in 0..next.nodes.len() {
+		let cur = next.nodes[i]
+		next_idx.insert(cur.id, i)
+		match prev_idx.lookup(cur.id) {
+			.None => added.push(cur.clone()),
+			.Some(pi) => {
+				if prev.nodes[pi] != cur {
+					updated.push(cur.clone())
+				}
+			}
+		}
+	}
+
+	let removed: Vec<u64> = []
+	for i in 0..prev.nodes.len() {
+		let pid = prev.nodes[i].id
+		if next_idx.lookup(pid).is_none() {
+			removed.push(pid)
+		}
+	}
+
+	ui_layout.A11yTreeUpdate {
+		added: added,
+		updated: updated,
+		removed: removed,
+		focus_changed: prev.focus_id != next.focus_id,
+		focus_id: next.focus_id,
+	}
+}
+
+priv fn parse_decimal_f32(s: str) -> Option<f32> {
+	let bytes = std.bytes.of_str(s)
+	let n = bytes.len()
+	if n == 0u64 { return .None }
+	let i: u64 = 0u64
+	while i < n && bytes[i] == 32u8 { i += 1u64 }
+	if i >= n { return .None }
+
+	let neg = false
+	if bytes[i] == 45u8 {
+		neg = true
+		i += 1u64
+	} else if bytes[i] == 43u8 {
+		i += 1u64
+	}
+
+	let saw_digit = false
+	let int_part = 0.0f32
+	while i < n && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+		saw_digit = true
+		int_part = int_part * 10.0f32 + (bytes[i] - 48u8).to_f32()
+		i += 1u64
+	}
+
+	let frac_part = 0.0f32
+	let frac_scale = 0.1f32
+	if i < n && bytes[i] == 46u8 {
+		i += 1u64
+		while i < n && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+			saw_digit = true
+			frac_part = frac_part + (bytes[i] - 48u8).to_f32() * frac_scale
+			frac_scale = frac_scale * 0.1f32
+			i += 1u64
+		}
+	}
+
+	if !saw_digit { return .None }
+	let res = int_part + frac_part
+	.Some(if neg { -res } else { res })
+}
+
+/// Dispatches an assistive technology action (`Focus`, `Click`, `SetValue`, `Increment`, `Decrement`,
+/// `ScrollIntoView`) against `target_entity` in `states`. Returns `true` if handled.
+pub fn ui_layout.dispatch_a11y_action(
+	action: ui_layout.A11yAction,
+	target_entity: ecs.Entity,
+	mut states: ui_layout.UiWidgetStates,
+	tick: u64,
+) -> bool {
+	let .Some(row) = states.row_of(target_entity) else {
+		return false
+	}
+	if states.disabled[row] {
+		return false
+	}
+
+	match action {
+		ui_layout.A11yAction.Focus => {
+			for i in 0..states.len() {
+				states.focused[i] = false
+			}
+			states.focused[row] = true
+			states.mark_changed(tick)
+			true
+		}
+		ui_layout.A11yAction.Click => {
+			states.clicked[row] = true
+			if states.widget_kind[row] == ui_layout.WIDGET_CHECKBOX {
+				states.checked[row] = !states.checked[row]
+			}
+			states.mark_changed(tick)
+			true
+		}
+		ui_layout.A11yAction.SetValue(val) => {
+			let kind = states.widget_kind[row]
+			if kind == ui_layout.WIDGET_TEXT_INPUT {
+				let cp_count: u64 = 0u64
+				for _ in val.chars() {
+					cp_count += 1u64
+				}
+				states.text[row] = val.clone()
+				states.cursor[row] = cp_count
+				states.mark_changed(tick)
+				true
+			} else if kind == ui_layout.WIDGET_CHECKBOX {
+				if val == "true" || val == "1" {
+					states.checked[row] = true
+					states.mark_changed(tick)
+					true
+				} else if val == "false" || val == "0" {
+					states.checked[row] = false
+					states.mark_changed(tick)
+					true
+				} else {
+					false
+				}
+			} else if kind == ui_layout.WIDGET_SLIDER {
+				if parse_decimal_f32(val) is .Some(num) {
+					states.slider_value[row] = std.f32.clamp(num, states.slider_min[row], states.slider_max[row])
+					states.mark_changed(tick)
+					true
+				} else {
+					false
+				}
+			} else {
+				false
+			}
+		}
+		ui_layout.A11yAction.Increment => {
+			if states.widget_kind[row] != ui_layout.WIDGET_SLIDER {
+				return false
+			}
+			let mn = states.slider_min[row]
+			let mx = states.slider_max[row]
+			let step = if mx > mn { (mx - mn) * 0.1f32 } else { 0.1f32 }
+			states.slider_value[row] = std.f32.clamp(states.slider_value[row] + step, mn, mx)
+			states.mark_changed(tick)
+			true
+		}
+		ui_layout.A11yAction.Decrement => {
+			if states.widget_kind[row] != ui_layout.WIDGET_SLIDER {
+				return false
+			}
+			let mn = states.slider_min[row]
+			let mx = states.slider_max[row]
+			let step = if mx > mn { (mx - mn) * 0.1f32 } else { 0.1f32 }
+			states.slider_value[row] = std.f32.clamp(states.slider_value[row] - step, mn, mx)
+			states.mark_changed(tick)
+			true
+		}
+		ui_layout.A11yAction.ScrollIntoView => {
+			states.mark_changed(tick)
+			true
+		}
+	}
+}
+
+/// Serializes an `A11yTree` snapshot to JSON for external screen-reader bridges or Studio inspection.
+pub fn ui_layout.a11y_tree_to_json(tree: ui_layout.A11yTree) -> str {
+	std.json.encode(tree)
+}

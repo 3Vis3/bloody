@@ -238,6 +238,73 @@ priv fn slot_bearing_x(font: render.FontAtlas, slot: u32) -> f32 {
 	}
 }
 
+priv fn ascii_slot_metrics(font: render.FontAtlas, slot: u32) -> render.GlyphMetrics {
+	let atlas_w = font.cols.to_f32() * font.cell_w
+	let atlas_h = font.rows.to_f32() * font.cell_h
+	let eps_u = if atlas_w > 0.0f32 { 0.5f32 / atlas_w } else { 0.0f32 }
+	let eps_v = if atlas_h > 0.0f32 { 0.5f32 / atlas_h } else { 0.0f32 }
+	let inv_cols = if font.cols > 0u32 { 1.0f32 / font.cols.to_f32() } else { 1.0f32 }
+	let inv_rows = if font.rows > 0u32 { 1.0f32 / font.rows.to_f32() } else { 1.0f32 }
+	let col = if font.cols > 0u32 { (slot % font.cols).to_f32() } else { 0.0f32 }
+	let row = if font.cols > 0u32 { (slot / font.cols).to_f32() } else { 0.0f32 }
+	let scale_inv = if font.pixel_size > 0.0f32 { 1.0f32 / font.pixel_size } else { 1.0f32 }
+	render.GlyphMetrics {
+		u0: col * inv_cols + eps_u,
+		v0: row * inv_rows + eps_v,
+		u1: (col + 1.0f32) * inv_cols - eps_u,
+		v1: (row + 1.0f32) * inv_rows - eps_v,
+		advance: slot_advance(font, slot),
+		bearing_x: slot_bearing_x(font, slot),
+		bearing_y: 0.0f32,
+		width_ratio: font.cell_w * scale_inv,
+		height_ratio: font.cell_h * scale_inv,
+		tex_id: font.tex_id,
+	}
+}
+
+/// Resolves metrics for `cp` if this `FontAtlas` explicitly contains it (either via
+/// `unicode_glyphs` or as printable ASCII `32..=126` on a valid proportional atlas).
+pub fn render.FontAtlas.resolve_glyph_metrics(font: render.FontAtlas, cp: u32) -> Option<render.GlyphMetrics> {
+	if font.unicode_glyphs.lookup(cp) is .Some(gm) {
+		let tex = if gm.tex_id != 0u32 { gm.tex_id } else { font.tex_id }
+		return .Some(render.GlyphMetrics {
+			u0: gm.u0,
+			v0: gm.v0,
+			u1: gm.u1,
+			v1: gm.v1,
+			advance: gm.advance,
+			bearing_x: gm.bearing_x,
+			bearing_y: gm.bearing_y,
+			width_ratio: gm.width_ratio,
+			height_ratio: gm.height_ratio,
+			tex_id: tex,
+		})
+	}
+	if font.valid && cp >= 32u32 && cp <= 126u32 {
+		return .Some(ascii_slot_metrics(font, cp - 32u32))
+	}
+	.None
+}
+
+/// Returns fallback glyph metrics for `cp` when no font in a fallback chain explicitly defines it.
+pub fn render.FontAtlas.default_glyph_metrics(font: render.FontAtlas, cp: u32) -> render.GlyphMetrics {
+	if font.valid {
+		return ascii_slot_metrics(font, glyph_slot(cp))
+	}
+	render.GlyphMetrics {
+		u0: 0.0f32,
+		v0: 0.0f32,
+		u1: 1.0f32,
+		v1: 1.0f32,
+		advance: 0.62f32,
+		bearing_x: 0.0f32,
+		bearing_y: 0.0f32,
+		width_ratio: 0.62f32,
+		height_ratio: 1.0f32,
+		tex_id: font.tex_id,
+	}
+}
+
 priv fn glyph_advance_px(font: render.FontAtlas, cp: u32, height_px: f32) -> f32 {
 	if font.unicode_glyphs.lookup(cp) is .Some(gm) {
 		return gm.advance * height_px
@@ -745,6 +812,120 @@ pub fn render.push_text_wrapped_px(
 	render.push_text_wrapped_aligned_px(
 		mut rw, font, x_px, y_px, max_w_px, height_px, line_step_px, render.TEXT_ALIGN_LEFT, text, color, view_w, view_h,
 	)
+}
+
+/// Measures the total horizontal advance width in pixels of a slice of shaped glyphs.
+pub fn render.measure_shaped_glyphs_px(glyphs: [render.ShapedGlyph]) -> f32 {
+	let total = 0.0f32
+	for i in 0..glyphs.len() {
+		total = total + glyphs[i].x_advance
+	}
+	total
+}
+
+/// Renders shaped glyphs from a multi-font fallback chain in screen pixels.
+/// Color emoji glyphs are emitted with white RGB tint (`(1, 1, 1, color.a)`) to preserve
+/// their original RGBA palette; regular glyphs are tinted with `color`.
+pub fn render.push_shaped_text_px(
+	mut rw: render.RenderWorld,
+	chain: render.FontFallbackChain,
+	x: f32,
+	y: f32,
+	font_size: f32,
+	align: u32,
+	glyphs: [render.ShapedGlyph],
+	color: render.Color,
+	view_w: f32,
+	view_h: f32,
+) {
+	if glyphs.len() == 0u64 {
+		return ()
+	}
+	let total_w = render.measure_shaped_glyphs_px(glyphs)
+	let start_x = if align == render.TEXT_ALIGN_CENTER {
+		x - total_w * 0.5f32
+	} else if align == render.TEXT_ALIGN_RIGHT {
+		x - total_w
+	} else {
+		x
+	}
+
+	let pen_x = start_x
+	let n_fonts = chain.fonts.len()
+
+	for i in 0..glyphs.len() {
+		let g = glyphs[i]
+		let cp = g.cp
+		let is_ws = cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 0x00A0u32 || cp == 0x3000u32 || cp == 0x00ADu32
+		if !is_ws {
+			let tint = if g.is_color_emoji {
+				render.Color.rgba(1.0f32, 1.0f32, 1.0f32, color.a)
+			} else {
+				color
+			}
+			if g.font_idx < n_fonts {
+				let font = chain.fonts[g.font_idx]
+				if font.unicode_glyphs.lookup(cp) is .Some(gm) {
+					let qx0 = pen_x + g.x_offset
+					let qy0 = y + g.y_offset
+					let qx1 = qx0 + gm.width_ratio * font_size
+					let qy1 = qy0 + gm.height_ratio * font_size
+					let tex = if gm.tex_id != 0u32 { gm.tex_id } else { font.tex_id }
+					let (nx0, ny0) = ui_px_to_ndc(qx0, qy0, view_w, view_h)
+					let (nx1, ny1) = ui_px_to_ndc(qx1, qy0, view_w, view_h)
+					let (nx2, ny2) = ui_px_to_ndc(qx1, qy1, view_w, view_h)
+					let (nx3, ny3) = ui_px_to_ndc(qx0, qy1, view_w, view_h)
+					rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, tex, gm.u0, gm.v0, gm.u1, gm.v1, tint, false)
+				} else if font.valid {
+					let slot = glyph_slot(cp)
+					if slot > 0u32 {
+						let scale = font_size / font.pixel_size
+						let quad_w = font.cell_w * scale
+						let quad_h = font.cell_h * scale
+						let origin_x_px = font.cell_w * font.origin_x_ratio * scale
+						let baseline_cell_px = font.cell_h * font.baseline_ratio
+						let cell_top_y = y + g.y_offset - (baseline_cell_px - font.pixel_size * 0.80f32) * scale
+
+						let atlas_w = font.cols.to_f32() * font.cell_w
+						let atlas_h = font.rows.to_f32() * font.cell_h
+						let eps_u = 0.5f32 / atlas_w
+						let eps_v = 0.5f32 / atlas_h
+						let inv_cols = 1.0f32 / font.cols.to_f32()
+						let inv_rows = 1.0f32 / font.rows.to_f32()
+						let col = (slot % font.cols).to_f32()
+						let row = (slot / font.cols).to_f32()
+						let u0 = col * inv_cols + eps_u
+						let u1 = (col + 1.0f32) * inv_cols - eps_u
+						let v0 = row * inv_rows + eps_v
+						let v1 = (row + 1.0f32) * inv_rows - eps_v
+
+						let qx0 = pen_x + g.x_offset - origin_x_px
+						let qy0 = cell_top_y
+						let qx1 = qx0 + quad_w
+						let qy1 = qy0 + quad_h
+						let (nx0, ny0) = ui_px_to_ndc(qx0, qy0, view_w, view_h)
+						let (nx1, ny1) = ui_px_to_ndc(qx1, qy0, view_w, view_h)
+						let (nx2, ny2) = ui_px_to_ndc(qx1, qy1, view_w, view_h)
+						let (nx3, ny3) = ui_px_to_ndc(qx0, qy1, view_w, view_h)
+						rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, font.tex_id, u0, v0, u1, v1, tint, false)
+					}
+				} else {
+					let cw_px = font_size * 0.62f32
+					let one: Vec<u32> = [cp]
+					let s = codepoints_to_str(one.view_of(), 0u64, 1u64)
+					let (nx, ny) = ui_px_to_ndc(pen_x + g.x_offset, y + g.y_offset, view_w, view_h)
+					rw.push_text_2d(nx, ny, cw_px / (view_w * 0.5f32), font_size / (view_h * 0.5f32), s, tint)
+				}
+			} else {
+				let cw_px = font_size * 0.62f32
+				let one: Vec<u32> = [cp]
+				let s = codepoints_to_str(one.view_of(), 0u64, 1u64)
+				let (nx, ny) = ui_px_to_ndc(pen_x + g.x_offset, y + g.y_offset, view_w, view_h)
+				rw.push_text_2d(nx, ny, cw_px / (view_w * 0.5f32), font_size / (view_h * 0.5f32), s, tint)
+			}
+		}
+		pen_x = pen_x + g.x_advance
+	}
 }
 
 priv fn push_rect_px(mut rw: render.RenderWorld, x: f32, y: f32, w: f32, h: f32, color: render.Color, view_w: f32, view_h: f32) {

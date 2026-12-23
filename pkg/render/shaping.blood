@@ -1,0 +1,1427 @@
+namespace render;
+
+// ---------------------------------------------------------------------------
+// Complex Text Shaping: UTF-8 Decoding, UAX #9 BiDi, Arabic Contextual Joining,
+// OpenType-Style Ligatures & Mark Attachment, UAX #14 Line Breaking, and
+// Multi-Font / Color Emoji Fallback Chains
+// ---------------------------------------------------------------------------
+
+/// Unicode Bidirectional Algorithm (UAX #9) character class.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum render.BidiClass {
+	Ltr
+	Rtl
+	ArabicLetter
+	EuropeanNum
+	ArabicNum
+	Whitespace
+	Neutral
+}
+
+/// Paragraph base reading direction for BiDi resolution.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum render.BaseDirection {
+	Ltr
+	Rtl
+	Auto
+}
+
+/// Visual directional run produced by `render.reorder_bidi`.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct render.BidiRun {
+	pub start: u64
+	pub len: u64
+	pub level: u8
+	pub is_rtl: bool
+}
+
+/// Single GSUB-style multi-codepoint ligature rule.
+@derive(std.Eq, std.Show, std.Json)
+pub struct render.LigatureRule {
+	pub input: Vec<u32>
+	pub output: u32
+}
+
+/// Collection of OpenType-style ligature substitution rules.
+@derive(std.Eq, std.Show, std.Json)
+pub struct render.LigatureTable {
+	pub rules: Vec<render.LigatureRule> = []
+}
+
+/// Multi-font fallback chain ordered by priority (e.g. Primary -> CJK -> Color Emoji -> Fallback).
+pub struct render.FontFallbackChain {
+	pub fonts: Vec<render.FontAtlas> = []
+	pub color_emoji_flags: Vec<bool> = []
+}
+
+/// Positioned glyph emitted by `render.shape_text` and consumed by `render.push_shaped_text_px`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct render.ShapedGlyph {
+	pub cp: u32
+	pub font_idx: u64
+	pub x_offset: f32
+	pub y_offset: f32
+	pub x_advance: f32
+	pub is_color_emoji: bool
+	pub cluster: u32
+}
+
+// ---------------------------------------------------------------------------
+// 1. Full 1..4-byte UTF-8 Decoder & Script / BiDi Classification
+// ---------------------------------------------------------------------------
+
+/// Decodes a UTF-8 string into Unicode scalar values (`u32`), handling 1..4 byte sequences
+/// across ASCII, BMP, Arabic, Hebrew, CJK, and supplementary planes (including Emoji `U+1F000..U+1FAFF`).
+pub fn render.decode_utf8_codepoints(s: str) -> Vec<u32> {
+	let bytes = std.bytes.of_str(s)
+	let n = bytes.len()
+	let out: Vec<u32> = Vec.with_capacity<u32>(n)
+	let i: u64 = 0u64
+
+	while i < n {
+		let b0 = bytes[i].to_u32()
+		if b0 < 0x80u32 {
+			out.push(b0)
+			i += 1u64
+		} else if (b0 & 0xE0u32) == 0xC0u32 {
+			if i + 1u64 < n {
+				let b1 = bytes[i + 1u64].to_u32()
+				if (b1 & 0xC0u32) == 0x80u32 {
+					let cp = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+					if cp >= 0x80u32 {
+						out.push(cp)
+					} else {
+						out.push(0xFFFDu32)
+					}
+					i += 2u64
+				} else {
+					out.push(0xFFFDu32)
+					i += 1u64
+				}
+			} else {
+				out.push(0xFFFDu32)
+				i += 1u64
+			}
+		} else if (b0 & 0xF0u32) == 0xE0u32 {
+			if i + 2u64 < n {
+				let b1 = bytes[i + 1u64].to_u32()
+				let b2 = bytes[i + 2u64].to_u32()
+				if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 {
+					let cp = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+					if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+						out.push(cp)
+					} else {
+						out.push(0xFFFDu32)
+					}
+					i += 3u64
+				} else {
+					out.push(0xFFFDu32)
+					i += 1u64
+				}
+			} else {
+				out.push(0xFFFDu32)
+				i += 1u64
+			}
+		} else if (b0 & 0xF8u32) == 0xF0u32 {
+			if i + 3u64 < n {
+				let b1 = bytes[i + 1u64].to_u32()
+				let b2 = bytes[i + 2u64].to_u32()
+				let b3 = bytes[i + 3u64].to_u32()
+				if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 && (b3 & 0xC0u32) == 0x80u32 {
+					let cp = ((b0 & 0x07u32) << 18u32)
+						| ((b1 & 0x3Fu32) << 12u32)
+						| ((b2 & 0x3Fu32) << 6u32)
+						| (b3 & 0x3Fu32)
+					if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+						out.push(cp)
+					} else {
+						out.push(0xFFFDu32)
+					}
+					i += 4u64
+				} else {
+					out.push(0xFFFDu32)
+					i += 1u64
+				}
+			} else {
+				out.push(0xFFFDu32)
+				i += 1u64
+			}
+		} else {
+			out.push(0xFFFDu32)
+			i += 1u64
+		}
+	}
+	out
+}
+
+/// Returns `true` if `cp` is a non-spacing combining mark (Latin diacritics `U+0300..U+036F`,
+/// Arabic harakat `U+064B..U+065F`, Hebrew niqqud `U+0591..U+05C7`, and related combining blocks).
+pub fn render.is_combining_mark(cp: u32) -> bool {
+	if cp >= 0x0300u32 && cp <= 0x036Fu32 { return true }
+	if cp >= 0x0591u32 && cp <= 0x05C7u32 { return true }
+	if cp >= 0x064Bu32 && cp <= 0x065Fu32 { return true }
+	if cp == 0x0670u32 { return true }
+	if cp >= 0x0610u32 && cp <= 0x061Au32 { return true }
+	if cp >= 0x06D6u32 && cp <= 0x06EDu32 { return true }
+	if cp >= 0x1AB0u32 && cp <= 0x1AFFu32 { return true }
+	if cp >= 0x1DC0u32 && cp <= 0x1DFFu32 { return true }
+	if cp >= 0x20D0u32 && cp <= 0x20FFu32 { return true }
+	if cp >= 0xFE20u32 && cp <= 0xFE2Fu32 { return true }
+	false
+}
+
+/// Classifies a Unicode codepoint into its UAX #9 BiDi category.
+pub fn render.classify_bidi(cp: u32) -> render.BidiClass {
+	// Whitespace and line separators
+	if cp == 0x0020u32 || cp == 0x0009u32 || cp == 0x000Au32 || cp == 0x000Cu32 || cp == 0x000Du32
+		|| cp == 0x0085u32 || cp == 0x00A0u32 || cp == 0x1680u32
+		|| (cp >= 0x2000u32 && cp <= 0x200Au32)
+		|| cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 {
+		return render.BidiClass.Whitespace
+	}
+
+	// European digits
+	if (cp >= 0x0030u32 && cp <= 0x0039u32) || (cp >= 0xFF10u32 && cp <= 0xFF19u32) {
+		return render.BidiClass.EuropeanNum
+	}
+
+	// Arabic-Indic and Extended Arabic-Indic digits
+	if (cp >= 0x0660u32 && cp <= 0x0669u32) || (cp >= 0x06F0u32 && cp <= 0x06F9u32)
+		|| cp == 0x066Bu32 || cp == 0x066Cu32 {
+		return render.BidiClass.ArabicNum
+	}
+
+	// Non-spacing combining marks are transparent/neutral for BiDi resolution
+	if render.is_combining_mark(cp) {
+		return render.BidiClass.Neutral
+	}
+
+	// Explicit directional marks
+	if cp == 0x200Eu32 { return render.BidiClass.Ltr }
+	if cp == 0x200Fu32 { return render.BidiClass.Rtl }
+
+	// Arabic letters and Presentation Forms A/B
+	if (cp >= 0x0600u32 && cp <= 0x06FFu32)
+		|| (cp >= 0x0750u32 && cp <= 0x077Fu32)
+		|| (cp >= 0x08A0u32 && cp <= 0x08FFu32)
+		|| (cp >= 0xFB50u32 && cp <= 0xFDFFu32)
+		|| (cp >= 0xFE70u32 && cp <= 0xFEFEu32) {
+		return render.BidiClass.ArabicLetter
+	}
+
+	// Hebrew and other strong RTL scripts
+	if (cp >= 0x0590u32 && cp <= 0x05FFu32)
+		|| (cp >= 0x07C0u32 && cp <= 0x085Fu32)
+		|| (cp >= 0xFB1Du32 && cp <= 0xFB4Fu32) {
+		return render.BidiClass.Rtl
+	}
+
+	// ASCII punctuation / symbols, general punctuation, arrows, math, emoji, CJK punctuation
+	if (cp >= 0x0021u32 && cp <= 0x002Fu32)
+		|| (cp >= 0x003Au32 && cp <= 0x0040u32)
+		|| (cp >= 0x005Bu32 && cp <= 0x0060u32)
+		|| (cp >= 0x007Bu32 && cp <= 0x007Eu32)
+		|| cp == 0x00ADu32
+		|| (cp >= 0x00A1u32 && cp <= 0x00BFu32)
+		|| (cp >= 0x200Bu32 && cp <= 0x206Fu32)
+		|| (cp >= 0x20A0u32 && cp <= 0x27BFu32)
+		|| (cp >= 0x3001u32 && cp <= 0x303Fu32)
+		|| (cp >= 0xFE00u32 && cp <= 0xFE1Fu32)
+		|| (cp >= 0xFF01u32 && cp <= 0xFF0Fu32)
+		|| (cp >= 0xFF1Au32 && cp <= 0xFF20u32)
+		|| (cp >= 0xFF3Bu32 && cp <= 0xFF40u32)
+		|| (cp >= 0xFF5Bu32 && cp <= 0xFF65u32)
+		|| (cp >= 0x1F000u32 && cp <= 0x1FAFFu32) {
+		return render.BidiClass.Neutral
+	}
+
+	// Strong LTR (Latin, Greek, Cyrillic, CJK ideographs, Kana, Hangul, Latin ligatures, etc.)
+	render.BidiClass.Ltr
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unicode BiDi (UAX #9) Visual Reordering + Bracket Mirroring
+// ---------------------------------------------------------------------------
+
+priv fn mirror_bracket(cp: u32) -> u32 {
+	if cp == 0x0028u32 { return 0x0029u32 } // ( -> )
+	if cp == 0x0029u32 { return 0x0028u32 } // ) -> (
+	if cp == 0x005Bu32 { return 0x005Du32 } // [ -> ]
+	if cp == 0x005Du32 { return 0x005Bu32 } // ] -> [
+	if cp == 0x007Bu32 { return 0x007Du32 } // { -> }
+	if cp == 0x007Du32 { return 0x007Bu32 } // } -> {
+	if cp == 0x003Cu32 { return 0x003Eu32 } // < -> >
+	if cp == 0x003Eu32 { return 0x003Cu32 } // > -> <
+	if cp == 0x00ABu32 { return 0x00BBu32 } // « -> »
+	if cp == 0x00BBu32 { return 0x00ABu32 } // » -> «
+	if cp == 0x2039u32 { return 0x203Au32 } // ‹ -> ›
+	if cp == 0x203Au32 { return 0x2039u32 } // › -> ‹
+	cp
+}
+
+priv fn resolve_paragraph_level(cps: [u32], base_dir: render.BaseDirection) -> u8 {
+	match base_dir {
+		render.BaseDirection.Ltr => 0u8,
+		render.BaseDirection.Rtl => 1u8,
+		render.BaseDirection.Auto => {
+			for i in 0..cps.len() {
+				let cls = render.classify_bidi(cps[i])
+				if cls == render.BidiClass.Rtl || cls == render.BidiClass.ArabicLetter {
+					return 1u8
+				}
+				if cls == render.BidiClass.Ltr {
+					return 0u8
+				}
+			}
+			0u8
+		}
+	}
+}
+
+priv fn is_numeric_sep(cp: u32) -> bool {
+	cp == 0x002Eu32 || cp == 0x002Cu32 || cp == 0x003Au32 || cp == 0x002Fu32
+}
+
+priv fn is_strong_or_num(cls: render.BidiClass) -> bool {
+	cls == render.BidiClass.Ltr
+		|| cls == render.BidiClass.Rtl
+		|| cls == render.BidiClass.ArabicLetter
+		|| cls == render.BidiClass.EuropeanNum
+		|| cls == render.BidiClass.ArabicNum
+}
+
+priv fn reverse_span_u64(mut arr: Vec<u64>, start: u64, end_excl: u64) {
+	if end_excl <= start + 1u64 { return () }
+	let lo = start
+	let hi = end_excl - 1u64
+	while lo < hi {
+		let tmp = arr[lo]
+		arr[lo] = arr[hi]
+		arr[hi] = tmp
+		lo += 1u64
+		hi -= 1u64
+	}
+}
+
+priv fn reverse_span_u8(mut arr: Vec<u8>, start: u64, end_excl: u64) {
+	if end_excl <= start + 1u64 { return () }
+	let lo = start
+	let hi = end_excl - 1u64
+	while lo < hi {
+		let tmp = arr[lo]
+		arr[lo] = arr[hi]
+		arr[hi] = tmp
+		lo += 1u64
+		hi -= 1u64
+	}
+}
+
+priv fn reorder_bidi_indices(
+	cps: [u32],
+	base_dir: render.BaseDirection,
+) -> (Vec<u32>, Vec<u64>, Vec<render.BidiRun>) {
+	let n = cps.len()
+	if n == 0u64 {
+		return ([], [], [])
+	}
+
+	let base_level = resolve_paragraph_level(cps, base_dir)
+	let para_cls = if base_level == 1u8 { render.BidiClass.Rtl } else { render.BidiClass.Ltr }
+
+	let orig_cls: Vec<render.BidiClass> = Vec.with_capacity<render.BidiClass>(n)
+	let cls: Vec<render.BidiClass> = Vec.with_capacity<render.BidiClass>(n)
+	for i in 0..n {
+		let c = render.classify_bidi(cps[i])
+		orig_cls.push(c)
+		cls.push(c)
+	}
+
+	// W1: Combining marks inherit the class of the preceding character (or paragraph direction).
+	for i in 0..n {
+		if render.is_combining_mark(cps[i]) {
+			if i > 0u64 {
+				cls[i] = cls[i - 1u64]
+			} else {
+				cls[i] = para_cls
+			}
+		}
+	}
+
+	// W2: European numbers following a strong ArabicLetter become ArabicNum.
+	let last_strong = para_cls
+	for i in 0..n {
+		let c = cls[i]
+		if c == render.BidiClass.Ltr || c == render.BidiClass.Rtl || c == render.BidiClass.ArabicLetter {
+			last_strong = c
+		} else if c == render.BidiClass.EuropeanNum && last_strong == render.BidiClass.ArabicLetter {
+			cls[i] = render.BidiClass.ArabicNum
+		}
+	}
+
+	// W3: Change all ArabicLetter to Rtl.
+	for i in 0..n {
+		if cls[i] == render.BidiClass.ArabicLetter {
+			cls[i] = render.BidiClass.Rtl
+		}
+	}
+
+	// W4: Single separator between two ENs becomes EN; between two ANs becomes AN.
+	for i in 1..n {
+		if i + 1u64 < n && cls[i] == render.BidiClass.Neutral && is_numeric_sep(cps[i]) {
+			if cls[i - 1u64] == render.BidiClass.EuropeanNum && cls[i + 1u64] == render.BidiClass.EuropeanNum {
+				cls[i] = render.BidiClass.EuropeanNum
+			} else if cls[i - 1u64] == render.BidiClass.ArabicNum && cls[i + 1u64] == render.BidiClass.ArabicNum {
+				cls[i] = render.BidiClass.ArabicNum
+			}
+		}
+	}
+
+	// W7: European numbers whose preceding strong type is Ltr become Ltr.
+	let prev_strong = para_cls
+	for i in 0..n {
+		let c = cls[i]
+		if c == render.BidiClass.Ltr || c == render.BidiClass.Rtl {
+			prev_strong = c
+		} else if c == render.BidiClass.EuropeanNum && prev_strong == render.BidiClass.Ltr {
+			cls[i] = render.BidiClass.Ltr
+		}
+	}
+
+	// N1 / N2: Resolve Neutral and Whitespace runs based on surrounding strong types (EN/AN count as Rtl).
+	let idx: u64 = 0u64
+	while idx < n {
+		if !is_strong_or_num(cls[idx]) {
+			let run_start = idx
+			while idx < n && !is_strong_or_num(cls[idx]) {
+				idx += 1u64
+			}
+			let run_end = idx
+
+			let before_dir = if run_start > 0u64 {
+				let bc = cls[run_start - 1u64]
+				if bc == render.BidiClass.Ltr { render.BidiClass.Ltr } else { render.BidiClass.Rtl }
+			} else {
+				para_cls
+			}
+			let after_dir = if run_end < n {
+				let ac = cls[run_end]
+				if ac == render.BidiClass.Ltr { render.BidiClass.Ltr } else { render.BidiClass.Rtl }
+			} else {
+				para_cls
+			}
+			let resolved = if before_dir == after_dir { before_dir } else { para_cls }
+			for k in run_start..run_end {
+				cls[k] = resolved
+			}
+		} else {
+			idx += 1u64
+		}
+	}
+
+	// I1 / I2: Compute implicit embedding levels.
+	let levels: Vec<u8> = Vec.with_capacity<u8>(n)
+	for i in 0..n {
+		let c = cls[i]
+		if base_level == 0u8 {
+			if c == render.BidiClass.Ltr {
+				levels.push(0u8)
+			} else if c == render.BidiClass.Rtl {
+				levels.push(1u8)
+			} else {
+				// EN or AN
+				levels.push(2u8)
+			}
+		} else {
+			if c == render.BidiClass.Rtl {
+				levels.push(1u8)
+			} else {
+				// Ltr, EN, or AN inside RTL base stays LTR at level 2
+				levels.push(2u8)
+			}
+		}
+	}
+
+	// L1: Reset trailing whitespace to paragraph embedding level.
+	let tw = n
+	while tw > 0u64 && orig_cls[tw - 1u64] == render.BidiClass.Whitespace {
+		levels[tw - 1u64] = base_level
+		tw -= 1u64
+	}
+
+	// Prepare logical-to-visual index map and mirrored codepoints (L4).
+	let order: Vec<u64> = Vec.with_capacity<u64>(n)
+	let mirrored: Vec<u32> = Vec.with_capacity<u32>(n)
+	let max_level: u8 = 0u8
+	for i in 0..n {
+		order.push(i)
+		let lv = levels[i]
+		if lv > max_level { max_level = lv }
+		if (lv & 1u8) == 1u8 {
+			mirrored.push(mirror_bracket(cps[i]))
+		} else {
+			mirrored.push(cps[i])
+		}
+	}
+
+	// L2: Reverse contiguous runs from max_level down to 1.
+	let lv = max_level
+	while lv >= 1u8 {
+		let pos: u64 = 0u64
+		while pos < n {
+			if levels[pos] >= lv {
+				let s = pos
+				while pos < n && levels[pos] >= lv {
+					pos += 1u64
+				}
+				reverse_span_u64(mut order, s, pos)
+				reverse_span_u8(mut levels, s, pos)
+			} else {
+				pos += 1u64
+			}
+		}
+		if lv == 1u8 { break }
+		lv -= 1u8
+	}
+
+	// Preserve [base, mark...] order inside odd-level (RTL) runs so combining marks still follow their base glyph.
+	let fix_i: u64 = 0u64
+	while fix_i < n {
+		if (levels[fix_i] & 1u8) == 1u8 && render.is_combining_mark(mirrored[order[fix_i]]) {
+			let mark_start = fix_i
+			while fix_i < n && (levels[fix_i] & 1u8) == 1u8 && render.is_combining_mark(mirrored[order[fix_i]]) {
+				fix_i += 1u64
+			}
+			if fix_i < n && (levels[fix_i] & 1u8) == 1u8 {
+				// Currently [m_k, ..., m_1, base] at mark_start..=fix_i -> reverse to [base, m_1, ..., m_k]
+				reverse_span_u64(mut order, mark_start, fix_i + 1u64)
+				reverse_span_u8(mut levels, mark_start, fix_i + 1u64)
+				fix_i += 1u64
+			}
+		} else {
+			fix_i += 1u64
+		}
+	}
+
+	// Materialize visual codepoints and contiguous BidiRuns.
+	let vis_cps: Vec<u32> = Vec.with_capacity<u32>(n)
+	for i in 0..n {
+		vis_cps.push(mirrored[order[i]])
+	}
+
+	let runs: Vec<render.BidiRun> = []
+	let r_start: u64 = 0u64
+	while r_start < n {
+		let r_lv = levels[r_start]
+		let r_end = r_start + 1u64
+		while r_end < n && levels[r_end] == r_lv {
+			r_end += 1u64
+		}
+		runs.push(render.BidiRun {
+			start: r_start,
+			len: r_end - r_start,
+			level: r_lv,
+			is_rtl: (r_lv & 1u8) == 1u8,
+		})
+		r_start = r_end
+	}
+
+	(vis_cps, order, runs)
+}
+
+/// Applies UAX #9 Unicode BiDi resolution, weak number handling, RTL bracket mirroring,
+/// and L2 visual run reordering to a slice of codepoints.
+pub fn render.reorder_bidi(
+	cps: [u32],
+	base_dir: render.BaseDirection,
+) -> (Vec<u32>, Vec<render.BidiRun>) {
+	let (vis_cps, _, runs) = reorder_bidi_indices(cps, base_dir)
+	(vis_cps, runs)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Arabic Contextual Shaping (Presentation Forms-B + Mandatory LAM-ALEF)
+// ---------------------------------------------------------------------------
+
+// Joining kinds: 0 = Non-joining, 1 = Right-joining, 2 = Dual-joining, 3 = Transparent
+priv fn arabic_join_kind(cp: u32) -> u8 {
+	if render.is_combining_mark(cp) { return 3u8 }
+	if cp == 0x0640u32 { return 2u8 } // Tatweel / Kashida joins both sides
+	if cp == 0x0621u32 { return 0u8 } // Hamza
+	if cp == 0x0622u32 || cp == 0x0623u32 || cp == 0x0624u32 || cp == 0x0625u32
+		|| cp == 0x0627u32 || cp == 0x0629u32
+		|| cp == 0x062Fu32 || cp == 0x0630u32 || cp == 0x0631u32 || cp == 0x0632u32
+		|| cp == 0x0648u32 || cp == 0x0649u32 {
+		return 1u8
+	}
+	if cp == 0x0626u32 || cp == 0x0628u32
+		|| (cp >= 0x062Au32 && cp <= 0x062Eu32)
+		|| (cp >= 0x0633u32 && cp <= 0x063Au32)
+		|| (cp >= 0x0641u32 && cp <= 0x0647u32)
+		|| cp == 0x064Au32 {
+		return 2u8
+	}
+	0u8
+}
+
+/// Returns `(iso, fin, init, med)` Presentation Forms-B codepoints for core Arabic `U+0621..U+064A`.
+/// Returns `(0, 0, 0, 0)` if `cp` is not a core Arabic letter.
+priv fn arabic_forms(cp: u32) -> (u32, u32, u32, u32) {
+	if cp == 0x0621u32 { return (0xFE80u32, 0xFE80u32, 0xFE80u32, 0xFE80u32) }
+	if cp == 0x0622u32 { return (0xFE81u32, 0xFE82u32, 0xFE81u32, 0xFE82u32) }
+	if cp == 0x0623u32 { return (0xFE83u32, 0xFE84u32, 0xFE83u32, 0xFE84u32) }
+	if cp == 0x0624u32 { return (0xFE85u32, 0xFE86u32, 0xFE85u32, 0xFE86u32) }
+	if cp == 0x0625u32 { return (0xFE87u32, 0xFE88u32, 0xFE87u32, 0xFE88u32) }
+	if cp == 0x0626u32 { return (0xFE89u32, 0xFE8Au32, 0xFE8Bu32, 0xFE8Cu32) }
+	if cp == 0x0627u32 { return (0xFE8Du32, 0xFE8Eu32, 0xFE8Du32, 0xFE8Eu32) }
+	if cp == 0x0628u32 { return (0xFE8Fu32, 0xFE90u32, 0xFE91u32, 0xFE92u32) }
+	if cp == 0x0629u32 { return (0xFE93u32, 0xFE94u32, 0xFE93u32, 0xFE94u32) }
+	if cp == 0x062Au32 { return (0xFE95u32, 0xFE96u32, 0xFE97u32, 0xFE98u32) }
+	if cp == 0x062Bu32 { return (0xFE99u32, 0xFE9Au32, 0xFE9Bu32, 0xFE9Cu32) }
+	if cp == 0x062Cu32 { return (0xFE9Du32, 0xFE9Eu32, 0xFE9Fu32, 0xFEA0u32) }
+	if cp == 0x062Du32 { return (0xFEA1u32, 0xFEA2u32, 0xFEA3u32, 0xFEA4u32) }
+	if cp == 0x062Eu32 { return (0xFEA5u32, 0xFEA6u32, 0xFEA7u32, 0xFEA8u32) }
+	if cp == 0x062Fu32 { return (0xFEA9u32, 0xFEAAu32, 0xFEA9u32, 0xFEAAu32) }
+	if cp == 0x0630u32 { return (0xFEABu32, 0xFEACu32, 0xFEABu32, 0xFEACu32) }
+	if cp == 0x0631u32 { return (0xFEADu32, 0xFEAEu32, 0xFEADu32, 0xFEAEu32) }
+	if cp == 0x0632u32 { return (0xFEAFu32, 0xFEB0u32, 0xFEAFu32, 0xFEB0u32) }
+	if cp == 0x0633u32 { return (0xFEB1u32, 0xFEB2u32, 0xFEB3u32, 0xFEB4u32) }
+	if cp == 0x0634u32 { return (0xFEB5u32, 0xFEB6u32, 0xFEB7u32, 0xFEB8u32) }
+	if cp == 0x0635u32 { return (0xFEB9u32, 0xFEBAu32, 0xFEBBu32, 0xFEBCu32) }
+	if cp == 0x0636u32 { return (0xFEBDu32, 0xFEBEu32, 0xFEBFu32, 0xFEC0u32) }
+	if cp == 0x0637u32 { return (0xFEC1u32, 0xFEC2u32, 0xFEC3u32, 0xFEC4u32) }
+	if cp == 0x0638u32 { return (0xFEC5u32, 0xFEC6u32, 0xFEC7u32, 0xFEC8u32) }
+	if cp == 0x0639u32 { return (0xFEC9u32, 0xFECAu32, 0xFECBu32, 0xFECCu32) }
+	if cp == 0x063Au32 { return (0xFECDu32, 0xFECEu32, 0xFECFu32, 0xFED0u32) }
+	if cp == 0x0641u32 { return (0xFED1u32, 0xFED2u32, 0xFED3u32, 0xFED4u32) }
+	if cp == 0x0642u32 { return (0xFED5u32, 0xFED6u32, 0xFED7u32, 0xFED8u32) }
+	if cp == 0x0643u32 { return (0xFED9u32, 0xFEDAu32, 0xFEDBu32, 0xFEDCu32) }
+	if cp == 0x0644u32 { return (0xFEDDu32, 0xFEDEu32, 0xFEDFu32, 0xFEE0u32) }
+	if cp == 0x0645u32 { return (0xFEE1u32, 0xFEE2u32, 0xFEE3u32, 0xFEE4u32) }
+	if cp == 0x0646u32 { return (0xFEE5u32, 0xFEE6u32, 0xFEE7u32, 0xFEE8u32) }
+	if cp == 0x0647u32 { return (0xFEE9u32, 0xFEEAu32, 0xFEEBu32, 0xFEECu32) }
+	if cp == 0x0648u32 { return (0xFEEDu32, 0xFEEEu32, 0xFEEDu32, 0xFEEEu32) }
+	if cp == 0x0649u32 { return (0xFEEFu32, 0xFEF0u32, 0xFEEFu32, 0xFEF0u32) }
+	if cp == 0x064Au32 { return (0xFEF1u32, 0xFEF2u32, 0xFEF3u32, 0xFEF4u32) }
+	(0u32, 0u32, 0x0u32, 0u32)
+}
+
+priv fn lam_alef_ligature(alef_cp: u32, join_prev: bool) -> u32 {
+	if alef_cp == 0x0622u32 { return if join_prev { 0xFEF6u32 } else { 0xFEF5u32 } }
+	if alef_cp == 0x0623u32 { return if join_prev { 0xFEF8u32 } else { 0xFEF7u32 } }
+	if alef_cp == 0x0625u32 { return if join_prev { 0xFEFAu32 } else { 0xFEF9u32 } }
+	if alef_cp == 0x0627u32 { return if join_prev { 0xFEFCu32 } else { 0xFEFBu32 } }
+	0u32
+}
+
+priv fn prev_non_transparent_kind(cps: [u32], idx: u64) -> u8 {
+	let j = idx
+	while j > 0u64 {
+		j -= 1u64
+		let k = arabic_join_kind(cps[j])
+		if k != 3u8 {
+			return k
+		}
+	}
+	0u8
+}
+
+priv fn next_non_transparent_index(cps: [u32], idx: u64) -> Option<u64> {
+	let n = cps.len()
+	let j = idx + 1u64
+	while j < n {
+		let k = arabic_join_kind(cps[j])
+		if k != 3u8 {
+			return .Some(j)
+		}
+		j += 1u64
+	}
+	.None
+}
+
+priv fn shape_arabic_joining_with_clusters(
+	cps: [u32],
+	clusters: [u32],
+) -> (Vec<u32>, Vec<u32>) {
+	let n = cps.len()
+	let out_cps: Vec<u32> = Vec.with_capacity<u32>(n)
+	let out_clusters: Vec<u32> = Vec.with_capacity<u32>(n)
+	let i: u64 = 0u64
+
+	while i < n {
+		let cp = cps[i]
+		let cl = clusters[i]
+
+		// Mandatory LAM + ALEF ligature (allowing transparent marks between LAM and ALEF)
+		if cp == 0x0644u32 {
+			if next_non_transparent_index(cps, i) is .Some(next_idx) {
+				let next_cp = cps[next_idx]
+				let prev_joins = prev_non_transparent_kind(cps, i) == 2u8
+				let lig = lam_alef_ligature(next_cp, prev_joins)
+				if lig != 0u32 {
+					out_cps.push(lig)
+					out_clusters.push(cl)
+					// Preserve any transparent marks that appeared between LAM and ALEF
+					for m in (i + 1u64)..next_idx {
+						out_cps.push(cps[m])
+						out_clusters.push(clusters[m])
+					}
+					i = next_idx + 1u64
+					continue
+				}
+			}
+		}
+
+		let (iso, fin, init, med) = arabic_forms(cp)
+		if iso != 0u32 {
+			let kind = arabic_join_kind(cp)
+			let prev_joins = (kind == 1u8 || kind == 2u8) && prev_non_transparent_kind(cps, i) == 2u8
+			let next_joins = if kind == 2u8 {
+				match next_non_transparent_index(cps, i) {
+					.Some(ni) => {
+						let nk = arabic_join_kind(cps[ni])
+						nk == 1u8 || nk == 2u8
+					}
+					.None => false,
+				}
+			} else {
+				false
+			}
+			let shaped = if prev_joins && next_joins {
+				med
+			} else if prev_joins {
+				fin
+			} else if next_joins {
+				init
+			} else {
+				iso
+			}
+			out_cps.push(shaped)
+			out_clusters.push(cl)
+		} else {
+			out_cps.push(cp)
+			out_clusters.push(cl)
+		}
+		i += 1u64
+	}
+	(out_cps, out_clusters)
+}
+
+/// Maps logical Arabic letters (`U+0621..U+064A`) to contextual isolated, initial, medial,
+/// or final Presentation Forms-B (`U+FE80..U+FEFC`), including mandatory `LAM + ALEF` ligatures.
+pub fn render.shape_arabic_joining(cps: [u32]) -> Vec<u32> {
+	let clusters: Vec<u32> = Vec.with_capacity<u32>(cps.len())
+	for i in 0..cps.len() {
+		clusters.push(i.to_u32())
+	}
+	let (out, _) = shape_arabic_joining_with_clusters(cps, clusters.view_of())
+	out
+}
+
+// ---------------------------------------------------------------------------
+// 4. OpenType-Style GSUB Ligatures
+// ---------------------------------------------------------------------------
+
+pub fn render.LigatureTable.empty() -> render.LigatureTable {
+	render.LigatureTable { rules: [] }
+}
+
+pub fn render.LigatureTable.add_rule(mut table: render.LigatureTable, input: Vec<u32>, output: u32) {
+	if !input.is_empty() {
+		table.rules.push(render.LigatureRule { input: input.clone(), output: output })
+	}
+}
+
+/// Returns the default Latin and programming ligature table (`ffi`, `ffl`, `fi`, `fl`, `->`, `!=`, `<=`, `>=`).
+pub fn render.LigatureTable.default() -> render.LigatureTable {
+	let tbl = render.LigatureTable.empty()
+	tbl.add_rule([102u32, 102u32, 105u32], 0xFB03u32) // ffi -> ﬃ
+	tbl.add_rule([102u32, 102u32, 108u32], 0xFB04u32) // ffl -> ﬄ
+	tbl.add_rule([102u32, 105u32], 0xFB01u32)         // fi  -> ﬁ
+	tbl.add_rule([102u32, 108u32], 0xFB02u32)         // fl  -> ﬂ
+	tbl.add_rule([45u32, 62u32], 0x2192u32)           // ->  -> →
+	tbl.add_rule([33u32, 61u32], 0x2260u32)           // !=  -> ≠
+	tbl.add_rule([60u32, 61u32], 0x2264u32)           // <=  -> ≤
+	tbl.add_rule([62u32, 61u32], 0x2265u32)           // >=  -> ≥
+	tbl
+}
+
+priv fn apply_ligatures_with_clusters(
+	cps: [u32],
+	clusters: [u32],
+	table: render.LigatureTable,
+) -> (Vec<u32>, Vec<u32>) {
+	let n = cps.len()
+	if table.rules.is_empty() || n == 0u64 {
+		let out_c: Vec<u32> = Vec.with_capacity<u32>(n)
+		let out_cl: Vec<u32> = Vec.with_capacity<u32>(n)
+		for i in 0..n {
+			out_c.push(cps[i])
+			out_cl.push(clusters[i])
+		}
+		return (out_c, out_cl)
+	}
+
+	let out_cps: Vec<u32> = Vec.with_capacity<u32>(n)
+	let out_clusters: Vec<u32> = Vec.with_capacity<u32>(n)
+	let i: u64 = 0u64
+
+	while i < n {
+		let best_len: u64 = 0u64
+		let best_out: u32 = 0u32
+		for r in 0..table.rules.len() {
+			let rule = table.rules[r]
+			let rlen = rule.input.len()
+			if rlen > best_len && i + rlen <= n {
+				let matched = for k in 0..rlen {
+					if cps[i + k] != rule.input[k] {
+						break false
+					}
+				} else {
+					true
+				}
+				if matched {
+					best_len = rlen
+					best_out = rule.output
+				}
+			}
+		}
+		if best_len > 0u64 {
+			out_cps.push(best_out)
+			out_clusters.push(clusters[i])
+			i += best_len
+		} else {
+			out_cps.push(cps[i])
+			out_clusters.push(clusters[i])
+			i += 1u64
+		}
+	}
+	(out_cps, out_clusters)
+}
+
+/// Applies longest-match-first GSUB ligature substitutions from `table` to `cps`.
+pub fn render.apply_ligatures(cps: [u32], table: render.LigatureTable) -> Vec<u32> {
+	let clusters: Vec<u32> = Vec.with_capacity<u32>(cps.len())
+	for i in 0..cps.len() {
+		clusters.push(i.to_u32())
+	}
+	let (out, _) = apply_ligatures_with_clusters(cps, clusters.view_of(), table)
+	out
+}
+
+// ---------------------------------------------------------------------------
+// 5. Multi-Font & Color Emoji Fallback Chain
+// ---------------------------------------------------------------------------
+
+pub fn render.FontFallbackChain.new() -> render.FontFallbackChain {
+	render.FontFallbackChain { fonts: [], color_emoji_flags: [] }
+}
+
+pub fn render.FontFallbackChain.push_font(
+	mut chain: render.FontFallbackChain,
+	font: render.FontAtlas,
+	is_color_emoji: bool,
+) {
+	chain.fonts.push(font.clone())
+	chain.color_emoji_flags.push(is_color_emoji)
+}
+
+/// Selects the first font in `chain` containing `cp`, returning `(font_idx, metrics, is_color_emoji)`.
+/// Falls back to the last/first font's default metrics if no font explicitly defines `cp`.
+pub fn render.resolve_glyph(
+	chain: render.FontFallbackChain,
+	cp: u32,
+) -> (u64, render.GlyphMetrics, bool) {
+	let n = chain.fonts.len()
+	if n == 0u64 {
+		return (
+			0u64,
+			render.GlyphMetrics { advance: 0.62f32, width_ratio: 0.62f32, height_ratio: 1.0f32, tex_id: render.TEX_FONT },
+			false,
+		)
+	}
+
+	for i in 0..n {
+		if chain.fonts[i].resolve_glyph_metrics(cp) is .Some(gm) {
+			let is_emoji = if i < chain.color_emoji_flags.len() { chain.color_emoji_flags[i] } else { false }
+			return (i, gm, is_emoji)
+		}
+	}
+
+	let fb_idx: u64 = 0u64
+	let fb_emoji = if fb_idx < chain.color_emoji_flags.len() { chain.color_emoji_flags[fb_idx] } else { false }
+	let fb_gm = chain.fonts[fb_idx].default_glyph_metrics(cp)
+	(fb_idx, fb_gm, fb_emoji)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Full Shaping Pipeline & UAX #14 Line Breaking
+// ---------------------------------------------------------------------------
+
+priv fn shape_logical_line(
+	cps: [u32],
+	clusters: [u32],
+	chain: render.FontFallbackChain,
+	font_size: f32,
+	base_dir: render.BaseDirection,
+) -> Vec<render.ShapedGlyph> {
+	let n = cps.len()
+	if n == 0u64 {
+		return []
+	}
+
+	let (vis_cps, order, _) = reorder_bidi_indices(cps, base_dir)
+	let out: Vec<render.ShapedGlyph> = Vec.with_capacity<render.ShapedGlyph>(n)
+	let last_base_adv = font_size * 0.56f32
+	let has_prev_base = false
+	let prev_base_idx: u64 = 0u64
+	let prev_base_cp: u32 = 0u32
+	let prev_base_font: u64 = 0u64
+
+	for i in 0..n {
+		let cp = vis_cps[i]
+		let cl = clusters[order[i]]
+		let (font_idx, gm, is_emoji) = render.resolve_glyph(chain, cp)
+
+		if render.is_combining_mark(cp) {
+			let mark_x = -last_base_adv * 0.5f32 + gm.bearing_x * font_size
+			let mark_y = if gm.bearing_y != 0.0f32 { gm.bearing_y * font_size } else { -font_size * 0.12f32 }
+			out.push(render.ShapedGlyph {
+				cp: cp,
+				font_idx: font_idx,
+				x_offset: mark_x,
+				y_offset: mark_y,
+				x_advance: 0.0f32,
+				is_color_emoji: is_emoji,
+				cluster: cl,
+			})
+		} else {
+			if has_prev_base && prev_base_font == font_idx && font_idx < chain.fonts.len() {
+				let kern = chain.fonts[font_idx].kerning_px(prev_base_cp, cp, font_size)
+				if kern != 0.0f32 {
+					out[prev_base_idx].x_advance = out[prev_base_idx].x_advance + kern
+				}
+			}
+			let adv = gm.advance * font_size
+			let cur_idx = out.len()
+			out.push(render.ShapedGlyph {
+				cp: cp,
+				font_idx: font_idx,
+				x_offset: gm.bearing_x * font_size,
+				y_offset: gm.bearing_y * font_size,
+				x_advance: adv,
+				is_color_emoji: is_emoji,
+				cluster: cl,
+			})
+			last_base_adv = adv
+			prev_base_idx = cur_idx
+			prev_base_cp = cp
+			prev_base_font = font_idx
+			has_prev_base = true
+		}
+	}
+	out
+}
+
+/// Shapes a single line of UTF-8 text through Arabic contextual joining, GSUB ligatures,
+/// UAX #9 BiDi visual reordering, multi-font/emoji fallback resolution, kerning, and GPOS mark attachment.
+pub fn render.shape_text(
+	text: str,
+	chain: render.FontFallbackChain,
+	font_size: f32,
+	base_dir: render.BaseDirection,
+	ligatures: render.LigatureTable,
+) -> Vec<render.ShapedGlyph> {
+	let raw_cps = render.decode_utf8_codepoints(text)
+	if raw_cps.is_empty() {
+		return []
+	}
+	let raw_clusters: Vec<u32> = Vec.with_capacity<u32>(raw_cps.len())
+	for i in 0..raw_cps.len() {
+		raw_clusters.push(i.to_u32())
+	}
+
+	let (ar_cps, ar_clusters) = shape_arabic_joining_with_clusters(raw_cps.view_of(), raw_clusters.view_of())
+	let (lig_cps, lig_clusters) = apply_ligatures_with_clusters(ar_cps.view_of(), ar_clusters.view_of(), ligatures)
+
+	// Strip non-breaking soft hyphens in single-line shaping
+	let clean_cps: Vec<u32> = Vec.with_capacity<u32>(lig_cps.len())
+	let clean_clusters: Vec<u32> = Vec.with_capacity<u32>(lig_cps.len())
+	for i in 0..lig_cps.len() {
+		if lig_cps[i] != 0x00ADu32 {
+			clean_cps.push(lig_cps[i])
+			clean_clusters.push(lig_clusters[i])
+		}
+	}
+	shape_logical_line(clean_cps.view_of(), clean_clusters.view_of(), chain, font_size, base_dir)
+}
+
+priv fn is_cjk_or_emoji_breakable(cp: u32) -> bool {
+	if cp >= 0x4E00u32 && cp <= 0x9FFFu32 { return true }   // CJK Unified Ideographs
+	if cp >= 0x3400u32 && cp <= 0x4DBFu32 { return true }   // CJK Extension A
+	if cp >= 0xF900u32 && cp <= 0xFAFFu32 { return true }   // CJK Compatibility Ideographs
+	if cp >= 0x3040u32 && cp <= 0x30FFu32 { return true }   // Hiragana + Katakana
+	if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }   // Hangul Syllables
+	if cp >= 0x1F000u32 && cp <= 0x1FAFFu32 { return true } // Emoji
+	false
+}
+
+priv fn is_closing_punct(cp: u32) -> bool {
+	cp == 0x0029u32 || cp == 0x005Du32 || cp == 0x007Du32
+		|| cp == 0x002Eu32 || cp == 0x002Cu32 || cp == 0x003Bu32 || cp == 0x003Au32
+		|| cp == 0x0021u32 || cp == 0x003Fu32
+		|| cp == 0x3001u32 || cp == 0x3002u32 || cp == 0x3009u32 || cp == 0x300Bu32
+		|| cp == 0x300Du32 || cp == 0x300Fu32 || cp == 0x3011u32 || cp == 0xFF09u32
+		|| cp == 0xFF0Cu32 || cp == 0xFF0Eu32
+}
+
+priv fn is_opening_punct(cp: u32) -> bool {
+	cp == 0x0028u32 || cp == 0x005Bu32 || cp == 0x007Bu32
+		|| cp == 0x3008u32 || cp == 0x300Au32 || cp == 0x300Cu32 || cp == 0x300Eu32
+		|| cp == 0x3010u32 || cp == 0xFF08u32
+}
+
+priv fn is_break_space(cp: u32) -> bool {
+	cp == 0x0020u32 || cp == 0x0009u32 || cp == 0x3000u32
+}
+
+priv fn is_break_after_hyphen(cp: u32) -> bool {
+	cp == 0x002Du32 || cp == 0x2010u32 || cp == 0x2013u32 || cp == 0x2014u32
+}
+
+priv fn measure_cp_advance(chain: render.FontFallbackChain, cp: u32, font_size: f32) -> f32 {
+	if cp == 0x00ADu32 || render.is_combining_mark(cp) {
+		return 0.0f32
+	}
+	let (_, gm, _) = render.resolve_glyph(chain, cp)
+	gm.advance * font_size
+}
+
+/// UAX #14 line breaker + complex shaper supporting hard line breaks, spaces, soft hyphens (`U+00AD`),
+/// CJK/Emoji break opportunities, and per-line BiDi visual reordering using paragraph direction.
+pub fn render.wrap_shaped_lines(
+	text: str,
+	chain: render.FontFallbackChain,
+	font_size: f32,
+	max_width: f32,
+	base_dir: render.BaseDirection,
+	ligatures: render.LigatureTable,
+) -> Vec<Vec<render.ShapedGlyph>> {
+	let raw_cps = render.decode_utf8_codepoints(text)
+	let lines: Vec<Vec<render.ShapedGlyph>> = []
+	if raw_cps.is_empty() {
+		return lines
+	}
+
+	let raw_n = raw_cps.len()
+	let para_start: u64 = 0u64
+
+	while para_start <= raw_n {
+		let para_end = para_start
+		while para_end < raw_n && raw_cps[para_end] != 0x000Au32 && raw_cps[para_end] != 0x2028u32 && raw_cps[para_end] != 0x2029u32 {
+			para_end += 1u64
+		}
+
+		// Strip trailing \r on CRLF
+		let eff_end = if para_end > para_start && raw_cps[para_end - 1u64] == 0x000Du32 {
+			para_end - 1u64
+		} else {
+			para_end
+		}
+
+		let p_cps: Vec<u32> = Vec.with_capacity<u32>(eff_end - para_start)
+		let p_cls: Vec<u32> = Vec.with_capacity<u32>(eff_end - para_start)
+		for k in para_start..eff_end {
+			p_cps.push(raw_cps[k])
+			p_cls.push(k.to_u32())
+		}
+
+		if p_cps.is_empty() {
+			lines.push([])
+		} else {
+			// Resolve paragraph direction once for all wrapped lines in this paragraph.
+			let para_level = resolve_paragraph_level(p_cps.view_of(), base_dir)
+			let para_dir = if para_level == 1u8 { render.BaseDirection.Rtl } else { render.BaseDirection.Ltr }
+
+			let (ar_cps, ar_cls) = shape_arabic_joining_with_clusters(p_cps.view_of(), p_cls.view_of())
+			let (log_cps, log_cls) = apply_ligatures_with_clusters(ar_cps.view_of(), ar_cls.view_of(), ligatures)
+			let ln = log_cps.len()
+
+			let advs: Vec<f32> = Vec.with_capacity<f32>(ln)
+			for i in 0..ln {
+				advs.push(measure_cp_advance(chain, log_cps[i], font_size))
+			}
+			let hyphen_adv = measure_cp_advance(chain, 0x002Du32, font_size)
+
+			let idx: u64 = 0u64
+			while idx < ln {
+				// Skip leading break spaces on subsequent wrapped lines
+				if !lines.is_empty() && idx > 0u64 {
+					while idx < ln && is_break_space(log_cps[idx]) {
+						idx += 1u64
+					}
+					if idx >= ln { break }
+				}
+
+				let line_start = idx
+				let w_acc = 0.0f32
+				let has_break = false
+				let best_break_end: u64 = idx
+				let best_next_idx: u64 = idx
+				let best_is_soft_hyphen = false
+
+				while idx < ln {
+					let cp = log_cps[idx]
+					let cw = advs[idx]
+
+					// Check break BEFORE current character for CJK/Emoji
+					if idx > line_start && !render.is_combining_mark(cp) && !is_closing_punct(cp) {
+						let prev_cp = log_cps[idx - 1u64]
+						if !is_opening_punct(prev_cp) && (is_cjk_or_emoji_breakable(cp) || is_cjk_or_emoji_breakable(prev_cp)) {
+							has_break = true
+							best_break_end = idx
+							best_next_idx = idx
+							best_is_soft_hyphen = false
+						}
+					}
+
+					// Check if adding this glyph overflows max_width (only when max_width > 0)
+					if max_width > 0.0f32 && idx > line_start && !render.is_combining_mark(cp) && !is_break_space(cp) && cp != 0x00ADu32 {
+						if w_acc + cw > max_width + 0.001f32 {
+							if has_break && best_break_end > line_start {
+								// Emit up to best_break_end (trimming trailing break spaces)
+								let trim_b = best_break_end
+								if !best_is_soft_hyphen {
+									while trim_b > line_start && is_break_space(log_cps[trim_b - 1u64]) {
+										trim_b -= 1u64
+									}
+								}
+								let seg_cps: Vec<u32> = Vec.with_capacity<u32>(trim_b - line_start + 1u64)
+								let seg_cls: Vec<u32> = Vec.with_capacity<u32>(trim_b - line_start + 1u64)
+								for s in line_start..trim_b {
+									if log_cps[s] != 0x00ADu32 {
+										seg_cps.push(log_cps[s])
+										seg_cls.push(log_cls[s])
+									}
+								}
+								if best_is_soft_hyphen {
+									seg_cps.push(0x002Du32)
+									seg_cls.push(log_cls[best_break_end - 1u64])
+								}
+								lines.push(shape_logical_line(seg_cps.view_of(), seg_cls.view_of(), chain, font_size, para_dir))
+								idx = best_next_idx
+								break
+							} else {
+								// Emergency mid-word break before overflowing character
+								let seg_cps: Vec<u32> = Vec.with_capacity<u32>(idx - line_start)
+								let seg_cls: Vec<u32> = Vec.with_capacity<u32>(idx - line_start)
+								for s in line_start..idx {
+									if log_cps[s] != 0x00ADu32 {
+										seg_cps.push(log_cps[s])
+										seg_cls.push(log_cls[s])
+									}
+								}
+								lines.push(shape_logical_line(seg_cps.view_of(), seg_cls.view_of(), chain, font_size, para_dir))
+								break
+							}
+						}
+					}
+
+					w_acc = w_acc + cw
+
+					// Record break opportunities AFTER current character
+					if is_break_space(cp) {
+						has_break = true
+						best_break_end = idx
+						best_next_idx = idx + 1u64
+						best_is_soft_hyphen = false
+					} else if cp == 0x00ADu32 {
+						// Soft hyphen: only break here if visible '-' also fits
+						if max_width <= 0.0f32 || w_acc + hyphen_adv <= max_width + 0.001f32 {
+							has_break = true
+							best_break_end = idx
+							best_next_idx = idx + 1u64
+							best_is_soft_hyphen = true
+						}
+					} else if is_break_after_hyphen(cp) {
+						has_break = true
+						best_break_end = idx + 1u64
+						best_next_idx = idx + 1u64
+						best_is_soft_hyphen = false
+					}
+
+					idx += 1u64
+
+					if idx == ln {
+						// End of paragraph: emit remaining line (trimming trailing break spaces)
+						let trim_end = ln
+						while trim_end > line_start && is_break_space(log_cps[trim_end - 1u64]) {
+							trim_end -= 1u64
+						}
+						let seg_cps: Vec<u32> = Vec.with_capacity<u32>(trim_end - line_start)
+						let seg_cls: Vec<u32> = Vec.with_capacity<u32>(trim_end - line_start)
+						for s in line_start..trim_end {
+							if log_cps[s] != 0x00ADu32 {
+								seg_cps.push(log_cps[s])
+								seg_cls.push(log_cls[s])
+							}
+						}
+						lines.push(shape_logical_line(seg_cps.view_of(), seg_cls.view_of(), chain, font_size, para_dir))
+					}
+				}
+			}
+		}
+
+		if para_end >= raw_n {
+			break
+		}
+		para_start = para_end + 1u64
+		if para_start == raw_n {
+			break
+		}
+	}
+	lines
+}
+
+// ---------------------------------------------------------------------------
+// Complex Text Shaping Unit Tests
+// ---------------------------------------------------------------------------
+
+priv fn shaping_put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+	buf[off] = (v & 0xFFu32).to_u8()
+	buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+	buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+	buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn shaping_put_f32_le(mut buf: Vec<u8>, off: u64, v: f32) {
+	shaping_put_u32_le(mut buf, off, std.f32.to_bits(v))
+}
+
+priv fn make_test_latin_font(tex_id: u32, adv: f32) -> render.FontAtlas {
+	let desc: Vec<u8> = Vec.with_capacity<u8>(800u64)
+	for _ in 0..800u64 { desc.push(0u8) }
+	shaping_put_u32_le(mut desc, 0u64, tex_id)
+	shaping_put_u32_le(mut desc, 4u64, 16u32)
+	shaping_put_u32_le(mut desc, 8u64, 6u32)
+	shaping_put_f32_le(mut desc, 12u64, 16.0f32)
+	shaping_put_f32_le(mut desc, 16u64, 16.0f32)
+	shaping_put_f32_le(mut desc, 20u64, 16.0f32)
+	shaping_put_f32_le(mut desc, 24u64, 0.80f32)
+	shaping_put_f32_le(mut desc, 28u64, 0.0f32)
+	for i in 0..96u64 {
+		shaping_put_f32_le(mut desc, 32u64 + i * 4u64, adv)
+	}
+	render.FontAtlas.from_wasm_desc(desc.view_of(), tex_id)
+}
+
+test "render.shaping UTF-8 decoding across ASCII, Hebrew, Arabic, CJK, and 4-byte Emoji" {
+	// "Aשع中😀" -> 1-byte, 2-byte, 2-byte, 3-byte, 4-byte UTF-8
+	let cps = render.decode_utf8_codepoints("Aשع中😀")
+	assert(cps.len() == 5u64)
+	assert(cps[0] == 0x0041u32)
+	assert(cps[1] == 0x05E9u32)
+	assert(cps[2] == 0x0639u32)
+	assert(cps[3] == 0x4E2Du32)
+	assert(cps[4] == 0x1F600u32)
+
+	assert(render.classify_bidi(0x0041u32) == render.BidiClass.Ltr)
+	assert(render.classify_bidi(0x05E9u32) == render.BidiClass.Rtl)
+	assert(render.classify_bidi(0x0639u32) == render.BidiClass.ArabicLetter)
+	assert(render.classify_bidi(0x0037u32) == render.BidiClass.EuropeanNum)
+	assert(render.classify_bidi(0x0665u32) == render.BidiClass.ArabicNum)
+	assert(render.classify_bidi(0x0020u32) == render.BidiClass.Whitespace)
+	assert(render.classify_bidi(0x1F600u32) == render.BidiClass.Neutral)
+}
+
+test "render.shaping UAX #9 BiDi mixed LTR+RTL Hebrew/Arabic, bracket mirroring, and LTR numbers in RTL" {
+	// 1. Mixed LTR base + Hebrew: "Hi שלום" -> "Hi םולש"
+	let mixed = render.decode_utf8_codepoints("Hi שלום")
+	let (vis1, runs1) = render.reorder_bidi(mixed.view_of(), render.BaseDirection.Ltr)
+	assert(vis1.len() == 7u64)
+	assert(vis1[0] == 72u32 && vis1[1] == 105u32 && vis1[2] == 32u32)
+	// Hebrew reversed visually: ם (0x05DD), ו (0x05D5), ל (0x05DC), ש (0x05E9)
+	assert(vis1[3] == 0x05DDu32 && vis1[4] == 0x05D5u32 && vis1[5] == 0x05DCu32 && vis1[6] == 0x05E9u32)
+	assert(runs1.len() == 2u64)
+	assert(!runs1[0].is_rtl && runs1[0].len == 3u64)
+	assert(runs1[1].is_rtl && runs1[1].len == 4u64)
+
+	// 2. RTL paragraph with Auto direction, bracket mirroring, and embedded LTR number: "שלום (123)"
+	// Logical: ש ל ו ם ' ' '(' '1' '2' '3' ')'
+	// Visual:  '(' '1' '2' '3' ')' ' ' ם ו ל ש
+	let rtl_num = render.decode_utf8_codepoints("שלום (123)")
+	let (vis2, runs2) = render.reorder_bidi(rtl_num.view_of(), render.BaseDirection.Auto)
+	assert(vis2.len() == 10u64)
+	assert(vis2[0] == 0x0028u32) // mirrored ')' -> '(' on visual left
+	assert(vis2[1] == 0x0031u32 && vis2[2] == 0x0032u32 && vis2[3] == 0x0033u32) // 123 stays LTR!
+	assert(vis2[4] == 0x0029u32) // mirrored '(' -> ')' on visual right
+	assert(vis2[5] == 0x0020u32)
+	assert(vis2[6] == 0x05DDu32 && vis2[9] == 0x05E9u32)
+	// Verify there is an even-level (LTR) run for "123"
+	let saw_ltr_num_run = false
+	for i in 0..runs2.len() {
+		if !runs2[i].is_rtl && runs2[i].len == 3u64 && runs2[i].start == 1u64 {
+			saw_ltr_num_run = true
+		}
+	}
+	assert(saw_ltr_num_run)
+
+	// 3. RTL brackets around RTL letters: "אב [גד]" -> "[דג] בא"
+	let rtl_br = render.decode_utf8_codepoints("אב [גד]")
+	let (vis3, _) = render.reorder_bidi(rtl_br.view_of(), render.BaseDirection.Rtl)
+	assert(vis3[0] == 0x005Bu32) // '[' visually on left
+	assert(vis3[1] == 0x05D3u32 && vis3[2] == 0x05D2u32) // דג
+	assert(vis3[3] == 0x005Du32) // ']' visually on right
+	assert(vis3[5] == 0x05D1u32 && vis3[6] == 0x05D0u32) // בא
+}
+
+test "render.shaping Arabic contextual joining (initial, medial, final, and LAM-ALEF ligatures)" {
+	// "كتب" (KAF + TEH + BEH) -> initial KAF (0xFEDB), medial TEH (0xFE98), final BEH (0xFE90)
+	let ktb = render.decode_utf8_codepoints("كتب")
+	let shaped_ktb = render.shape_arabic_joining(ktb.view_of())
+	assert(shaped_ktb.len() == 3u64)
+	assert(shaped_ktb[0] == 0xFEDBu32)
+	assert(shaped_ktb[1] == 0xFE98u32)
+	assert(shaped_ktb[2] == 0xFE90u32)
+
+	// Standalone LAM + ALEF ("لا") -> isolated LAM-ALEF ligature 0xFEFB
+	let la = render.decode_utf8_codepoints("لا")
+	let shaped_la = render.shape_arabic_joining(la.view_of())
+	assert(shaped_la.len() == 1u64)
+	assert(shaped_la[0] == 0xFEFBu32)
+
+	// "سلام" (SEEN + LAM + ALEF + MEEM) -> initial SEEN (0xFEB3), final LAM-ALEF (0xFEFC), isolated MEEM (0xFEE1)
+	let salam = render.decode_utf8_codepoints("سلام")
+	let shaped_salam = render.shape_arabic_joining(salam.view_of())
+	assert(shaped_salam.len() == 3u64)
+	assert(shaped_salam[0] == 0xFEB3u32)
+	assert(shaped_salam[1] == 0xFEFCu32)
+	assert(shaped_salam[2] == 0xFEE1u32)
+
+	// Right-joining break: "باب" (BEH + ALEF + BEH) -> initial BEH (0xFE91), final ALEF (0xFE8E), isolated BEH (0xFE8F)
+	let bab = render.decode_utf8_codepoints("باب")
+	let shaped_bab = render.shape_arabic_joining(bab.view_of())
+	assert(shaped_bab.len() == 3u64)
+	assert(shaped_bab[0] == 0xFE91u32)
+	assert(shaped_bab[1] == 0xFE8Eu32)
+	assert(shaped_bab[2] == 0xFE8Fu32)
+}
+
+test "render.shaping GSUB ligatures, combining mark zero-advance GPOS, CJK/soft-hyphen wrap, and 3-font Emoji fallback" {
+	// 1. Ligature table: longest-match-first ("office -> a!=b <= c >= d")
+	let ligs = render.LigatureTable.default()
+	let lig_in = render.decode_utf8_codepoints("office fi->a!=b")
+	let lig_out = render.apply_ligatures(lig_in.view_of(), ligs)
+	// "o" + "ffi"(0xFB03) + "c" + "e" + " " + "fi"(0xFB01) + "->"(0x2192) + "a" + "!="(0x2260) + "b" = 10 codepoints
+	assert(lig_out.len() == 10u64)
+	assert(lig_out[1] == 0xFB03u32)
+	assert(lig_out[5] == 0xFB01u32)
+	assert(lig_out[6] == 0x2192u32)
+	assert(lig_out[8] == 0x2260u32)
+
+	// 2. Build 3-font fallback chain: Font 0 = Latin (tex 100), Font 1 = CJK (tex 200), Font 2 = Color Emoji (tex 300)
+	let latin = make_test_latin_font(100u32, 0.5f32)
+	latin.register_unicode_glyph(0xFB01u32, render.GlyphMetrics { advance: 0.75f32, width_ratio: 0.75f32, height_ratio: 1.0f32, tex_id: 100u32 })
+	latin.register_unicode_glyph(0x2192u32, render.GlyphMetrics { advance: 0.80f32, width_ratio: 0.80f32, height_ratio: 1.0f32, tex_id: 100u32 })
+	latin.register_unicode_glyph(0x0301u32, render.GlyphMetrics { advance: 0.0f32, width_ratio: 0.35f32, height_ratio: 0.35f32, tex_id: 100u32 })
+
+	let cjk = render.FontAtlas.fallback()
+	cjk.tex_id = 200u32
+	let cjk_cps = render.decode_utf8_codepoints("中文字符测试")
+	for i in 0..cjk_cps.len() {
+		cjk.register_unicode_glyph(cjk_cps[i], render.GlyphMetrics {
+			u0: 0.0f32, v0: 0.0f32, u1: 0.5f32, v1: 0.5f32,
+			advance: 1.0f32, width_ratio: 1.0f32, height_ratio: 1.0f32, tex_id: 200u32,
+		})
+	}
+
+	let emoji = render.FontAtlas.fallback()
+	emoji.tex_id = 300u32
+	emoji.register_unicode_glyph(0x1F600u32, render.GlyphMetrics {
+		u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32,
+		advance: 1.0f32, width_ratio: 1.0f32, height_ratio: 1.0f32, tex_id: 300u32,
+	})
+
+	let chain = render.FontFallbackChain.new()
+	chain.push_font(latin, false)
+	chain.push_font(cjk, false)
+	chain.push_font(emoji, true)
+
+	// Verify resolve_glyph selects the first matching font in priority order
+	let (f_lat, _, e_lat) = render.resolve_glyph(chain, 65u32)
+	let (f_cjk, _, e_cjk) = render.resolve_glyph(chain, 0x4E2Du32)
+	let (f_emo, _, e_emo) = render.resolve_glyph(chain, 0x1F600u32)
+	assert(f_lat == 0u64 && !e_lat)
+	assert(f_cjk == 1u64 && !e_cjk)
+	assert(f_emo == 2u64 && e_emo)
+
+	// 3. Combining mark zero-advance GPOS attachment: "e\u{0301}"
+	assert(render.is_combining_mark(0x0301u32))
+	assert(render.is_combining_mark(0x064Eu32))
+	assert(render.is_combining_mark(0x05B8u32))
+	let comb_glyphs = render.shape_text("é", chain, 20.0f32, render.BaseDirection.Ltr, render.LigatureTable.empty())
+	assert(comb_glyphs.len() == 2u64)
+	assert(comb_glyphs[0].cp == 101u32 && std.f32.abs(comb_glyphs[0].x_advance - 10.0f32) < 0.01f32)
+	assert(comb_glyphs[1].cp == 0x0301u32 && comb_glyphs[1].x_advance == 0.0f32)
+	assert(comb_glyphs[1].x_offset < 0.0f32) // Attached back onto preceding base glyph
+	assert(std.f32.abs(render.measure_shaped_glyphs_px(comb_glyphs.view_of()) - 10.0f32) < 0.01f32)
+
+	// 4. CJK line wrapping: 6 chars * 16px = 96px wrapped to max_width = 36px -> 3 lines of 2 glyphs each
+	let cjk_lines = render.wrap_shaped_lines("中文字符测试", chain, 16.0f32, 36.0f32, render.BaseDirection.Ltr, render.LigatureTable.empty())
+	assert(cjk_lines.len() == 3u64)
+	assert(cjk_lines[0].len() == 2u64 && cjk_lines[1].len() == 2u64 && cjk_lines[2].len() == 2u64)
+
+	// 5. Soft hyphen wrapping: "hy\u{00AD}phen" at 16px (char adv = 8px, total 48px) with max_width = 36px -> "hy-" (24px) + "phen" (32px)
+	let sh_lines = render.wrap_shaped_lines("hy\u{00AD}phen", chain, 16.0f32, 36.0f32, render.BaseDirection.Ltr, render.LigatureTable.empty())
+	assert(sh_lines.len() == 2u64)
+	assert(sh_lines[0].len() == 3u64 && sh_lines[0][2].cp == 45u32) // visible '-'
+	assert(sh_lines[1].len() == 4u64 && sh_lines[1][0].cp == 112u32) // 'p'
+	// When wide enough, soft hyphen disappears
+	let sh_wide = render.wrap_shaped_lines("hy\u{00AD}phen", chain, 16.0f32, 200.0f32, render.BaseDirection.Ltr, render.LigatureTable.empty())
+	assert(sh_wide.len() == 1u64 && sh_wide[0].len() == 6u64)
+
+	// 6. Shape mixed Latin + CJK + Color Emoji and emit quads via push_shaped_text_px
+	let mixed_glyphs = render.shape_text("fi中😀", chain, 20.0f32, render.BaseDirection.Ltr, ligs)
+	assert(mixed_glyphs.len() == 3u64)
+	assert(mixed_glyphs[0].cp == 0xFB01u32 && mixed_glyphs[0].font_idx == 0u64 && !mixed_glyphs[0].is_color_emoji)
+	assert(mixed_glyphs[1].cp == 0x4E2Du32 && mixed_glyphs[1].font_idx == 1u64 && !mixed_glyphs[1].is_color_emoji)
+	assert(mixed_glyphs[2].cp == 0x1F600u32 && mixed_glyphs[2].font_idx == 2u64 && mixed_glyphs[2].is_color_emoji)
+
+	let rw = render.RenderWorld.new()
+	let text_col = render.Color.rgba(0.2f32, 0.5f32, 0.9f32, 1.0f32)
+	render.push_shaped_text_px(
+		mut rw, chain, 40.0f32, 60.0f32, 20.0f32, render.TEXT_ALIGN_LEFT,
+		mixed_glyphs.view_of(), text_col, 1280.0f32, 720.0f32,
+	)
+	assert(rw.quads_2d.len() == 3u64)
+	// Latin glyph: tex 100, tinted with text_col
+	assert(rw.quads_2d[0].texture_id == 100u32 && std.f32.abs(rw.quads_2d[0].color.r - 0.2f32) < 0.01f32)
+	// CJK glyph: tex 200, tinted with text_col
+	assert(rw.quads_2d[1].texture_id == 200u32 && std.f32.abs(rw.quads_2d[1].color.b - 0.9f32) < 0.01f32)
+	// Color emoji glyph: tex 300, white tint (1, 1, 1, 1) preserving original RGBA!
+	assert(rw.quads_2d[2].texture_id == 300u32)
+	assert(std.f32.abs(rw.quads_2d[2].color.r - 1.0f32) < 0.001f32)
+	assert(std.f32.abs(rw.quads_2d[2].color.g - 1.0f32) < 0.001f32)
+	assert(std.f32.abs(rw.quads_2d[2].color.b - 1.0f32) < 0.001f32)
+	assert(std.f32.abs(rw.quads_2d[2].color.a - 1.0f32) < 0.001f32)
+
+	// 7. RTL line wrapping: two Hebrew words wrapping across 2 lines, each line visually reversed!
+	let rtl_font = render.FontAtlas.fallback()
+	let heb_cps = render.decode_utf8_codepoints("שלום עולם")
+	for i in 0..heb_cps.len() {
+		if heb_cps[i] != 32u32 {
+			rtl_font.register_unicode_glyph(heb_cps[i], render.GlyphMetrics {
+				advance: 0.5f32, width_ratio: 0.5f32, height_ratio: 1.0f32, tex_id: 400u32,
+			})
+		}
+	}
+	rtl_font.register_unicode_glyph(32u32, render.GlyphMetrics { advance: 0.5f32, width_ratio: 0.5f32, height_ratio: 1.0f32, tex_id: 400u32 })
+	let rtl_chain = render.FontFallbackChain.new()
+	rtl_chain.push_font(rtl_font, false)
+	// Each glyph is 10px at font_size=20. "שלום" = 40px, space + "עולם" = 50px -> wraps at max_width=50px
+	let rtl_lines = render.wrap_shaped_lines("שלום עולם", rtl_chain, 20.0f32, 50.0f32, render.BaseDirection.Auto, render.LigatureTable.empty())
+	assert(rtl_lines.len() == 2u64)
+	// Line 0: "שלום" visually reversed -> "םולש"
+	assert(rtl_lines[0].len() == 4u64 && rtl_lines[0][0].cp == 0x05DDu32 && rtl_lines[0][3].cp == 0x05E9u32)
+	// Line 1: "עולם" visually reversed -> "םלוע"
+	assert(rtl_lines[1].len() == 4u64 && rtl_lines[1][0].cp == 0x05DDu32 && rtl_lines[1][3].cp == 0x05E2u32)
+}
