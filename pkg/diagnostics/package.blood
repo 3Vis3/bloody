@@ -6,5 +6,6 @@ Package {
 		Dep { name: "spatial" }
 		Dep { name: "render" }
 		Dep { name: "render_sky" }
+		Dep { name: "agent" }
 	]
 }

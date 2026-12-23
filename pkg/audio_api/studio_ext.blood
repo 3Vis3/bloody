@@ -1,0 +1,147 @@
+namespace audio_api;
+
+// ---------------------------------------------------------------------------
+// Bloody Studio Extension Provider for `pkg/audio_api` (`caps: []`, zero UI/GPU)
+// Exposes live voice/clip mixer metrics, test-tone & mute commands, and
+// normalized per-bus level meter overlays (`SFX`, `Music`, `Voice`, `Ambient`).
+// ---------------------------------------------------------------------------
+
+priv fn audio_fmt_f32_2(v: f32) -> str {
+	let mag = if v < 0.0f32 { 0.0f32 } else { v }
+	let scaled = (mag * 100.0f32 + 0.5f32).to_u64()
+	let whole = scaled / 100u64
+	let frac = scaled % 100u64
+	if frac < 10u64 {
+		"${whole}.0${frac}"
+	} else {
+		"${whole}.${frac}"
+	}
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum audio_api.MixerMute {
+	Active
+	Muted
+}
+
+pub fn audio_api.studio_extension(
+	active_voices: u64,
+	clip_count: u64,
+	master_gain: f32,
+	bus_gains: [f32],
+	mute: audio_api.MixerMute,
+	show_meters: bool,
+) -> agent.StudioExtension {
+	let muted = mute == .Muted
+	let clamped_master = std.f32.clamp(master_gain, 0.0f32, 2.0f32)
+	let status_txt = if muted {
+		"MUTED"
+	} else if active_voices > 0u64 {
+		"ACTIVE"
+	} else {
+		"IDLE"
+	}
+	let master_txt = audio_fmt_f32_2(clamped_master)
+
+	let overlays: Vec<agent.ExtOverlay> = []
+	if show_meters {
+		let bus_names: Vec<str> = ["SFX", "Music", "Voice", "Ambient"]
+		let bus_r: Vec<f32> = [0.24f32, 0.36f32, 0.96f32, 0.42f32]
+		let bus_g: Vec<f32> = [0.88f32, 0.66f32, 0.72f32, 0.84f32]
+		let bus_b: Vec<f32> = [0.56f32, 0.98f32, 0.24f32, 0.92f32]
+		for bi in 0u64..4u64 {
+			let raw_g = if bi < bus_gains.len() { bus_gains[bi] } else { 0.0f32 }
+			let eff_g = if muted { 0.0f32 } else { std.f32.clamp(raw_g, 0.0f32, 1.0f32) }
+			let x0 = 0.06f32 + bi.to_f32() * 0.11f32
+			let x1 = x0 + 0.08f32
+			let y1 = 0.88f32
+			let bar_h = 0.04f32 + eff_g * 0.40f32
+			let y0 = y1 - bar_h
+			overlays.push(agent.ExtOverlay {
+				kind: "box",
+				x0: x0,
+				y0: y0,
+				x1: x1,
+				y1: y1,
+				label: bus_names[bi].clone(),
+				r: if muted { 0.52f32 } else { bus_r[bi] },
+				g: if muted { 0.52f32 } else { bus_g[bi] },
+				b: if muted { 0.56f32 } else { bus_b[bi] },
+				a: 0.90f32,
+			})
+		}
+		overlays.push(agent.ExtOverlay {
+			kind: "badge",
+			x0: 0.03f32,
+			y0: 0.05f32,
+			x1: 0.03f32,
+			y1: 0.05f32,
+			label: "AUDIO: ${active_voices} VOICES / ${status_txt}",
+			r: if muted { 0.96f32 } else { 0.24f32 },
+			g: if muted { 0.62f32 } else { 0.88f32 },
+			b: if muted { 0.20f32 } else { 0.56f32 },
+			a: 0.96f32,
+		})
+	}
+
+	agent.StudioExtension {
+		id: "bloody.audio",
+		name: "Audio Mixer",
+		version: "0.1",
+		dock: "assets",
+		commands: [
+			agent.ExtCommand { id: "play_test_tone", label: "TEST TONE", accent: "green" },
+			agent.ExtCommand { id: "stop_all", label: "STOP ALL", accent: "red" },
+			agent.ExtCommand { id: "toggle_mute", label: if muted { "UNMUTE" } else { "MUTE" }, accent: "amber" },
+		],
+		metrics: [
+			agent.ExtMetric { label: "voices", value: "${active_voices}", status: if active_voices > 0u64 { "ok" } else { "info" } },
+			agent.ExtMetric { label: "clips", value: "${clip_count}", status: "info" },
+			agent.ExtMetric { label: "master_gain", value: master_txt, status: if muted { "warn" } else { "ok" } },
+			agent.ExtMetric { label: "status", value: status_txt, status: if muted { "warn" } else { "ok" } },
+		],
+		overlays: overlays,
+	}
+}
+
+test "audio_api studio extension describes mixer metrics, bus meters, and JSON-RPC round-trips" {
+	let gains: Vec<f32> = [0.90f32, 0.60f32, 0.30f32, 0.15f32]
+	let ext = audio_api.studio_extension(6u64, 14u64, 0.85f32, gains.view_of(), .Active, true)
+	assert(ext.id == "bloody.audio")
+	assert(ext.name == "Audio Mixer")
+	assert(ext.dock == "assets")
+	assert(ext.commands.len() == 3u64)
+	assert(ext.commands[0].id == "play_test_tone")
+	assert(ext.commands[1].id == "stop_all")
+	assert(ext.commands[2].id == "toggle_mute")
+	assert(ext.metrics[0].label == "voices" && ext.metrics[0].value == "6")
+	assert(ext.metrics[1].label == "clips" && ext.metrics[1].value == "14")
+	assert(ext.metrics[2].label == "master_gain" && ext.metrics[2].value == "0.85")
+	assert(ext.metrics[3].label == "status" && ext.metrics[3].value == "ACTIVE")
+	assert(ext.overlays.len() == 5u64)
+	assert(ext.overlays[0].kind == "box" && ext.overlays[0].label == "SFX")
+	assert(ext.overlays[1].label == "Music" && ext.overlays[2].label == "Voice" && ext.overlays[3].label == "Ambient")
+	assert(ext.overlays[4].kind == "badge")
+	// Higher bus gain produces a taller meter box (smaller y0)
+	assert(ext.overlays[0].y0 < ext.overlays[1].y0 && ext.overlays[1].y0 < ext.overlays[2].y0)
+
+	let ext_muted = audio_api.studio_extension(0u64, 14u64, 0.85f32, gains.view_of(), .Muted, false)
+	assert(ext_muted.overlays.is_empty())
+	assert(ext_muted.metrics[3].value == "MUTED")
+
+	// ExtensionRegistry JSON-RPC round-trip
+	let reg = agent.ExtensionRegistry.new()
+	reg.upsert(move ext)
+	let list_req = agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.extensions", params_json: "{}" }
+	let .Some(list_resp) = reg.handle_rpc(list_req, 20u64) else { assert(false); return () }
+	assert(list_resp.ok)
+	let decoded = std.json.decode<Vec<agent.StudioExtension>>(list_resp.result_json)?
+	assert(decoded.len() == 1u64 && decoded[0].id == "bloody.audio" && decoded[0].overlays.len() == 5u64)
+
+	let inv_p = std.json.encode(agent.ExtInvokeParams { ext_id: "bloody.audio", command_id: "toggle_mute", params_json: "{}" })
+	let inv_req = agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.ext_invoke", params_json: inv_p }
+	let .Some(inv_resp) = reg.handle_rpc(inv_req, 21u64) else { assert(false); return () }
+	assert(inv_resp.ok)
+	let drained = reg.drain_invocations()
+	assert(drained.len() == 1u64 && drained[0].ext_id == "bloody.audio" && drained[0].command_id == "toggle_mute")
+}

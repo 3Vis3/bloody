@@ -8,5 +8,6 @@ Package {
 		Dep { name: "assets" }
 		Dep { name: "render" }
 		Dep { name: "gpu_api" }
+		Dep { name: "agent" }
 	]
 }
