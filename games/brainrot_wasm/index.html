@@ -3,215 +3,59 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Brainrot Inferno - Bloody Engine (Wasm)</title>
+<title>Brainrot Inferno</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=Fugaz+One&display=swap" rel="stylesheet">
 <style>
-  :root {
-    color-scheme: dark;
-    --bg: #0c0c0f;
-    --bar: #151519;
-    --border: #26262c;
-    --ctrl: #1e1e23;
-    --ctrl-hover: #292930;
-    --ctrl-active: #3a3448;
-    --text: #e6e6eb;
-    --muted: #8b8b95;
-    --gold: #ffdc42;
-  }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
-    margin: 0;
+    width: 100%;
     height: 100%;
-    background: var(--bg);
-    color: var(--text);
-    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    background: #080b14;
     overflow: hidden;
   }
   body {
     display: flex;
-    flex-direction: column;
-  }
-  header {
-    height: 42px;
-    padding: 0 12px;
-    background: var(--bar);
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    flex-shrink: 0;
-  }
-  .title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-weight: 700;
-    white-space: nowrap;
-  }
-  .title span {
-    color: var(--muted);
-    font-weight: 400;
-  }
-  .toolbar {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-  }
-  .stages {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-  button, select {
-    appearance: none;
-    border: 1px solid var(--border);
-    background: var(--ctrl);
-    color: var(--text);
-    font: inherit;
-    font-size: 11px;
-    padding: 4px 8px;
-    border-radius: 4px;
-    cursor: pointer;
-  }
-  button:hover, select:hover { background: var(--ctrl-hover); }
-  button.active {
-    background: var(--ctrl-active);
-    border-color: var(--gold);
-    color: #fff9dc;
-  }
-  .meta {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    color: var(--muted);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
-    white-space: nowrap;
-  }
-  main {
-    flex: 1;
-    min-height: 0;
-    display: flex;
     align-items: center;
     justify-content: center;
-    padding: 8px;
-    position: relative;
   }
-  canvas {
-    width: min(100%, calc((100vh - 80px) * 16 / 9));
+  #game {
+    width: min(100vw, 100vh * 16 / 9);
     aspect-ratio: 16 / 9;
-    background: #08080c;
-    border: 1px solid var(--border);
+    background: #080b14;
     display: block;
-    cursor: crosshair;
     touch-action: none;
-  }
-  footer {
-    height: 24px;
-    padding: 0 12px;
-    background: var(--bar);
-    border-top: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 11px;
-    color: var(--muted);
-    flex-shrink: 0;
-  }
-  kbd {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10px;
-    padding: 1px 4px;
-    border: 1px solid var(--border);
-    border-radius: 3px;
-    background: var(--ctrl);
-    color: var(--text);
-    margin-right: 2px;
+    outline: none;
   }
   #status {
-    position: absolute;
+    position: fixed;
     inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: rgba(12, 12, 15, 0.88);
-    font-family: ui-monospace, monospace;
+    background: #080b14;
+    color: #8b8b95;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 13px;
-    color: var(--muted);
+    z-index: 10;
+    transition: opacity 0.25s ease;
   }
-  #status.hidden { display: none; }
+  #status.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
 </style>
 </head>
 <body>
-<header>
-  <div class="title">Brainrot Inferno <span>Bloody Wasm32</span></div>
-  <div class="toolbar">
-    <div class="stages" role="group" aria-label="Stage">
-      <button data-stage="1">Roma 1</button>
-      <button data-stage="6">Roma Boss</button>
-      <button data-stage="12" class="active">Venezia</button>
-      <button data-stage="14">Chiuse</button>
-      <button data-stage="18">Vesuvio</button>
-    </div>
-    <select id="weapon-sel" title="Utensil">
-      <option value="0">Forchetta</option>
-      <option value="1">Cucchiaio</option>
-      <option value="2">Coltello</option>
-      <option value="3">Rotella</option>
-      <option value="4" selected>Cavatappi</option>
-      <option value="5">Sac a Poche</option>
-    </select>
-    <select id="pact-sel" title="Pact">
-      <option value="0">Tung</option>
-      <option value="1" selected>Saturnita</option>
-      <option value="2">Crocodilo</option>
-    </select>
-    <select id="breakfast-sel" title="Breakfast">
-      <option value="0">No Breakfast</option>
-      <option value="1" selected>Cornetto</option>
-      <option value="2">Granita</option>
-      <option value="3">Peperoncino</option>
-    </select>
-    <button id="pause-btn">Pause</button>
-    <button id="restart-btn">Restart</button>
-    <button id="audio-btn" class="active">Sound on</button>
-  </div>
-  <div class="meta">
-    <span id="backend-lbl">Init</span>
-    <span id="fps-lbl">-- fps</span>
-    <span id="runs-lbl">-- runs</span>
-    <span id="verts-lbl">-- verts</span>
-  </div>
-</header>
-<main>
-  <canvas id="game" width="1280" height="720" tabindex="0"></canvas>
-  <div id="status">Loading Blood Wasm, sprite sheets &amp; fonts...</div>
-</main>
-<footer>
-  <div>
-    <kbd>WASD</kbd> Move &nbsp;
-    <kbd>Mouse</kbd> Aim &nbsp;
-    <kbd>LMB</kbd><kbd>J</kbd><kbd>F</kbd> Attack &nbsp;
-    <kbd>Space</kbd><kbd>Shift</kbd> Dash &nbsp;
-    <kbd>RMB</kbd><kbd>K</kbd><kbd>E</kbd> Espresso &nbsp;
-    <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Boon/Gate &nbsp;
-    <kbd>R</kbd> Redraw/Restart &nbsp;
-    <kbd>Esc</kbd> Pause
-  </div>
-  <div id="pad-lbl">Gamepad: none</div>
-</footer>
+<canvas id="game" width="1280" height="720" tabindex="0"></canvas>
+<div id="status">Loading...</div>
 
 <script type="module">
 import { createBloodyWeb2D, createProceduralTextures } from "/engine/bloody_web2d.js";
 import { BloodyWebAudio } from "/engine/bloody_webaudio.js";
 import { buildWebFontAtlas, writeFontDescToWasm } from "/engine/bloody_webfont.js";
-import { attachWebInput, fitCanvasDpr, createFixedLoop } from "/engine/bloody_webinput.js";
+import { attachWebInput, fitCanvasDpr, createFixedLoop, setCursorStyle } from "/engine/bloody_webinput.js";
 
 const ART_FILES = [
   [100, "/art/voragini.webp"],
@@ -230,11 +74,31 @@ const ART_FILES = [
   [113, "/art/colazione.webp"],
   [114, "/art/icone.webp"],
   [115, "/art/doni.webp"],
+  [116, "/art/inferno-ampio.webp"],
+  [117, "/art/verticale.webp"],
+  [118, "/art/marchio.webp"],
+  [119, "/art/azioni.webp"],
+  [120, "/art/bar.webp"],
+  [121, "/art/bar-verticale.webp"],
+  [122, "/art/bottegai.webp"],
+  [123, "/art/clienti.webp"],
+  [124, "/art/compagni.webp"],
+  [125, "/art/dei.webp"],
+  [126, "/art/evocazioni.webp"],
+  [127, "/art/storie.webp"],
+  [128, "/art/colosseo.webp"],
+  [129, "/art/abissi.webp"],
+  [130, "/art/vesuvio.webp"],
+  [131, "/art/portico.webp"],
+  [132, "/art/laguna.webp"],
+  [133, "/art/fucina.webp"],
 ];
 
 const PAD_SOUTH = 1 << 0, PAD_EAST = 1 << 1, PAD_WEST = 1 << 2, PAD_NORTH = 1 << 3;
 const PAD_LB = 1 << 4, PAD_RB = 1 << 5;
 const PAD_DPAD_UP = 1 << 10, PAD_DPAD_DOWN = 1 << 11, PAD_DPAD_LEFT = 1 << 12, PAD_DPAD_RIGHT = 1 << 13;
+
+const STORAGE_KEY = "inferno:profilo:v1";
 
 async function loadArtBitmaps() {
   const map = new Map();
@@ -248,7 +112,7 @@ async function loadArtBitmaps() {
   return map;
 }
 
-async function waitForFonts(timeoutMs = 1200) {
+async function waitForFonts(timeoutMs = 2000) {
   if (!document.fonts || !document.fonts.ready) return;
   await Promise.race([
     document.fonts.ready,
@@ -256,20 +120,25 @@ async function waitForFonts(timeoutMs = 1200) {
   ]);
 }
 
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return bytes;
+}
+
+function bytesToHex(bytes) {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
 async function boot() {
   const canvas = document.getElementById("game");
   const statusEl = document.getElementById("status");
-  const backendEl = document.getElementById("backend-lbl");
-  const fpsEl = document.getElementById("fps-lbl");
-  const runsEl = document.getElementById("runs-lbl");
-  const vertsEl = document.getElementById("verts-lbl");
-  const padEl = document.getElementById("pad-lbl");
-  const audioBtn = document.getElementById("audio-btn");
-  const pauseBtn = document.getElementById("pause-btn");
-  const restartBtn = document.getElementById("restart-btn");
-  const weaponSel = document.getElementById("weapon-sel");
-  const pactSel = document.getElementById("pact-sel");
-  const breakfastSel = document.getElementById("breakfast-sel");
 
   const [wasmResp, bmpMap] = await Promise.all([
     fetch("/brainrot_web.wasm"),
@@ -281,6 +150,18 @@ async function boot() {
   const exp = instance.exports;
   if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
   exp.init();
+
+  // Load persisted profile from localStorage into Wasm storage buffer
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) {
+      const bytes = hexToBytes(saved);
+      const sptr = exp.storage_ptr() >>> 0;
+      const mem = new Uint8Array(exp.memory.buffer, sptr, bytes.length);
+      mem.set(bytes);
+      exp.storage_load(bytes.length);
+    }
+  } catch (e) { /* ignore corrupted save */ }
 
   const textures = createProceduralTextures();
   for (const [id, bmp] of bmpMap) textures.set(id, bmp);
@@ -327,84 +208,46 @@ async function boot() {
     exp.set_canvas(canvas.width, canvas.height, dpr);
   });
 
-  backendEl.textContent = web2d.backend;
   statusEl.classList.add("hidden");
 
   const audio = new BloodyWebAudio();
-  let muted = false;
   let audioUnlocked = false;
   const ensureAudio = () => {
     if (!audioUnlocked) {
       audioUnlocked = true;
-      audio.unlock().then(() => audio.setMuted(muted)).catch(() => {});
+      audio.unlock().catch(() => {});
     }
   };
 
-  let pendingOneShotBtns = 0;
-  let lastPadName = "none";
+  // Keyboard action bitmask:
+  // bit 0 (1):   KeyJ / KeyF / KeyZ       (attack)
+  // bit 1 (2):   Space / ShiftLeft/Right  (dash)
+  // bit 2 (4):   KeyK / KeyE / KeyX       (espresso)
+  // bit 3 (8):   Digit1                   (opt1)
+  // bit 4 (16):  Digit2                   (opt2)
+  // bit 5 (32):  Digit3                   (opt3)
+  // bit 6 (64):  KeyR                     (redraw/restart)
+  // bit 7 (128): Escape / KeyP            (pause)
+  // bit 8 (256): Enter                    (confirm)
+  function keyboardButtons(keys) {
+    let b = 0;
+    if (keys.has("KeyJ") || keys.has("KeyF") || keys.has("KeyZ")) b |= 1;
+    if (keys.has("Space") || keys.has("ShiftLeft") || keys.has("ShiftRight")) b |= 2;
+    if (keys.has("KeyK") || keys.has("KeyE") || keys.has("KeyX")) b |= 4;
+    if (keys.has("Digit1")) b |= 8;
+    if (keys.has("Digit2")) b |= 16;
+    if (keys.has("Digit3")) b |= 32;
+    if (keys.has("KeyR")) b |= 64;
+    if (keys.has("Escape") || keys.has("KeyP")) b |= 128;
+    if (keys.has("Enter")) b |= 256;
+    return b;
+  }
 
-  const syncLoadout = () => {
-    exp.set_loadout(
-      Number(weaponSel.value),
-      Number(pactSel.value),
-      Number(breakfastSel.value),
-      1,
-    );
-    canvas.focus();
-  };
-  weaponSel.addEventListener("change", syncLoadout);
-  pactSel.addEventListener("change", syncLoadout);
-  breakfastSel.addEventListener("change", syncLoadout);
-
-  const stageButtons = [...document.querySelectorAll("button[data-stage]")];
-  const selectStage = (st) => {
-    exp.set_stage(st);
-    stageButtons.forEach((b) => b.classList.toggle("active", Number(b.dataset.stage) === st));
-    canvas.focus();
-  };
-  stageButtons.forEach((b) => b.addEventListener("click", () => selectStage(Number(b.dataset.stage))));
-
-  pauseBtn.addEventListener("click", () => {
-    const p = exp.toggle_pause() >>> 0;
-    pauseBtn.classList.toggle("active", p !== 0);
-    pauseBtn.textContent = p !== 0 ? "Resume" : "Pause";
-    canvas.focus();
-  });
-
-  restartBtn.addEventListener("click", () => {
-    exp.restart_run();
-    pauseBtn.classList.remove("active");
-    pauseBtn.textContent = "Pause";
-    canvas.focus();
-  });
-
-  audioBtn.addEventListener("click", () => {
-    ensureAudio();
-    muted = !muted;
-    audio.setMuted(muted);
-    audioBtn.textContent = muted ? "Sound off" : "Sound on";
-    audioBtn.classList.toggle("active", !muted);
-    canvas.focus();
-  });
+  let wheelDelta = 0;
 
   const inputMgr = attachWebInput(canvas, {
     onKeyDown(code) {
       ensureAudio();
-      if (code === "Digit1") pendingOneShotBtns |= 8;
-      else if (code === "Digit2") pendingOneShotBtns |= 16;
-      else if (code === "Digit3") pendingOneShotBtns |= 32;
-      else if (code === "KeyR") {
-        const ph = exp.phase_num() >>> 0;
-        if (ph === 3 || ph === 4) {
-          exp.restart_run();
-        } else {
-          pendingOneShotBtns |= 64;
-        }
-      } else if (code === "Escape" || code === "KeyP") {
-        const p = exp.toggle_pause() >>> 0;
-        pauseBtn.classList.toggle("active", p !== 0);
-        pauseBtn.textContent = p !== 0 ? "Resume" : "Pause";
-      }
     },
     onPointerMove(x, y) {
       const rect = canvas.getBoundingClientRect();
@@ -419,17 +262,6 @@ async function boot() {
       const rect = canvas.getBoundingClientRect();
       const nx = rect.width > 0 ? x / rect.width : 0.5;
       const ny = rect.height > 0 ? y / rect.height : 0.5;
-      const ph = exp.phase_num() >>> 0;
-      if (ph === 1 && bit === 1) {
-        // Click 3-card boon picker (left, center, right thirds)
-        const cardIdx = nx < 0.38 ? 0 : nx > 0.62 ? 2 : 1;
-        exp.choose_gift(cardIdx);
-        return;
-      }
-      if ((ph === 3 || ph === 4) && bit === 1) {
-        exp.restart_run();
-        return;
-      }
       const p = inputMgr.getPointer();
       exp.set_pointer(nx, ny, p.buttons, 0);
     },
@@ -440,32 +272,28 @@ async function boot() {
         exp.set_pointer(x / rect.width, y / rect.height, p.buttons, 0);
       }
     },
+    onWheel(delta) {
+      wheelDelta += delta;
+    },
   });
 
-  let fpsCount = 0;
-  let fpsTimer = performance.now();
   let lastCmdPtr = 0;
   let lastCmdLen = 0;
+  let backend = web2d.backend;
 
   function stepOnce() {
     const keys = inputMgr.keysDown;
     let ax = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
     let ay = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
-    let btns = ((keys.has("KeyJ") || keys.has("KeyF") || keys.has("KeyZ")) ? 1 : 0)
-      | ((keys.has("Space") || keys.has("ShiftLeft") || keys.has("ShiftRight")) ? 2 : 0)
-      | ((keys.has("KeyK") || keys.has("KeyE") || keys.has("KeyX")) ? 4 : 0)
-      | pendingOneShotBtns;
-    pendingOneShotBtns = 0;
+    let btns = keyboardButtons(keys);
 
     const pads = inputMgr.pollGamepads();
     if (pads) {
-      let padName = "none";
       for (let s = 0; s < 4; s++) {
         const st = pads[s];
         if (st && st.connected) {
           exp.set_gamepad(s, 1, st.buttons >>> 0, st.lx, st.ly, st.rx, st.ry, st.lt, st.rt);
           if (s === 0) {
-            padName = "Connected";
             if (Math.abs(st.lx) > 0.15) ax = st.lx;
             if (Math.abs(st.ly) > 0.15) ay = st.ly;
             if (st.buttons & PAD_DPAD_LEFT) ax = -1;
@@ -493,37 +321,62 @@ async function boot() {
           exp.set_gamepad(s, 0, 0, 0, 0, 0, 0, 0, 0);
         }
       }
-      if (padName !== lastPadName) {
-        lastPadName = padName;
-        padEl.textContent = `Gamepad: ${padName}`;
-      }
+    }
+
+    // Flush accumulated wheel delta into pointer state
+    if (wheelDelta !== 0) {
+      const p = inputMgr.getPointer();
+      const rect = canvas.getBoundingClientRect();
+      const nx = rect.width > 0 ? p.x / rect.width : 0.5;
+      const ny = rect.height > 0 ? p.y / rect.height : 0.5;
+      exp.set_pointer(nx, ny, p.buttons, wheelDelta);
+      wheelDelta = 0;
     }
 
     lastCmdLen = exp.step_frame(ax, ay, btns >>> 0) >>> 0;
     lastCmdPtr = exp.cmd_ptr() >>> 0;
 
+    // Drain audio events
     const alen = exp.audio_len() >>> 0;
     if (alen > 0) {
       const aptr = exp.audio_ptr() >>> 0;
       audio.drainEvents(exp.memory, aptr, alen);
     }
+
+    // Persist profile if dirty
+    const dirtyLen = exp.storage_take_dirty() >>> 0;
+    if (dirtyLen > 0) {
+      try {
+        const sptr = exp.storage_ptr() >>> 0;
+        const bytes = new Uint8Array(exp.memory.buffer, sptr, dirtyLen);
+        localStorage.setItem(STORAGE_KEY, bytesToHex(bytes));
+      } catch (e) { /* storage full or unavailable */ }
+    }
+
+    // Update canvas cursor from engine hint
+    setCursorStyle(canvas, exp.get_cursor() >>> 0);
   }
 
   function renderOnce() {
     if (lastCmdLen > 0) {
       web2d.executeFrame(exp.memory, lastCmdPtr, lastCmdLen);
     }
-    fpsCount++;
-    const now = performance.now();
-    if (now - fpsTimer >= 500) {
-      const fps = Math.round(fpsCount * 1000 / (now - fpsTimer));
-      fpsEl.textContent = `${fps} fps`;
-      runsEl.textContent = `${web2d.stats.draws} runs`;
-      vertsEl.textContent = `${web2d.stats.vertices} verts`;
-      fpsCount = 0;
-      fpsTimer = now;
-    }
   }
+
+  // Live stats for automated browser testing (zero visible UI)
+  window.__brainrot = {
+    exp,
+    getStats: () => ({
+      backend,
+      fps: 0,
+      runs: web2d.stats.draws,
+      verts: web2d.stats.vertices,
+      screen: exp.screen_num() >>> 0,
+      stage: exp.stage_num() >>> 0,
+      phase: exp.phase_num() >>> 0,
+      gold: exp.profile_gold() >>> 0,
+    }),
+  };
 
   // Run one initial step so first frame is immediately ready
   stepOnce();
@@ -539,6 +392,7 @@ async function boot() {
 boot().catch((err) => {
   const el = document.getElementById("status");
   el.textContent = `Error: ${err.message}`;
+  el.classList.remove("hidden");
   console.error(err);
 });
 </script>

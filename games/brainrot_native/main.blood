@@ -2,7 +2,7 @@ namespace brainrot_native;
 
 // ---------------------------------------------------------------------------
 // Brainrot Inferno 3.1 Native Runner (1:1 Visual Port on Blood & Bloody)
-// Loads all 16 original WebP sprite sheets via `platform_native.load_image_file`,
+// Loads all 34 WebP sprite sheets via `platform_native.load_image_file`,
 // renders at 1280x720 HD on Vulkan with hardware alpha + additive blending,
 // supports live X11 swapchain play, ALSA audio, TCP co-op, and Graphical Editor!
 // ---------------------------------------------------------------------------
@@ -33,6 +33,24 @@ priv fn load_art_atlas(mut rw: render.RenderWorld, art_dir: str) -> brainrot_sim
 	let colazione = register_webp(mut rw, art_dir, "colazione.webp")
 	let icone = register_webp(mut rw, art_dir, "icone.webp")
 	let doni = register_webp(mut rw, art_dir, "doni.webp")
+	let inferno_ampio = register_webp(mut rw, art_dir, "inferno-ampio.webp")
+	let verticale = register_webp(mut rw, art_dir, "verticale.webp")
+	let marchio = register_webp(mut rw, art_dir, "marchio.webp")
+	let azioni = register_webp(mut rw, art_dir, "azioni.webp")
+	let bar = register_webp(mut rw, art_dir, "bar.webp")
+	let bar_verticale = register_webp(mut rw, art_dir, "bar-verticale.webp")
+	let bottegai = register_webp(mut rw, art_dir, "bottegai.webp")
+	let clienti = register_webp(mut rw, art_dir, "clienti.webp")
+	let compagni = register_webp(mut rw, art_dir, "compagni.webp")
+	let dei = register_webp(mut rw, art_dir, "dei.webp")
+	let evocazioni = register_webp(mut rw, art_dir, "evocazioni.webp")
+	let storie = register_webp(mut rw, art_dir, "storie.webp")
+	let colosseo = register_webp(mut rw, art_dir, "colosseo.webp")
+	let abissi = register_webp(mut rw, art_dir, "abissi.webp")
+	let vesuvio = register_webp(mut rw, art_dir, "vesuvio.webp")
+	let portico = register_webp(mut rw, art_dir, "portico.webp")
+	let laguna = register_webp(mut rw, art_dir, "laguna.webp")
+	let fucina = register_webp(mut rw, art_dir, "fucina.webp")
 
 	let display_fonts: Vec<str> = [
 		"/usr/share/fonts/rsms-inter-fonts/Inter-BlackItalic.ttf",
@@ -55,6 +73,12 @@ priv fn load_art_atlas(mut rw: render.RenderWorld, art_dir: str) -> brainrot_sim
 		utensili: utensili, demoni: demoni, dogana: dogana,
 		ostacoli: ostacoli, archi: archi, reliquie: reliquie,
 		colazione: colazione, icone: icone, doni: doni,
+		inferno_ampio: inferno_ampio, verticale: verticale, marchio: marchio,
+		azioni: azioni, bar: bar, bar_verticale: bar_verticale,
+		bottegai: bottegai, clienti: clienti, compagni: compagni,
+		dei: dei, evocazioni: evocazioni, storie: storie,
+		colosseo: colosseo, abissi: abissi, vesuvio: vesuvio,
+		portico: portico, laguna: laguna, fucina: fucina,
 		font_display: font_display,
 		font_ui: font_ui,
 		font_ui_solid: font_ui_solid,
