@@ -1,10 +1,14 @@
 namespace brainrot_native;
 
 // ---------------------------------------------------------------------------
-// Brainrot Inferno 3.1 Native Runner (1:1 Visual Port on Blood & Bloody)
-// Loads all 34 WebP sprite sheets via `platform_native.load_image_file`,
-// renders at 1280x720 HD on Vulkan with hardware alpha + additive blending,
-// supports live X11 swapchain play, ALSA audio, TCP co-op, and Graphical Editor!
+// Brainrot Inferno — Clean Native Desktop Runner (Wave 2 Worker E)
+// Loads all 34 WebP sprite sheets from games/brainrot_native/assets/art,
+// registers TrueType fonts via platform_native.register_ttf_font, and drives
+// brainrot_sim cleanly. Supports --headless smoke verification and live window play.
+//
+// Usage:
+//   brainrot_native                      # live window play (falls back to headless PNG)
+//   brainrot_native --headless [out.png] # headless smoke render to PNG
 // ---------------------------------------------------------------------------
 
 priv fn register_webp(mut rw: render.RenderWorld, dir: str, file: str) -> u32 needs { std.sys.Fs, platform_native.WindowShim } {
@@ -56,6 +60,7 @@ priv fn load_art_atlas(mut rw: render.RenderWorld, art_dir: str) -> brainrot_sim
 		"/usr/share/fonts/rsms-inter-fonts/Inter-BlackItalic.ttf",
 		"/usr/share/fonts/rsms-inter-fonts/Inter-BoldItalic.ttf",
 		"/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Italic.ttf",
+		"/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
 	]
 	let ui_fonts: Vec<str> = [
 		"/usr/share/fonts/rsms-inter-fonts/Inter-Black.ttf",
@@ -85,101 +90,6 @@ priv fn load_art_atlas(mut rw: render.RenderWorld, art_dir: str) -> brainrot_sim
 	}
 }
 
-priv fn build_showcase_world(mode: str) -> brainrot_sim.InfernoWorld needs { audio_api.Audio } {
-	let w = brainrot_sim.new_world()
-	let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_CORNETTO, 3u32, 3u32, 2u32, 0u64)
-	let _ = brainrot_sim.spawn_hero(mut w, 1u32, brainrot_sim.UTENSIL_CUCCHIAIO, brainrot_sim.PACT_SATURNITA, brainrot_sim.BREAKFAST_GRANITA, 2u32, 2u32, 2u32, 0u64)
-	let _ = brainrot_sim.spawn_hero(mut w, 2u32, brainrot_sim.UTENSIL_CAVATAPPI, brainrot_sim.PACT_CROCODILO, brainrot_sim.BREAKFAST_PEPERONCINO, 2u32, 2u32, 1u32, 0u64)
-	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_LAVA)
-	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_SURF)
-	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_STORM)
-	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_MOON)
-	brainrot_sim.grant_boon(mut w, 1u64, brainrot_sim.BOON_HEAL)
-	brainrot_sim.grant_boon(mut w, 2u64, brainrot_sim.BOON_FROST)
-
-	if mode == "chiuse" {
-		// Exact Stage 8 Venezia: "Chiuse di mezzanotte" (matches docs/mappa.webp!)
-		brainrot_sim.setup_stage(mut w, 8u32, false, 1u64)
-		w.heroes.coins[0] = 108u32
-		w.run.clock[0] = 49.0f32
-	} else if mode == "venezia" {
-		// Exact Stage 12 Venezia: Medusa Gorgonzola + Alta marea + Espresso doppio! (matches docs/cooperativa.webp!)
-		w.heroes.weapon[0] = brainrot_sim.UTENSIL_CAVATAPPI
-		w.heroes.pact[0] = brainrot_sim.PACT_SATURNITA
-		brainrot_sim.setup_stage(mut w, 12u32, true, 1u64)
-		w.heroes.coins[0] = 478u32
-		w.run.clock[0] = 132.0f32
-		w.run.red_stamps[0] = 2u32
-		w.heroes.x[0] = 610.0f32; w.heroes.y[0] = 560.0f32
-		w.heroes.x[1] = 890.0f32; w.heroes.y[1] = 670.0f32
-		w.heroes.x[2] = 690.0f32; w.heroes.y[2] = 740.0f32
-		w.enemies.hp[0] = w.enemies.max_hp[0] * 0.52f32
-		w.enemies.phase2[0] = true
-		w.run.ritual_kind[0] = brainrot_sim.RITUAL_ALTA_MAREA
-		w.run.ritual_time[0] = 1.85f32
-		w.run.ritual_x[0] = w.enemies.x[0]
-		w.run.ritual_y[0] = w.enemies.y[0]
-		w.run.ritual_gap[0] = 490.0f32
-		brainrot_sim.perform_espresso(mut w, 0u64, 5u64)
-		brainrot_sim.perform_espresso(mut w, 1u64, 6u64)
-	} else if mode == "cannolotto" {
-		// Exact Stage 17 Vesuvio: Cannolotto + Girarrosto ember spiral! (matches docs/dogana.webp!)
-		w.heroes.weapon[0] = brainrot_sim.UTENSIL_CAVATAPPI
-		w.heroes.pact[0] = brainrot_sim.PACT_SATURNITA
-		let _ = brainrot_sim.spawn_hero(mut w, 3u32, brainrot_sim.UTENSIL_SAC_A_POCHE, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_CORNETTO, 3u32, 3u32, 3u32, 0u64)
-		brainrot_sim.setup_stage(mut w, 17u32, true, 1u64)
-		w.heroes.coins[0] = 775u32
-		w.run.clock[0] = 215.0f32
-		w.heroes.x[0] = 680.0f32; w.heroes.y[0] = 630.0f32
-		w.heroes.x[1] = 870.0f32; w.heroes.y[1] = 590.0f32
-		w.enemies.hp[0] = w.enemies.max_hp[0] * 0.58f32
-		w.enemies.phase2[0] = true
-		w.run.ritual_kind[0] = brainrot_sim.RITUAL_GIRARROSTO
-		w.run.ritual_time[0] = 1.25f32
-		w.run.ritual_x[0] = w.enemies.x[0]
-		w.run.ritual_y[0] = w.enemies.y[0]
-		brainrot_sim.perform_espresso(mut w, 0u64, 5u64)
-	} else if mode == "vesuvio" {
-		let _ = brainrot_sim.spawn_hero(mut w, 3u32, brainrot_sim.UTENSIL_SAC_A_POCHE, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_CORNETTO, 3u32, 3u32, 3u32, 0u64)
-		brainrot_sim.setup_stage(mut w, 18u32, true, 1u64)
-		w.heroes.coins[0] = 920u32
-		w.run.red_stamps[0] = 2u32
-		w.enemies.hp[0] = w.enemies.max_hp[0] * 0.44f32
-		w.enemies.phase2[0] = true
-		w.run.ritual_kind[0] = brainrot_sim.RITUAL_CALDERA
-		w.run.ritual_time[0] = 2.45f32
-		w.run.ritual_x[0] = w.enemies.x[0]
-		w.run.ritual_y[0] = w.enemies.y[0]
-		brainrot_sim.perform_espresso(mut w, 2u64, 5u64)
-	} else {
-		// Exact Stage 6 Roma Guardian: Re Carciofone + Corona di spine
-		brainrot_sim.setup_stage(mut w, 6u32, true, 1u64)
-		w.heroes.coins[0] = 182u32
-		w.run.clock[0] = 64.0f32
-		w.run.red_stamps[0] = 2u32
-		w.heroes.x[0] = 640.0f32; w.heroes.y[0] = 660.0f32
-		w.heroes.x[1] = 840.0f32; w.heroes.y[1] = 710.0f32
-		w.enemies.hp[0] = w.enemies.max_hp[0] * 0.56f32
-		w.enemies.phase2[0] = true
-		w.run.ritual_kind[0] = brainrot_sim.RITUAL_CORONA
-		w.run.ritual_time[0] = 0.85f32
-		w.run.ritual_x[0] = w.enemies.x[0]
-		w.run.ritual_y[0] = w.enemies.y[0]
-		w.run.ritual_angle[0] = 0.35f32
-		brainrot_sim.perform_espresso(mut w, 1u64, 5u64)
-	}
-
-	// Advance 12 lively ticks for animated sprites, attacks, and projectiles
-	for t in 10u64..22u64 {
-		let f0 = input.InputFrame.empty(t)
-		f0.axis_x = 0.4f32; f0.axis_y = 0.2f32; f0.set_action(brainrot_sim.ACT_ATTACK)
-		let f1 = input.InputFrame.empty(t)
-		f1.axis_x = -0.3f32; f1.axis_y = 0.3f32; f1.set_action(brainrot_sim.ACT_ATTACK)
-		brainrot_sim.step_tick(mut w, [f0, f1], brainrot_sim.STEP, t)
-	}
-	w
-}
-
 pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 	provide { std.sys.Host } {
 		provide { gpu_native.NativeShim } {
@@ -187,242 +97,166 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 				provide { platform_native.FontShim } {
 					provide { platform_native.GamepadShim } {
 						provide { audio_native.AudioShim } {
-					let args = std.os.args()
-					let cmd = if args.len() > 0u64 { args[0] } else { "render-chiuse" }
-					let out_path = if args.len() > 1u64 { args[1] } else { "/tmp/bloody-proofs/brainrot_chiuse.png" }
-					let art_dir = if args.len() > 2u64 { args[2] } else { "games/brainrot_native/assets/art" }
+							let args = std.os.args()
+							let headless = args.len() > 0u64 && args[0] == "--headless"
+							let out_path = if args.len() > 1u64 { args[1] } else { "/tmp/bloody-proofs/brainrot_native_smoke.png" }
+							let art_dir = "games/brainrot_native/assets/art"
 
-					let adev = audio_native.device_init(cmd == "play")
-					defer audio_native.device_shutdown(adev)
+							let adev = audio_native.device_init(!headless)
+							defer audio_native.device_shutdown(adev)
 
-					if cmd == "tui" {
-						provide { audio_native.Audio.Native(adev) } {
-							let w = build_showcase_world("roma")
-							let rw = brainrot_sim.extract_isometric_2d(w)
-							let frame = render.render_tui_from_2d(rw, 78u32, 24u32, false)
-							std.sys.Stdio.write_out(frame)?
-						}
-						return 0u8
-					}
+							let dev = gpu_native.device_init(headless)?
+							defer gpu_native.device_shutdown(dev)
 
-					if cmd == "serve-rpc" {
-						let port_u64 = if args.len() > 1u64 {
-							try { std.num.parse_u64(args[1])? } catch { std.Malformed => 7777u64, std.Overflow => 7777u64 }
-						} else { 7777u64 }
-						let max_reqs = if args.len() > 2u64 {
-							try { std.num.parse_u64(args[2])? } catch { std.Malformed => 1000000u64, std.Overflow => 1000000u64 }
-						} else { 1000000u64 }
-						provide { audio_native.Audio.Native(adev) } {
-							provide { std.sys.Net.Live } {
-								let w = build_showcase_world("venezia")
-								let srv = agent_native.RpcServer.bind_loopback(port_u64.to_u16(), "Brainrot Inferno 3.1")?
-								defer agent_native.RpcServer.close(move srv)
-								let session = agent.AgentSession.new()
-								let tick: u64 = 22u64
-								let active_fx: u64 = 3u64
-								let show_aura = true
-								srv.register_extension(gas.studio_extension(active_fx, 12u64, 6u64, show_aura))
-								std.sys.Stdio.write_out("brainrot_native: rpc_listening=127.0.0.1:${srv.port}\n")?
-								while srv.requests_served < max_reqs {
-									let _ = srv.poll_once(mut session, mut w, mut tick, 14200u64) { mut world, move ctrl, mut t =>
-										match ctrl {
-											agent.ControlAction.Step { ticks } => {
-												for _ in 0u64..ticks {
-													t += 1u64
-													brainrot_sim.step_tick(mut world, [input.InputFrame.empty(t)], brainrot_sim.STEP, t)
-												}
-											}
-											agent.ControlAction.InjectInput { frame } => {
-												t += 1u64
-												brainrot_sim.step_tick(mut world, [frame], brainrot_sim.STEP, t)
-											}
+							if headless {
+								// ---- Headless smoke verification ----
+								provide { audio_native.Audio.Native(adev) } {
+									provide { gpu_native.Gpu.Native(dev) } {
+										let caps = gpu_api.Gpu.capabilities()
+										let rw = render.RenderWorld.new()
+										let atlas = load_art_atlas(mut rw, art_dir)
+										let shell = brainrot_sim.shell_new()
+
+										// Step the shell a few frames on Title
+										let mut_shell = shell
+										for t in 1u64..=8u64 {
+											brainrot_sim.shell_step(mut mut_shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, t)
 										}
-									}
-									let invs = srv.drain_ext_invocations()
-									for ii in 0..invs.len() {
-										let inv = invs[ii]
-										if inv.ext_id == "bloody.gas" && inv.command_id == "step_effects" {
-											active_fx += 1u64
-										} else if inv.ext_id == "bloody.gas" && inv.command_id == "toggle_aura" {
-											show_aura = !show_aura
+
+										// Start a run on Stage 1 and step the arena
+										brainrot_sim.shell_start_run(mut mut_shell, 1u32, false, 9u64)
+										for t in 10u64..=24u64 {
+											brainrot_sim.shell_step(mut mut_shell, 0.1f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, t)
 										}
-									}
-									if !invs.is_empty() {
-										srv.register_extension(gas.studio_extension(active_fx, 12u64, 6u64, show_aura))
+
+										// Render the shell frame offscreen
+										rw.reset()
+										brainrot_sim.extract_shell_frame(mut mut_shell, mut rw, atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
+										let rgba = render.render_2d_offscreen(rw, 1280u32, 720u32)?
+										let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
+										std.sys.Fs.write(out_path, png)?
+										let errs = gpu_native.device_error_count(dev)
+										std.sys.Stdio.write_out("brainrot_native: mode=headless art_loaded=${atlas.has_art} tex_sheets=${rw.custom_textures.len()} screen=${mut_shell.screen} stage=${mut_shell.world.run.stage[0]} backend=${caps.backend_name} wgpu_errors=${errs} quads=${rw.quads_2d.len()} png=${out_path} png_bytes=${png.len()}\n")?
+										if errs == 0u32 { return 0u8 } else { return 1u8 }
 									}
 								}
-								return 0u8
 							}
-						}
-					}
 
-					if cmd == "coop-test" {
-						provide { audio_native.Audio.Native(adev) } {
-							let w = build_showcase_world("venezia")
-							let pcm: Vec<f32> = Vec.with_capacity<f32>(2048u64)
-							for _ in 0..2048u64 { pcm.push(0.0f32) }
-							let mixed = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 2048u64))
+							// ---- Live window play ----
+							let win = platform_native.open_window(platform_native.WindowConfig {
+								title: "Brainrot Inferno - Bloody Engine",
+								width: 1280u32,
+								height: 720u32,
+								headless: false,
+							})
+							defer platform_native.close_window(win)
 
-							provide { std.sys.Net.Live } {
-								let (listener, port) = server_native.tcp_listen_loopback(0u16)?
-								defer std.sys.Net.close_quiet(move listener)
-								let cli_fd = server_native.tcp_connect_loopback(port)?
-								defer std.sys.Net.close_quiet(move cli_fd)
-								let srv_fd = std.sys.Net.accept(listener)?
-								defer std.sys.Net.close_quiet(move srv_fd)
+							let attached = match win.handle {
+								platform_native.RawWindowHandle.X11 { display, window, width, height } =>
+									gpu_native.attach_surface_x11(dev, display, window, width, height),
+								platform_native.RawWindowHandle.Wayland { display, surface, width, height } =>
+									gpu_native.attach_surface_wayland(dev, display, surface, width, height),
+								platform_native.RawWindowHandle.Metal { layer, width, height } =>
+									gpu_native.attach_surface_metal(dev, layer, width, height),
+								platform_native.RawWindowHandle.Headless { .. } => false,
+							}
 
-								let srv = server_native.MultiZoneServer.new<brainrot_sim.InfernoWorld>()
-								let _ = srv.add_zone("brainrot_coop", w.clone())
-								let bytes_sent: u64 = 0u64
-								provide { server_native.Transport.TcpPeer(1u64, srv_fd) } {
-									bytes_sent = server_native.replicate_zone_to_peer(mut srv, 0u64, 1u64)
-								}
-								let replica = brainrot_sim.new_world()
-								let ok_apply = false
-								provide { server_native.Transport.TcpPeer(1u64, cli_fd) } {
-									if net.Transport.recv() is .Some(pkt) {
-										if net.ws_decode_binary_frame(pkt.payload.view_of()) is .Some(raw) {
-											if ecs.unpack_value<net.WorldDelta>(raw.view_of()) is .Some(delta) {
-												ok_apply = net.apply_world_delta(mut replica, delta)
+							provide { audio_native.Audio.Native(adev) } {
+								provide { gpu_native.Gpu.Native(dev) } {
+									let caps = gpu_api.Gpu.capabilities()
+									let rw = render.RenderWorld.new()
+									let atlas = load_art_atlas(mut rw, art_dir)
+									let cache = render.Batch2DCache.init()?
+									defer render.Batch2DCache.destroy(move cache)
+									let scratch = render.FrameScratch2D.new()
+
+									let shell = brainrot_sim.shell_new()
+									let mut_shell = shell
+
+									if attached {
+										let pads = platform_native.gamepad_init()
+										defer platform_native.gamepad_shutdown(pads)
+										let tick: u64 = 1u64
+										let cached_terrain_stage: u32 = 0u32
+										while tick < 36000u64 {
+											let polled = platform_native.poll_input(win, tick)
+											platform_native.gamepad_poll(pads)
+											if polled.should_close { break }
+											let f = polled.frame
+											if f.is_key_down(input.KEY_ESC) { break }
+
+											// Map input frame to shell_step args
+											let ax = f.axis_x
+											let ay = f.axis_y
+											let btns: u32 = 0u32
+											if f.is_key_down(input.KEY_SPACE) { btns = btns | 2u32 }
+											if f.is_key_down(input.KEY_F) { btns = btns | 1u32 }
+											if f.is_key_down(input.KEY_E) { btns = btns | 4u32 }
+											if f.is_key_down(input.KEY_ENTER) { btns = btns | 256u32 }
+
+											// Merge gamepad
+											let pad = platform_native.gamepad_state(pads, 0u32)
+											if pad.connected {
+												let (sx, sy) = input.GamepadState.left_stick(pad, 0.16f32)
+												if sx * sx + sy * sy > 0.01f32 { ax = sx; ay = sy }
+												if pad.has_button(input.PAD_SOUTH) { btns = btns | 2u32 }
+												if pad.has_button(input.PAD_WEST) { btns = btns | 1u32 }
 											}
+
+											let ptr_nx = if polled.width > 0u32 { f.pointer_x / polled.width.to_f32() } else { 0.5f32 }
+											let ptr_ny = if polled.height > 0u32 { f.pointer_y / polled.height.to_f32() } else { 0.5f32 }
+
+											brainrot_sim.shell_step(mut mut_shell, ax, ay, btns, ptr_nx, ptr_ny, f.pointer_buttons.to_u32(), brainrot_sim.STEP, tick)
+
+											// Render with terrain RT caching (same pattern as wasm render_frame)
+											let screen = mut_shell.screen
+											let cur_stage = if mut_shell.world.run.len() > 0u64 { mut_shell.world.run.stage[0] } else { 0u32 }
+											let needs_terrain = screen == brainrot_sim.SCREEN_ARENA
+												|| screen == brainrot_sim.SCREEN_PAUSE
+												|| screen == brainrot_sim.SCREEN_VICTORY
+												|| screen == brainrot_sim.SCREEN_DEFEAT
+											if !needs_terrain { cached_terrain_stage = 0u32 }
+
+											if needs_terrain && cur_stage != cached_terrain_stage && cur_stage >= 1u32 {
+												let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+													width: 1536u32, height: 896u32, format: .Rgba8Unorm,
+													usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+													slot_hint: 250u32,
+												})?
+												defer gpu_api.Gpu.destroy_texture(move rt)
+												rw.reset()
+												brainrot_sim.extract_stage_terrain_baked(mut_shell.world, mut rw, atlas, 1536.0f32, 896.0f32, 1180.0f32)
+												let _ = render.render_2d_to_offscreen_rt(mut cache, rt, rw, mut scratch)?
+												cached_terrain_stage = cur_stage
+											}
+
+											rw.reset()
+											brainrot_sim.extract_shell_frame(mut mut_shell, mut rw, atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
+											let _ = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+											tick += 1u64
 										}
+										return 0u8
 									}
-								}
-								std.sys.Stdio.write_out("brainrot_coop: tcp_port=${port} bytes_sent=${bytes_sent} apply_ok=${ok_apply} heroes=${replica.heroes.len()} stage=${replica.run.stage[0]} audio_frames=${mixed} audio_played=${audio_native.total_played(adev)}\n")?
-								if ok_apply && replica.heroes.len() == 3u64 && mixed == 1024u64 { return 0u8 } else { return 1u8 }
-							}
-						}
-					}
 
-					let dev = gpu_native.device_init(false)?
-					defer gpu_native.device_shutdown(dev)
-
-					if cmd == "play" {
-						let win = platform_native.open_window(platform_native.WindowConfig {
-							title: "Brainrot Inferno 3.1 - Bloody Engine",
-							width: 1280u32,
-							height: 720u32,
-							headless: false,
-						})
-						defer platform_native.close_window(win)
-						let attached = match win.handle {
-							platform_native.RawWindowHandle.X11 { display, window, width, height } =>
-								gpu_native.attach_surface_x11(dev, display, window, width, height),
-							platform_native.RawWindowHandle.Wayland { display, surface, width, height } =>
-								gpu_native.attach_surface_wayland(dev, display, surface, width, height),
-							platform_native.RawWindowHandle.Metal { layer, width, height } =>
-								gpu_native.attach_surface_metal(dev, layer, width, height),
-							platform_native.RawWindowHandle.Headless { .. } => false,
-						}
-						provide { audio_native.Audio.Native(adev) } {
-							provide { gpu_native.Gpu.Native(dev) } {
-								let w = build_showcase_world("chiuse")
-								let base_rw = render.RenderWorld.new()
-								let atlas = load_art_atlas(mut base_rw, art_dir)
-								if attached {
-									let pads = platform_native.gamepad_init()
-									defer platform_native.gamepad_shutdown(pads)
-									let tick: u64 = 1u64
-									while tick < 36000u64 {
-										let polled = platform_native.poll_input(win, tick)
-										platform_native.gamepad_poll(pads)
-										let pad0 = platform_native.gamepad_state(pads, 0u32)
-										if polled.should_close || polled.frame.is_key_down(input.KEY_ESC) || pad0.has_button(input.PAD_START) { break }
-										let frames: Vec<input.InputFrame> = []
-										let p0 = polled.frame
-										if pad0.connected {
-											platform_native.merge_gamepad_axes(mut p0, pad0, 0.16f32, true)
-											if pad0.has_button(input.PAD_WEST) || pad0.rt > 0.35f32 { p0.set_action(brainrot_sim.ACT_ATTACK) }
-											if pad0.has_button(input.PAD_SOUTH) || pad0.has_button(input.PAD_RB) {
-												p0.set_action(brainrot_sim.ACT_DASH)
-												let _ = platform_native.gamepad_rumble(pads, 0u32, 0.25f32, 0.40f32, 55u32)
-											}
-											if pad0.has_button(input.PAD_NORTH) || pad0.has_button(input.PAD_LB) {
-												p0.set_action(brainrot_sim.ACT_ESPRESSO)
-												let _ = platform_native.gamepad_rumble(pads, 0u32, 0.70f32, 0.50f32, 140u32)
-											}
-											if pad0.has_button(input.PAD_EAST) { p0.set_action(brainrot_sim.ACT_OPT2) }
-										}
-										frames.push(p0)
-										for slot in 1u32..4u32 {
-											let ps = platform_native.gamepad_state(pads, slot)
-											if ps.connected {
-												let pf = input.InputFrame.empty(tick)
-												platform_native.merge_gamepad_axes(mut pf, ps, 0.16f32, true)
-												if ps.has_button(input.PAD_WEST) || ps.rt > 0.35f32 { pf.set_action(brainrot_sim.ACT_ATTACK) }
-												if ps.has_button(input.PAD_SOUTH) || ps.has_button(input.PAD_RB) { pf.set_action(brainrot_sim.ACT_DASH) }
-												if ps.has_button(input.PAD_NORTH) || ps.has_button(input.PAD_LB) { pf.set_action(brainrot_sim.ACT_ESPRESSO) }
-												frames.push(pf)
-											}
-										}
-										brainrot_sim.step_tick(mut w, frames, brainrot_sim.STEP, tick)
-										base_rw.clear()
-										brainrot_sim.extract_isometric_with_atlas(w, mut base_rw, atlas, 1280.0f32, 720.0f32, false)
-										render.render_2d_to_surface(base_rw)?
-										tick += 1u64
+									// Headless fallback: render one frame to PNG
+									for t in 1u64..=16u64 {
+										brainrot_sim.shell_step(mut mut_shell, 0.0f32, 0.0f32, 0u32, 0.5f32, 0.5f32, 0u32, brainrot_sim.STEP, t)
 									}
-									return 0u8
+									brainrot_sim.shell_start_run(mut mut_shell, 1u32, false, 17u64)
+									rw.reset()
+									brainrot_sim.extract_shell_frame(mut mut_shell, mut rw, atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
+									let rgba = render.render_2d_offscreen(rw, 1280u32, 720u32)?
+									let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
+									std.sys.Fs.write(out_path, png)?
+									let errs = gpu_native.device_error_count(dev)
+									std.sys.Stdio.write_out("brainrot_native: mode=play-headless-fallback art_loaded=${atlas.has_art} backend=${caps.backend_name} wgpu_errors=${errs} png=${out_path} png_bytes=${png.len()}\n")?
+									if errs == 0u32 { 0u8 } else { 1u8 }
 								}
-								brainrot_sim.extract_isometric_with_atlas(w, mut base_rw, atlas, 1280.0f32, 720.0f32, true)
-								let rgba = render.render_2d_offscreen(base_rw, 1280u32, 720u32)?
-								let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
-								std.sys.Fs.write(out_path, png)?
-								std.sys.Stdio.write_out("brainrot play (headless fallback): art_loaded=${atlas.has_art} wrote ${out_path} (${png.len()} bytes)\n")?
-								return 0u8
 							}
 						}
-					}
-
-					// 1280x720 HD 1:1 visual renders using all 16 original WebP sprite sheets!
-					provide { audio_native.Audio.Native(adev) } {
-						provide { gpu_native.Gpu.Native(dev) } {
-							let caps = gpu_api.Gpu.capabilities()
-							if cmd == "render-fixtures" {
-								let fix_rw = render.RenderWorld.new()
-								let atlas = load_art_atlas(mut fix_rw, art_dir)
-								brainrot_sim.build_visual_fixtures(mut fix_rw, atlas, 1280.0f32, 720.0f32)
-								let rgba = render.render_2d_offscreen(fix_rw, 1280u32, 720u32)?
-								let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
-								std.sys.Fs.write(out_path, png)?
-								let errs = gpu_native.device_error_count(dev)
-								std.sys.Stdio.write_out("brainrot_native: mode=render-fixtures art_loaded=${atlas.has_art} wgpu_errors=${errs} quads=${fix_rw.quads_2d.len()} png=${out_path} png_bytes=${png.len()}\n")?
-								if errs == 0u32 { return 0u8 } else { return 1u8 }
-							}
-							let scene = if cmd == "render-chiuse" {
-								"chiuse"
-							} else if cmd == "render-venezia" {
-								"venezia"
-							} else if cmd == "render-cannolotto" {
-								"cannolotto"
-							} else if cmd == "render-vesuvio" {
-								"vesuvio"
-							} else {
-								"roma"
-							}
-							let overview = cmd == "render-chiuse" || cmd == "render-roma" || cmd == "render-editor"
-							let w = build_showcase_world(scene)
-							let game_rw = render.RenderWorld.new()
-							let atlas = load_art_atlas(mut game_rw, art_dir)
-							brainrot_sim.extract_isometric_with_atlas(w, mut game_rw, atlas, 1280.0f32, 720.0f32, overview)
-							let final_rw = if cmd == "render-editor" {
-								let ed = editor.EditorController.new()
-								ed.selected = .Some(w.heroes.entities[0])
-								editor.build_gui_render_world(ed, w, game_rw)
-							} else {
-								game_rw
-							}
-							let rgba = render.render_2d_offscreen(final_rw, 1280u32, 720u32)?
-							let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
-							std.sys.Fs.write(out_path, png)?
-							let errs = gpu_native.device_error_count(dev)
-							std.sys.Stdio.write_out("brainrot_native: mode=${cmd} art_loaded=${atlas.has_art} tex_sheets=${final_rw.custom_textures.len()} backend=${caps.backend_name} wgpu_errors=${errs} quads=${final_rw.quads_2d.len()} png=${out_path} png_bytes=${png.len()}\n")?
-							if errs == 0u32 { 0u8 } else { 1u8 }
-						}
-					}
 					}
 				}
 			}
 		}
 	}
-}
 }

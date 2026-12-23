@@ -1,5 +1,17 @@
 namespace brainrot_wasm;
 
+// ---------------------------------------------------------------------------
+// Brainrot Inferno — Clean-Slate Wasm/WebGL2/WebGPU Browser Host (Wave 2 Worker E)
+// Built on 7b70e98 pure service Gpu / service Audio / native pointer edge latching.
+//
+// STRICT step_sim vs render_frame SEPARATION (fixes the white-screen RT bug):
+//   - step_sim:  simulation only. NEVER calls wasm_state_begin_frame or touches gpu_box.
+//   - render_frame: called ONCE per display frame right before web2d.executeFrame.
+//     Owns the entire GPU command buffer for that display frame, including any
+//     one-shot terrain RT bake (OP_BEGIN_RT ... OP_END_RT) that must not be
+//     overwritten when multiple fixed sim steps run in a single animation frame.
+// ---------------------------------------------------------------------------
+
 priv struct brainrot_wasm.WasmApp {
 	pub shell: brainrot_sim.GameShell
 	pub rw: render.RenderWorld
@@ -11,9 +23,10 @@ priv struct brainrot_wasm.WasmApp {
 	pub tick: u64
 	pub last_music_track: u32
 	pub cached_terrain_stage: u32
+	pub prev_pad_buttons: u32
 }
 
-/// Deterministic texture slot IDs (`100..133`) matched by the browser host.
+/// Deterministic texture slot IDs (`100..133`) matched by the browser host index.html.
 priv fn wasm_art_atlas() -> brainrot_sim.ArtAtlas {
 	brainrot_sim.ArtAtlas {
 		has_art: true,
@@ -63,181 +76,209 @@ pub fn brainrot_wasm.init() -> u32 {
 		if platform_wasm.slot_get() != 0u64 {
 			return 1u32
 		}
-		let abox = audio_api.wasm_audio_state_new()
-		let shell = brainrot_sim.shell_new()
 		let fbuf: Vec<u8> = Vec.with_capacity<u8>(800u64)
-		for _ in 0..800u64 { fbuf.push(0u8) }
+		for _ in 0u64..800u64 { fbuf.push(0u8) }
 		let app = brainrot_wasm.WasmApp {
-			shell: move shell,
+			shell: brainrot_sim.shell_new(),
 			rw: render.RenderWorld.new(),
 			scratch: render.FrameScratch2D.new(),
 			atlas: wasm_art_atlas(),
 			font_desc_buf: move fbuf,
 			gpu_box: gpu_api.wasm_state_new(),
-			audio_box: abox,
+			audio_box: audio_api.wasm_audio_state_new(),
 			tick: 0u64,
 			last_music_track: 0u32,
 			cached_terrain_stage: 0u32,
+			prev_pad_buttons: 0u32,
 		}
-		let h = std.hot.box_new<brainrot_wasm.WasmApp>(move app)
-		platform_wasm.slot_set(h)
+		platform_wasm.slot_set(std.hot.box_new<brainrot_wasm.WasmApp>(move app))
 		1u32
 	}
 }
 
-priv fn step_sim_inner(mut app: brainrot_wasm.WasmApp, axis_x: f32, axis_y: f32, buttons: u32) needs { platform_wasm.WasmBridgeC } {
-	app.tick += 1u64
-	let tick = app.tick
+// ---------------------------------------------------------------------------
+// step_sim — PURE SIMULATION. Never touches gpu_box or wasm_state_begin_frame.
+// ---------------------------------------------------------------------------
 
-	// Merge gamepad 0 into axis/buttons
-	let ax = axis_x
-	let ay = axis_y
-	let btns = buttons
-	let pad0 = platform_wasm.read_gamepad(0u32)
-	if pad0.connected {
-		let (sx, sy) = input.GamepadState.left_stick(pad0, 0.16f32)
-		if sx * sx + sy * sy > 0.01f32 { ax = sx; ay = sy }
-		if pad0.has_button(input.PAD_DPAD_LEFT) { ax = -1.0f32 }
-		if pad0.has_button(input.PAD_DPAD_RIGHT) { ax = 1.0f32 }
-		if pad0.has_button(input.PAD_DPAD_UP) { ay = -1.0f32 }
-		if pad0.has_button(input.PAD_DPAD_DOWN) { ay = 1.0f32 }
-		if pad0.has_button(input.PAD_WEST) || pad0.rt > 0.35f32 { btns = btns | 1u32 }
-		if pad0.has_button(input.PAD_SOUTH) || pad0.has_button(input.PAD_RB) {
-			btns = btns | 2u32
-			platform_wasm.request_rumble(0u32, 0.25f32, 0.40f32, 55u32)
-		}
-		if pad0.has_button(input.PAD_NORTH) || pad0.has_button(input.PAD_LB) {
-			btns = btns | 4u32
-			platform_wasm.request_rumble(0u32, 0.70f32, 0.50f32, 140u32)
-		}
-		if pad0.has_button(input.PAD_START) { btns = btns | 128u32 }
-	}
-
-	let ptr_st = platform_wasm.read_pointer()
-	let effective_ptr_btns = ptr_st.buttons | ptr_st.down_edges
-	let abox = app.audio_box
-
-	// Step the full multi-screen shell (audio events accumulate until browser drains)
-	provide { audio_api.Audio.Wasm(abox) } {
-		brainrot_sim.shell_step(mut app.shell, ax, ay, btns, ptr_st.x, ptr_st.y, effective_ptr_btns, brainrot_sim.STEP, tick)
-	}
-
-	// Cursor hint from shell hover/screen state
-	platform_wasm.set_cursor(brainrot_sim.shell_desired_cursor(app.shell))
-
-	// Sync audio bus gains and music track via pure service Audio
-	if app.shell.audio_dirty {
-		let master = if app.shell.profile.sound_on { app.shell.profile.vol_master.to_f32() / 100.0f32 } else { 0.0f32 }
-		provide { audio_api.Audio.Wasm(abox) } {
-			audio_api.Audio.set_master_gain(master)
-			audio_api.Audio.set_bus_gain(audio_api.BUS_SFX, app.shell.profile.vol_sfx.to_f32() / 100.0f32)
-			audio_api.Audio.set_bus_gain(audio_api.BUS_MUSIC, app.shell.profile.vol_music.to_f32() / 100.0f32)
-			audio_api.Audio.set_bus_gain(audio_api.BUS_VOICE, app.shell.profile.vol_speech.to_f32() / 100.0f32)
-			audio_api.Audio.set_bus_gain(audio_api.BUS_AMBIENT, app.shell.profile.vol_sfx.to_f32() / 100.0f32 * 0.45f32)
-		}
-		app.shell.audio_dirty = false
-	}
-
-	let desired_track = brainrot_sim.shell_desired_music_track(app.shell)
-	if desired_track != app.last_music_track {
-		provide { audio_api.Audio.Wasm(abox) } {
-			audio_api.Audio.set_track(audio_api.BUS_MUSIC, desired_track, 0.35f32)
-		}
-		app.last_music_track = desired_track
-	}
-
-	// Sync persistent profile storage when dirty
-	if app.shell.profile_dirty {
-		let words = brainrot_sim.shell_serialize_profile(app.shell.profile)
-		for i in 0u64..32u64 {
-			platform_wasm.storage_write_u32(i.to_u32(), words[i])
-		}
-		platform_wasm.storage_mark_dirty(128u32)
-		app.shell.profile_dirty = false
-	}
-}
-
-priv fn render_frame_inner(mut app: brainrot_wasm.WasmApp) -> u32 needs { platform_wasm.WasmBridgeC } {
-	let gbox = app.gpu_box
-	gpu_api.wasm_state_begin_frame(gbox)
-	let screen = app.shell.screen
-	let cur_stage = if app.shell.world.run.len() > 0u64 { app.shell.world.run.stage[0] } else { 0u32 }
-	let needs_terrain = screen == brainrot_sim.SCREEN_ARENA
-		|| screen == brainrot_sim.SCREEN_PAUSE
-		|| screen == brainrot_sim.SCREEN_VICTORY
-		|| screen == brainrot_sim.SCREEN_DEFEAT
-
-	let ok = provide { gpu_api.Gpu.Wasm(gbox) } {
-		try {
-			let cache = render.Batch2DCache.init()?
-			defer render.Batch2DCache.destroy(move cache)
-			if needs_terrain && cur_stage != app.cached_terrain_stage && cur_stage >= 1u32 {
-				app.rw.reset()
-				brainrot_sim.extract_stage_terrain_baked(app.shell.world, mut app.rw, app.atlas, 2048.0f32, 1184.0f32, 1180.0f32)
-				let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-					width: 2048u32,
-					height: 1184u32,
-					format: .Rgba8Unorm,
-					usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
-					slot_hint: 250u32,
-				})?
-				defer gpu_api.Gpu.destroy_texture(move rt)
-				let _ = render.render_2d_to_offscreen_rt(mut cache, rt, app.rw, mut app.scratch)?
-				app.cached_terrain_stage = cur_stage
-			}
-			app.rw.reset()
-			brainrot_sim.extract_shell_frame(mut app.shell, mut app.rw, app.atlas, 1280.0f32, 720.0f32, 250u32, 2048.0f32, 1184.0f32, 1180.0f32)
-			let _ = render.render_2d_swapchain_cached(mut cache, app.rw, mut app.scratch)?
-			true
-		} catch {
-			gpu_api.Error.InvalidHandle => false,
-			gpu_api.Error.BadState => false,
-			gpu_api.Error.SwapchainOutdated => false,
-			gpu_api.Error.DeviceError(_) => false,
-		}
-	}
-	if ok { platform_wasm.gpu_cmd_len(gbox) } else { 0u32 }
-}
-
-/// Steps fixed-timestep simulation and audio only (never wipes GPU commands).
 @export("step_sim")
 pub fn brainrot_wasm.step_sim(axis_x: f32, axis_y: f32, buttons: u32) -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
 		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
-			audio_api.wasm_audio_state_begin_frame(app.audio_box)
-			step_sim_inner(mut app, axis_x, axis_y, buttons)
+			app.tick += 1u64
+			let tick = app.tick
+
+			// Merge gamepad 0 into axis/buttons
+			let ax = axis_x
+			let ay = axis_y
+			let btns = buttons
+			let pad0 = platform_wasm.read_gamepad(0u32)
+			if pad0.connected {
+				let (sx, sy) = input.GamepadState.left_stick(pad0, 0.16f32)
+				if sx * sx + sy * sy > 0.01f32 { ax = sx; ay = sy }
+				if pad0.has_button(input.PAD_DPAD_LEFT) { ax = -1.0f32 }
+				if pad0.has_button(input.PAD_DPAD_RIGHT) { ax = 1.0f32 }
+				if pad0.has_button(input.PAD_DPAD_UP) { ay = -1.0f32 }
+				if pad0.has_button(input.PAD_DPAD_DOWN) { ay = 1.0f32 }
+				if pad0.has_button(input.PAD_WEST) || pad0.rt > 0.35f32 { btns = btns | 1u32 }
+				if pad0.has_button(input.PAD_SOUTH) || pad0.has_button(input.PAD_RB) {
+					btns = btns | 2u32
+					platform_wasm.request_rumble(0u32, 0.25f32, 0.40f32, 55u32)
+				}
+				if pad0.has_button(input.PAD_NORTH) || pad0.has_button(input.PAD_LB) {
+					btns = btns | 4u32
+					platform_wasm.request_rumble(0u32, 0.70f32, 0.50f32, 140u32)
+				}
+				if pad0.has_button(input.PAD_START) { btns = btns | 128u32 }
+				app.prev_pad_buttons = pad0.buttons
+			} else {
+				app.prev_pad_buttons = 0u32
+			}
+
+			// Native pointer edge latch: OR down_edges into buttons so fast clicks
+			// between fixed steps are never dropped.
+			let ptr_st = platform_wasm.read_pointer()
+			let eff_btns = ptr_st.buttons | ptr_st.down_edges
+
+			let abox = app.audio_box
+
+			// Begin audio event ring for this sim step, then step the shell.
+			audio_api.wasm_audio_state_begin_frame(abox)
+			provide { audio_api.Audio.Wasm(abox) } {
+				brainrot_sim.shell_step(mut app.shell, ax, ay, btns, ptr_st.x, ptr_st.y, eff_btns, brainrot_sim.STEP, tick)
+			}
+
+			// Cursor hint from shell hover/screen state
+			platform_wasm.set_cursor(brainrot_sim.shell_desired_cursor(app.shell))
+
+			// Sync audio bus gains when profile audio settings change (pure service calls)
+			if app.shell.audio_dirty {
+				let p = app.shell.profile
+				let master = if p.sound_on { p.vol_master.to_f32() / 100.0f32 } else { 0.0f32 }
+				provide { audio_api.Audio.Wasm(abox) } {
+					audio_api.Audio.set_master_gain(master)
+					audio_api.Audio.set_bus_gain(audio_api.BUS_SFX, p.vol_sfx.to_f32() / 100.0f32)
+					audio_api.Audio.set_bus_gain(audio_api.BUS_MUSIC, p.vol_music.to_f32() / 100.0f32)
+					audio_api.Audio.set_bus_gain(audio_api.BUS_VOICE, p.vol_speech.to_f32() / 100.0f32)
+					audio_api.Audio.set_bus_gain(audio_api.BUS_AMBIENT, p.vol_sfx.to_f32() / 100.0f32 * 0.45f32)
+				}
+				app.shell.audio_dirty = false
+			}
+
+			// Sync music track when the desired track changes (pure service call)
+			let desired_track = brainrot_sim.shell_desired_music_track(app.shell)
+			if desired_track != app.last_music_track {
+				provide { audio_api.Audio.Wasm(abox) } {
+					audio_api.Audio.set_track(audio_api.BUS_MUSIC, desired_track, 0.35f32)
+				}
+				app.last_music_track = desired_track
+			}
+
+			// Sync persistent profile storage when dirty
+			if app.shell.profile_dirty {
+				let words = brainrot_sim.shell_serialize_profile(app.shell.profile)
+				for i in 0u64..32u64 {
+					platform_wasm.storage_write_u32(i.to_u32(), words[i])
+				}
+				platform_wasm.storage_mark_dirty(128u32)
+				app.shell.profile_dirty = false
+			}
+
 			1u32
 		}
 	}
 }
 
-/// Encodes GPU commands (including any needed one-shot RT terrain bake) ONCE per display frame.
+// ---------------------------------------------------------------------------
+// render_frame — ONE per display frame. Owns the GPU cmd buffer + terrain RT bake.
+// ---------------------------------------------------------------------------
+
 @export("render_frame")
 pub fn brainrot_wasm.render_frame() -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
 		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
-			render_frame_inner(mut app)
+			let gbox = app.gpu_box
+			gpu_api.wasm_state_begin_frame(gbox)
+
+			let screen = app.shell.screen
+			let cur_stage = if app.shell.world.run.len() > 0u64 { app.shell.world.run.stage[0] } else { 0u32 }
+			let needs_terrain = screen == brainrot_sim.SCREEN_ARENA
+				|| screen == brainrot_sim.SCREEN_PAUSE
+				|| screen == brainrot_sim.SCREEN_VICTORY
+				|| screen == brainrot_sim.SCREEN_DEFEAT
+
+			// If we left the arena screens, reset the cache so re-entering Stage 1
+			// always bakes a fresh RT.
+			if !needs_terrain {
+				app.cached_terrain_stage = 0u32
+			}
+
+			let ok = provide { gpu_api.Gpu.Wasm(gbox) } {
+				try {
+					let cache = render.Batch2DCache.init()?
+					defer render.Batch2DCache.destroy(move cache)
+
+					// One-shot terrain RT bake when entering a new stage.
+					if needs_terrain && cur_stage != app.cached_terrain_stage && cur_stage >= 1u32 {
+						let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+							width: 2048u32,
+							height: 1184u32,
+							format: .Rgba8Unorm,
+							usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+							slot_hint: 250u32,
+						})?
+						defer gpu_api.Gpu.destroy_texture(move rt)
+						app.rw.reset()
+						brainrot_sim.extract_stage_terrain_baked(app.shell.world, mut app.rw, app.atlas, 2048.0f32, 1184.0f32, 1180.0f32)
+						let _ = render.render_2d_to_offscreen_rt(mut cache, rt, app.rw, mut app.scratch)?
+						app.cached_terrain_stage = cur_stage
+					}
+
+					// Main swapchain frame
+					app.rw.reset()
+					brainrot_sim.extract_shell_frame(mut app.shell, mut app.rw, app.atlas, 1280.0f32, 720.0f32, 250u32, 2048.0f32, 1184.0f32, 1180.0f32)
+					let _ = render.render_2d_swapchain_cached(mut cache, app.rw, mut app.scratch)?
+					true
+				} catch {
+					gpu_api.Error.InvalidHandle => false,
+					gpu_api.Error.BadState => false,
+					gpu_api.Error.SwapchainOutdated => false,
+					gpu_api.Error.DeviceError(_) => false,
+				}
+			}
+			if ok { platform_wasm.gpu_cmd_len(gbox) } else { 0u32 }
 		}
 	}
 }
 
-/// Convenience combined step + render for single-step test harnesses.
+// ---------------------------------------------------------------------------
+// step_frame — convenience wrapper: step_sim then render_frame (single-step hosts)
+// ---------------------------------------------------------------------------
+
 @export("step_frame")
 pub fn brainrot_wasm.step_frame(axis_x: f32, axis_y: f32, buttons: u32) -> u32 {
+	let _ = brainrot_wasm.step_sim(axis_x, axis_y, buttons)
+	brainrot_wasm.render_frame()
+}
+
+@export("invalidate_terrain_rt")
+pub fn brainrot_wasm.invalidate_terrain_rt() -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
 		let h = platform_wasm.slot_get()
 		if h == 0u64 { return 0u32 }
 		std.hot.with_box_mut<brainrot_wasm.WasmApp, u32>(h) { mut app =>
-			audio_api.wasm_audio_state_begin_frame(app.audio_box)
-			step_sim_inner(mut app, axis_x, axis_y, buttons)
-			render_frame_inner(mut app)
+			app.cached_terrain_stage = 0u32
+			1u32
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Input / canvas / font exports
+// ---------------------------------------------------------------------------
 
 @export("set_pointer")
 pub fn brainrot_wasm.set_pointer(nx: f32, ny: f32, buttons: u32, wheel: f32) {
@@ -283,6 +324,36 @@ pub fn brainrot_wasm.apply_font_desc(slot: u32, tex_id: u32) -> u32 {
 		}
 	}
 }
+
+@export("set_gamepad")
+pub fn brainrot_wasm.set_gamepad(slot: u32, connected: u32, buttons: u32, lx: f32, ly: f32, rx: f32, ry: f32, lt: f32, rt: f32) {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.write_gamepad(slot, input.GamepadState {
+			connected: connected != 0u32,
+			buttons: buttons,
+			lx: lx, ly: ly, rx: rx, ry: ry, lt: lt, rt: rt,
+		})
+	}
+}
+
+@export("pop_rumble_ms")
+pub fn brainrot_wasm.pop_rumble_ms(slot: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.pop_rumble_ms(slot) }
+}
+
+@export("rumble_low")
+pub fn brainrot_wasm.rumble_low(slot: u32) -> f32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_low(slot) }
+}
+
+@export("rumble_high")
+pub fn brainrot_wasm.rumble_high(slot: u32) -> f32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_high(slot) }
+}
+
+// ---------------------------------------------------------------------------
+// GPU command buffer + audio event ring exports
+// ---------------------------------------------------------------------------
 
 @export("cmd_ptr")
 pub fn brainrot_wasm.cmd_ptr() -> u32 {
@@ -352,31 +423,9 @@ pub fn brainrot_wasm.last_verts() -> u32 {
 	}
 }
 
-@export("set_gamepad")
-pub fn brainrot_wasm.set_gamepad(slot: u32, connected: u32, buttons: u32, lx: f32, ly: f32, rx: f32, ry: f32, lt: f32, rt: f32) {
-	provide { platform_wasm.WasmBridgeC } {
-		platform_wasm.write_gamepad(slot, input.GamepadState {
-			connected: connected != 0u32,
-			buttons: buttons,
-			lx: lx, ly: ly, rx: rx, ry: ry, lt: lt, rt: rt,
-		})
-	}
-}
-
-@export("pop_rumble_ms")
-pub fn brainrot_wasm.pop_rumble_ms(slot: u32) -> u32 {
-	provide { platform_wasm.WasmBridgeC } { platform_wasm.pop_rumble_ms(slot) }
-}
-
-@export("rumble_low")
-pub fn brainrot_wasm.rumble_low(slot: u32) -> f32 {
-	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_low(slot) }
-}
-
-@export("rumble_high")
-pub fn brainrot_wasm.rumble_high(slot: u32) -> f32 {
-	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_high(slot) }
-}
+// ---------------------------------------------------------------------------
+// State query exports
+// ---------------------------------------------------------------------------
 
 @export("stage_num")
 pub fn brainrot_wasm.stage_num() -> u32 {
@@ -411,8 +460,6 @@ pub fn brainrot_wasm.is_paused() -> u32 {
 	}
 }
 
-// ---- New shell-centric exports ----
-
 @export("screen_num")
 pub fn brainrot_wasm.screen_num() -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
@@ -437,6 +484,10 @@ pub fn brainrot_wasm.get_cursor() -> u32 {
 		platform_wasm.get_cursor()
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Persistent profile storage exports
+// ---------------------------------------------------------------------------
 
 @export("storage_ptr")
 pub fn brainrot_wasm.storage_ptr() -> u32 {
@@ -478,6 +529,11 @@ pub fn brainrot_wasm.storage_take_dirty() -> u32 {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Shell action exports — all reset cached_terrain_stage so the next render_frame
+// re-bakes RT 250 cleanly for the new stage.
+// ---------------------------------------------------------------------------
+
 @export("dispatch_action")
 pub fn brainrot_wasm.dispatch_action(action: u32, param: u32) -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
@@ -506,6 +562,7 @@ pub fn brainrot_wasm.set_stage(stage: u32) -> u32 {
 			provide { audio_api.Audio.Wasm(abox) } {
 				brainrot_sim.shell_start_run(mut app.shell, st, app.shell.run_coop_ally, tick)
 			}
+			app.cached_terrain_stage = 0u32
 			app.shell.screen
 		}
 	}
@@ -538,6 +595,7 @@ pub fn brainrot_wasm.restart_run() -> u32 {
 			provide { audio_api.Audio.Wasm(abox) } {
 				brainrot_sim.shell_dispatch_action(mut app.shell, brainrot_sim.UI_ACT_RESTART_RUN, 0u32, tick)
 			}
+			app.cached_terrain_stage = 0u32
 			app.shell.screen
 		}
 	}

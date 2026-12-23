@@ -5,8 +5,28 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
-const port = Number(process.env.PORT || process.argv[2] || 4173);
-const wasmPath = process.env.WASM_PATH || process.argv[3] || '/tmp/bloody-proofs/brainrot_web_v2.wasm';
+
+// Parse --port <N> / --wasm <path> from argv, fall back to env vars
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--port' && i + 1 < argv.length) { out.port = argv[++i]; }
+    else if (argv[i] === '--wasm' && i + 1 < argv.length) { out.wasm = argv[++i]; }
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv.slice(2));
+const port = Number(args.port || process.env.PORT || 4173);
+
+// Default wasm path: /tmp/bloody-proofs/brainrot_scratch.wasm or local brainrot_web.wasm
+function defaultWasmPath() {
+  const scratch = '/tmp/bloody-proofs/brainrot_scratch.wasm';
+  if (fs.existsSync(scratch)) return scratch;
+  return path.join(__dirname, 'brainrot_web.wasm');
+}
+const wasmPath = args.wasm || process.env.WASM_PATH || defaultWasmPath();
+
 const artDir = path.join(repoRoot, 'games/brainrot_native/assets/art');
 const webEngineDir = path.join(repoRoot, 'pkg/platform_wasm/web');
 const indexHtml = path.join(__dirname, 'index.html');
@@ -49,4 +69,6 @@ const server = http.createServer((req, res) => {
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`brainrot-inferno web server listening on http://127.0.0.1:${port}`);
+  console.log(`  wasm: ${wasmPath}`);
+  console.log(`  art:  ${artDir}`);
 });

@@ -15,6 +15,7 @@ Package {
 			"step_sim",
 			"render_frame",
 			"step_frame",
+			"invalidate_terrain_rt",
 			"set_pointer",
 			"set_canvas",
 			"font_desc_ptr",

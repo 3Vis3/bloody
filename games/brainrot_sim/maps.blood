@@ -1,47 +1,65 @@
 namespace brainrot_sim;
 
+// Brainrot Inferno — 18 stage ASCII layouts, 1:1 with shared/layouts.ts
+// `originals` + `extensions` (canonical first floor per stage) and
+// shared/maps.ts geometry. Pure data + pure helpers. `caps: []`, zero `unsafe`.
+//
+// Legend: '-' void, '.' pavement, 'x'/'y'/'z' solid props, '@' shrine,
+// 'o' errand spot, 'S' arrival, 'L'/'R' arches, 'B' throne, '*' pressure plate,
+// 'A'-'H' cart track stops. Rows are padded with '-' to max width.
+// Bounds: cols = max row length, rows = row count,
+//   x0 = 768 - cols*tile/2, y0 = 544 - rows*tile/2.
+
 // ---------------------------------------------------------------------------
-// Exact ASCII isometric tile layouts from `shared/layouts.ts` + tile/edge math
+// Stage layout table (stages 1..18)
 // ---------------------------------------------------------------------------
 
-pub struct brainrot_sim.TileLayout {
-	pub title: str
-	pub realm: u32
-	pub tile: f32
-	pub cols: u32
-	pub rows: u32
-	pub x0: f32
-	pub y0: f32
-	pub cells: Vec<str>
-	pub shrine_kind: u32
-}
-
-/// Returns the authentic ASCII isometric room layout for campaign stage `1..=18`.
 pub fn brainrot_sim.stage_layout(stage: u32) -> brainrot_sim.TileLayout {
-	let realm = if stage <= 6u32 { 0u32 } else if stage <= 12u32 { 1u32 } else { 2u32 }
-	let step = ((stage - 1u32) % 6u32) + 1u32
-	if stage == 3u32 {
-		// Roma Stage 3: "Ipogeo dei gladiatori" (docs/arena.webp)
-		let rows: Vec<str> = [
+	let st = if stage < 1u32 { 1u32 } else if stage > 18u32 { 18u32 } else { stage }
+	let realm = (st - 1u32) / 6u32
+	let step = ((st - 1u32) % 6u32) + 1u32
+	match st {
+		1u32 => brainrot_sim.make_layout(st, realm, step, 230.0f32, 2u32, false, false, "Porta dei Leoni", "Scontro", [
+			"--..R..--",
+			"-.x...x.-",
+			"L...@....",
+			"..y...y..",
+			"--..S..--",
+		]),
+		2u32 => brainrot_sim.make_layout(st, realm, step, 206.0f32, 3u32, false, false, "Campanile spezzato", "Risveglio", [
 			"--.R..--",
-			"-..o.x.-",
-			"L..--...",
-			"..z..o..",
-			".o.--.y.",
-			"-..S...-",
-			"--.@..--",
-		]
-		let tile = 222.0f32
-		return brainrot_sim.TileLayout {
-			title: "IPOGEO DEI GLADIATORI", realm: 0u32, tile: tile, cols: 8u32, rows: 7u32,
-			x0: brainrot_sim.BOARD_CX - 8.0f32 * tile * 0.5f32,
-			y0: brainrot_sim.BOARD_CY - 7.0f32 * tile * 0.5f32,
-			cells: rows, shrine_kind: 1u32,
-		}
-	}
-	if stage == 6u32 || (realm == 0u32 && step == 6u32) {
-		// Roma Stage 6 Guardian: "Trono delle foglie" (Re Carciofone)
-		let rows: Vec<str> = [
+			"-...x..-",
+			"L.*...*.",
+			"..y--...",
+			"...--.y.",
+			"-.x.*..-",
+			"--.S.@--",
+		]),
+		3u32 => brainrot_sim.make_layout(st, realm, step, 207.0f32, 3u32, false, false, "I ponti del foro", "Ordine di Ada", [
+			"..-..-..R",
+			"L.-.@-.o.",
+			".x..o..x.",
+			"..o..y...",
+			"..-.S.-..",
+			"..-...-..",
+		]),
+		4u32 => brainrot_sim.make_layout(st, realm, step, 207.0f32, 3u32, false, false, "La via del chicco", "Scorta", [
+			"..R..--...",
+			"L.F..E..D.",
+			"....y....@",
+			"-.z..--...",
+			"--.SAB..C.",
+			"---...-...",
+		]),
+		5u32 => brainrot_sim.make_layout(st, realm, step, 226.0f32, 1u32, false, true, "Palazzo delle decime", "Dogana", [
+			"--..R..--",
+			"-....x..-",
+			"L...B....",
+			"..z...z..",
+			"....@....",
+			"-...S...-",
+		]),
+		6u32 => brainrot_sim.make_layout(st, realm, step, 219.0f32, 1u32, true, false, "Trono delle foglie", "Guardiano", [
 			"--..R..--",
 			"-.x...x.-",
 			"L...B....",
@@ -49,18 +67,15 @@ pub fn brainrot_sim.stage_layout(stage: u32) -> brainrot_sim.TileLayout {
 			"....@....",
 			"-.......-",
 			"--..S..--",
-		]
-		let tile = 219.0f32
-		return brainrot_sim.TileLayout {
-			title: "TRONO DELLE FOGLIE", realm: 0u32, tile: tile, cols: 9u32, rows: 7u32,
-			x0: brainrot_sim.BOARD_CX - 9.0f32 * tile * 0.5f32,
-			y0: brainrot_sim.BOARD_CY - 7.0f32 * tile * 0.5f32,
-			cells: rows, shrine_kind: 0u32,
-		}
-	}
-	if stage == 8u32 {
-		// Venezia Stage 8 Trial: "Chiuse di mezzanotte" (docs/mappa.webp!)
-		let rows: Vec<str> = [
+		]),
+		7u32 => brainrot_sim.make_layout(st, realm, step, 204.0f32, 3u32, false, false, "Ponte dei sospesi", "Scontro", [
+			"....----..R.",
+			"L.y......x..",
+			"....-..-..@.",
+			"-..--..-....",
+			"--...S..----",
+		]),
+		8u32 => brainrot_sim.make_layout(st, realm, step, 211.0f32, 3u32, false, false, "Chiuse di mezzanotte", "Risveglio", [
 			"...-..R.",
 			"L*..y..*",
 			"...-.z..",
@@ -68,37 +83,83 @@ pub fn brainrot_sim.stage_layout(stage: u32) -> brainrot_sim.TileLayout {
 			"..@..x.-",
 			".*.-...-",
 			"...-.S.-",
-		]
-		let tile = 211.0f32
-		return brainrot_sim.TileLayout {
-			title: "CHIUSE DI MEZZANOTTE", realm: 1u32, tile: tile, cols: 8u32, rows: 7u32,
-			x0: brainrot_sim.BOARD_CX - 8.0f32 * tile * 0.5f32,
-			y0: brainrot_sim.BOARD_CY - 7.0f32 * tile * 0.5f32,
-			cells: rows, shrine_kind: 3u32,
-		}
-	}
-	if stage == 12u32 || (realm == 1u32 && step == 6u32) {
-		// Venezia Stage 12 Guardian: "Abissi di Venezia" (Medusa Gorgonzola, docs/cooperativa.webp!)
-		let rows: Vec<str> = [
+		]),
+		9u32 => brainrot_sim.make_layout(st, realm, step, 198.0f32, 3u32, false, false, "Rio delle meduse", "Ordine di Ada", [
+			"..R..--",
+			"L.x..--",
+			"..o....",
+			"--...z.",
+			"--..@..",
+			"...o.--",
+			".y...--",
+			"..S.---",
+		]),
+		10u32 => brainrot_sim.make_layout(st, realm, step, 195.0f32, 3u32, false, false, "Le calli sommerse", "Scorta", [
 			"--.R..--",
-			"-.x..z.-",
-			"L...B...",
-			"..-..-..",
-			"...@....",
-			"-.z..y.-",
+			"L.F..E..",
+			"..z....y",
+			"..-..D..",
+			"..-.....",
+			"..B..C.-",
+			"..A.@..-",
+			"-S..----",
+		]),
+		11u32 => brainrot_sim.make_layout(st, realm, step, 211.0f32, 1u32, false, true, "Lo scalo del Doge", "Dogana", [
+			"-...R.-",
+			"L....y.",
+			"..B....",
+			"...-...",
+			".y...z.",
+			".@.-...",
+			"-..S..-",
+		]),
+		12u32 => brainrot_sim.make_layout(st, realm, step, 216.0f32, 1u32, true, false, "Occhio della laguna", "Guardiano", [
+			"--.R..--",
+			"-......-",
+			"Ly..B.y.",
+			"...--...",
+			"...--...",
+			".z..@.z.",
+			"-......-",
 			"--.S..--",
-		]
-		let tile = 216.0f32
-		return brainrot_sim.TileLayout {
-			title: "PALAZZO SOMMERSO", realm: 1u32, tile: tile, cols: 8u32, rows: 7u32,
-			x0: brainrot_sim.BOARD_CX - 8.0f32 * tile * 0.5f32,
-			y0: brainrot_sim.BOARD_CY - 7.0f32 * tile * 0.5f32,
-			cells: rows, shrine_kind: 0u32,
-		}
-	}
-	if stage == 17u32 {
-		// Vesuvio Stage 17 Dogana: "Torre della ricotta" (Cannolotto, docs/dogana.webp!)
-		let rows: Vec<str> = [
+		]),
+		13u32 => brainrot_sim.make_layout(st, realm, step, 196.0f32, 3u32, false, false, "Le tre colate", "Scontro", [
+			".R...---..",
+			"L.y...x...",
+			"..--...-..",
+			"..-..@.-..",
+			"..-.y..-..",
+			".....S.y..",
+			"--...--...",
+		]),
+		14u32 => brainrot_sim.make_layout(st, realm, step, 207.0f32, 3u32, false, false, "I tre mantici", "Risveglio", [
+			"..R..---",
+			"L.*..x..",
+			"..y...*.",
+			"----.z..",
+			"...-..--",
+			".*....@.",
+			"..x..S..",
+		]),
+		15u32 => brainrot_sim.make_layout(st, realm, step, 191.0f32, 4u32, false, false, "Filo di cenere", "Ordine di Ada", [
+			"..-..-.R..",
+			"L....o..y.",
+			"..x--..-..",
+			"-..--.x-..",
+			"-.@..-..S.",
+			"---..-...-",
+		]),
+		16u32 => brainrot_sim.make_layout(st, realm, step, 204.0f32, 4u32, false, false, "Salita del carbone", "Scorta", [
+			"--.R.--",
+			"L.F.E..",
+			"..x..y.",
+			"....D.-",
+			"-..@..-",
+			"-.B.C..",
+			"-.A..x.",
+			"-S..---",
+		]),
+		17u32 => brainrot_sim.make_layout(st, realm, step, 232.0f32, 1u32, false, true, "Torre della ricotta", "Dogana", [
 			"-.R...-",
 			"L....x.",
 			"..z.B..",
@@ -106,18 +167,8 @@ pub fn brainrot_sim.stage_layout(stage: u32) -> brainrot_sim.TileLayout {
 			"..x.z..",
 			"-..S..-",
 			"--...--",
-		]
-		let tile = 232.0f32
-		return brainrot_sim.TileLayout {
-			title: "TORRE DELLA RICOTTA", realm: 2u32, tile: tile, cols: 7u32, rows: 7u32,
-			x0: brainrot_sim.BOARD_CX - 7.0f32 * tile * 0.5f32,
-			y0: brainrot_sim.BOARD_CY - 7.0f32 * tile * 0.5f32,
-			cells: rows, shrine_kind: 1u32,
-		}
-	}
-	if stage == 18u32 {
-		// Vesuvio Stage 18 Final Boss: "Cuore del cratere" (Vesuvio Calamario)
-		let rows: Vec<str> = [
+		]),
+		_ => brainrot_sim.make_layout(st, realm, step, 228.0f32, 1u32, true, false, "Cuore del cratere", "Guardiano", [
 			"--.R..--",
 			"-.z..z.-",
 			"L...B...",
@@ -126,446 +177,152 @@ pub fn brainrot_sim.stage_layout(stage: u32) -> brainrot_sim.TileLayout {
 			"..-..-..",
 			"-......-",
 			"--..S.--",
-		]
-		let tile = 228.0f32
-		return brainrot_sim.TileLayout {
-			title: "CUORE DEL CRATERE", realm: 2u32, tile: tile, cols: 8u32, rows: 8u32,
-			x0: brainrot_sim.BOARD_CX - 8.0f32 * tile * 0.5f32,
-			y0: brainrot_sim.BOARD_CY - 8.0f32 * tile * 0.5f32,
-			cells: rows, shrine_kind: 2u32,
-		}
-	}
-	// Default realm layout for intermediate stages
-	let rows: Vec<str> = [
-		"--.R..--",
-		"-.x..y.-",
-		"L......*",
-		"..z..x..",
-		"...@....",
-		"-..S...-",
-		"--....--",
-	]
-	let tile = 216.0f32
-	brainrot_sim.TileLayout {
-		title: brainrot_sim.realm_name(realm), realm: realm, tile: tile, cols: 8u32, rows: 7u32,
-		x0: brainrot_sim.BOARD_CX - 8.0f32 * tile * 0.5f32,
-		y0: brainrot_sim.BOARD_CY - 7.0f32 * tile * 0.5f32,
-		cells: rows, shrine_kind: (stage - 1u32) % 4u32,
+		]),
 	}
 }
 
-pub fn brainrot_sim.layout_cell(lay: brainrot_sim.TileLayout, col: i32, row: i32) -> u8 {
-	if col < 0i32 || row < 0i32 { return 45u8 } // '-'
-	let c = col.to_u64()
-	let r = row.to_u64()
-	if r >= lay.cells.len() { return 45u8 }
-	let line = lay.cells[r]
-	if c >= line.len() { return 45u8 }
-	line.byte(c)
-}
-
-pub fn brainrot_sim.layout_solid_floor(lay: brainrot_sim.TileLayout, col: i32, row: i32) -> bool {
-	brainrot_sim.layout_cell(lay, col, row) != 45u8
-}
-
-pub fn brainrot_sim.is_in_rift(w: brainrot_sim.InfernoWorld, x: f32, y: f32) -> bool {
-	if w.run.len() == 0u64 || !w.run.has_rift[0] { return false }
-	if w.run.rift_x1[0] > w.run.rift_x0[0] && w.run.rift_y1[0] > w.run.rift_y0[0] {
-		if x >= w.run.rift_x0[0] && x <= w.run.rift_x1[0] && y >= w.run.rift_y0[0] && y <= w.run.rift_y1[0] {
-			return true
-		}
+// Build a TileLayout from raw rows: pads rows to max width with '-',
+// computes cols/rows and centers x0/y0 on the board center (768, 544).
+pub fn brainrot_sim.make_layout(stage: u32, realm: u32, step: u32, tile: f32, waves: u32, is_boss: bool, is_warden: bool, title: str, subtitle: str, rows: [str]) -> brainrot_sim.TileLayout {
+	let n_rows = rows.len()
+	let cols = 0u64
+	for r in rows {
+		let w = r.len()
+		if w > cols { cols = w }
 	}
-	let lay = brainrot_sim.stage_layout(w.run.stage[0])
-	let ci = std.f32.floor((x - lay.x0) / lay.tile).to_i32()
-	let ri = std.f32.floor((y - lay.y0) / lay.tile).to_i32()
-	!brainrot_sim.layout_solid_floor(lay, ci, ri)
-}
-
-priv fn push_out_of_rift_rect(x: f32, y: f32, rad: f32, x0: f32, x1: f32, y0: f32, y1: f32) -> (f32, f32) {
-	let qx = std.f32.clamp(x, x0, x1)
-	let qy = std.f32.clamp(y, y0, y1)
-	let inside = x >= x0 && x <= x1 && y >= y0 && y <= y1
-	if inside {
-		let dl = x - x0
-		let dr = x1 - x
-		let dt = y - y0
-		let db = y1 - y
-		let nearest = std.f32.min(std.f32.min(dl, dr), std.f32.min(dt, db))
-		if nearest == dl { return (x0 - rad, y) }
-		if nearest == dr { return (x1 + rad, y) }
-		if nearest == dt { return (x, y0 - rad) }
-		return (x, y1 + rad)
-	}
-	let dx = x - qx
-	let dy = y - qy
-	let d2 = dx * dx + dy * dy
-	if d2 < rad * rad && d2 > 0.000001f32 {
-		let d = std.f32.sqrt(d2)
-		return (qx + (dx / d) * rad, qy + (dy / d) * rad)
-	}
-	(x, y)
-}
-
-pub fn brainrot_sim.clamp_walkable(w: brainrot_sim.InfernoWorld, x: f32, y: f32, rad: f32) -> (f32, f32) {
-	if w.run.len() == 0u64 { return (x, y) }
-	let nx = std.f32.clamp(x, w.run.arena_x0[0] + rad, w.run.arena_x1[0] - rad)
-	let ny = std.f32.clamp(y, w.run.arena_y0[0] + rad, w.run.arena_y1[0] - rad)
-	if !w.run.has_rift[0] {
-		for i in 0..w.props.len() {
-			let dx = nx - w.props.x[i]
-			let dy = ny - w.props.y[i]
-			let min_d = w.props.radius[i] + rad
-			let d2 = dx * dx + dy * dy
-			if d2 < min_d * min_d {
-				let d = std.f32.sqrt(d2)
-				if d > 0.001f32 {
-					nx = w.props.x[i] + (dx / d) * min_d
-					ny = w.props.y[i] + (dy / d) * min_d
-				} else {
-					nx = w.props.x[i] + min_d
-				}
-			}
-		}
-		return (nx, ny)
-	}
-
-	let lay = brainrot_sim.stage_layout(w.run.stage[0])
-	for _ in 0u32..4u32 {
-		if w.run.rift_x1[0] > w.run.rift_x0[0] && w.run.rift_y1[0] > w.run.rift_y0[0] {
-			let (rx, ry) = push_out_of_rift_rect(nx, ny, rad, w.run.rift_x0[0], w.run.rift_x1[0], w.run.rift_y0[0], w.run.rift_y1[0])
-			nx = std.f32.clamp(rx, w.run.arena_x0[0] + rad, w.run.arena_x1[0] - rad)
-			ny = std.f32.clamp(ry, w.run.arena_y0[0] + rad, w.run.arena_y1[0] - rad)
-		}
-
-		for r in 0u32..lay.rows {
-			for c in 0u32..lay.cols {
-				if brainrot_sim.layout_cell(lay, c.to_i32(), r.to_i32()) != 45u8 { continue }
-				let x0 = lay.x0 + c.to_f32() * lay.tile
-				let y0 = lay.y0 + r.to_f32() * lay.tile
-				let x1 = x0 + lay.tile
-				let y1 = y0 + lay.tile
-				let inside = nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1
-				if inside {
-					let best_d = 1.0e20f32
-					let best_x = nx
-					let best_y = ny
-					if brainrot_sim.layout_solid_floor(lay, c.to_i32() - 1i32, r.to_i32()) {
-						let px = x0 - rad
-						let py = std.f32.clamp(ny, y0 + rad, y1 - rad)
-						let dd = (px - nx) * (px - nx) + (py - ny) * (py - ny)
-						if dd < best_d { best_d = dd; best_x = px; best_y = py }
-					}
-					if brainrot_sim.layout_solid_floor(lay, c.to_i32() + 1i32, r.to_i32()) {
-						let px = x1 + rad
-						let py = std.f32.clamp(ny, y0 + rad, y1 - rad)
-						let dd = (px - nx) * (px - nx) + (py - ny) * (py - ny)
-						if dd < best_d { best_d = dd; best_x = px; best_y = py }
-					}
-					if brainrot_sim.layout_solid_floor(lay, c.to_i32(), r.to_i32() - 1i32) {
-						let px = std.f32.clamp(nx, x0 + rad, x1 - rad)
-						let py = y0 - rad
-						let dd = (px - nx) * (px - nx) + (py - ny) * (py - ny)
-						if dd < best_d { best_d = dd; best_x = px; best_y = py }
-					}
-					if brainrot_sim.layout_solid_floor(lay, c.to_i32(), r.to_i32() + 1i32) {
-						let px = std.f32.clamp(nx, x0 + rad, x1 - rad)
-						let py = y1 + rad
-						let dd = (px - nx) * (px - nx) + (py - ny) * (py - ny)
-						if dd < best_d { best_d = dd; best_x = px; best_y = py }
-					}
-					if best_d < 1.0e19f32 { nx = best_x; ny = best_y }
-				} else {
-					let (px, py) = push_out_of_rift_rect(nx, ny, rad, x0, x1, y0, y1)
-					nx = px; ny = py
-				}
-			}
-		}
-
-		for i in 0..w.props.len() {
-			let dx = nx - w.props.x[i]
-			let dy = ny - w.props.y[i]
-			let min_d = w.props.radius[i] + rad
-			let d2 = dx * dx + dy * dy
-			if d2 < min_d * min_d {
-				let d = std.f32.sqrt(d2)
-				if d > 0.001f32 {
-					nx = w.props.x[i] + (dx / d) * min_d
-					ny = w.props.y[i] + (dy / d) * min_d
-				} else {
-					nx = w.props.x[i] + min_d
-				}
-			}
-		}
-	}
-	(nx, ny)
-}
-
-pub fn brainrot_sim.spawn_enemy(
-	mut w: brainrot_sim.InfernoWorld,
-	kind: u32,
-	x: f32,
-	y: f32,
-	elite: bool,
-	tick: u64,
-) -> ecs.Entity {
-	let spec = brainrot_sim.enemy_spec(kind)
-	let stage = if w.run.len() > 0u64 { w.run.stage[0] } else { 1u32 }
-	let realm = if w.run.len() > 0u64 { w.run.realm[0] } else { 0u32 }
-	let spicy = if w.run.len() > 0u64 { w.run.spicy[0] } else { false }
-	let party = if w.heroes.len() > 0u64 { w.heroes.len().to_f32() } else { 1.0f32 }
-
-	let hp_mult = if spec.is_miniboss {
-		1.07f32
-	} else if spec.is_boss {
-		2.39f32
-	} else {
-		1.27f32 + 0.086f32 * (stage - 1u32).to_f32()
-	}
-	let party_factor = if spec.is_boss { 1.22f32 } else { 0.50f32 }
-	let hp = spec.base_hp * hp_mult * (1.0f32 + (party - 1.0f32) * party_factor)
-	if elite && !spec.is_boss { hp = hp * 1.85f32 }
-	if spicy { hp = hp * 1.22f32 }
-
-	let spd = spec.base_speed * (1.075f32 + realm.to_f32() * 0.125f32)
-	if elite && !spec.is_boss { spd = spd * 1.15f32 }
-	if spicy { spd = spd * 1.18f32 }
-	let rad = if elite && !spec.is_boss { spec.radius * 1.18f32 } else { spec.radius }
-
-	let e = w.entities.spawn()
-	w.enemies.insert(
-		e,
-		brainrot_sim.Enemy {
-			kind: kind,
-			x: x,
-			y: y,
-			hp: hp,
-			max_hp: hp,
-			radius: rad,
-			speed: spd,
-			elite: elite,
-			boss: spec.is_boss,
-			miniboss: spec.is_miniboss,
-			cd_t: 0.65f32,
-		},
-		tick,
-	)
-	e
-}
-
-/// Spawns the current wave's enemies onto walkable tiles of the active stage layout.
-pub fn brainrot_sim.spawn_stage_wave(mut w: brainrot_sim.InfernoWorld, tick: u64) {
-	if w.run.len() == 0u64 { return () }
-	let stage = w.run.stage[0]
-	let realm = w.run.realm[0]
-	let step = w.run.step[0]
-	let wave = w.run.wave[0]
-	let elite_room = w.run.elite_room[0]
-	let lay = brainrot_sim.stage_layout(stage)
-
-	// Find boss throne B or fallback center
-	let throne_x = brainrot_sim.BOARD_CX
-	let throne_y = 360.0f32
-	let walkable_pts: Vec<(f32, f32)> = []
-	for r in 0u32..lay.rows {
-		for c in 0u32..lay.cols {
-			let ch = brainrot_sim.layout_cell(lay, c.to_i32(), r.to_i32())
-			let cx = lay.x0 + (c.to_f32() + 0.5f32) * lay.tile
-			let cy = lay.y0 + (r.to_f32() + 0.5f32) * lay.tile
-			if ch == 66u8 { // 'B'
-				throne_x = cx; throne_y = cy
-			}
-			if ch == 46u8 || ch == 42u8 || ch == 111u8 { // '.', '*', 'o'
-				walkable_pts.push((cx, cy))
-			}
-		}
-	}
-
-	if step == brainrot_sim.STEP_DOGANA {
-		let boss_kind = match realm {
-			0u32 => brainrot_sim.MINI_TURKEY,
-			1u32 => brainrot_sim.MINI_LOBSTER,
-			_ => brainrot_sim.MINI_CANNOLO,
-		}
-		let _ = brainrot_sim.spawn_enemy(mut w, boss_kind, throne_x, throne_y, false, tick)
-		let _ = brainrot_sim.spawn_enemy(mut w, brainrot_sim.ENEMY_BASIL, throne_x - 190.0f32, throne_y + 160.0f32, false, tick)
-		let _ = brainrot_sim.spawn_enemy(mut w, brainrot_sim.ENEMY_TOMATO, throne_x + 210.0f32, throne_y + 120.0f32, false, tick)
-		return ()
-	}
-
-	if step == brainrot_sim.STEP_GUARDIANO {
-		let boss_kind = match realm {
-			0u32 => brainrot_sim.BOSS_KING,
-			1u32 => brainrot_sim.BOSS_JELLY,
-			_ => brainrot_sim.BOSS_VOLCANO,
-		}
-		let _ = brainrot_sim.spawn_enemy(mut w, boss_kind, throne_x, throne_y, false, tick)
-		let add_kind = match realm {
-			0u32 => brainrot_sim.ENEMY_TOMATO,
-			1u32 => brainrot_sim.ENEMY_GELATO,
-			_ => brainrot_sim.ENEMY_GARLIC,
-		}
-		let _ = brainrot_sim.spawn_enemy(mut w, add_kind, throne_x - 240.0f32, throne_y + 90.0f32, false, tick)
-		let _ = brainrot_sim.spawn_enemy(mut w, add_kind, throne_x + 240.0f32, throne_y + 90.0f32, false, tick)
-		let _ = brainrot_sim.spawn_enemy(mut w, (add_kind + 1u32) % 6u32, throne_x - 120.0f32, throne_y + 210.0f32, false, tick)
-		return ()
-	}
-
-	// Regular / Seals / Order / Escort waves placed cleanly on walkable tiles
-	let count = 5u32 + realm + wave
-	for i in 0..count {
-		let (sx, sy) = if !walkable_pts.is_empty() {
-			let pick = (i.to_u64() * 3u64 + wave.to_u64()) % walkable_pts.len()
-			walkable_pts[pick]
+	// Pad every row to `cols` with '-'.
+	let grid: Vec<str> = Vec.with_capacity<str>(n_rows)
+	for r in rows {
+		let w = r.len()
+		if w >= cols {
+			grid.push(r.clone())
 		} else {
-			(brainrot_sim.BOARD_CX, 450.0f32)
+			let pad = cols - w
+			let padded = r.clone()
+			for _ in 0u64..pad {
+				padded.push("-")
+			}
+			grid.push(padded)
 		}
-		let (wx, wy) = brainrot_sim.clamp_walkable(w, sx, sy, 32.0f32)
-		let kind = (i + realm * 2u32 + wave) % 6u32
-		let is_elite = (elite_room && i == 0u32) || (wave >= 3u32 && i == 1u32)
-		let _ = brainrot_sim.spawn_enemy(mut w, kind, wx, wy, is_elite, tick)
+	}
+	let cols_f = cols.to_f32()
+	let rows_f = n_rows.to_f32()
+	let x0 = 768.0f32 - (cols_f * tile) / 2.0f32
+	let y0 = 544.0f32 - (rows_f * tile) / 2.0f32
+	brainrot_sim.TileLayout {
+		stage: stage,
+		realm: realm,
+		step: step,
+		cols: cols.to_u32(),
+		rows: n_rows.to_u32(),
+		tile: tile,
+		x0: x0,
+		y0: y0,
+		waves: waves,
+		is_boss: is_boss,
+		is_warden: is_warden,
+		title: title.clone(),
+		subtitle: subtitle.clone(),
+		grid: grid,
 	}
 }
 
-/// Initializes campaign stage `1..=18` directly from its exact ASCII isometric layout.
-pub fn brainrot_sim.setup_stage(
-	mut w: brainrot_sim.InfernoWorld,
-	stage: u32,
-	elite_room: bool,
-	tick: u64,
-) {
-	if w.run.len() == 0u64 { return () }
-	let clamped_stage = if stage < 1u32 { 1u32 } else if stage > brainrot_sim.STAGES { brainrot_sim.STAGES } else { stage }
-	let lay = brainrot_sim.stage_layout(clamped_stage)
-	let realm = lay.realm
-	let step = ((clamped_stage - 1u32) % 6u32) + 1u32
+// ---------------------------------------------------------------------------
+// Layout cell helpers
+// ---------------------------------------------------------------------------
 
-	while w.enemies.len() > 0u64 { let e = w.enemies.entities[0]; w.enemies.remove(e, tick) }
-	while w.projectiles.len() > 0u64 { let e = w.projectiles.entities[0]; w.projectiles.remove(e, tick) }
-	while w.areas.len() > 0u64 { let e = w.areas.entities[0]; w.areas.remove(e, tick) }
-	while w.props.len() > 0u64 { let e = w.props.entities[0]; w.props.remove(e, tick) }
-	while w.vfx.len() > 0u64 { let e = w.vfx.entities[0]; w.vfx.remove(e, tick) }
-	while w.dmg_nums.len() > 0u64 { let e = w.dmg_nums.entities[0]; w.dmg_nums.remove(e, tick) }
-
-	let waves = match step {
-		1u32 => if clamped_stage == 1u32 { 2u32 } else { 3u32 },
-		2u32 => 3u32,
-		3u32 => if realm == 2u32 { 4u32 } else { 3u32 },
-		4u32 => 3u32,
-		_ => 1u32,
+// Raw byte at (col, row); 32 (space) when out of bounds.
+pub fn brainrot_sim.layout_cell(lay: brainrot_sim.TileLayout, col: i32, row: i32) -> u8 {
+	if row < 0i32 || col < 0i32 || row.to_u32() >= lay.rows || col.to_u32() >= lay.cols {
+		return 32u8
 	}
+	let line = lay.grid[row.to_u64()]
+	let b = std.bytes.of_str(line)
+	if col.to_u64() >= b.len() { 32u8 } else { b[col.to_u64()] }
+}
 
-	if step == 1u32 { w.run.red_stamps[0] = 0u32 }
-	if elite_room { w.run.red_stamps[0] = w.run.red_stamps[0] + 1u32 }
+// Solid floor: in-bounds and not void ('-', 45). Props/arches/shrines/errands
+// all count as island floor; only '-' (void/rift) and out-of-bounds do not.
+pub fn brainrot_sim.layout_solid_floor(lay: brainrot_sim.TileLayout, col: i32, row: i32) -> bool {
+	let ch = brainrot_sim.layout_cell(lay, col, row)
+	ch != 32u8 && ch != 45u8
+}
 
-	w.run.stage[0] = clamped_stage
-	w.run.realm[0] = realm
-	w.run.step[0] = step
-	w.run.wave[0] = 1u32
-	w.run.waves[0] = waves
-	w.run.phase[0] = brainrot_sim.PHASE_BATTLE
-	w.run.elite_room[0] = elite_room
-	w.run.room_time[0] = 0.0f32
-	w.run.hazard_timer[0] = 5.0f32
-	w.run.wave_intermission[0] = 0.0f32
-	w.run.crossing_t[0] = 0.0f32
-	w.run.paused[0] = false
-	w.run.took_damage_room[0] = false
-	w.run.ritual_kind[0] = brainrot_sim.RITUAL_NONE
-	w.run.ritual_time[0] = 0.0f32
-	w.run.ritual_borrowed[0] = false
-	w.run.two_arches[0] = step != brainrot_sim.STEP_DOGANA && step != brainrot_sim.STEP_GUARDIANO
-	w.run.gift_is_talent[0] = false
-	w.run.banner_kind[0] = if step == brainrot_sim.STEP_DOGANA || step == brainrot_sim.STEP_GUARDIANO { 2u32 } else { 1u32 }
-	w.run.banner_t[0] = 1.05f32
+pub fn brainrot_sim.point_on_island(lay: brainrot_sim.TileLayout, wx: f32, wy: f32) -> bool {
+	if wx < lay.x0 || wy < lay.y0 {
+		return false
+	}
+	let col = ((wx - lay.x0) / lay.tile).to_i32()
+	let row = ((wy - lay.y0) / lay.tile).to_i32()
+	brainrot_sim.layout_solid_floor(lay, col, row)
+}
 
-	w.run.arena_x0[0] = lay.x0
-	w.run.arena_x1[0] = lay.x0 + lay.cols.to_f32() * lay.tile
-	w.run.arena_y0[0] = lay.y0
-	w.run.arena_y1[0] = lay.y0 + lay.rows.to_f32() * lay.tile
-	w.run.tile_size[0] = lay.tile
-	w.run.has_rift[0] = false
-	w.run.rift_x0[0] = 0.0f32
-	w.run.rift_x1[0] = 0.0f32
-	w.run.rift_y0[0] = 0.0f32
-	w.run.rift_y1[0] = 0.0f32
-
-	let entry_x = brainrot_sim.BOARD_CX
-	let entry_y = 780.0f32
-	let seal_idx: u32 = 0u32
-	let order_idx: u32 = 0u32
-	let prop_r = lay.tile * 0.24f32
-
-	for r in 0u32..lay.rows {
-		for c in 0u32..lay.cols {
-			let ch = brainrot_sim.layout_cell(lay, c.to_i32(), r.to_i32())
-			let cx = lay.x0 + (c.to_f32() + 0.5f32) * lay.tile
-			let cy = lay.y0 + (r.to_f32() + 0.5f32) * lay.tile
-			if ch == 45u8 { w.run.has_rift[0] = true }
-			if ch == 120u8 || ch == 121u8 || ch == 122u8 { // 'x', 'y', 'z'
-				let sub = if ch == 120u8 { 0u32 } else if ch == 121u8 { 1u32 } else { 2u32 }
-				let pe = w.entities.spawn()
-				w.props.insert(pe, brainrot_sim.Prop { x: cx, y: cy, radius: prop_r, art: realm * 3u32 + sub }, tick)
-			} else if ch == 64u8 { // '@' shrine
-				w.run.shrine_x[0] = cx
-				w.run.shrine_y[0] = cy
-				w.run.shrine_kind[0] = lay.shrine_kind
-				w.run.shrine_charge[0] = 0.0f32
-				w.run.shrine_used[0] = false
-			} else if ch == 83u8 { // 'S' entry
-				entry_x = cx; entry_y = cy
-			} else if ch == 76u8 { // 'L' left arch
-				w.run.arch_left_x[0] = lay.x0 + c.to_f32() * lay.tile + 42.0f32
-				w.run.arch_left_y[0] = cy
-			} else if ch == 82u8 { // 'R' right arch
-				w.run.arch_right_x[0] = cx
-				w.run.arch_right_y[0] = lay.y0 + r.to_f32() * lay.tile + 42.0f32
-			} else if ch == 42u8 { // '*' seal plate
-				if seal_idx == 0u32 { w.run.seal0_x[0] = cx; w.run.seal0_y[0] = cy }
-				else if seal_idx == 1u32 { w.run.seal1_x[0] = cx; w.run.seal1_y[0] = cy }
-				else if seal_idx == 2u32 { w.run.seal2_x[0] = cx; w.run.seal2_y[0] = cy }
-				seal_idx += 1u32
-			} else if ch == 111u8 { // 'o' Ada order spot
-				if order_idx == 0u32 { w.run.order0_x[0] = cx; w.run.order0_y[0] = cy }
-				else if order_idx == 1u32 { w.run.order1_x[0] = cx; w.run.order1_y[0] = cy }
-				else if order_idx == 2u32 { w.run.order2_x[0] = cx; w.run.order2_y[0] = cy }
-				order_idx += 1u32
+// Push a world point cleanly onto the nearest solid floor, keeping `radius`
+// clear of void cells. If the point is already on solid floor, nudge it back
+// inside when its radius circle would cross into a void neighbor. If the
+// point sits on a void cell, spiral outward to the nearest solid cell center.
+pub fn brainrot_sim.clamp_to_island(lay: brainrot_sim.TileLayout, wx: f32, wy: f32, radius: f32) -> (f32, f32) {
+	let cols = lay.cols.to_i32()
+	let rows = lay.rows.to_i32()
+	if cols <= 0i32 || rows <= 0i32 {
+		return (wx, wy)
+	}
+	let col = ((wx - lay.x0) / lay.tile).to_i32()
+	let row = ((wy - lay.y0) / lay.tile).to_i32()
+	let ccol = std.num.clamp(col, 0i32, cols - 1i32)
+	let crow = std.num.clamp(row, 0i32, rows - 1i32)
+	if brainrot_sim.layout_solid_floor(lay, ccol, crow) {
+		// On solid floor: keep the radius circle inside non-void neighbors.
+		let cell_x0 = lay.x0 + ccol.to_f32() * lay.tile
+		let cell_y0 = lay.y0 + crow.to_f32() * lay.tile
+		let cell_x1 = cell_x0 + lay.tile
+		let cell_y1 = cell_y0 + lay.tile
+		let px = wx
+		let py = wy
+		let nx = if !brainrot_sim.layout_solid_floor(lay, ccol - 1i32, crow) && px - radius < cell_x0 {
+			cell_x0 + radius
+		} else if !brainrot_sim.layout_solid_floor(lay, ccol + 1i32, crow) && px + radius > cell_x1 {
+			cell_x1 - radius
+		} else {
+			px
+		}
+		let ny = if !brainrot_sim.layout_solid_floor(lay, ccol, crow - 1i32) && py - radius < cell_y0 {
+			cell_y0 + radius
+		} else if !brainrot_sim.layout_solid_floor(lay, ccol, crow + 1i32) && py + radius > cell_y1 {
+			cell_y1 - radius
+		} else {
+			py
+		}
+		(nx, ny)
+	} else {
+		// On a void cell: spiral outward ring by ring to the nearest solid cell.
+		let best_col = ccol
+		let best_row = crow
+		let found = false
+		let max_ring = cols + rows
+		let ring = 1i32
+		while ring <= max_ring && !found {
+			let dc = -ring
+			while dc <= ring && !found {
+				let dr = -ring
+				while dr <= ring && !found {
+					if dc == -ring || dc == ring || dr == -ring || dr == ring {
+						let tc = ccol + dc
+						let tr = crow + dr
+						if tc >= 0i32 && tr >= 0i32 && tc < cols && tr < rows && brainrot_sim.layout_solid_floor(lay, tc, tr) {
+							best_col = tc
+							best_row = tr
+							found = true
+						}
+					}
+					dr += 1i32
+				}
+				dc += 1i32
 			}
+			ring += 1i32
 		}
+		let cx = lay.x0 + (best_col.to_f32() + 0.5f32) * lay.tile
+		let cy = lay.y0 + (best_row.to_f32() + 0.5f32) * lay.tile
+		(cx, cy)
 	}
-
-	w.run.seal0_prog[0] = 0.0f32
-	w.run.seal1_prog[0] = 0.0f32
-	w.run.seal2_prog[0] = 0.0f32
-
-	w.run.order_kind[0] = realm
-	w.run.order_done[0] = false
-	w.run.order_mask[0] = 0u32
-	w.run.order_target_count[0] = match realm { 0u32 => 3u32, 1u32 => 2u32, _ => 1u32 }
-
-	w.run.cart_x[0] = w.run.cart_start_x[0]
-	w.run.cart_y[0] = brainrot_sim.BOARD_CY
-	w.run.cart_fraction[0] = 0.0f32
-
-	for i in 0..w.heroes.len() {
-		let slot = w.heroes.slot[i]
-		let ox = match slot % 4u32 {
-			0u32 => -40.0f32,
-			1u32 => 42.0f32,
-			2u32 => -82.0f32,
-			_ => 84.0f32,
-		}
-		let oy = if slot >= 2u32 { 34.0f32 } else { -12.0f32 }
-		w.heroes.x[i] = entry_x + ox
-		w.heroes.y[i] = entry_y + oy
-		w.heroes.rescues[i] = 0u32
-		w.heroes.revive_progress[i] = 0.0f32
-		w.heroes.route_vote[i] = -1i32
-		if w.heroes.dead[i] {
-			w.heroes.dead[i] = false
-			w.heroes.hp[i] = w.heroes.max_hp[i] * 0.4f32
-		}
-	}
-	w.run.mark_changed(tick)
-	w.heroes.mark_changed(tick)
-	brainrot_sim.spawn_stage_wave(mut w, tick)
 }

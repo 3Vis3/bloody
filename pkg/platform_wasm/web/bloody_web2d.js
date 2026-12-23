@@ -100,17 +100,15 @@ struct VsOut {
   return o;
 }
 @fragment fn fs_2d(i: VsOut) -> @location(0) vec4<f32> {
-  var texel = textureSample(sprite_tex, sprite_samp, i.uv);
-  if (texel.a > 0.001) {
-    texel = vec4<f32>(texel.rgb / texel.a, texel.a);
-  }
+  let texel = textureSample(sprite_tex, sprite_samp, i.uv);
   let p = i.uv * 2.0 - vec2<f32>(1.0, 1.0);
   let r = length(p);
-  var alpha = i.color.a;
+  let alpha = i.color.a;
   if (i.shape > 0.5 && i.shape < 1.5) {
     let mask = 1.0 - smoothstep(0.92, 1.0, r);
     if (mask <= 0.01) { discard; }
-    return vec4<f32>(i.color.rgb, alpha * mask);
+    let a = alpha * mask;
+    return vec4<f32>(i.color.rgb * a, a);
   } else if (i.shape >= 1.5 && i.shape < 2.5) {
     let th = select(i.param, 0.34, i.param <= 0.001);
     let inner_r = clamp(0.96 - th, 0.05, 0.94);
@@ -119,12 +117,14 @@ struct VsOut {
     let inner = smoothstep(inner_r - aa, inner_r + aa, r);
     let mask = outer * inner;
     if (mask <= 0.01) { discard; }
-    return vec4<f32>(i.color.rgb, alpha * mask);
+    let a = alpha * mask;
+    return vec4<f32>(i.color.rgb * a, a);
   } else if (i.shape >= 2.5 && i.shape < 3.5) {
     let d = abs(p.x) + abs(p.y);
     let mask = 1.0 - smoothstep(0.92, 1.0, d);
     if (mask <= 0.01) { discard; }
-    return vec4<f32>(i.color.rgb, alpha * mask);
+    let a = alpha * mask;
+    return vec4<f32>(i.color.rgb * a, a);
   } else if (i.shape >= 4.5 && i.shape < 5.5) {
     let th = select(i.param, 0.06, i.param <= 0.001);
     let inner_r = clamp(0.96 - th, 0.05, 0.94);
@@ -135,20 +135,22 @@ struct VsOut {
     let dash = step(0.0, sin(ang * 14.0));
     let mask = outer * inner * dash;
     if (mask <= 0.01) { discard; }
-    return vec4<f32>(i.color.rgb, alpha * mask);
+    let a = alpha * mask;
+    return vec4<f32>(i.color.rgb * a, a);
   } else if (i.shape >= 3.5 && i.shape < 4.5) {
-    let c = texel * i.color;
-    if (c.a <= 0.01) { discard; }
-    return c;
+    let a = texel.a * alpha;
+    if (a <= 0.01) { discard; }
+    return vec4<f32>(texel.rgb * i.color.rgb * alpha, a);
   } else if (i.shape >= 5.5 && i.shape < 6.5) {
     let ang = atan2(p.x, -p.y);
     let normalized = select(ang, ang + 6.2831853, ang < 0.0) / 6.2831853;
     if (normalized > i.param) { discard; }
     let mask = 1.0 - smoothstep(0.92, 1.0, r);
     if (mask <= 0.01) { discard; }
-    return vec4<f32>(i.color.rgb, alpha * mask);
+    let a = alpha * mask;
+    return vec4<f32>(i.color.rgb * a, a);
   }
-  return vec4<f32>(i.color.rgb * texel.rgb, alpha * texel.a);
+  return vec4<f32>(i.color.rgb * texel.rgb * alpha, texel.a * alpha);
 }
 `;
 
@@ -180,19 +182,18 @@ in float v_param;
 uniform sampler2D u_tex;
 out vec4 outColor;
 void main() {
-  vec4 texel = texture(u_tex, v_uv);
   if (v_shape < 0.5) {
-    if (texel.a > 0.001) { texel.rgb /= texel.a; }
-    vec4 c = vec4(v_color.rgb * texel.rgb, v_color.a * texel.a);
-    if (c.a <= 0.005) discard;
-    outColor = c;
+    vec4 texel = texture(u_tex, v_uv);
+    float a = v_color.a * texel.a;
+    if (a <= 0.005) discard;
+    outColor = vec4(v_color.rgb * texel.rgb * v_color.a, a);
     return;
   }
   if (v_shape >= 3.5 && v_shape < 4.5) {
-    if (texel.a <= 0.004) discard;
-    vec4 c = vec4((texel.rgb / texel.a) * v_color.rgb, texel.a * v_color.a);
-    if (c.a <= 0.01) discard;
-    outColor = c;
+    vec4 texel = texture(u_tex, v_uv);
+    float a = texel.a * v_color.a;
+    if (a <= 0.01) discard;
+    outColor = vec4(texel.rgb * v_color.rgb * v_color.a, a);
     return;
   }
   vec2 p = v_uv * 2.0 - vec2(1.0, 1.0);
@@ -201,7 +202,8 @@ void main() {
   if (v_shape < 1.5) {
     float mask = 1.0 - smoothstep(0.92, 1.0, r);
     if (mask <= 0.01) discard;
-    outColor = vec4(v_color.rgb, alpha * mask);
+    float a = alpha * mask;
+    outColor = vec4(v_color.rgb * a, a);
     return;
   } else if (v_shape < 2.5) {
     float th = v_param <= 0.001 ? 0.34 : v_param;
@@ -211,13 +213,15 @@ void main() {
     float inner = smoothstep(inner_r - aa, inner_r + aa, r);
     float mask = outer * inner;
     if (mask <= 0.01) discard;
-    outColor = vec4(v_color.rgb, alpha * mask);
+    float a = alpha * mask;
+    outColor = vec4(v_color.rgb * a, a);
     return;
   } else if (v_shape < 3.5) {
     float d = abs(p.x) + abs(p.y);
     float mask = 1.0 - smoothstep(0.92, 1.0, d);
     if (mask <= 0.01) discard;
-    outColor = vec4(v_color.rgb, alpha * mask);
+    float a = alpha * mask;
+    outColor = vec4(v_color.rgb * a, a);
     return;
   } else if (v_shape < 5.5) {
     float th = v_param <= 0.001 ? 0.06 : v_param;
@@ -229,7 +233,8 @@ void main() {
     float dash = step(0.0, sin(ang * 14.0));
     float mask = outer * inner * dash;
     if (mask <= 0.01) discard;
-    outColor = vec4(v_color.rgb, alpha * mask);
+    float a = alpha * mask;
+    outColor = vec4(v_color.rgb * a, a);
     return;
   } else if (v_shape < 6.5) {
     float ang = atan(p.x, -p.y);
@@ -237,10 +242,12 @@ void main() {
     if (normalized > v_param) discard;
     float mask = 1.0 - smoothstep(0.92, 1.0, r);
     if (mask <= 0.01) discard;
-    outColor = vec4(v_color.rgb, alpha * mask);
+    float a = alpha * mask;
+    outColor = vec4(v_color.rgb * a, a);
     return;
   }
-  outColor = vec4(v_color.rgb * texel.rgb, alpha * texel.a);
+  vec4 texel = texture(u_tex, v_uv);
+  outColor = vec4(v_color.rgb * texel.rgb * alpha, texel.a * alpha);
 }`;
 
 // ---------------------------------------------------------------------------
@@ -324,7 +331,7 @@ function createWebGL2Backend(canvas, textureMap) {
   const anisoExt =
     gl.getExtension("EXT_texture_filter_anisotropic") ||
     gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
-  const maxAniso = anisoExt
+  const maxAniso = (!isSoftware && anisoExt)
     ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1)
     : 1;
 
@@ -378,11 +385,9 @@ function createWebGL2Backend(canvas, textureMap) {
     if (mode === curBlend) return;
     curBlend = mode;
     if (mode === BLEND_ADDITIVE) {
-      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
-    } else if (mode === BLEND_PREMULTIPLIED) {
-      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
     } else {
-      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     }
   }
 
@@ -528,17 +533,12 @@ async function createWebGPUBackend(canvas, textureMap) {
     let blend;
     if (blendMode === BLEND_ADDITIVE) {
       blend = {
-        color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+        color: { srcFactor: "one", dstFactor: "one", operation: "add" },
         alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-      };
-    } else if (blendMode === BLEND_PREMULTIPLIED) {
-      blend = {
-        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
       };
     } else {
       blend = {
-        color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
         alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
       };
     }
