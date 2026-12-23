@@ -2,10 +2,20 @@ Package {
 	name: "wasm_smoke"
 	deps: [
 		Dep { name: "ecs" }
+		Dep { name: "gpu_api" }
+		Dep { name: "platform_wasm", allow_ffi: true }
 	]
 	ffi: .Some {
 		value: Ffi {
-			symbols: ["tick_add"]
+			symbols: [
+				"tick_add",
+				"run_unified_3d_compute_frame",
+				"cmd_ptr",
+				"cmd_len",
+				"bloody_wasm_slot_get",
+				"bloody_wasm_slot_set",
+				"bloody_wasm_slice_ptr",
+			]
 		}
 	}
 }

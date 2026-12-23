@@ -1,5 +1,74 @@
 namespace wasm_smoke;
 
+priv const SHADOW_WGSL: str = """
+struct ShadowUniform {
+	light_vp: mat4x4<f32>,
+}
+@group(0) @binding(0) var<uniform> u_shadow: ShadowUniform;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_shadow(v: VsIn) -> @builtin(position) vec4<f32> {
+	return u_shadow.light_vp * vec4<f32>(v.pos, 1.0);
+}
+"""
+
+priv const LIT_3D_WGSL: str = """
+struct FrameUniform {
+	view_proj: mat4x4<f32>,
+	light_dir: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u_frame: FrameUniform;
+@group(0) @binding(1) var albedo_tex: texture_2d<f32>;
+@group(0) @binding(2) var albedo_samp: sampler;
+@group(0) @binding(3) var shadow_tex: texture_depth_2d;
+@group(0) @binding(4) var shadow_samp: sampler;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+struct VsOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) normal: vec3<f32>,
+	@location(1) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_lit(v: VsIn) -> VsOut {
+	var out: VsOut;
+	out.clip = u_frame.view_proj * vec4<f32>(v.pos, 1.0);
+	out.normal = v.normal;
+	out.uv = v.uv;
+	return out;
+}
+
+@fragment
+fn fs_lit(i: VsOut) -> @location(0) vec4<f32> {
+	let albedo = textureSample(albedo_tex, albedo_samp, i.uv);
+	let ndl = max(dot(normalize(i.normal), normalize(u_frame.light_dir.xyz)), 0.1);
+	return vec4<f32>(albedo.rgb * ndl, 1.0);
+}
+"""
+
+priv const COMPUTE_WGSL: str = """
+@group(0) @binding(0) var<storage, read> src_buf: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst_buf: array<u32>;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let idx = gid.x;
+	dst_buf[idx] = src_buf[idx] + 1u;
+}
+"""
+
 @export("tick_add")
 pub fn wasm_smoke.tick_add(a: i32, b: i32) -> i32 {
 	let xs: Vec<f32> = [a.to_f32()]
@@ -8,4 +77,322 @@ pub fn wasm_smoke.tick_add(a: i32, b: i32) -> i32 {
 		ecs.IntegrateKern.integrate_f32(mut xs.items.slice_mut(0u64, 1u64), vx.view_of(), 1.0f32)
 	}
 	xs[0].to_i32()
+}
+
+priv fn make_3d_vertex_layout() -> gpu_api.VertexLayoutDesc {
+	gpu_api.VertexLayoutDesc {
+		stride: 32u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x3 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 12u32, format: .Float32x3 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 24u32, format: .Float32x2 },
+		],
+	}
+}
+
+priv fn run_frame_inner() needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 96u64,
+		usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move vbuf)
+
+	let ibuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 16u64,
+		usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move ibuf)
+
+	let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 80u64,
+		usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move ubuf)
+
+	let sbuf_in = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 256u64,
+		usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move sbuf_in)
+
+	let sbuf_out = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 256u64,
+		usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move sbuf_out)
+
+	// Upload triangle vertices (3 * 32 = 96 bytes), indices, uniform, and storage input
+	let vdata = std.bytes.Bytes.with_capacity(96u64)
+	for _ in 0..96u64 {
+		vdata.push_byte(0u8)
+	}
+	gpu_api.Gpu.write_buffer(mut vbuf, 0u64, vdata.view_of())
+
+	let idata = std.bytes.Bytes.with_capacity(8u64)
+	idata.push_u16_le(0u16)
+	idata.push_u16_le(1u16)
+	idata.push_u16_le(2u16)
+	idata.push_u16_le(0u16)
+	gpu_api.Gpu.write_buffer(mut ibuf, 0u64, idata.view_of())
+
+	let udata = std.bytes.Bytes.with_capacity(80u64)
+	for _ in 0..80u64 {
+		udata.push_byte(0u8)
+	}
+	gpu_api.Gpu.write_buffer(mut ubuf, 0u64, udata.view_of())
+
+	let sdata = std.bytes.Bytes.with_capacity(16u64)
+	sdata.push_u32_le(10u32)
+	sdata.push_u32_le(20u32)
+	sdata.push_u32_le(30u32)
+	sdata.push_u32_le(40u32)
+	gpu_api.Gpu.write_buffer(mut sbuf_in, 0u64, sdata.view_of())
+
+	// Create shadow depth, HDR color, main depth, and albedo textures
+	let shadow_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: 512u32,
+		height: 512u32,
+		format: .Depth32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move shadow_tex)
+
+	let hdr_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: 320u32,
+		height: 180u32,
+		format: .Rgba16Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move hdr_tex)
+
+	let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: 320u32,
+		height: 180u32,
+		format: .Depth32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move depth_tex)
+
+	let albedo_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: 2u32,
+		height: 2u32,
+		format: .Rgba8Unorm,
+		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move albedo_tex)
+
+	let pixels: Vec<u8> = [
+		255u8, 255u8, 255u8, 255u8,
+		200u8, 120u8, 80u8, 255u8,
+		80u8, 120u8, 200u8, 255u8,
+		255u8, 255u8, 255u8, 255u8,
+	]
+	gpu_api.Gpu.write_texture_rgba8(mut albedo_tex, 2u32, 2u32, pixels.view_of())
+
+	// Compile shaders
+	let sh_shadow = gpu_api.Gpu.compile_shader(.Wgsl, SHADOW_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_shadow)
+
+	let sh_lit = gpu_api.Gpu.compile_shader(.Wgsl, LIT_3D_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_lit)
+
+	let sh_comp = gpu_api.Gpu.compile_shader(.Wgsl, COMPUTE_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_comp)
+
+	// Create pipelines
+	let pipe_shadow = gpu_api.Gpu.create_render_pipeline(
+		sh_shadow,
+		"vs_shadow",
+		"",
+		gpu_api.RenderPipelineDesc {
+			depth_format: .Some(.Depth32Float),
+			cull_back: true,
+			vertex_layout: .Some(make_3d_vertex_layout()),
+			depth_write: true,
+			depth_only: true,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_shadow)
+
+	let pipe_lit_hdr = gpu_api.Gpu.create_render_pipeline(
+		sh_lit,
+		"vs_lit",
+		"fs_lit",
+		gpu_api.RenderPipelineDesc {
+			color_format: .Rgba16Float,
+			depth_format: .Some(.Depth32Float),
+			cull_back: true,
+			vertex_layout: .Some(make_3d_vertex_layout()),
+			depth_write: true,
+			depth_only: false,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_lit_hdr)
+
+	let pipe_lit_sc = gpu_api.Gpu.create_render_pipeline(
+		sh_lit,
+		"vs_lit",
+		"fs_lit",
+		gpu_api.RenderPipelineDesc {
+			color_format: .Bgra8Unorm,
+			depth_format: .Some(.Depth32Float),
+			cull_back: true,
+			vertex_layout: .Some(make_3d_vertex_layout()),
+			depth_write: false,
+			depth_only: false,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_lit_sc)
+
+	let pipe_comp = gpu_api.Gpu.create_compute_pipeline(sh_comp, "cs_main")?
+	defer gpu_api.Gpu.destroy_compute_pipeline(move pipe_comp)
+
+	// Build bind groups
+	let bgb_shadow = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_shadow, 0u32, ubuf, 0u64, 64u64)
+	let bg_shadow = gpu_api.Gpu.build_bind_group(move bgb_shadow)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_shadow)
+
+	let bgb_lit = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_lit, 0u32, ubuf, 0u64, 80u64)
+	gpu_api.Gpu.bind_texture(mut bgb_lit, 1u32, albedo_tex)
+	gpu_api.Gpu.bind_sampler(mut bgb_lit, 2u32, true)
+	gpu_api.Gpu.bind_texture(mut bgb_lit, 3u32, shadow_tex)
+	gpu_api.Gpu.bind_sampler(mut bgb_lit, 4u32, false)
+	let bg_lit = gpu_api.Gpu.build_bind_group(move bgb_lit)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_lit)
+
+	let bgb_comp = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_comp, 0u32, sbuf_in, 0u64, 256u64)
+	gpu_api.Gpu.bind_buffer(mut bgb_comp, 1u32, sbuf_out, 0u64, 256u64)
+	let bg_comp = gpu_api.Gpu.build_bind_group(move bgb_comp)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_comp)
+
+	let sc_tex = gpu_api.Gpu.acquire_swapchain_texture()?
+	defer gpu_api.Gpu.present_swapchain_texture(move sc_tex)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+
+	// Pass 1: depth-only shadow pass
+	let sp = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: shadow_tex.target(),
+			depth: .Some(gpu_api.DepthAttachment {
+				target: shadow_tex.target(),
+				load: .Clear,
+				store: .Store,
+				clear: 1.0f32,
+			}),
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			depth_only: true,
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut sp, pipe_shadow)
+	gpu_api.Gpu.set_render_bind_group(mut sp, 0u32, bg_shadow)
+	gpu_api.Gpu.set_vertex_buffer(mut sp, 0u32, vbuf, 0u64, 96u64)
+	gpu_api.Gpu.set_index_buffer(mut sp, ibuf, .Uint16, 0u64, 6u64)
+	gpu_api.Gpu.draw_indexed(mut sp, 3u32, 1u32, 0u32, 0i32, 0u32)
+	let enc2 = gpu_api.Gpu.end_render(move sp)
+
+	// Pass 2: 3D lit HDR render pass with depth attachment
+	let hp = gpu_api.Gpu.begin_render(
+		move enc2,
+		gpu_api.RenderPassDesc {
+			color: hdr_tex.target(),
+			depth: .Some(gpu_api.DepthAttachment {
+				target: depth_tex.target(),
+				load: .Clear,
+				store: .Store,
+				clear: 1.0f32,
+			}),
+			clear: gpu_api.ClearColor { r: 0.05f32, g: 0.08f32, b: 0.14f32, a: 1.0f32 },
+			color_format_hdr: true,
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut hp, pipe_lit_hdr)
+	gpu_api.Gpu.set_render_bind_group(mut hp, 0u32, bg_lit)
+	gpu_api.Gpu.set_vertex_buffer(mut hp, 0u32, vbuf, 0u64, 96u64)
+	gpu_api.Gpu.set_index_buffer(mut hp, ibuf, .Uint16, 0u64, 6u64)
+	gpu_api.Gpu.set_scissor(mut hp, gpu_api.DeviceBox { x: 0u32, y: 0u32, width: 320u32, height: 180u32 })
+	gpu_api.Gpu.draw_indexed(mut hp, 3u32, 2u32, 0u32, 0i32, 0u32)
+	let enc3 = gpu_api.Gpu.end_render(move hp)
+
+	// Pass 3: swapchain render pass
+	let scp = gpu_api.Gpu.begin_render(
+		move enc3,
+		gpu_api.RenderPassDesc {
+			color: sc_tex.target(),
+			depth: .Some(gpu_api.DepthAttachment {
+				target: depth_tex.target(),
+				load: .Load,
+				store: .Store,
+				clear: 1.0f32,
+			}),
+			clear: gpu_api.ClearColor { r: 0.02f32, g: 0.03f32, b: 0.05f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut scp, pipe_lit_sc)
+	gpu_api.Gpu.set_render_bind_group(mut scp, 0u32, bg_lit)
+	gpu_api.Gpu.set_vertex_buffer(mut scp, 0u32, vbuf, 0u64, 96u64)
+	gpu_api.Gpu.draw(mut scp, 3u32, 1u32, 0u32, 0u32)
+	let enc4 = gpu_api.Gpu.end_render(move scp)
+
+	// Pass 4: compute dispatch
+	let cp = gpu_api.Gpu.begin_compute(move enc4)
+	gpu_api.Gpu.set_compute_pipeline(mut cp, pipe_comp)
+	gpu_api.Gpu.set_compute_bind_group(mut cp, 0u32, bg_comp)
+	gpu_api.Gpu.dispatch(mut cp, 4u32, 1u32, 1u32)
+	let enc5 = gpu_api.Gpu.end_compute(move cp)
+
+	// Copy buffer
+	gpu_api.Gpu.copy_buffer(mut enc5, sbuf_out, 0u64, sbuf_in, 0u64, 16u64)
+
+	let cmd = gpu_api.Gpu.finish(move enc5)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+@export("run_unified_3d_compute_frame")
+pub fn wasm_smoke.run_unified_3d_compute_frame() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let gbox = platform_wasm.slot_get()
+		if gbox == 0u64 {
+			gbox = gpu_api.wasm_state_new_unified()
+			platform_wasm.slot_set(gbox)
+		} else {
+			gpu_api.wasm_state_set_unified(gbox, true)
+		}
+		gpu_api.wasm_state_begin_frame(gbox)
+		let ok = provide { gpu_api.Gpu.Wasm(gbox) } {
+			try {
+				run_frame_inner()?
+				true
+			} catch {
+				gpu_api.Error.InvalidHandle => false,
+				gpu_api.Error.BadState => false,
+				gpu_api.Error.SwapchainOutdated => false,
+				gpu_api.Error.DeviceError(_) => false,
+			}
+		}
+		if ok { 1u32 } else { 0u32 }
+	}
+}
+
+@export("cmd_ptr")
+pub fn wasm_smoke.cmd_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let gbox = platform_wasm.slot_get()
+		if gbox == 0u64 { return 0u32 }
+		platform_wasm.gpu_cmd_ptr(gbox)
+	}
+}
+
+@export("cmd_len")
+pub fn wasm_smoke.cmd_len() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let gbox = platform_wasm.slot_get()
+		if gbox == 0u64 { return 0u32 }
+		platform_wasm.gpu_cmd_len(gbox)
+	}
 }

@@ -30,6 +30,47 @@ pub const gpu_api.WASM_OP_WRITE_TEX: u32 = 10u32
 pub const gpu_api.WASM_OP_BEGIN_RT: u32 = 11u32
 pub const gpu_api.WASM_OP_END_RT: u32 = 12u32
 
+// Unified 3D/PBR/shadow/depth/bind-group/compute pull-ABI binary command opcodes
+pub const gpu_api.WASM_OP_CREATE_BUFFER: u32 = 13u32
+pub const gpu_api.WASM_OP_DESTROY_BUFFER: u32 = 14u32
+pub const gpu_api.WASM_OP_CREATE_TEXTURE_FULL: u32 = 15u32
+pub const gpu_api.WASM_OP_DESTROY_TEXTURE: u32 = 16u32
+pub const gpu_api.WASM_OP_COMPILE_SHADER: u32 = 17u32
+pub const gpu_api.WASM_OP_DESTROY_SHADER: u32 = 18u32
+pub const gpu_api.WASM_OP_CREATE_RENDER_PIPELINE: u32 = 19u32
+pub const gpu_api.WASM_OP_DESTROY_RENDER_PIPELINE: u32 = 20u32
+pub const gpu_api.WASM_OP_CREATE_COMPUTE_PIPELINE: u32 = 21u32
+pub const gpu_api.WASM_OP_DESTROY_COMPUTE_PIPELINE: u32 = 22u32
+pub const gpu_api.WASM_OP_CREATE_BIND_GROUP: u32 = 23u32
+pub const gpu_api.WASM_OP_DESTROY_BIND_GROUP: u32 = 24u32
+pub const gpu_api.WASM_OP_BEGIN_RENDER_PASS_FULL: u32 = 25u32
+pub const gpu_api.WASM_OP_SET_RENDER_PIPELINE: u32 = 26u32
+pub const gpu_api.WASM_OP_SET_RENDER_BIND_GROUP: u32 = 27u32
+pub const gpu_api.WASM_OP_SET_VERTEX_BUFFER: u32 = 28u32
+pub const gpu_api.WASM_OP_SET_INDEX_BUFFER: u32 = 29u32
+pub const gpu_api.WASM_OP_END_RENDER_PASS: u32 = 30u32
+pub const gpu_api.WASM_OP_BEGIN_COMPUTE: u32 = 31u32
+pub const gpu_api.WASM_OP_SET_COMPUTE_PIPELINE: u32 = 32u32
+pub const gpu_api.WASM_OP_SET_COMPUTE_BIND_GROUP: u32 = 33u32
+pub const gpu_api.WASM_OP_DISPATCH: u32 = 34u32
+pub const gpu_api.WASM_OP_END_COMPUTE: u32 = 35u32
+pub const gpu_api.WASM_OP_COPY_BUFFER: u32 = 36u32
+
+// Unified render pipeline flags (WASM_OP_CREATE_RENDER_PIPELINE)
+pub const gpu_api.WASM_PIPE_FLAG_CULL_BACK: u32 = 1u32
+pub const gpu_api.WASM_PIPE_FLAG_ADDITIVE: u32 = 2u32
+pub const gpu_api.WASM_PIPE_FLAG_DEPTH_WRITE: u32 = 4u32
+pub const gpu_api.WASM_PIPE_FLAG_DEPTH_ONLY: u32 = 8u32
+
+// Unified render pass flags (WASM_OP_BEGIN_RENDER_PASS_FULL)
+pub const gpu_api.WASM_PASS_FLAG_DEPTH_ONLY: u32 = 1u32
+pub const gpu_api.WASM_PASS_FLAG_HDR: u32 = 2u32
+
+// Unified bind group entry kinds (WASM_OP_CREATE_BIND_GROUP)
+pub const gpu_api.WASM_BG_KIND_BUFFER: u32 = 1u32
+pub const gpu_api.WASM_BG_KIND_TEXTURE: u32 = 2u32
+pub const gpu_api.WASM_BG_KIND_SAMPLER: u32 = 3u32
+
 @derive(Copy, std.Eq, std.Show)
 pub enum gpu_api.BlendMode {
 	Alpha
