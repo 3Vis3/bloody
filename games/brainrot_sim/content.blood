@@ -16,7 +16,7 @@ pub fn brainrot_sim.utensil_name(id: u32) -> str {
 		2u32 => "Coltello",
 		3u32 => "Rotella",
 		4u32 => "Cavatappi",
-		5u32 => "Sac à poche",
+		5u32 => "Sac a' poche",
 		_ => "Forchetta",
 	}
 }
@@ -47,10 +47,10 @@ pub fn brainrot_sim.utensil_role(id: u32) -> str {
 
 pub fn brainrot_sim.utensil_desc(id: u32) -> str {
 	match id {
-		0u32 => "Una spazzata e un'onda dorata. La terza spazzata è più ampia.",
+		0u32 => "Una spazzata e un'onda dorata. La terza spazzata e' piu' ampia.",
 		1u32 => "Colpisce tutto intorno. Al terzo colpo a segno recuperi 5 PV.",
-		2u32 => "Corri l'8% più veloce. Il terzo affondo è critico e ricarica lo scatto di 0,4 s se colpisce.",
-		3u32 => "Attraversa il gruppo e torna da te. Può colpire due volte per lancio.",
+		2u32 => "Corri l'8% piu' veloce. Il terzo affondo e' critico e ricarica lo scatto di 0,4 s se colpisce.",
+		3u32 => "Attraversa il gruppo e torna da te. Puo' colpire due volte per lancio.",
 		4u32 => "Una spirale a lunga gittata attraversa tutti i mostri in fila.",
 		5u32 => "Lancia tre ciuffi di panna. Il terzo getto ne lancia cinque. Da vicino si sommano.",
 		_ => "",
@@ -128,10 +128,10 @@ pub fn brainrot_sim.utensil_talent_name(id: u32) -> str {
 
 pub fn brainrot_sim.utensil_talent_desc(id: u32) -> str {
 	match id {
-		0u32 => "L'onda della forchetta viaggia più lontano e guadagna il 18% di potenza.",
-		1u32 => "Il terzo colpo spinge più lontano e cura 2 PV in più anche a un alleato vicino.",
+		0u32 => "L'onda della forchetta viaggia piu' lontano e guadagna il 18% di potenza.",
+		1u32 => "Il terzo colpo spinge piu' lontano e cura 2 PV in piu' anche a un alleato vicino.",
 		2u32 => "Il terzo affondo lascia una seconda lama che infligge 24 danni.",
-		3u32 => "Il ritorno colpisce il 35% più forte.",
+		3u32 => "Il ritorno colpisce il 35% piu' forte.",
 		4u32 => "Il terzo tiro aggiunge una spirale laterale al 60% della forza.",
 		5u32 => "Il terzo getto aggiunge due ciuffi di panna.",
 		_ => "",
@@ -191,7 +191,7 @@ pub fn brainrot_sim.pact_passive_desc(id: u32) -> str {
 
 pub fn brainrot_sim.pact_special_desc(id: u32) -> str {
 	match id {
-		0u32 => "Tre onde sempre più ampie.",
+		0u32 => "Tre onde sempre piu' ampie.",
 		1u32 => "Scudo di gruppo per 3 s.",
 		2u32 => "Tre bombe di lava sui mostri.",
 		_ => "",
@@ -243,7 +243,7 @@ pub fn brainrot_sim.boon_god_name(id: u32) -> str {
 		8u32 => "Frigo Camelo",
 		9u32 => "Brr Brr Patapim",
 		10u32 => "Bobrito Bandito",
-		11u32 => "Lirilì Larilà",
+		11u32 => "Lirili' Larila'",
 		_ => "Tung Tung Tung Sahur",
 	}
 }
@@ -254,7 +254,7 @@ pub fn brainrot_sim.boon_god_title(id: u32) -> str {
 		1u32 => "Regina degli anelli",
 		2u32 => "Terrore dei cieli",
 		3u32 => "Squalo in scarpe blu",
-		4u32 => "Étoile della schiuma",
+		4u32 => "E'toile della schiuma",
 		5u32 => "Primate della giungla gialla",
 		6u32 => "Shinobi della caffeina",
 		7u32 => "Folletto delle scintille",
@@ -272,14 +272,14 @@ pub fn brainrot_sim.boon_desc(id: u32, rank: u32) -> str {
 		0u32 => "Ogni terzo attacco stordisce e infligge ${24u32 + 22u32 * n} danni intorno a te.",
 		1u32 => "${1u32 + n} lune ti orbitano attorno, bloccano i colpi e infliggono ${12u32 + n * 6u32} danni.",
 		2u32 => "Ogni 3 s una bomba di lava cade su un nemico per ${52u32 + n * 36u32} danni ad area.",
-		3u32 => "Scatto più frequente del ${20u32 * n}%. Travolgi i nemici per ${22u32 + 15u32 * n} danni.",
+		3u32 => "Scatto piu' frequente del ${20u32 * n}%. Travolgi i nemici per ${22u32 + 15u32 * n} danni.",
 		4u32 => "Alla fine dello scatto, un vortice colpisce i nemici vicini per ${21u32 + 21u32 * n} danni.",
 		5u32 => "Aumenta del ${25u32 * n}% i danni degli attacchi con il tuo utensile.",
-		6u32 => "Il tuo utensile attacca il ${25u32 * n}% più velocemente.",
+		6u32 => "Il tuo utensile attacca il ${25u32 * n}% piu' velocemente.",
 		7u32 => "I colpi diretti generano un fulmine che salta su altri ${n + 1u32} bersagli per ${9u32 + 7u32 * n} danni.",
 		8u32 => "Rallenti i nemici del ${25u32 + 15u32 * n}% per 2 s. Da ${3u32 * n} a ${7u32 * n} danni per colpo.",
 		9u32 => "+18 PV massimi e 18 PV subito. Recuperi ${n * 4u32} PV ogni 3 nemici sconfitti.",
-		10u32 => "Ogni attacco ha il ${n * 18u32}% di probabilità aggiuntiva di infliggere danni doppi.",
+		10u32 => "Ogni attacco ha il ${n * 18u32}% di probabilita' aggiuntiva di infliggere danni doppi.",
 		11u32 => "Riduci i danni del ${15u32 * n}% e rispondi a ogni ferita con ${25u32 * n} danni ad area.",
 		_ => "",
 	}
@@ -387,7 +387,7 @@ pub fn brainrot_sim.shop_upgrade_name(id: u32) -> str {
 	match id {
 		0u32 => "Cuore di moka",
 		1u32 => "Posate d'oro",
-		2u32 => "Caffè corto",
+		2u32 => "Caffe' corto",
 		_ => "Cuore di moka",
 	}
 }

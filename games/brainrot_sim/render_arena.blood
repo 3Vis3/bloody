@@ -243,7 +243,7 @@ priv fn ar_rt_cliff_wall(
 	let (n3x, n3y) = brainrot_sim.px_to_ndc(t0x, b0y, rt_w, rt_h)
 
 	let (u0, v0, u1, v1) = brainrot_sim.uv_grid(realm % 3u32, 1u32, 3u32, 2u32, 0.01f32)
-	let wall_tint = if side == 2u32 { pal.cliff_e } else { pal.cliff_s }
+	let wall_tint = ar_cliff_tint(realm, side)
 	rw.push_poly_2d(n0x, n0y, n1x, n1y, n2x, n2y, n3x, n3y, atlas.cotto, u0, v0, u1, v1, wall_tint, false)
 
 	// Sloped bottom dark fade into the abyss
@@ -252,6 +252,30 @@ priv fn ar_rt_cliff_wall(
 	let (d2x, d2y) = brainrot_sim.px_to_ndc(t1x, t1y + drop_px * 1.08f32, rt_w, rt_h)
 	let (d3x, d3y) = brainrot_sim.px_to_ndc(t0x, t0y + drop_px * 1.08f32, rt_w, rt_h)
 	rw.push_poly_2d(d0x, d0y, d1x, d1y, d2x, d2y, d3x, d3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.02f32, 0.02f32, 0.06f32, 0.72f32), false)
+}
+
+// Realm-balanced multiply tints for cotto.webp (already colored art sheet).
+priv fn ar_floor_tint(realm: u32) -> render.Color {
+	if realm == 0u32 {
+		render.Color.rgb(1.00f32, 0.90f32, 0.86f32)
+	} else if realm == 1u32 {
+		render.Color.rgb(0.84f32, 1.00f32, 0.98f32)
+	} else {
+		render.Color.rgb(1.00f32, 0.84f32, 0.82f32)
+	}
+}
+
+priv fn ar_cliff_tint(realm: u32, side: u32) -> render.Color {
+	if realm == 0u32 {
+		if side == 2u32 { render.Color.rgb(1.00f32, 0.86f32, 0.68f32) }
+		else { render.Color.rgb(0.76f32, 0.62f32, 0.66f32) }
+	} else if realm == 1u32 {
+		if side == 2u32 { render.Color.rgb(0.92f32, 0.88f32, 0.72f32) }
+		else { render.Color.rgb(0.62f32, 0.88f32, 0.92f32) }
+	} else {
+		if side == 2u32 { render.Color.rgb(1.00f32, 0.76f32, 0.58f32) }
+		else { render.Color.rgb(0.76f32, 0.56f32, 0.64f32) }
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +330,8 @@ pub fn brainrot_sim.extract_stage_terrain_baked(
 			let (n2x, n2y) = brainrot_sim.px_to_ndc(p2x, p2y, rt_w, rt_h)
 			let (n3x, n3y) = brainrot_sim.px_to_ndc(p3x, p3y, rt_w, rt_h)
 			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(realm % 3u32, 0u32, 3u32, 2u32, 0.01f32)
-			let tint = render.Color.rgba(pal.floor_tint.r, pal.floor_tint.g, pal.floor_tint.b, alpha)
+			let ft = ar_floor_tint(realm)
+			let tint = render.Color.rgba(ft.r * 0.88f32, ft.g * 0.88f32, ft.b * 0.88f32, alpha)
 			rw.push_poly_2d(n0x, n0y, n1x, n1y, n2x, n2y, n3x, n3y, atlas.cotto, u0, v0, u1, v1, tint, false)
 		}
 	}
@@ -344,8 +369,9 @@ pub fn brainrot_sim.extract_stage_terrain_baked(
 			let tu1 = if (col & 1u32) == 0u32 { u1 } else { u0 }
 			let tv0 = if (row & 1u32) == 0u32 { v0 } else { v1 }
 			let tv1 = if (row & 1u32) == 0u32 { v1 } else { v0 }
-			let shaft = 1.0f32 - std.f32.abs(((col.to_f32() + row.to_f32()) / (lay.cols.to_f32() + lay.rows.to_f32())) - 0.44f32) * 0.28f32
-			let tint = render.Color.rgba(pal.floor_tint.r * shaft, pal.floor_tint.g * shaft, pal.floor_tint.b * shaft, 1.0f32)
+			let shaft = 1.04f32 - std.f32.abs(((col.to_f32() + row.to_f32()) / (lay.cols.to_f32() + lay.rows.to_f32())) - 0.44f32) * 0.34f32
+			let ft = ar_floor_tint(realm)
+			let tint = render.Color.rgba(std.f32.min(1.0f32, ft.r * shaft), std.f32.min(1.0f32, ft.g * shaft), std.f32.min(1.0f32, ft.b * shaft), 1.0f32)
 			rw.push_poly_2d(n0x, n0y, n1x, n1y, n2x, n2y, n3x, n3y, atlas.cotto, tu0, tv0, tu1, tv1, tint, false)
 
 			// Beveled golden rim strips on exposed edges
@@ -607,7 +633,8 @@ priv fn ar_live_terrain(
 			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(realm % 3u32, 0u32, 3u32, 2u32, 0.01f32)
 			let (tu0, tv0, tu1, tv1) = if flip { (u1, v0, u0, v1) } else { (u0, v0, u1, v1) }
 			let shaft = 0.88f32 + 0.12f32 * ((col.to_f32() * 0.7f32 + row.to_f32() * 0.3f32) % 2.0f32)
-			let tint = render.Color.rgba(pal.floor_tint.r * shaft, pal.floor_tint.g * shaft, pal.floor_tint.b * shaft, 1.0f32)
+			let ft = ar_floor_tint(realm)
+			let tint = render.Color.rgba(ft.r * shaft, ft.g * shaft, ft.b * shaft, 1.0f32)
 			rw.push_poly_2d(n0x, n0y, n1x, n1y, n2x, n2y, n3x, n3y, atlas.cotto, tu0, tv0, tu1, tv1, tint, false)
 		}
 	}
@@ -1220,7 +1247,7 @@ priv fn ar_layer4_vfx(
 		})
 	}
 
-	// VFX rings/slashes/beams/lightning
+	// VFX: 0=RING, 1=BEAM, 2=SLASH, 3=BURST, 4=ARC, 5=SPOON_ARC, 6=KNIFE_ARC, 7=DASH_TRAIL
 	for i in 0u64..w.vfx.len() {
 		let kind = w.vfx.kind[i]
 		let x0 = w.vfx.x0[i]
@@ -1240,50 +1267,64 @@ priv fn ar_layer4_vfx(
 		let col = render.Color.rgba(vr, vg, vb, fade)
 
 		if kind == 0u32 {
+			// VFX_RING: expanding ground shockwave
 			let r = radius * (1.0f32 - fade * fade * fade)
-			ar_ground_ring(mut rw, x0, y0, r, 0.06f32, cam_u, cam_v, zoom, view_w, view_h, col)
-		} else if kind == 1u32 || kind == 2u32 {
+			ar_ground_ring(mut rw, x0, y0, r, 0.07f32, cam_u, cam_v, zoom, view_w, view_h, col)
+		} else if kind == 1u32 || kind == 2u32 || kind == 7u32 {
+			// VFX_BEAM / VFX_SLASH / VFX_DASH_TRAIL: segment from (x0, y0) to (x1, y1)
 			let (p0x, p0y) = brainrot_sim.world_to_ndc(x0, y0, cam_u, cam_v, zoom, view_w, view_h)
 			let (p1x, p1y) = brainrot_sim.world_to_ndc(x1, y1, cam_u, cam_v, zoom, view_w, view_h)
 			let dx = p1x - p0x; let dy = p1y - p0y
 			let len = std.f32.sqrt(dx * dx + dy * dy)
 			if len > 0.001f32 {
-				let w_ndc = (if kind == 2u32 { 0.012f32 } else { 0.006f32 }) * fade
+				let w_ndc = (if kind == 1u32 { 0.011f32 } else if kind == 2u32 { 0.007f32 } else { 0.009f32 }) * fade
 				let nx = -dy / len * w_ndc; let ny = dx / len * w_ndc
 				rw.push_poly_2d(p0x + nx, p0y + ny, p1x + nx, p1y + ny, p1x - nx, p1y - ny, p0x - nx, p0y - ny, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, true)
-				if kind == 2u32 {
-					let cw = w_ndc * 0.4f32
+				if kind == 1u32 {
+					let cw = w_ndc * 0.42f32
 					let cnx = -dy / len * cw; let cny = dx / len * cw
 					rw.push_poly_2d(p0x + cnx, p0y + cny, p1x + cnx, p1y + cny, p1x - cnx, p1y - cny, p0x - cnx, p0y - cny, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(1.0f32, 0.976f32, 0.863f32, fade), true)
 				}
 			}
 		} else if kind == 3u32 {
-			let (p0x, p0y) = brainrot_sim.world_to_ndc(x0, y0, cam_u, cam_v, zoom, view_w, view_h)
-			let (p1x, p1y) = brainrot_sim.world_to_ndc(x1, y1, cam_u, cam_v, zoom, view_w, view_h)
-			let segs = 6u32
-			let prev_x = p0x
-			let prev_y = p0y
-			for s in 1u32..segs + 1u32 {
-				let tt = s.to_f32() / segs.to_f32()
-				let jitter = if s < segs { std.f32.sin(s.to_f32() * 13.7f32 + clock * 30.0f32) * 0.02f32 } else { 0.0f32 }
-				let nx = p0x + (p1x - p0x) * tt + jitter
-				let ny = p0y + (p1y - p0y) * tt + jitter
-				let dx = nx - prev_x; let dy = ny - prev_y
-				let len = std.f32.sqrt(dx * dx + dy * dy)
-				if len > 0.0001f32 {
-					let w_ndc = 0.004f32 * fade
-					let ox = -dy / len * w_ndc; let oy = dx / len * w_ndc
-					rw.push_poly_2d(prev_x + ox, prev_y + oy, nx + ox, ny + oy, nx - ox, ny - oy, prev_x - ox, prev_y - oy, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, true)
-				}
-				prev_x = nx
-				prev_y = ny
+			// VFX_BURST: radial hit/impact flash at (x0, y0)
+			let r = radius * (0.45f32 + 0.65f32 * (1.0f32 - fade))
+			ar_ground_ring(mut rw, x0, y0, r, 0.14f32, cam_u, cam_v, zoom, view_w, view_h, col)
+			let (fu, fv) = brainrot_sim.iso_proj(x0, y0)
+			let sx = view_w * 0.5f32 + (fu - cam_u) * zoom
+			let sy = view_h * 0.53f32 + (fv - cam_v) * zoom - 24.0f32 * zoom
+			let (nx, ny) = brainrot_sim.px_to_ndc(sx, sy, view_w, view_h)
+			let gr = r * zoom * 1.15f32
+			rw.quads_2d.push(render.Quad2D {
+				cx: nx, cy: ny, half_w: gr / view_w, half_h: gr / view_h,
+				color: render.Color.rgba(vr, vg, vb, fade * 0.65f32),
+				shape: render.SHAPE_CIRCLE, texture_id: render.TEX_RADIAL_GLOW, additive: true,
+			})
+		} else if kind == 4u32 || kind == 5u32 || kind == 6u32 {
+			// VFX_ARC / VFX_SPOON_ARC / VFX_KNIFE_ARC: melee weapon sweep around (x0, y0) at angle x1
+			let ang = x1
+			let half_span = if kind == 5u32 { 2.6f32 } else if kind == 6u32 { 0.42f32 } else { 1.05f32 }
+			let segs = if kind == 5u32 { 8u32 } else { 5u32 }
+			let reach = radius * (0.85f32 + 0.15f32 * (1.0f32 - fade))
+			let inner = reach * 0.52f32
+			for s in 0u32..segs {
+				let t0 = s.to_f32() / segs.to_f32()
+				let t1 = (s + 1u32).to_f32() / segs.to_f32()
+				let a0 = ang - half_span + t0 * half_span * 2.0f32
+				let a1 = ang - half_span + t1 * half_span * 2.0f32
+				let (o0x, o0y) = brainrot_sim.world_to_ndc(x0 + std.f32.cos(a0) * reach, y0 + std.f32.sin(a0) * reach, cam_u, cam_v, zoom, view_w, view_h)
+				let (o1x, o1y) = brainrot_sim.world_to_ndc(x0 + std.f32.cos(a1) * reach, y0 + std.f32.sin(a1) * reach, cam_u, cam_v, zoom, view_w, view_h)
+				let (i1x, i1y) = brainrot_sim.world_to_ndc(x0 + std.f32.cos(a1) * inner, y0 + std.f32.sin(a1) * inner, cam_u, cam_v, zoom, view_w, view_h)
+				let (i0x, i0y) = brainrot_sim.world_to_ndc(x0 + std.f32.cos(a0) * inner, y0 + std.f32.sin(a0) * inner, cam_u, cam_v, zoom, view_w, view_h)
+				let arc_a = fade * (0.35f32 + 0.55f32 * std.f32.sin(t0 * std.f32.PI))
+				rw.push_poly_2d(o0x, o0y, o1x, o1y, i1x, i1y, i0x, i0y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(vr, vg, vb, arc_a), true)
 			}
 		} else {
 			ar_ground_ellipse(mut rw, x0, y0, radius * fade, radius * fade, cam_u, cam_v, zoom, view_w, view_h, col)
 		}
 	}
 
-	// Floating damage numbers
+	// Floating damage numbers (0=NORMAL, 1=CRIT, 2=BARRIER, 3=HEAL, 4=HERO_HURT)
 	for i in 0u64..w.dmg_nums.len() {
 		let dx = w.dmg_nums.x[i]
 		let dy = w.dmg_nums.y[i]
@@ -1306,11 +1347,11 @@ priv fn ar_layer4_vfx(
 		let col = if kind == 0u32 { render.Color.rgba(1.0f32, 1.0f32, 1.0f32, fade) }
 			else if kind == 1u32 { render.Color.rgba(AR_GOLD.r, AR_GOLD.g, AR_GOLD.b, fade) }
 			else if kind == 2u32 { render.Color.rgba(0.65f32, 0.81f32, 1.0f32, fade) }
-			else if kind == 3u32 { render.Color.rgba(1.0f32, 0.39f32, 0.33f32, fade) }
-			else { render.Color.rgba(AR_GREEN.r, AR_GREEN.g, AR_GREEN.b, fade) }
+			else if kind == 3u32 { render.Color.rgba(AR_GREEN.r, AR_GREEN.g, AR_GREEN.b, fade) }
+			else { render.Color.rgba(1.0f32, 0.36f32, 0.30f32, fade) }
 
 		let size_px = (if big { 35.0f32 } else { 25.0f32 }) * (1.0f32 + 0.25f32 * std.f32.sin((1.0f32 - fade) * 5.0f32)) * zoom
-		let text = "${value}"
+		let text = if kind == 3u32 { "+${value}" } else { "${value}" }
 		render.push_text_px(mut rw, atlas.font_display, sx, sy, size_px, 1u32, text, col, view_w, view_h)
 	}
 
@@ -1443,8 +1484,8 @@ priv fn ar_layer5_hud(
 	let coin_h = 32.0f32
 	render.push_rounded_panel_px(mut rw, coin_x, coin_y, coin_w, coin_h, 16.0f32, 2.0f32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.9f32), AR_GOLD, view_w, view_h)
 	if atlas.icone > 0u32 {
-		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(0u32, 0u32, 3u32, 3u32, 0.01f32)
-		ar_px_sprite(mut rw, atlas.icone, u0, v0, u1, v1, coin_x + 20.0f32, coin_y + coin_h * 0.5f32, 12.0f32, 12.0f32, view_w, view_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(1u32, 0u32, 3u32, 3u32, 0.01f32)
+		ar_px_sprite(mut rw, atlas.icone, u0, v0, u1, v1, coin_x + 20.0f32, coin_y + coin_h * 0.5f32, 14.0f32, 14.0f32, view_w, view_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
 	}
 	let coins = if w.heroes.len() > 0u64 { w.heroes.coins[0] } else { 0u32 }
 	render.push_text_px(mut rw, atlas.font_display, coin_x + 40.0f32, coin_y + 7.0f32, 18.0f32, 0u32, "${coins}", AR_GOLD, view_w, view_h)
@@ -1459,17 +1500,24 @@ priv fn ar_layer5_hud(
 	let mm_size = 120.0f32
 	let mm_x = view_w - mm_size - 16.0f32
 	let mm_y = 70.0f32
-	render.push_rounded_panel_px(mut rw, mm_x, mm_y, mm_size, mm_size, 8.0f32, 1.5f32, render.Color.rgba(0.03f32, 0.04f32, 0.09f32, 0.72f32), render.Color.rgba(AR_GOLD.r, AR_GOLD.g, AR_GOLD.b, 0.5f32), view_w, view_h)
-	let mm_pad = 8.0f32
+	render.push_rounded_panel_px(mut rw, mm_x, mm_y, mm_size, mm_size, 8.0f32, 1.5f32, render.Color.rgba(0.04f32, 0.05f32, 0.11f32, 0.90f32), render.Color.rgba(AR_GOLD.r, AR_GOLD.g, AR_GOLD.b, 0.65f32), view_w, view_h)
+	let mm_pad = 10.0f32
 	let mm_inner = mm_size - mm_pad * 2.0f32
 	let cell_w = mm_inner / lay.cols.to_f32()
 	let cell_h = mm_inner / lay.rows.to_f32()
+	let mm_tile_col = if realm == 0u32 {
+		render.Color.rgba(0.68f32, 0.56f32, 0.44f32, 0.85f32)
+	} else if realm == 1u32 {
+		render.Color.rgba(0.32f32, 0.64f32, 0.68f32, 0.85f32)
+	} else {
+		render.Color.rgba(0.62f32, 0.36f32, 0.42f32, 0.85f32)
+	}
 	for col in 0u32..lay.cols {
 		for row in 0u32..lay.rows {
 			if !brainrot_sim.layout_solid_floor(lay, col.to_i32(), row.to_i32()) { continue }
 			let tx = mm_x + mm_pad + col.to_f32() * cell_w
 			let ty = mm_y + mm_pad + row.to_f32() * cell_h
-			ar_px_rect(mut rw, tx, ty, cell_w - 1.0f32, cell_h - 1.0f32, view_w, view_h, render.Color.rgba(pal.floor_tint.r * 0.5f32, pal.floor_tint.g * 0.5f32, pal.floor_tint.b * 0.5f32, 0.6f32))
+			ar_px_rect(mut rw, tx, ty, cell_w - 1.0f32, cell_h - 1.0f32, view_w, view_h, mm_tile_col)
 		}
 	}
 	if w.heroes.len() > 0u64 {
