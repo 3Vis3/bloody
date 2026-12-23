@@ -3,6 +3,7 @@ Package {
 	deps: [
 		Dep { name: "gpu_api" }
 		Dep { name: "input" }
+		Dep { name: "audio_api" }
 	]
 	ffi: .Some {
 		value: Ffi {
@@ -18,6 +19,15 @@ Package {
 				"bloody_wasm_rumble_pop_ms",
 				"bloody_wasm_rumble_low",
 				"bloody_wasm_rumble_high",
+				"bloody_wasm_pointer_set",
+				"bloody_wasm_pointer_x",
+				"bloody_wasm_pointer_y",
+				"bloody_wasm_pointer_buttons",
+				"bloody_wasm_pointer_wheel",
+				"bloody_wasm_canvas_set",
+				"bloody_wasm_canvas_width",
+				"bloody_wasm_canvas_height",
+				"bloody_wasm_canvas_dpr",
 			]
 			common: Link {
 				c_sources: ["c/bridge.c"]

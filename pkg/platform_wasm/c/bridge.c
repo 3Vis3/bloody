@@ -83,3 +83,59 @@ float bloody_wasm_rumble_low(uint32_t slot) {
 float bloody_wasm_rumble_high(uint32_t slot) {
     return slot < 4u ? g_bloody_wasm_pads[slot].rumble_high : 0.0f;
 }
+
+// ---- Pointer state (mouse/touch) ----
+
+static float g_pointer_x = 0.0f;
+static float g_pointer_y = 0.0f;
+static uint32_t g_pointer_buttons = 0u;
+static float g_pointer_wheel = 0.0f;
+
+void bloody_wasm_pointer_set(float x, float y, uint32_t buttons, float wheel) {
+    g_pointer_x = x;
+    g_pointer_y = y;
+    g_pointer_buttons = buttons;
+    g_pointer_wheel += wheel;
+}
+
+float bloody_wasm_pointer_x(void) {
+    return g_pointer_x;
+}
+
+float bloody_wasm_pointer_y(void) {
+    return g_pointer_y;
+}
+
+uint32_t bloody_wasm_pointer_buttons(void) {
+    return g_pointer_buttons;
+}
+
+float bloody_wasm_pointer_wheel(void) {
+    float w = g_pointer_wheel;
+    g_pointer_wheel = 0.0f;
+    return w;
+}
+
+// ---- Canvas metrics ----
+
+static uint32_t g_canvas_width = 1280u;
+static uint32_t g_canvas_height = 720u;
+static float g_canvas_dpr = 1.0f;
+
+void bloody_wasm_canvas_set(uint32_t width, uint32_t height, float dpr) {
+    g_canvas_width = width;
+    g_canvas_height = height;
+    g_canvas_dpr = dpr;
+}
+
+uint32_t bloody_wasm_canvas_width(void) {
+    return g_canvas_width;
+}
+
+uint32_t bloody_wasm_canvas_height(void) {
+    return g_canvas_height;
+}
+
+float bloody_wasm_canvas_dpr(void) {
+    return g_canvas_dpr;
+}

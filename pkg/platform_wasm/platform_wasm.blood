@@ -12,6 +12,15 @@ pub extern service WasmBridgeC {
 	fn rumble_pop_ms(slot: u32) -> u32 = "bloody_wasm_rumble_pop_ms"
 	fn rumble_low(slot: u32) -> f32 = "bloody_wasm_rumble_low"
 	fn rumble_high(slot: u32) -> f32 = "bloody_wasm_rumble_high"
+	fn pointer_set(x: f32, y: f32, buttons: u32, wheel: f32) = "bloody_wasm_pointer_set"
+	fn pointer_x() -> f32 = "bloody_wasm_pointer_x"
+	fn pointer_y() -> f32 = "bloody_wasm_pointer_y"
+	fn pointer_buttons() -> u32 = "bloody_wasm_pointer_buttons"
+	fn pointer_wheel() -> f32 = "bloody_wasm_pointer_wheel"
+	fn canvas_set(width: u32, height: u32, dpr: f32) = "bloody_wasm_canvas_set"
+	fn canvas_width() -> u32 = "bloody_wasm_canvas_width"
+	fn canvas_height() -> u32 = "bloody_wasm_canvas_height"
+	fn canvas_dpr() -> f32 = "bloody_wasm_canvas_dpr"
 }
 
 pub fn platform_wasm.slot_get() -> u64 needs { platform_wasm.WasmBridgeC } {
@@ -76,6 +85,92 @@ pub fn platform_wasm.gpu_cmd_len(gpu_box: u64) -> u32 {
 	gpu_api.wasm_state_cmd_len(gpu_box)
 }
 
+// ---- Pointer state ----
+
+@derive(Copy, std.Eq, std.Show)
+pub struct platform_wasm.PointerState {
+	pub x: f32
+	pub y: f32
+	pub buttons: u32
+	pub wheel: f32
+}
+
+pub fn platform_wasm.write_pointer(x: f32, y: f32, buttons: u32, wheel: f32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.pointer_set(x, y, buttons, wheel)
+}
+
+pub fn platform_wasm.read_pointer() -> platform_wasm.PointerState needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.PointerState {
+		x: platform_wasm.WasmBridgeC.pointer_x(),
+		y: platform_wasm.WasmBridgeC.pointer_y(),
+		buttons: platform_wasm.WasmBridgeC.pointer_buttons(),
+		wheel: platform_wasm.WasmBridgeC.pointer_wheel(),
+	}
+}
+
+// ---- Canvas metrics ----
+
+pub fn platform_wasm.write_canvas(width: u32, height: u32, dpr: f32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.canvas_set(width, height, dpr)
+}
+
+pub fn platform_wasm.canvas_width() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.canvas_width()
+}
+
+pub fn platform_wasm.canvas_height() -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.canvas_height()
+}
+
+pub fn platform_wasm.canvas_dpr() -> f32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.canvas_dpr()
+}
+
+// ---- Audio event ring bridge ----
+
+pub fn platform_wasm.audio_event_ptr(audio_box: u64) -> u32 needs { platform_wasm.WasmBridgeC } {
+	std.hot.with_box<audio_api.WasmAudioState, u32>(audio_box) { st =>
+		platform_wasm.WasmBridgeC.slice_ptr(st.events.view_of())
+	}
+}
+
+pub fn platform_wasm.audio_event_len(audio_box: u64) -> u32 {
+	audio_api.wasm_audio_event_len(audio_box)
+}
+
+// ---- Fixed timestep accumulator ----
+
+@derive(Copy, std.Show)
+pub struct platform_wasm.FixedTimestep {
+	pub step_sec: f32
+	pub accumulator: f32
+}
+
+pub fn platform_wasm.FixedTimestep.new(step_hz: f32) -> platform_wasm.FixedTimestep {
+	let hz = if step_hz <= 0.0f32 { 60.0f32 } else { step_hz }
+	platform_wasm.FixedTimestep {
+		step_sec: 1.0f32 / hz,
+		accumulator: 0.0f32,
+	}
+}
+
+/// Advances the accumulator by `dt_sec` and returns the number of fixed steps to run.
+pub fn platform_wasm.FixedTimestep.advance(mut ft: platform_wasm.FixedTimestep, dt_sec: f32) -> u32 {
+	ft.accumulator += dt_sec
+	let steps: u32 = 0u32
+	while ft.accumulator >= ft.step_sec {
+		ft.accumulator -= ft.step_sec
+		steps += 1u32
+	}
+	steps
+}
+
+/// Returns the interpolation alpha in `[0, 1)` for rendering between fixed steps.
+pub fn platform_wasm.FixedTimestep.alpha(ft: platform_wasm.FixedTimestep) -> f32 {
+	if ft.step_sec <= 0.0f32 { return 0.0f32 }
+	std.f32.clamp(ft.accumulator / ft.step_sec, 0.0f32, 1.0f32)
+}
+
 test "platform_wasm slot, gamepad bridge, rumble, and command buffer" {
 	provide { platform_wasm.WasmBridgeC } {
 		let pad = input.GamepadState {
@@ -120,5 +215,43 @@ test "platform_wasm slot, gamepad bridge, rumble, and command buffer" {
 		assert(platform_wasm.gpu_cmd_len(gbox) > 0u32)
 		assert(platform_wasm.gpu_cmd_ptr(gbox) != 0u32)
 		gpu_api.wasm_state_drop(gbox)
+
+		// Pointer state round-trip
+		platform_wasm.write_pointer(120.5f32, 240.25f32, 0b101u32, 1.5f32)
+		let ptr = platform_wasm.read_pointer()
+		assert(ptr.x == 120.5f32 && ptr.y == 240.25f32)
+		assert(ptr.buttons == 0b101u32)
+		assert(ptr.wheel == 1.5f32)
+		// Wheel is consumed on read
+		let ptr2 = platform_wasm.read_pointer()
+		assert(ptr2.wheel == 0.0f32)
+
+		// Canvas metrics
+		platform_wasm.write_canvas(1920u32, 1080u32, 2.0f32)
+		assert(platform_wasm.canvas_width() == 1920u32)
+		assert(platform_wasm.canvas_height() == 1080u32)
+		assert(platform_wasm.canvas_dpr() == 2.0f32)
+
+		// Audio event ring bridge
+		let abox = audio_api.wasm_audio_state_new()
+		defer audio_api.wasm_audio_state_drop(abox)
+		provide { audio_api.Audio.Wasm(abox) } {
+			let _ = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				freq_hz: 440.0f32,
+			})
+		}
+		assert(platform_wasm.audio_event_len(abox) > 0u32)
+		assert(platform_wasm.audio_event_ptr(abox) != 0u32)
+
+		// FixedTimestep
+		let ft = platform_wasm.FixedTimestep.new(60.0f32)
+		assert(ft.step_sec > 0.016f32 && ft.step_sec < 0.017f32)
+		// Advance by 3.5 steps worth of time
+		let mut_ft = ft
+		let steps = platform_wasm.FixedTimestep.advance(mut mut_ft, 0.058f32)
+		assert(steps == 3u32)
+		let a = platform_wasm.FixedTimestep.alpha(mut_ft)
+		assert(a >= 0.0f32 && a < 1.0f32)
 	}
 }
