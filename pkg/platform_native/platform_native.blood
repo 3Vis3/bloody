@@ -11,6 +11,10 @@ pub extern service WindowShim {
 	fn keys_mask(win: u64) -> u64 = "bpn_window_keys_mask"
 	fn mouse_x(win: u64) -> f32 = "bpn_window_mouse_x"
 	fn mouse_y(win: u64) -> f32 = "bpn_window_mouse_y"
+	fn mouse_dx(win: u64) -> f32 = "bpn_window_mouse_dx"
+	fn mouse_dy(win: u64) -> f32 = "bpn_window_mouse_dy"
+	fn scroll_delta(win: u64) -> f32 = "bpn_window_scroll_delta"
+	fn set_cursor_grab(win: u64, grabbed: u32) = "bpn_window_set_cursor_grab"
 	fn mouse_buttons(win: u64) -> u32 = "bpn_window_mouse_buttons"
 	fn resized(win: u64) -> u32 = "bpn_window_resized"
 	fn img_decode(bytes: [u8]) -> u64 = "bpn_img_decode"
@@ -79,6 +83,15 @@ pub fn platform_native.close_window(win: platform_native.NativeWindow) needs { p
 	}
 }
 
+/// Grabs or releases the OS pointer for mouse-look. While grabbed on X11 the cursor
+/// is hidden, confined to the window, and warped back to center each motion event so
+/// `poll_input` reports relative `mouse_dx`/`mouse_dy` deltas instead of absolute positions.
+pub fn platform_native.set_cursor_grab(win: platform_native.NativeWindow, grabbed: bool) needs { platform_native.WindowShim } {
+	if win.raw != 0u64 {
+		platform_native.WindowShim.set_cursor_grab(win.raw, if grabbed { 1u32 } else { 0u32 })
+	}
+}
+
 @derive(std.Eq, std.Show)
 pub struct platform_native.PollResult {
 	pub should_close: bool
@@ -113,17 +126,31 @@ pub fn platform_native.poll_input(win: platform_native.NativeWindow, tick: u64) 
 	if (mask & (1u64 << 8u64)) != 0u64 { f.press_key(input.KEY_SPACE) }
 	if (mask & (1u64 << 9u64)) != 0u64 { f.press_key(input.KEY_ENTER) }
 	if (mask & (1u64 << 10u64)) != 0u64 { f.press_key(input.KEY_ESC) }
+	if (mask & (1u64 << 11u64)) != 0u64 { f.press_key(input.KEY_F) }
+	if (mask & (1u64 << 13u64)) != 0u64 { f.press_key(input.KEY_E) }
 	if (mask & (1u64 << 15u64)) != 0u64 { f.press_key(input.KEY_1) }
 	if (mask & (1u64 << 16u64)) != 0u64 { f.press_key(input.KEY_2) }
 	if (mask & (1u64 << 17u64)) != 0u64 { f.press_key(input.KEY_3) }
 	if (mask & (1u64 << 18u64)) != 0u64 { f.press_key(input.KEY_Q) }
 	if (mask & (1u64 << 19u64)) != 0u64 { f.press_key(input.KEY_R) }
+	if (mask & (1u64 << 20u64)) != 0u64 { f.press_key(input.KEY_LSHIFT) }
+	if (mask & (1u64 << 21u64)) != 0u64 { f.press_key(input.KEY_LCTRL) }
+	if (mask & (1u64 << 22u64)) != 0u64 { f.press_key(input.KEY_C) }
+	if (mask & (1u64 << 23u64)) != 0u64 { f.press_key(input.KEY_B) }
+	if (mask & (1u64 << 24u64)) != 0u64 { f.press_key(input.KEY_G) }
+	if (mask & (1u64 << 25u64)) != 0u64 { f.press_key(input.KEY_4) }
+	if (mask & (1u64 << 26u64)) != 0u64 { f.press_key(input.KEY_5) }
+	if (mask & (1u64 << 27u64)) != 0u64 { f.press_key(input.KEY_TAB) }
+	if (mask & (1u64 << 28u64)) != 0u64 { f.press_key(input.KEY_M) }
 	f.action_bits = mask
 	f.axis_x = if ax < -1.0f32 { -1.0f32 } else if ax > 1.0f32 { 1.0f32 } else { ax }
 	f.axis_y = if ay < -1.0f32 { -1.0f32 } else if ay > 1.0f32 { 1.0f32 } else { ay }
 	f.pointer_x = platform_native.WindowShim.mouse_x(win.raw)
 	f.pointer_y = platform_native.WindowShim.mouse_y(win.raw)
 	f.pointer_buttons = platform_native.WindowShim.mouse_buttons(win.raw).to_u8()
+	f.mouse_dx = platform_native.WindowShim.mouse_dx(win.raw)
+	f.mouse_dy = platform_native.WindowShim.mouse_dy(win.raw)
+	f.scroll_delta = platform_native.WindowShim.scroll_delta(win.raw)
 
 	platform_native.PollResult { should_close: should_close, resized: resized, width: w, height: h, frame: f }
 }
