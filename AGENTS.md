@@ -32,3 +32,7 @@ Rule numbers are stable ids that other skills cite. A removed rule leaves a gap.
 31. Use the plain word: "use", not "utilize" or "leverage".
 32. No metaphor, aphorism, personified code, or figurative verb where a literal phrase exists.
 33. Write whole sentences with their articles and verbs. Spell out arrows and abbreviations.
+
+# Engineering rules
+
+Bloody is still under active pre-1.0 development. Do not preserve backwards compatibility, dual code paths, or legacy fallback flags when changing internal APIs, shaders, schemas, or file formats. Update all callers in the repository and delete the old path.
