@@ -53,12 +53,12 @@ priv fn sc_close_btn(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWor
 
 // Gold action button with label; registers hit rect
 priv fn sc_gold_btn(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWorld, atlas: brainrot_sim.ArtAtlas, x: f32, y: f32, w: f32, h: f32, label: str, action: u32, param: u32, vw: f32, vh: f32, enabled: bool) {
-	let bg = if enabled { render.Color.rgba(0.85f32, 0.62f32, 0.18f32, 0.95f32) } else { render.Color.rgba(0.25f32, 0.22f32, 0.18f32, 0.7f32) }
+	let bg = if enabled { render.Color.rgba(0.98f32, 0.72f32, 0.14f32, 0.98f32) } else { render.Color.rgba(0.25f32, 0.22f32, 0.18f32, 0.7f32) }
 	let fg = if enabled { brainrot_sim.AR_INK } else { brainrot_sim.AR_MUTE }
 	let hovered = brainrot_sim.shell_is_hovered(shell, action, param)
 	let border = if hovered { brainrot_sim.AR_BRIGHT } else { brainrot_sim.AR_GOLD }
 	sc_panel(mut rw, x, y, w, h, 8.0f32, 2.0f32, bg, border, vw, vh)
-	sc_text(mut rw, atlas.font_display, x + w * 0.5f32, y + (h - 20.0f32) * 0.5f32, 20.0f32, 1u32, label, fg, vw, vh)
+	sc_text(mut rw, atlas.font_ui_solid, x + w * 0.5f32, y + (h - 21.0f32) * 0.5f32, 21.0f32, 1u32, label, fg, vw, vh)
 	brainrot_sim.shell_push_hit(mut shell, x, y, w, h, action, param)
 }
 
@@ -220,14 +220,14 @@ priv fn sc_screen_title(mut shell: brainrot_sim.GameShell, mut rw: render.Render
 	sc_coin_pill(mut shell, mut rw, atlas, vw - 260.0f32, 16.0f32, p.gold, vw, vh, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SHOP)
 	// Audio toggle
 	let ax = vw - 150.0f32
-	sc_panel(mut rw, ax, 16.0f32, 36.0f32, 36.0f32, 8.0f32, 1.5f32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.9f32), brainrot_sim.AR_GOLD, vw, vh)
-	sc_text(mut rw, atlas.font_display, ax + 18.0f32, 24.0f32, 18.0f32, 1u32, if p.sound_on { "♪" } else { "×" }, brainrot_sim.AR_PAPER, vw, vh)
-	brainrot_sim.shell_push_hit(mut shell, ax, 16.0f32, 36.0f32, 36.0f32, brainrot_sim.UI_ACT_TOGGLE_MUTE, 0u32)
+	sc_panel(mut rw, ax, 16.0f32, 38.0f32, 36.0f32, 8.0f32, 1.5f32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.92f32), brainrot_sim.AR_GOLD, vw, vh)
+	sc_text(mut rw, atlas.font_ui, ax + 19.0f32, 25.0f32, 14.0f32, 1u32, if p.sound_on { "SFX" } else { "OFF" }, if p.sound_on { brainrot_sim.AR_PAPER } else { brainrot_sim.AR_RED }, vw, vh)
+	brainrot_sim.shell_push_hit(mut shell, ax, 16.0f32, 38.0f32, 36.0f32, brainrot_sim.UI_ACT_TOGGLE_MUTE, 0u32)
 	// Settings gear
-	let gx = vw - 106.0f32
-	sc_panel(mut rw, gx, 16.0f32, 36.0f32, 36.0f32, 8.0f32, 1.5f32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.9f32), brainrot_sim.AR_GOLD, vw, vh)
-	sc_text(mut rw, atlas.font_display, gx + 18.0f32, 24.0f32, 18.0f32, 1u32, "⚙", brainrot_sim.AR_PAPER, vw, vh)
-	brainrot_sim.shell_push_hit(mut shell, gx, 16.0f32, 36.0f32, 36.0f32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SETTINGS)
+	let gx = vw - 104.0f32
+	sc_panel(mut rw, gx, 16.0f32, 38.0f32, 36.0f32, 8.0f32, 1.5f32, render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.92f32), brainrot_sim.AR_GOLD, vw, vh)
+	sc_text(mut rw, atlas.font_ui, gx + 19.0f32, 25.0f32, 14.0f32, 1u32, "OPT", brainrot_sim.AR_PAPER, vw, vh)
+	brainrot_sim.shell_push_hit(mut shell, gx, 16.0f32, 38.0f32, 36.0f32, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SETTINGS)
 
 	// Wordmark logo (marchio) on left-center
 	if atlas.marchio > 0u32 {
@@ -249,7 +249,7 @@ priv fn sc_screen_title(mut shell: brainrot_sim.GameShell, mut rw: render.Render
 	} else {
 		sc_panel(mut rw, btn_x, solo_y, btn_w, btn_h, 4.0f32, 2.0f32, render.Color.rgba(0.85f32, 0.62f32, 0.18f32, 0.95f32), brainrot_sim.AR_BRIGHT, vw, vh)
 	}
-	sc_text(mut rw, atlas.font_display, btn_x + btn_w * 0.5f32, solo_y + 20.0f32, 24.0f32, 1u32, "GIOCA DA SOLO", brainrot_sim.AR_INK, vw, vh)
+	sc_text(mut rw, atlas.font_ui_solid, btn_x + btn_w * 0.5f32, solo_y + 20.0f32, 25.0f32, 1u32, "GIOCA DA SOLO", brainrot_sim.AR_INK, vw, vh)
 	brainrot_sim.shell_push_hit(mut shell, btn_x, solo_y, btn_w, btn_h, brainrot_sim.UI_ACT_SOLO, 0u32)
 
 	// CO-OP ONLINE (crimson, row 1)
@@ -329,7 +329,7 @@ priv fn sc_screen_dialogue(mut shell: brainrot_sim.GameShell, mut rw: render.Ren
 		let px = pip_start + i.to_f32() * 20.0f32
 		let col = if i == line_idx { brainrot_sim.AR_GOLD } else { render.Color.rgba(0.3f32, 0.32f32, 0.42f32, 0.8f32) }
 		let (nx, ny) = brainrot_sim.px_to_ndc(px, pip_y, vw, vh)
-		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 5.0f32 / vw, half_h: 5.0f32 / vh, color: col, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
+		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 10.0f32 / vw, half_h: 10.0f32 / vh, color: col, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
 	}
 
 	// Gold CONTINUA button
@@ -356,7 +356,7 @@ priv fn sc_screen_bar(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWo
 	// Top-left: back button + title
 	sc_dark_btn(mut shell, mut rw, atlas, 20.0f32, 16.0f32, 40.0f32, 36.0f32, "<", brainrot_sim.UI_ACT_BACK, 0u32, vw, vh)
 	sc_text(mut rw, atlas.font_display, 72.0f32, 18.0f32, 22.0f32, 0u32, "BAR SOSPESO", brainrot_sim.AR_PAPER, vw, vh)
-	sc_text(mut rw, atlas.font_ui, 72.0f32, 44.0f32, 14.0f32, 0u32, "05:59 · MOKARINO", brainrot_sim.AR_GOLD, vw, vh)
+	sc_text(mut rw, atlas.font_ui, 72.0f32, 44.0f32, 14.0f32, 0u32, "05:59 - MOKARINO", brainrot_sim.AR_GOLD, vw, vh)
 
 	// Top-right: coin pill -> Shop
 	sc_coin_pill(mut shell, mut rw, atlas, vw - 130.0f32, 16.0f32, p.gold, vw, vh, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SHOP)
@@ -367,7 +367,7 @@ priv fn sc_screen_bar(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWo
 	let qc_w = 260.0f32
 	let qc_h = 100.0f32
 	sc_panel(mut rw, qc_x, qc_y, qc_w, qc_h, 10.0f32, 1.5f32, render.Color.rgba(0.05f32, 0.06f32, 0.13f32, 0.88f32), brainrot_sim.AR_GOLD, vw, vh)
-	sc_text(mut rw, atlas.font_display, qc_x + 16.0f32, qc_y + 12.0f32, 16.0f32, 0u32, "IL CAFFÈ SOSPESO", brainrot_sim.AR_GOLD, vw, vh)
+	sc_text(mut rw, atlas.font_display, qc_x + 16.0f32, qc_y + 12.0f32, 16.0f32, 0u32, "IL CAFFE SOSPESO", brainrot_sim.AR_GOLD, vw, vh)
 	// 3 relic slots
 	for i in 0u32..3u32 {
 		let sx = qc_x + 16.0f32 + i.to_f32() * 52.0f32
@@ -386,39 +386,52 @@ priv fn sc_screen_bar(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWo
 	let walk_frame = (shell.bar_walk_t * 9.0f32).to_u32() % 4u32
 	if atlas.brigata > 0u32 {
 		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(walk_frame % 4u32, 0u32, 4u32, 4u32, 0.01f32)
-		sc_sprite(mut rw, atlas.brigata, u0, v0, u1, v1, hero_px, hero_py - 40.0f32, 40.0f32, 80.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		sc_sprite(mut rw, atlas.brigata, u0, v0, u1, v1, hero_px, hero_py - 54.0f32, 64.0f32, 64.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
 	} else if atlas.moka > 0u32 {
 		let (u0, v0, u1, v1) = brainrot_sim.moka_sprite_uv(walk_frame % 4u32)
-		sc_sprite(mut rw, atlas.moka, u0, v0, u1, v1, hero_px, hero_py - 40.0f32, 40.0f32, 80.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		sc_sprite(mut rw, atlas.moka, u0, v0, u1, v1, hero_px, hero_py - 54.0f32, 64.0f32, 64.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
 	}
 	// Walk-to hit area (full floor)
 	brainrot_sim.shell_push_hit(mut shell, 0.0f32, vh * 0.25f32, vw, vh * 0.55f32, brainrot_sim.UI_ACT_BAR_WALK_TO, 0u32)
 
 	// 4 clickable circular station medallions
 	let stations = [
-		("UTENSILI", brainrot_sim.SCREEN_UTENSILS, 0.22f32, 0.35f32),
-		("BOTTEGA", brainrot_sim.SCREEN_SHOP, 0.22f32, 0.65f32),
-		("DIARIO", brainrot_sim.SCREEN_JOURNEY, 0.78f32, 0.35f32),
-		("NONNA ADA", brainrot_sim.SCREEN_BREAKFAST, 0.78f32, 0.65f32),
+		("UTENSILI", brainrot_sim.SCREEN_UTENSILS, 0.18f32, 0.42f32),
+		("BOTTEGA", brainrot_sim.SCREEN_SHOP, 0.25f32, 0.65f32),
+		("DIARIO", brainrot_sim.SCREEN_JOURNEY, 0.83f32, 0.42f32),
+		("NONNA ADA", brainrot_sim.SCREEN_BREAKFAST, 0.77f32, 0.65f32),
 	]
 	for i in 0u32..4u32 {
 		let (label, target, fx, fy) = stations[i]
 		let sx = fx * vw
 		let sy = fy * vh
-		let sr = 36.0f32
+		let sr = 34.0f32
 		let nearby = shell.bar_nearby_station == i.to_i32()
 		let border = if nearby { brainrot_sim.AR_BRIGHT } else { brainrot_sim.AR_GOLD }
 		// Circular medallion
 		let (nx, ny) = brainrot_sim.px_to_ndc(sx, sy, vw, vh)
-		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: sr / vw, half_h: sr / vh, color: render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.92f32), shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
-		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: sr / vw, half_h: sr / vh, color: border, shape: render.SHAPE_RING, texture_id: render.TEX_WHITE, shape_param: 0.08f32 })
+		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: (sr * 2.0f32) / vw, half_h: (sr * 2.0f32) / vh, color: render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.94f32), shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
+		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: (sr * 2.0f32) / vw, half_h: (sr * 2.0f32) / vh, color: border, shape: render.SHAPE_RING, texture_id: render.TEX_WHITE, shape_param: 0.10f32 })
+		if i == 0u32 && atlas.utensili > 0u32 {
+			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(p.weapon % 3u32, (p.weapon / 3u32) % 2u32, 3u32, 2u32, 0.01f32)
+			sc_sprite(mut rw, atlas.utensili, u0, v0, u1, v1, sx, sy, 24.0f32, 24.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		} else if i == 1u32 && atlas.icone > 0u32 {
+			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(0u32, 0u32, 3u32, 3u32, 0.01f32)
+			sc_sprite(mut rw, atlas.icone, u0, v0, u1, v1, sx, sy, 23.0f32, 23.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		} else if i == 2u32 && atlas.icone > 0u32 {
+			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(2u32, 0u32, 3u32, 3u32, 0.01f32)
+			sc_sprite(mut rw, atlas.icone, u0, v0, u1, v1, sx, sy, 23.0f32, 23.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		} else if i == 3u32 && atlas.storie > 0u32 {
+			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(0u32, 0u32, 3u32, 2u32, 0.01f32)
+			sc_sprite(mut rw, atlas.storie, u0, v0, u1, v1, sx, sy, 24.0f32, 24.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		}
 		// Label plate below
-		let lw = 120.0f32
+		let lw = 124.0f32
 		let lh = 26.0f32
-		sc_panel(mut rw, sx - lw * 0.5f32, sy + sr + 6.0f32, lw, lh, 4.0f32, 1.0f32, render.Color.rgba(0.04f32, 0.05f32, 0.10f32, 0.9f32), border, vw, vh)
-		let prefix = if nearby { "E · " } else { "" }
-		sc_text(mut rw, atlas.font_ui, sx, sy + sr + 10.0f32, 13.0f32, 1u32, "${prefix}${label}", if nearby { brainrot_sim.AR_BRIGHT } else { brainrot_sim.AR_PAPER }, vw, vh)
-		brainrot_sim.shell_push_hit(mut shell, sx - sr, sy - sr, sr * 2.0f32, sr * 2.0f32 + lh + 6.0f32, brainrot_sim.UI_ACT_OPEN_SCREEN, target)
+		sc_panel(mut rw, sx - lw * 0.5f32, sy + sr + 4.0f32, lw, lh, 4.0f32, 1.0f32, render.Color.rgba(0.04f32, 0.05f32, 0.10f32, 0.94f32), border, vw, vh)
+		let prefix = if nearby { "E - " } else { "" }
+		sc_text(mut rw, atlas.font_ui, sx, sy + sr + 9.0f32, 14.0f32, 1u32, "${prefix}${label}", if nearby { brainrot_sim.AR_BRIGHT } else { brainrot_sim.AR_PAPER }, vw, vh)
+		brainrot_sim.shell_push_hit(mut shell, sx - sr - 14.0f32, sy - sr, (sr + 14.0f32) * 2.0f32, sr * 2.0f32 + lh + 6.0f32, brainrot_sim.UI_ACT_OPEN_SCREEN, target)
 	}
 
 	// Bottom: equipped utensil pill + INIZIA LA RUN + CO-OP + footer hint
@@ -442,7 +455,7 @@ priv fn sc_screen_bar(mut shell: brainrot_sim.GameShell, mut rw: render.RenderWo
 	sc_dark_btn(mut shell, mut rw, atlas, vw * 0.5f32 + 150.0f32, bot_y, 120.0f32, 48.0f32, "CO-OP", brainrot_sim.UI_ACT_COOP_QUICK, 0u32, vw, vh)
 
 	// Footer hint
-	sc_text(mut rw, atlas.font_ui, vw * 0.5f32, vh - 28.0f32, 13.0f32, 1u32, "WASD per muoverti · E per interagire · Invio per partire", brainrot_sim.AR_MUTE, vw, vh)
+	sc_text(mut rw, atlas.font_ui, vw * 0.5f32, vh - 28.0f32, 13.0f32, 1u32, "WASD per muoverti - E per interagire - Invio per partire", brainrot_sim.AR_MUTE, vw, vh)
 }
 
 // ---------------------------------------------------------------------------
@@ -461,7 +474,7 @@ priv fn sc_screen_utensils(mut shell: brainrot_sim.GameShell, mut rw: render.Ren
 
 	// Header
 	let unlocked_count = 3u32 // fork, spoon, cork always unlocked
-	sc_text(mut rw, atlas.font_ui, mx + 28.0f32, my + 20.0f32, 14.0f32, 0u32, "ARSENALE · ${unlocked_count} / 6", brainrot_sim.AR_GOLD, vw, vh)
+	sc_text(mut rw, atlas.font_ui, mx + 28.0f32, my + 20.0f32, 14.0f32, 0u32, "ARSENALE - ${unlocked_count} / 6", brainrot_sim.AR_GOLD, vw, vh)
 	sc_text(mut rw, atlas.font_display, mx + 28.0f32, my + 40.0f32, 28.0f32, 0u32, "UTENSILI", brainrot_sim.AR_PAPER, vw, vh)
 
 	// 3x2 utensil card grid
@@ -490,7 +503,7 @@ priv fn sc_screen_utensils(mut shell: brainrot_sim.GameShell, mut rw: render.Ren
 		sc_text(mut rw, atlas.font_display, cx + card_w * 0.5f32, cy + 82.0f32, 15.0f32, 1u32, name, if unlocked { brainrot_sim.AR_PAPER } else { brainrot_sim.AR_MUTE }, vw, vh)
 		// Active check or lock
 		if active {
-			sc_text(mut rw, atlas.font_display, cx + card_w - 20.0f32, cy + 8.0f32, 18.0f32, 1u32, "✓", brainrot_sim.AR_GREEN, vw, vh)
+			sc_text(mut rw, atlas.font_ui, cx + card_w - 22.0f32, cy + 8.0f32, 14.0f32, 1u32, "OK", brainrot_sim.AR_GREEN, vw, vh)
 		} else if !unlocked && atlas.reliquie > 0u32 {
 			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(0u32, 0u32, 3u32, 3u32, 0.01f32)
 			sc_sprite(mut rw, atlas.reliquie, u0, v0, u1, v1, cx + card_w - 24.0f32, cy + 20.0f32, 12.0f32, 12.0f32, vw, vh, render.Color.rgba(0.6f32, 0.6f32, 0.7f32, 1.0f32))
@@ -524,7 +537,7 @@ priv fn sc_screen_utensils(mut shell: brainrot_sim.GameShell, mut rw: render.Ren
 	sc_text(mut rw, atlas.font_display, det_x + det_w * 0.62f32, det_y + 76.0f32, 16.0f32, 0u32, "${reach.to_i32()}", brainrot_sim.AR_PAPER, vw, vh)
 
 	// Gold IN USO · INDIETRO button
-	sc_gold_btn(mut shell, mut rw, atlas, mx + mw * 0.5f32 - 140.0f32, my + mh - 56.0f32, 280.0f32, 44.0f32, "IN USO · INDIETRO", brainrot_sim.UI_ACT_BACK, 0u32, vw, vh, true)
+	sc_gold_btn(mut shell, mut rw, atlas, mx + mw * 0.5f32 - 140.0f32, my + mh - 56.0f32, 280.0f32, 44.0f32, "IN USO - INDIETRO", brainrot_sim.UI_ACT_BACK, 0u32, vw, vh, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +579,7 @@ priv fn sc_screen_shop(mut shell: brainrot_sim.GameShell, mut rw: render.RenderW
 		if atlas.bottegai > 0u32 {
 			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(i % 4u32, (i / 4u32) % 3u32, 4u32, 3u32, 0.01f32)
 			let (nx, ny) = brainrot_sim.px_to_ndc(kx + 36.0f32, ky, vw, vh)
-			rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 36.0f32 / vw, half_h: 36.0f32 / vh, color: render.Color.rgba(0.08f32, 0.09f32, 0.16f32, 1.0f32), shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
+			rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 68.0f32 / vw, half_h: 68.0f32 / vh, color: render.Color.rgba(0.08f32, 0.09f32, 0.16f32, 1.0f32), shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
 			sc_sprite(mut rw, atlas.bottegai, u0, v0, u1, v1, kx + 36.0f32, ky, 32.0f32, 32.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
 		}
 
@@ -586,7 +599,7 @@ priv fn sc_screen_shop(mut shell: brainrot_sim.GameShell, mut rw: render.RenderW
 			let filled = r < rank
 			let col = if filled { brainrot_sim.AR_GOLD } else { render.Color.rgba(0.25f32, 0.27f32, 0.35f32, 0.8f32) }
 			let (nx, ny) = brainrot_sim.px_to_ndc(px, py, vw, vh)
-			rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 7.0f32 / vw, half_h: 7.0f32 / vh, color: col, shape: render.SHAPE_DIAMOND, texture_id: render.TEX_WHITE })
+			rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 12.0f32 / vw, half_h: 12.0f32 / vh, color: col, shape: render.SHAPE_DIAMOND, texture_id: render.TEX_WHITE })
 		}
 
 		// Price button
@@ -616,7 +629,7 @@ priv fn sc_screen_breakfast(mut shell: brainrot_sim.GameShell, mut rw: render.Re
 	sc_close_btn(mut shell, mut rw, atlas, mx, my, mw, vw, vh, brainrot_sim.UI_ACT_BACK, 0u32)
 
 	// Header
-	sc_text(mut rw, atlas.font_ui, mx + 28.0f32, my + 20.0f32, 14.0f32, 0u32, "ORDINI DEL BAR · 0 / 3", brainrot_sim.AR_GOLD, vw, vh)
+	sc_text(mut rw, atlas.font_ui, mx + 28.0f32, my + 20.0f32, 14.0f32, 0u32, "ORDINI DEL BAR - 0 / 3", brainrot_sim.AR_GOLD, vw, vh)
 	sc_text(mut rw, atlas.font_display, mx + 28.0f32, my + 40.0f32, 28.0f32, 0u32, "NONNA ADA", brainrot_sim.AR_PAPER, vw, vh)
 
 	// Ada portrait + quote
@@ -625,7 +638,7 @@ priv fn sc_screen_breakfast(mut shell: brainrot_sim.GameShell, mut rw: render.Re
 	if atlas.storie > 0u32 {
 		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(0u32, 0u32, 3u32, 2u32, 0.01f32)
 		let (nx, ny) = brainrot_sim.px_to_ndc(ada_x + 40.0f32, ada_y + 40.0f32, vw, vh)
-		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 40.0f32 / vw, half_h: 40.0f32 / vh, color: brainrot_sim.AR_GOLD, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
+		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 76.0f32 / vw, half_h: 76.0f32 / vh, color: brainrot_sim.AR_GOLD, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
 		sc_sprite(mut rw, atlas.storie, u0, v0, u1, v1, ada_x + 40.0f32, ada_y + 40.0f32, 36.0f32, 36.0f32, vw, vh, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
 	}
 	sc_text(mut rw, atlas.font_ui, ada_x + 96.0f32, ada_y + 20.0f32, 15.0f32, 0u32, "\"Moka, cosa prendi stamattina?\"", brainrot_sim.AR_PAPER, vw, vh)
@@ -661,7 +674,7 @@ priv fn sc_screen_breakfast(mut shell: brainrot_sim.GameShell, mut rw: render.Re
 	}
 
 	// Replay prologue button
-	sc_dark_btn(mut shell, mut rw, atlas, mx + 28.0f32, my + mh - 56.0f32, 280.0f32, 40.0f32, "RIASCOLTA · UN MINUTO ALLE SEI", brainrot_sim.UI_ACT_START_SCENE, 0u32, vw, vh)
+	sc_dark_btn(mut shell, mut rw, atlas, mx + 28.0f32, my + mh - 56.0f32, 290.0f32, 40.0f32, "RIASCOLTA - UN MINUTO ALLE SEI", brainrot_sim.UI_ACT_START_SCENE, 0u32, vw, vh)
 	// INDIETRO button
 	sc_gold_btn(mut shell, mut rw, atlas, mx + mw - 180.0f32, my + mh - 56.0f32, 152.0f32, 40.0f32, "INDIETRO", brainrot_sim.UI_ACT_BACK, 0u32, vw, vh, true)
 }
@@ -725,7 +738,7 @@ priv fn sc_screen_journey(mut shell: brainrot_sim.GameShell, mut rw: render.Rend
 		}
 		// Visited mark
 		if visited {
-			sc_text(mut rw, atlas.font_display, cx + sc_w - 18.0f32, grid_y + 6.0f32, 14.0f32, 1u32, "✓", brainrot_sim.AR_GREEN, vw, vh)
+			sc_text(mut rw, atlas.font_ui, cx + sc_w - 20.0f32, grid_y + 6.0f32, 12.0f32, 1u32, "OK", brainrot_sim.AR_GREEN, vw, vh)
 		}
 		brainrot_sim.shell_push_hit(mut shell, cx, grid_y, sc_w, sc_h, brainrot_sim.UI_ACT_JOURNEY_STAGE, stage_num)
 	}
@@ -746,7 +759,7 @@ priv fn sc_screen_journey(mut shell: brainrot_sim.GameShell, mut rw: render.Rend
 	}
 	// Stage info
 	let info_x = prev_x + 190.0f32
-	sc_text(mut rw, atlas.font_display, info_x, prev_y + 16.0f32, 20.0f32, 0u32, "TAPPA ${sel_stage} · ${sel_lay.title}", brainrot_sim.AR_GOLD, vw, vh)
+	sc_text(mut rw, atlas.font_display, info_x, prev_y + 16.0f32, 20.0f32, 0u32, "TAPPA ${sel_stage} - ${sel_lay.title}", brainrot_sim.AR_GOLD, vw, vh)
 	sc_text(mut rw, atlas.font_ui, info_x, prev_y + 44.0f32, 14.0f32, 0u32, brainrot_sim.realm_name(active_realm), brainrot_sim.AR_PAPER, vw, vh)
 	sc_text(mut rw, atlas.font_ui, info_x, prev_y + 66.0f32, 13.0f32, 0u32, sel_lay.subtitle, brainrot_sim.AR_MUTE, vw, vh)
 	if sel_lay.is_boss {
@@ -794,7 +807,7 @@ priv fn sc_screen_pact(mut shell: brainrot_sim.GameShell, mut rw: render.RenderW
 		sc_text(mut rw, atlas.font_display, sx + 52.0f32, sw_y + 8.0f32, 15.0f32, 0u32, wname, brainrot_sim.AR_PAPER, vw, vh)
 		sc_text(mut rw, atlas.font_ui, sx + 52.0f32, sw_y + 28.0f32, 12.0f32, 0u32, wrole, brainrot_sim.AR_MUTE, vw, vh)
 		if active {
-			sc_text(mut rw, atlas.font_display, sx + sw_w - 20.0f32, sw_y + 14.0f32, 16.0f32, 1u32, "✓", brainrot_sim.AR_GREEN, vw, vh)
+			sc_text(mut rw, atlas.font_ui, sx + sw_w - 22.0f32, sw_y + 15.0f32, 13.0f32, 1u32, "OK", brainrot_sim.AR_GREEN, vw, vh)
 		}
 		brainrot_sim.shell_push_hit(mut shell, sx, sw_y, sw_w, sw_h, brainrot_sim.UI_ACT_SELECT_UTENSIL, wid)
 	}
@@ -891,7 +904,7 @@ priv fn sc_screen_settings(mut shell: brainrot_sim.GameShell, mut rw: render.Ren
 		// Slider knob
 		let knob_x = track_x + track_w * val.to_f32() / 100.0f32
 		let (nx, ny) = brainrot_sim.px_to_ndc(knob_x, track_y + 4.0f32, vw, vh)
-		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 10.0f32 / vw, half_h: 10.0f32 / vh, color: brainrot_sim.AR_BRIGHT, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
+		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 18.0f32 / vw, half_h: 18.0f32 / vh, color: brainrot_sim.AR_BRIGHT, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
 		// Value text
 		sc_text(mut rw, atlas.font_ui, mx + mw - 60.0f32, sy, 14.0f32, 0u32, "${val}%", brainrot_sim.AR_GOLD, vw, vh)
 		// Hit rect for slider drag
@@ -905,7 +918,7 @@ priv fn sc_screen_settings(mut shell: brainrot_sim.GameShell, mut rw: render.Ren
 		("Sottotitoli", p.captions, 1u32),
 		("Attacco auto", p.auto_attack, 2u32),
 		("Riduci moto", p.reduce_motion, 3u32),
-		("Modalità Piccante", p.spicy, 4u32),
+		("Modalita Piccante", p.spicy, 4u32),
 	]
 	for i in 0u32..5u32 {
 		let (label, val, param) = toggles[i]
@@ -919,7 +932,7 @@ priv fn sc_screen_settings(mut shell: brainrot_sim.GameShell, mut rw: render.Ren
 		sc_panel(mut rw, pill_x, ty, pill_w, pill_h, 14.0f32, 1.5f32, bg, brainrot_sim.AR_GOLD, vw, vh)
 		let knob_off = if val { pill_w - 24.0f32 } else { 4.0f32 }
 		let (nx, ny) = brainrot_sim.px_to_ndc(pill_x + knob_off + 10.0f32, ty + pill_h * 0.5f32, vw, vh)
-		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 10.0f32 / vw, half_h: 10.0f32 / vh, color: brainrot_sim.AR_PAPER, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
+		rw.quads_2d.push(render.Quad2D { cx: nx, cy: ny, half_w: 18.0f32 / vw, half_h: 18.0f32 / vh, color: brainrot_sim.AR_PAPER, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
 		brainrot_sim.shell_push_hit(mut shell, pill_x, ty, pill_w, pill_h, brainrot_sim.UI_ACT_TOGGLE_OPT, param)
 	}
 
@@ -1077,7 +1090,7 @@ priv fn sc_screen_pause(mut shell: brainrot_sim.GameShell, mut rw: render.Render
 	let total_sec = elapsed.to_u32()
 	let tmm = total_sec / 60u32
 	let tss = total_sec % 60u32
-	let realm_timer = "${brainrot_sim.realm_name(realm)} · ${tmm}:${if tss < 10u32 { "0${tss}" } else { "${tss}" }}"
+	let realm_timer = "${brainrot_sim.realm_name(realm)} - ${tmm}:${if tss < 10u32 { "0${tss}" } else { "${tss}" }}"
 	sc_text(mut rw, atlas.font_display, mx + mw * 0.5f32, my + 92.0f32, 18.0f32, 1u32, realm_timer, brainrot_sim.AR_GOLD, vw, vh)
 
 	// Stage card

@@ -137,7 +137,7 @@ pub fn ar_px_sprite(
 	tint: render.Color,
 ) {
 	let (nx, ny) = brainrot_sim.px_to_ndc(cx_px, cy_px, view_w, view_h)
-	rw.push_sprite_uv_2d(nx, ny, half_w_px / view_w, half_h_px / view_h, tex, u0, v0, u1, v1, tint)
+	rw.push_sprite_uv_2d(nx, ny, (half_w_px * 2.0f32) / view_w, (half_h_px * 2.0f32) / view_h, tex, u0, v0, u1, v1, tint)
 }
 
 // Solid rect in screen-pixel space.
@@ -181,21 +181,17 @@ priv fn ar_world_to_rt_px(wx: f32, wy: f32, rt_w: f32, rt_h: f32, half_u: f32) -
 
 priv fn ar_rt_rim_strip(
 	mut rw: render.RenderWorld,
-	wx: f32, wy: f32, hs: f32, rim_w: f32, side: u32,
+	wx0: f32, wy0: f32, wx1: f32, wy1: f32, rim_w: f32, side: u32,
 	rt_w: f32, rt_h: f32, half_u: f32,
 	edge_col: render.Color, glint_col: render.Color,
 ) {
-	let (ax, ay, bx, by) = match side {
-		0u32 => (wx, wy - hs, wx - hs, wy),
-		1u32 => (wx - hs, wy, wx, wy + hs),
-		2u32 => (wx, wy - hs, wx + hs, wy),
-		_ => (wx + hs, wy, wx, wy + hs),
+	// side: 0=North(wy0), 1=West(wx0), 2=East(wx1), 3=South(wy1)
+	let (ax, ay, bx, by, inx, iny) = match side {
+		0u32 => (wx0, wy0, wx1, wy0, 0.0f32, rim_w),
+		1u32 => (wx0, wy0, wx0, wy1, rim_w, 0.0f32),
+		2u32 => (wx1, wy0, wx1, wy1, -rim_w, 0.0f32),
+		_ => (wx0, wy1, wx1, wy1, 0.0f32, -rim_w),
 	}
-	let idx = wx - (ax + bx) * 0.5f32
-	let idy = wy - (ay + by) * 0.5f32
-	let ilen = std.f32.sqrt(idx * idx + idy * idy)
-	let inx = if ilen > 0.001f32 { idx / ilen * rim_w } else { 0.0f32 }
-	let iny = if ilen > 0.001f32 { idy / ilen * rim_w } else { 0.0f32 }
 
 	let (p0x, p0y) = ar_world_to_rt_px(ax, ay, rt_w, rt_h, half_u)
 	let (p1x, p1y) = ar_world_to_rt_px(bx, by, rt_w, rt_h, half_u)
@@ -208,10 +204,10 @@ priv fn ar_rt_rim_strip(
 	let (n3x, n3y) = brainrot_sim.px_to_ndc(p3x, p3y, rt_w, rt_h)
 	rw.push_poly_2d(n0x, n0y, n1x, n1y, n2x, n2y, n3x, n3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, edge_col, false)
 
-	let (g0x, g0y) = ar_world_to_rt_px(ax + inx * 0.3f32, ay + iny * 0.3f32, rt_w, rt_h, half_u)
-	let (g1x, g1y) = ar_world_to_rt_px(bx + inx * 0.3f32, by + iny * 0.3f32, rt_w, rt_h, half_u)
-	let (g2x, g2y) = ar_world_to_rt_px(bx + inx * 0.6f32, by + iny * 0.6f32, rt_w, rt_h, half_u)
-	let (g3x, g3y) = ar_world_to_rt_px(ax + inx * 0.6f32, ay + iny * 0.6f32, rt_w, rt_h, half_u)
+	let (g0x, g0y) = ar_world_to_rt_px(ax + inx * 0.25f32, ay + iny * 0.25f32, rt_w, rt_h, half_u)
+	let (g1x, g1y) = ar_world_to_rt_px(bx + inx * 0.25f32, by + iny * 0.25f32, rt_w, rt_h, half_u)
+	let (g2x, g2y) = ar_world_to_rt_px(bx + inx * 0.58f32, by + iny * 0.58f32, rt_w, rt_h, half_u)
+	let (g3x, g3y) = ar_world_to_rt_px(ax + inx * 0.58f32, ay + iny * 0.58f32, rt_w, rt_h, half_u)
 	let (m0x, m0y) = brainrot_sim.px_to_ndc(g0x, g0y, rt_w, rt_h)
 	let (m1x, m1y) = brainrot_sim.px_to_ndc(g1x, g1y, rt_w, rt_h)
 	let (m2x, m2y) = brainrot_sim.px_to_ndc(g2x, g2y, rt_w, rt_h)
@@ -221,22 +217,23 @@ priv fn ar_rt_rim_strip(
 
 priv fn ar_rt_cliff_wall(
 	mut rw: render.RenderWorld,
-	wx: f32, wy: f32, hs: f32, tile: f32, side: u32,
+	wx0: f32, wy0: f32, wx1: f32, wy1: f32, tile: f32, side: u32,
 	rt_w: f32, rt_h: f32, half_u: f32,
 	atlas: brainrot_sim.ArtAtlas,
 	realm: u32,
 	pal: brainrot_sim.RealmPalette,
 ) {
 	let wall_h = tile * 0.71f32
+	// side 2 = East edge (wx1, wy0) -> (wx1, wy1); side 3 = South edge (wx0, wy1) -> (wx1, wy1)
 	let (ax, ay, bx, by) = if side == 2u32 {
-		(wx, wy - hs, wx + hs, wy)
+		(wx1, wy0, wx1, wy1)
 	} else {
-		(wx + hs, wy, wx, wy + hs)
+		(wx0, wy1, wx1, wy1)
 	}
 	let (t0x, t0y) = ar_world_to_rt_px(ax, ay, rt_w, rt_h, half_u)
 	let (t1x, t1y) = ar_world_to_rt_px(bx, by, rt_w, rt_h, half_u)
 	let rt_zoom = rt_w / (half_u * 2.0f32)
-	let drop_px = wall_h * rt_zoom * brainrot_sim.ISO_SQUASH
+	let drop_px = wall_h * rt_zoom
 	let b0y = t0y + drop_px
 	let b1y = t1y + drop_px
 
@@ -249,18 +246,12 @@ priv fn ar_rt_cliff_wall(
 	let wall_tint = if side == 2u32 { pal.cliff_e } else { pal.cliff_s }
 	rw.push_poly_2d(n0x, n0y, n1x, n1y, n2x, n2y, n3x, n3y, atlas.cotto, u0, v0, u1, v1, wall_tint, false)
 
-	for i in 0u32..3u32 {
-		let t0 = i.to_f32() / 3.0f32
-		let t1 = (i + 1u32).to_f32() / 3.0f32
-		let alpha = 0.55f32 * (1.0f32 - t0)
-		let y0 = t0y + drop_px * (0.55f32 + t0 * 0.45f32)
-		let y1 = t0y + drop_px * (0.55f32 + t1 * 0.45f32)
-		let (d0x, d0y) = brainrot_sim.px_to_ndc(t0x, y0, rt_w, rt_h)
-		let (d1x, d1y) = brainrot_sim.px_to_ndc(t1x, y0, rt_w, rt_h)
-		let (d2x, d2y) = brainrot_sim.px_to_ndc(t1x, y1, rt_w, rt_h)
-		let (d3x, d3y) = brainrot_sim.px_to_ndc(t0x, y1, rt_w, rt_h)
-		rw.push_poly_2d(d0x, d0y, d1x, d1y, d2x, d2y, d3x, d3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.02f32, 0.02f32, 0.06f32, alpha), false)
-	}
+	// Sloped bottom dark fade into the abyss
+	let (d0x, d0y) = brainrot_sim.px_to_ndc(t0x, t0y + drop_px * 0.68f32, rt_w, rt_h)
+	let (d1x, d1y) = brainrot_sim.px_to_ndc(t1x, t1y + drop_px * 0.68f32, rt_w, rt_h)
+	let (d2x, d2y) = brainrot_sim.px_to_ndc(t1x, t1y + drop_px * 1.08f32, rt_w, rt_h)
+	let (d3x, d3y) = brainrot_sim.px_to_ndc(t0x, t0y + drop_px * 1.08f32, rt_w, rt_h)
+	rw.push_poly_2d(d0x, d0y, d1x, d1y, d2x, d2y, d3x, d3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.02f32, 0.02f32, 0.06f32, 0.72f32), false)
 }
 
 // ---------------------------------------------------------------------------
@@ -330,88 +321,102 @@ pub fn brainrot_sim.extract_stage_terrain_baked(
 			if !brainrot_sim.layout_solid_floor(lay, col.to_i32(), row.to_i32()) { continue }
 
 			let cell = brainrot_sim.layout_cell(lay, col.to_i32(), row.to_i32())
-			let wx = lay.x0 + (col.to_f32() + 0.5f32) * tile
-			let wy = lay.y0 + (row.to_f32() + 0.5f32) * tile
+			let wx0 = lay.x0 + col.to_f32() * tile
+			let wy0 = lay.y0 + row.to_f32() * tile
+			let wx1 = wx0 + tile
+			let wy1 = wy0 + tile
+			let wx = wx0 + hs
+			let wy = wy0 + hs
 
-			let (p0x, p0y) = ar_world_to_rt_px(wx, wy - hs, rt_w, rt_h, half_u)
-			let (p1x, p1y) = ar_world_to_rt_px(wx + hs, wy, rt_w, rt_h, half_u)
-			let (p2x, p2y) = ar_world_to_rt_px(wx, wy + hs, rt_w, rt_h, half_u)
-			let (p3x, p3y) = ar_world_to_rt_px(wx - hs, wy, rt_w, rt_h, half_u)
+			// World-axis-aligned square cell -> seamless tessellating isometric diamond!
+			let (p0x, p0y) = ar_world_to_rt_px(wx0, wy0, rt_w, rt_h, half_u)
+			let (p1x, p1y) = ar_world_to_rt_px(wx1, wy0, rt_w, rt_h, half_u)
+			let (p2x, p2y) = ar_world_to_rt_px(wx1, wy1, rt_w, rt_h, half_u)
+			let (p3x, p3y) = ar_world_to_rt_px(wx0, wy1, rt_w, rt_h, half_u)
 
 			let (n0x, n0y) = brainrot_sim.px_to_ndc(p0x, p0y, rt_w, rt_h)
 			let (n1x, n1y) = brainrot_sim.px_to_ndc(p1x, p1y, rt_w, rt_h)
 			let (n2x, n2y) = brainrot_sim.px_to_ndc(p2x, p2y, rt_w, rt_h)
 			let (n3x, n3y) = brainrot_sim.px_to_ndc(p3x, p3y, rt_w, rt_h)
 
-			let flip = (col + row) % 2u32 == 1u32
 			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(realm % 3u32, 0u32, 3u32, 2u32, 0.01f32)
-			let (tu0, tv0, tu1, tv1) = if flip { (u1, v0, u0, v1) } else { (u0, v0, u1, v1) }
-			let shaft = 0.88f32 + 0.12f32 * ((col.to_f32() * 0.7f32 + row.to_f32() * 0.3f32) % 2.0f32)
+			let tu0 = if (col & 1u32) == 0u32 { u0 } else { u1 }
+			let tu1 = if (col & 1u32) == 0u32 { u1 } else { u0 }
+			let tv0 = if (row & 1u32) == 0u32 { v0 } else { v1 }
+			let tv1 = if (row & 1u32) == 0u32 { v1 } else { v0 }
+			let shaft = 1.0f32 - std.f32.abs(((col.to_f32() + row.to_f32()) / (lay.cols.to_f32() + lay.rows.to_f32())) - 0.44f32) * 0.28f32
 			let tint = render.Color.rgba(pal.floor_tint.r * shaft, pal.floor_tint.g * shaft, pal.floor_tint.b * shaft, 1.0f32)
 			rw.push_poly_2d(n0x, n0y, n1x, n1y, n2x, n2y, n3x, n3y, atlas.cotto, tu0, tv0, tu1, tv1, tint, false)
 
 			// Beveled golden rim strips on exposed edges
-			let rim_w = tile * 0.06f32
+			let rim_w = tile * 0.08f32
 			let n_solid = brainrot_sim.layout_solid_floor(lay, col.to_i32(), row.to_i32() - 1i32)
 			let s_solid = brainrot_sim.layout_solid_floor(lay, col.to_i32(), row.to_i32() + 1i32)
 			let w_solid = brainrot_sim.layout_solid_floor(lay, col.to_i32() - 1i32, row.to_i32())
 			let e_solid = brainrot_sim.layout_solid_floor(lay, col.to_i32() + 1i32, row.to_i32())
 
-			if !n_solid { ar_rt_rim_strip(mut rw, wx, wy, hs, rim_w, 0u32, rt_w, rt_h, half_u, pal.edge, pal.glint) }
-			if !w_solid { ar_rt_rim_strip(mut rw, wx, wy, hs, rim_w, 1u32, rt_w, rt_h, half_u, pal.edge, pal.glint) }
-			if !e_solid { ar_rt_rim_strip(mut rw, wx, wy, hs, rim_w, 2u32, rt_w, rt_h, half_u, pal.edge, pal.glint) }
-			if !s_solid { ar_rt_rim_strip(mut rw, wx, wy, hs, rim_w, 3u32, rt_w, rt_h, half_u, pal.edge, pal.glint) }
+			if !n_solid { ar_rt_rim_strip(mut rw, wx0, wy0, wx1, wy1, rim_w, 0u32, rt_w, rt_h, half_u, pal.edge, pal.glint) }
+			if !w_solid { ar_rt_rim_strip(mut rw, wx0, wy0, wx1, wy1, rim_w, 1u32, rt_w, rt_h, half_u, pal.edge, pal.glint) }
+			if !e_solid { ar_rt_rim_strip(mut rw, wx0, wy0, wx1, wy1, rim_w, 2u32, rt_w, rt_h, half_u, pal.edge, pal.glint) }
+			if !s_solid { ar_rt_rim_strip(mut rw, wx0, wy0, wx1, wy1, rim_w, 3u32, rt_w, rt_h, half_u, pal.edge, pal.glint) }
 
 			// Golden corner diamond cap on SE corner
-			if !s_solid || !e_solid {
-				let (cap_x, cap_y) = ar_world_to_rt_px(wx, wy + hs, rt_w, rt_h, half_u)
+			if !s_solid && !e_solid {
+				let (cap_x, cap_y) = ar_world_to_rt_px(wx1 - 12.0f32, wy1 - 12.0f32, rt_w, rt_h, half_u)
 				let (cnx, cny) = brainrot_sim.px_to_ndc(cap_x, cap_y, rt_w, rt_h)
-				let cap_r = tile * 0.08f32 * rt_zoom
+				let cap_r = 14.0f32 * rt_zoom
 				rw.quads_2d.push(render.Quad2D {
 					cx: cnx, cy: cny,
-					half_w: cap_r / rt_w, half_h: cap_r / rt_h,
+					half_w: (cap_r * 2.0f32) / rt_w, half_h: (cap_r * brainrot_sim.ISO_SQUASH * 2.0f32) / rt_h,
 					color: pal.glint, shape: render.SHAPE_DIAMOND, texture_id: render.TEX_WHITE,
 				})
 			}
 
 			// Cliff walls on south/east exposed edges
-			if !s_solid { ar_rt_cliff_wall(mut rw, wx, wy, hs, tile, 3u32, rt_w, rt_h, half_u, atlas, realm, pal) }
-			if !e_solid { ar_rt_cliff_wall(mut rw, wx, wy, hs, tile, 2u32, rt_w, rt_h, half_u, atlas, realm, pal) }
+			if !s_solid { ar_rt_cliff_wall(mut rw, wx0, wy0, wx1, wy1, tile, 3u32, rt_w, rt_h, half_u, atlas, realm, pal) }
+			if !e_solid { ar_rt_cliff_wall(mut rw, wx0, wy0, wx1, wy1, tile, 2u32, rt_w, rt_h, half_u, atlas, realm, pal) }
 
 			// Compass medallions on B/S cells
 			if cell == 66u8 || cell == 83u8 {
 				let (mx, my) = ar_world_to_rt_px(wx, wy, rt_w, rt_h, half_u)
 				let (mnx, mny) = brainrot_sim.px_to_ndc(mx, my, rt_w, rt_h)
-				let mr = tile * 0.35f32 * rt_zoom
+				let mr = tile * 0.48f32 * rt_zoom
 				rw.quads_2d.push(render.Quad2D {
 					cx: mnx, cy: mny,
-					half_w: mr / rt_w, half_h: mr * brainrot_sim.ISO_SQUASH / rt_h,
-					color: render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, 0.52f32),
+					half_w: (mr * 2.0f32) / rt_w, half_h: (mr * brainrot_sim.ISO_SQUASH * 2.0f32) / rt_h,
+					color: render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, 0.56f32),
 					shape: render.SHAPE_RING, texture_id: render.TEX_WHITE, shape_param: 0.08f32,
 				})
 				rw.quads_2d.push(render.Quad2D {
 					cx: mnx, cy: mny,
-					half_w: mr * 0.4f32 / rt_w, half_h: mr * 0.4f32 * brainrot_sim.ISO_SQUASH / rt_h,
-					color: render.Color.rgba(pal.edge.r, pal.edge.g, pal.edge.b, 0.4f32),
+					half_w: (mr * 0.45f32 * 2.0f32) / rt_w, half_h: (mr * 0.45f32 * brainrot_sim.ISO_SQUASH * 2.0f32) / rt_h,
+					color: render.Color.rgba(pal.edge.r, pal.edge.g, pal.edge.b, 0.48f32),
 					shape: render.SHAPE_DIAMOND, texture_id: render.TEX_WHITE,
 				})
 			}
 		}
 	}
 
-	// --- Wall sconces on south cliff edge ---
+	// --- Wall sconces on exposed north/west/south rim edges ---
 	if atlas.scorci > 0u32 {
-		let sconce_count = 4u32
-		for i in 0u32..sconce_count {
-			let t = (i.to_f32() + 0.5f32) / sconce_count.to_f32()
-			let sc_wx = lay.x0 + lay.cols.to_f32() * tile * t
-			let sc_wy = lay.y0 + lay.rows.to_f32() * tile
-			let (spx, spy) = ar_world_to_rt_px(sc_wx, sc_wy, rt_w, rt_h, half_u)
-			let (snx, sny) = brainrot_sim.px_to_ndc(spx, spy, rt_w, rt_h)
-			let (su0, sv0, su1, sv1) = brainrot_sim.uv_grid(2u32, realm % 3u32, 3u32, 3u32, 0.01f32)
-			let sw = tile * 0.22f32 * rt_zoom
-			let sh = tile * 0.35f32 * rt_zoom
-			rw.push_sprite_uv_2d(snx, sny - sh / rt_h, sw / rt_w, sh / rt_h, atlas.scorci, su0, sv0, su1, sv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		let (su0, sv0, su1, sv1) = brainrot_sim.uv_grid(2u32, realm % 3u32, 3u32, 3u32, 0.01f32)
+		let sw = tile * 0.34f32 * rt_zoom
+		let sh = tile * 0.52f32 * rt_zoom
+		for row in 0u32..lay.rows {
+			for col in 0u32..lay.cols {
+				if !brainrot_sim.layout_solid_floor(lay, col.to_i32(), row.to_i32()) { continue }
+				let has_n = brainrot_sim.layout_solid_floor(lay, col.to_i32(), row.to_i32() - 1i32)
+				let has_w = brainrot_sim.layout_solid_floor(lay, col.to_i32() - 1i32, row.to_i32())
+				if (!has_n && (col % 3u32 == 1u32)) || (!has_w && (row % 3u32 == 0u32)) {
+					let wx0 = lay.x0 + col.to_f32() * tile
+					let wy0 = lay.y0 + row.to_f32() * tile
+					let sc_wx = if !has_n { wx0 + tile * 0.5f32 } else { wx0 + 18.0f32 }
+					let sc_wy = if !has_n { wy0 + 18.0f32 } else { wy0 + tile * 0.5f32 }
+					let (spx, spy) = ar_world_to_rt_px(sc_wx, sc_wy, rt_w, rt_h, half_u)
+					let (snx, sny) = brainrot_sim.px_to_ndc(spx, spy - sh * 0.5f32, rt_w, rt_h)
+					rw.push_sprite_uv_2d(snx, sny, (sw * 2.0f32) / rt_w, (sh * 2.0f32) / rt_h, atlas.scorci, su0, sv0, su1, sv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+				}
+			}
 		}
 	}
 }
@@ -588,13 +593,15 @@ priv fn ar_live_terrain(
 			if row >= lay.rows { continue }
 			if !brainrot_sim.layout_solid_floor(lay, col.to_i32(), row.to_i32()) { continue }
 
-			let wx = lay.x0 + (col.to_f32() + 0.5f32) * tile
-			let wy = lay.y0 + (row.to_f32() + 0.5f32) * tile
+			let wx0 = lay.x0 + col.to_f32() * tile
+			let wy0 = lay.y0 + row.to_f32() * tile
+			let wx1 = wx0 + tile
+			let wy1 = wy0 + tile
 
-			let (n0x, n0y) = brainrot_sim.world_to_ndc(wx, wy - hs, cam_u, cam_v, zoom, view_w, view_h)
-			let (n1x, n1y) = brainrot_sim.world_to_ndc(wx + hs, wy, cam_u, cam_v, zoom, view_w, view_h)
-			let (n2x, n2y) = brainrot_sim.world_to_ndc(wx, wy + hs, cam_u, cam_v, zoom, view_w, view_h)
-			let (n3x, n3y) = brainrot_sim.world_to_ndc(wx - hs, wy, cam_u, cam_v, zoom, view_w, view_h)
+			let (n0x, n0y) = brainrot_sim.world_to_ndc(wx0, wy0, cam_u, cam_v, zoom, view_w, view_h)
+			let (n1x, n1y) = brainrot_sim.world_to_ndc(wx1, wy0, cam_u, cam_v, zoom, view_w, view_h)
+			let (n2x, n2y) = brainrot_sim.world_to_ndc(wx1, wy1, cam_u, cam_v, zoom, view_w, view_h)
+			let (n3x, n3y) = brainrot_sim.world_to_ndc(wx0, wy1, cam_u, cam_v, zoom, view_w, view_h)
 
 			let flip = (col + row) % 2u32 == 1u32
 			let (u0, v0, u1, v1) = brainrot_sim.uv_grid(realm % 3u32, 0u32, 3u32, 2u32, 0.01f32)
@@ -1522,9 +1529,9 @@ priv fn ar_layer5_hud(
 
 	// === Bottom-center: 3 circular action buttons ===
 	if w.heroes.len() > 0u64 {
-		let btn_y = view_h - 80.0f32
-		let btn_size = 56.0f32
-		let btn_gap = 16.0f32
+		let btn_y = view_h - 92.0f32
+		let btn_size = 64.0f32
+		let btn_gap = 36.0f32
 		let total_w = btn_size * 3.0f32 + btn_gap * 2.0f32
 		let start_x = view_w * 0.5f32 - total_w * 0.5f32
 
@@ -1532,10 +1539,11 @@ priv fn ar_layer5_hud(
 		let dash_cd = w.heroes.dash_cd[0]
 		let special_cd = w.heroes.special_cd[0]
 		let weapon = w.heroes.weapon[0]
+		let wname = brainrot_sim.utensil_name(weapon)
 
-		ar_action_button(mut rw, atlas, start_x, btn_y, btn_size, weapon, "J", attack_cd, 0.435f32, AR_GOLD, view_w, view_h)
-		ar_action_button(mut rw, atlas, start_x + btn_size + btn_gap, btn_y, btn_size, 255u32, "SPAZIO", dash_cd, 1.48f32, AR_CYAN, view_w, view_h)
-		ar_action_button(mut rw, atlas, start_x + (btn_size + btn_gap) * 2.0f32, btn_y, btn_size, 254u32, "K", special_cd, 7.0f32, render.Color.rgb(1.0f32, 0.46f32, 0.27f32), view_w, view_h)
+		ar_action_button(mut rw, atlas, start_x, btn_y, btn_size, weapon, "J", wname, attack_cd, 0.435f32, AR_GOLD, view_w, view_h)
+		ar_action_button(mut rw, atlas, start_x + btn_size + btn_gap, btn_y, btn_size, 255u32, "SPAZIO", "SCATTO", dash_cd, 1.48f32, AR_CYAN, view_w, view_h)
+		ar_action_button(mut rw, atlas, start_x + (btn_size + btn_gap) * 2.0f32, btn_y, btn_size, 254u32, "K", "ESPRESSO", special_cd, 7.0f32, render.Color.rgb(1.0f32, 0.46f32, 0.27f32), view_w, view_h)
 	}
 
 	// === Bottom-right: Skewed dark timer pill ===
@@ -1589,6 +1597,7 @@ priv fn ar_action_button(
 	x: f32, y: f32, size: f32,
 	icon_kind: u32,
 	key_label: str,
+	action_label: str,
 	cd: f32,
 	cd_max: f32,
 	accent: render.Color,
@@ -1599,40 +1608,50 @@ priv fn ar_action_button(
 	let cy = y + size * 0.5f32
 	let radius = size * 0.5f32
 	let (nx, ny) = brainrot_sim.px_to_ndc(cx, cy, view_w, view_h)
+	let r_ndc_x = (radius * 2.0f32) / view_w
+	let r_ndc_y = (radius * 2.0f32) / view_h
 
 	rw.quads_2d.push(render.Quad2D {
-		cx: nx, cy: ny, half_w: radius / view_w, half_h: radius / view_h,
-		color: render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.92f32), shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE,
+		cx: nx, cy: ny, half_w: r_ndc_x, half_h: r_ndc_y,
+		color: render.Color.rgba(0.06f32, 0.07f32, 0.14f32, 0.94f32), shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE,
 	})
 	rw.quads_2d.push(render.Quad2D {
-		cx: nx, cy: ny, half_w: radius / view_w, half_h: radius / view_h,
-		color: accent, shape: render.SHAPE_RING, texture_id: render.TEX_WHITE, shape_param: 0.08f32,
+		cx: nx, cy: ny, half_w: r_ndc_x, half_h: r_ndc_y,
+		color: accent, shape: render.SHAPE_RING, texture_id: render.TEX_WHITE, shape_param: 0.10f32,
 	})
 
 	if icon_kind < 6u32 && atlas.utensili > 0u32 {
 		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(icon_kind % 3u32, (icon_kind / 3u32) % 2u32, 3u32, 2u32, 0.01f32)
-		ar_px_sprite(mut rw, atlas.utensili, u0, v0, u1, v1, cx, cy - 4.0f32, radius * 0.55f32, radius * 0.55f32, view_w, view_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		ar_px_sprite(mut rw, atlas.utensili, u0, v0, u1, v1, cx, cy, radius * 0.72f32, radius * 0.72f32, view_w, view_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
 	} else if icon_kind == 255u32 && atlas.icone > 0u32 {
 		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(1u32, 1u32, 3u32, 3u32, 0.01f32)
-		ar_px_sprite(mut rw, atlas.icone, u0, v0, u1, v1, cx, cy - 4.0f32, radius * 0.5f32, radius * 0.5f32, view_w, view_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		ar_px_sprite(mut rw, atlas.icone, u0, v0, u1, v1, cx, cy, radius * 0.68f32, radius * 0.68f32, view_w, view_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
 	} else if icon_kind == 254u32 && atlas.icone > 0u32 {
 		let (u0, v0, u1, v1) = brainrot_sim.uv_grid(2u32, 1u32, 3u32, 3u32, 0.01f32)
-		ar_px_sprite(mut rw, atlas.icone, u0, v0, u1, v1, cx, cy - 4.0f32, radius * 0.5f32, radius * 0.5f32, view_w, view_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		ar_px_sprite(mut rw, atlas.icone, u0, v0, u1, v1, cx, cy, radius * 0.68f32, radius * 0.68f32, view_w, view_h, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
 	}
 
-	if cd > 0.01f32 && cd_max > 0.001f32 {
+	if cd > 0.04f32 && cd_max > 0.001f32 {
 		let ratio = std.f32.clamp(cd / cd_max, 0.0f32, 1.0f32)
 		rw.quads_2d.push(render.Quad2D {
-			cx: nx, cy: ny, half_w: radius / view_w, half_h: radius / view_h,
-			color: render.Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.55f32),
+			cx: nx, cy: ny, half_w: r_ndc_x, half_h: r_ndc_y,
+			color: render.Color.rgba(0.01f32, 0.02f32, 0.05f32, 0.68f32),
 			shape: render.SHAPE_PIE, texture_id: render.TEX_WHITE,
-			shape_param: ratio * 360.0f32,
+			shape_param: ratio,
 		})
 		let cd_text = "${(cd * 10.0f32).to_u32() / 10u32}.${(cd * 10.0f32).to_u32() % 10u32}"
-		render.push_text_px(mut rw, atlas.font_display, cx, cy + radius * 0.3f32, 14.0f32, 1u32, cd_text, AR_PAPER, view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_display, cx, cy - 8.0f32, 16.0f32, 1u32, cd_text, AR_PAPER, view_w, view_h)
 	}
 
-	render.push_text_px(mut rw, atlas.font_ui, cx, y + size + 2.0f32, 11.0f32, 1u32, key_label, AR_MUTE, view_w, view_h)
+	// Keycap pill at top-right of button
+	let kw = if key_label.len() > 2u64 { 50.0f32 } else { 22.0f32 }
+	let kx = cx + radius - kw * 0.55f32
+	let ky = y - 6.0f32
+	render.push_rounded_panel_px(mut rw, kx, ky, kw, 20.0f32, 4.0f32, 1.0f32, accent, AR_INK, view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui_solid, kx + kw * 0.5f32, ky + 3.0f32, 13.0f32, 1u32, key_label, AR_INK, view_w, view_h)
+
+	// Action label below button
+	render.push_text_px(mut rw, atlas.font_ui, cx, y + size + 6.0f32, 13.0f32, 1u32, action_label, AR_PAPER, view_w, view_h)
 }
 
 priv fn ar_gift_picker(
@@ -1681,6 +1700,6 @@ priv fn ar_gift_picker(
 	}
 
 	let redraws = if w.heroes.len() > 0u64 { w.heroes.redraws[0] } else { 0u32 }
-	let redraw_text = "R · Rimescola (${redraws})"
+	let redraw_text = "R - Rimescola (${redraws})"
 	render.push_text_px(mut rw, atlas.font_ui, view_w * 0.5f32, card_y + card_h + 20.0f32, 14.0f32, 1u32, redraw_text, AR_MUTE, view_w, view_h)
 }

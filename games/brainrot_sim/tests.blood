@@ -195,9 +195,10 @@ test "uv: moka_sprite_uv and enemy_sprite_uv stay within [0,1]" {
 	}
 }
 
-test "uv: cover_uv passes through bounds" {
+test "uv: cover_uv keeps cropped UV inside source bounds" {
 	let (u0, v0, u1, v1) = brainrot_sim.cover_uv(0.1f32, 0.2f32, 0.9f32, 0.8f32, 1280.0f32, 720.0f32, 0.0f32)
-	assert(u0 == 0.1f32 && v0 == 0.2f32 && u1 == 0.9f32 && v1 == 0.8f32)
+	assert(u0 >= 0.1f32 && u0 < u1 && u1 <= 0.9001f32)
+	assert(v0 >= 0.2f32 && v0 < v1 && v1 <= 0.8001f32)
 }
 
 // ===========================================================================
@@ -248,12 +249,11 @@ test "maps: layout_solid_floor distinguishes solid from non-solid chars" {
 	let lay = brainrot_sim.stage_layout(1u32)
 	// Out-of-bounds returns space (32) which is not solid
 	assert(!brainrot_sim.layout_solid_floor(lay, -1i32, 0i32))
-	// Every cell in the skeleton grid is a non-space, non-#, non-~ char
-	for row in 0i32..5i32 {
-		for col in 0i32..6i32 {
+	for row in 0i32..lay.rows.to_i32() {
+		for col in 0i32..lay.cols.to_i32() {
 			let ch = brainrot_sim.layout_cell(lay, col, row)
 			let solid = brainrot_sim.layout_solid_floor(lay, col, row)
-			if ch == 32u8 || ch == 35u8 || ch == 126u8 {
+			if ch == 32u8 || ch == 45u8 {
 				assert(!solid)
 			} else {
 				assert(solid)
@@ -606,7 +606,8 @@ test "campaign: shell_desired_cursor returns valid cursor IDs" {
 	shell.hover_action = brainrot_sim.UI_ACT_SOLO
 	assert(brainrot_sim.shell_desired_cursor(shell) == brainrot_sim.CURSOR_POINTER)
 
-	// Arena screen -> CURSOR_CROSSHAIR
+	// Arena screen without HUD hover -> CURSOR_CROSSHAIR
+	shell.hover_action = brainrot_sim.UI_ACT_NONE
 	shell.screen = brainrot_sim.SCREEN_ARENA
 	assert(brainrot_sim.shell_desired_cursor(shell) == brainrot_sim.CURSOR_CROSSHAIR)
 }

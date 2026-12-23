@@ -25,8 +25,8 @@ pub const brainrot_sim.DOUBLE_SECONDS: f32 = 1.6f32
 pub const brainrot_sim.UI_VIEW_W: f32 = 1280.0f32
 pub const brainrot_sim.UI_VIEW_H: f32 = 720.0f32
 pub const brainrot_sim.TERRAIN_RT_ID: u32 = 250u32
-pub const brainrot_sim.TERRAIN_RT_W: f32 = 1536.0f32
-pub const brainrot_sim.TERRAIN_RT_H: f32 = 896.0f32
+pub const brainrot_sim.TERRAIN_RT_W: f32 = 2048.0f32
+pub const brainrot_sim.TERRAIN_RT_H: f32 = 1184.0f32
 pub const brainrot_sim.TERRAIN_RT_SPAN: f32 = 1180.0f32
 
 // Utensils (0..5)
