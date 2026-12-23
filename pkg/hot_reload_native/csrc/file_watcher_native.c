@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/event.h>
@@ -34,6 +35,16 @@
  * - Windows / fallback: stat mtime + size polling
  */
 
+#if defined(__APPLE__)
+typedef struct BhrDirChild {
+    char *name;
+    size_t name_len;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    uint64_t size;
+} BhrDirChild;
+#endif
+
 typedef struct BhrWatchEntry {
     char *path;
     size_t path_len;
@@ -44,6 +55,9 @@ typedef struct BhrWatchEntry {
     size_t leaf_len;
 #elif defined(__APPLE__)
     int fd;
+    int is_dir;
+    BhrDirChild *children;
+    size_t child_len;
 #else
     int64_t mtime_sec;
     int64_t mtime_nsec;
@@ -113,6 +127,93 @@ static int bhr_ensure_watch_cap(BhrWatcher *w) {
     return 1;
 }
 
+#if defined(__APPLE__)
+static void bhr_apple_free_children(BhrDirChild *children, size_t len) {
+    if (!children) return;
+    for (size_t i = 0; i < len; ++i) {
+        free(children[i].name);
+    }
+    free(children);
+}
+
+static const BhrDirChild *bhr_apple_find_child(const BhrWatchEntry *entry, const char *name, size_t name_len) {
+    for (size_t i = 0; i < entry->child_len; ++i) {
+        if (entry->children[i].name_len == name_len &&
+            memcmp(entry->children[i].name, name, name_len) == 0) {
+            return &entry->children[i];
+        }
+    }
+    return NULL;
+}
+
+static void bhr_apple_scan_dir(BhrWatcher *w, BhrWatchEntry *entry, int emit_changes) {
+    DIR *dir = opendir(entry->path);
+    if (!dir) return;
+
+    BhrDirChild *next = NULL;
+    size_t next_len = 0;
+    size_t next_cap = 0;
+    int has_slash = (entry->path_len > 0 && entry->path[entry->path_len - 1] == '/');
+
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        const char *name = de->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+        size_t name_len = strlen(name);
+        size_t full_len = entry->path_len + (has_slash ? 0u : 1u) + name_len;
+        char *full = (char *)malloc(full_len + 1u);
+        if (!full) continue;
+        memcpy(full, entry->path, entry->path_len);
+        size_t pos = entry->path_len;
+        if (!has_slash) full[pos++] = '/';
+        memcpy(full + pos, name, name_len);
+        full[full_len] = '\0';
+
+        struct stat st;
+        int64_t mt_sec = 0;
+        int64_t mt_nsec = 0;
+        uint64_t sz = 0;
+        if (stat(full, &st) == 0) {
+            mt_sec = (int64_t)st.st_mtimespec.tv_sec;
+            mt_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+            sz = (uint64_t)st.st_size;
+        }
+
+        if (emit_changes) {
+            const BhrDirChild *prev = bhr_apple_find_child(entry, name, name_len);
+            if (!prev || prev->mtime_sec != mt_sec || prev->mtime_nsec != mt_nsec || prev->size != sz) {
+                bhr_push_pending(w, full, full_len);
+            }
+        }
+        free(full);
+
+        if (next_len == next_cap) {
+            size_t grown_cap = next_cap == 0 ? 16u : next_cap * 2u;
+            BhrDirChild *grown = (BhrDirChild *)realloc(next, grown_cap * sizeof(BhrDirChild));
+            if (!grown) continue;
+            next = grown;
+            next_cap = grown_cap;
+        }
+        char *name_copy = (char *)malloc(name_len + 1u);
+        if (!name_copy) continue;
+        memcpy(name_copy, name, name_len + 1u);
+        next[next_len].name = name_copy;
+        next[next_len].name_len = name_len;
+        next[next_len].mtime_sec = mt_sec;
+        next[next_len].mtime_nsec = mt_nsec;
+        next[next_len].size = sz;
+        next_len += 1u;
+    }
+    closedir(dir);
+
+    bhr_apple_free_children(entry->children, entry->child_len);
+    entry->children = next;
+    entry->child_len = next_len;
+}
+#endif
+
 uint64_t bhr_watcher_new(void) {
     BhrWatcher *w = (BhrWatcher *)calloc(1, sizeof(BhrWatcher));
     if (!w) return 0;
@@ -141,6 +242,7 @@ void bhr_watcher_destroy(uint64_t handle) {
 #if defined(__linux__)
         free(w->watches[i].leaf_name);
 #elif defined(__APPLE__)
+        bhr_apple_free_children(w->watches[i].children, w->watches[i].child_len);
         if (w->watches[i].fd >= 0) {
             close(w->watches[i].fd);
         }
@@ -257,6 +359,8 @@ uint32_t bhr_watcher_watch(uint64_t handle, const uint8_t *path, size_t len) {
         free(cpath);
         return 0;
     }
+    struct stat st;
+    int is_dir = (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
     size_t idx = w->watch_len;
     struct kevent kev;
     EV_SET(
@@ -277,6 +381,12 @@ uint32_t bhr_watcher_watch(uint64_t handle, const uint8_t *path, size_t len) {
     entry->path = cpath;
     entry->path_len = len;
     entry->fd = fd;
+    entry->is_dir = is_dir;
+    entry->children = NULL;
+    entry->child_len = 0;
+    if (is_dir) {
+        bhr_apple_scan_dir(w, entry, 0);
+    }
     return 1;
 #else
     struct stat st;
@@ -368,7 +478,9 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
             size_t idx = (size_t)(uintptr_t)events[i].udata;
             if (idx < w->watch_len) {
                 BhrWatchEntry *entry = &w->watches[idx];
-                bhr_push_pending(w, entry->path, entry->path_len);
+                if (!entry->is_dir) {
+                    bhr_push_pending(w, entry->path, entry->path_len);
+                }
                 if ((events[i].fflags & (NOTE_RENAME | NOTE_DELETE)) != 0) {
                     int new_fd = open(entry->path, O_EVTONLY);
                     if (new_fd >= 0) {
@@ -390,6 +502,11 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
             }
         }
         if (n < 64) break;
+    }
+    for (size_t i = 0; i < w->watch_len; ++i) {
+        if (w->watches[i].is_dir) {
+            bhr_apple_scan_dir(w, &w->watches[i], 1);
+        }
     }
 #else
     for (size_t i = 0; i < w->watch_len; ++i) {
