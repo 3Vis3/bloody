@@ -637,3 +637,387 @@ test "AssetDecodeKern Serial and Pool produce identical batch decode results" {
 	}
 	assert(pool_gltfs.len() == 2u64 && pool_gltfs[0].is_some() && pool_gltfs[1].is_some())
 }
+
+priv fn test_read_u32_le(data: [u8], off: u64) -> u32 {
+	data[off].to_u32()
+		| (data[off + 1u64].to_u32() << 8u32)
+		| (data[off + 2u64].to_u32() << 16u32)
+		| (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn test_extract_glb_json(glb: [u8]) -> Vec<u8> {
+	assert(glb.len() >= 20u64)
+	assert(test_read_u32_le(glb, 0u64) == 0x46546C67u32)
+	assert(test_read_u32_le(glb, 4u64) == 2u32)
+	assert(test_read_u32_le(glb, 8u64).to_u64() == glb.len())
+	let json_len = test_read_u32_le(glb, 12u64).to_u64()
+	assert(test_read_u32_le(glb, 16u64) == 0x4E4F534Au32)
+	assert((json_len % 4u64) == 0u64)
+	assert(20u64 + json_len <= glb.len())
+	let out: Vec<u8> = Vec.with_capacity<u8>(json_len)
+	for i in 0..json_len {
+		out.push(glb[20u64 + i])
+	}
+	out
+}
+
+test "encode_glb_scene round-trips multi-node hierarchy with shared mesh instancing" {
+	let cube = assets.gen_cube_mesh()
+	let quad = assets.gen_quad_mesh()
+	let cube_vlen = cube.vertices.len()
+	let cube_ilen = cube.indices.len()
+	let quad_vlen = quad.vertices.len()
+	let m0 = assets.GltfMesh {
+		name: "SharedCube",
+		primitives: [assets.GltfPrimitive { mesh: cube, material: .Some(0u32) }],
+	}
+	let m1 = assets.GltfMesh {
+		name: "FloorQuad",
+		primitives: [assets.GltfPrimitive { mesh: quad, material: .Some(0u32) }],
+	}
+	let mat0 = assets.GltfMaterial {
+		name: "BaseSteel",
+		base_color_factor: spatial.Vec4 { x: 0.6f32, y: 0.65f32, z: 0.7f32, w: 1.0f32 },
+		metallic_factor: 0.85f32,
+		roughness_factor: 0.25f32,
+	}
+	let n_root = assets.GltfNode {
+		name: "AssemblyRoot",
+		children: [1u32, 2u32, 3u32],
+		translation: spatial.Vec3 { x: 1.0f32, y: 2.0f32, z: 3.0f32 },
+	}
+	let n_inst_a = assets.GltfNode {
+		name: "CubeInstanceA",
+		mesh: .Some(0u32),
+		translation: spatial.Vec3 { x: -2.5f32, y: 0.5f32, z: 0.0f32 },
+		rotation: spatial.Quat { x: 0.0f32, y: 0.70710677f32, z: 0.0f32, w: 0.70710677f32 },
+		scale: spatial.Vec3 { x: 1.0f32, y: 2.0f32, z: 1.0f32 },
+	}
+	let n_inst_b = assets.GltfNode {
+		name: "CubeInstanceB",
+		mesh: .Some(0u32),
+		matrix: .Some(spatial.Mat4.translation(spatial.Vec3 { x: 4.0f32, y: 5.0f32, z: 6.0f32 })),
+	}
+	let n_floor = assets.GltfNode {
+		name: "Floor",
+		mesh: .Some(1u32),
+	}
+	let scene_in = assets.GltfSceneData {
+		default_scene: .Some(1u32),
+		scenes: [
+			assets.GltfScene { name: "AltScene", nodes: [3u32] },
+			assets.GltfScene { name: "MainScene", nodes: [0u32] },
+		],
+		nodes: [n_root, n_inst_a, n_inst_b, n_floor],
+		meshes: [m0, m1],
+		materials: [mat0],
+	}
+
+	let glb = assets.encode_glb_scene(scene_in)
+	let json_chunk = test_extract_glb_json(glb.view_of())
+	// Verify BIN chunk header and 4-byte alignment
+	let bin_hdr_off = 20u64 + json_chunk.len()
+	assert(bin_hdr_off + 8u64 <= glb.len())
+	let bin_len = test_read_u32_le(glb.view_of(), bin_hdr_off).to_u64()
+	assert(test_read_u32_le(glb.view_of(), bin_hdr_off + 4u64) == 0x004E4942u32)
+	assert((bin_len % 4u64) == 0u64)
+	assert(bin_hdr_off + 8u64 + bin_len == glb.len())
+
+	// Verify POSITION accessor bounds (min/max) and absence of extensionsUsed for default materials
+	let ok_json = try {
+		let root = std.json.Cursor.new(json_chunk.view_of())
+		assert(root.opt_field("extensionsUsed")?.is_none())
+		let accs = root.field("accessors")?
+		let pos0 = accs.index(0u64)?
+		let min0 = pos0.field("min")?
+		let max0 = pos0.field("max")?
+		assert(std.f32.abs(min0.index(0u64)?.as_f64()?.to_f32() - (-0.5f32)) < 0.001f32)
+		assert(std.f32.abs(min0.index(1u64)?.as_f64()?.to_f32() - (-0.5f32)) < 0.001f32)
+		assert(std.f32.abs(min0.index(2u64)?.as_f64()?.to_f32() - (-0.5f32)) < 0.001f32)
+		assert(std.f32.abs(max0.index(0u64)?.as_f64()?.to_f32() - 0.5f32) < 0.001f32)
+		assert(std.f32.abs(max0.index(1u64)?.as_f64()?.to_f32() - 0.5f32) < 0.001f32)
+		assert(std.f32.abs(max0.index(2u64)?.as_f64()?.to_f32() - 0.5f32) < 0.001f32)
+		// Matrix node must not also emit TRS properties
+		let node2 = root.field("nodes")?.index(2u64)?
+		assert(node2.opt_field("matrix")?.is_some())
+		assert(node2.opt_field("translation")?.is_none())
+		assert(node2.opt_field("rotation")?.is_none())
+		assert(node2.opt_field("scale")?.is_none())
+		true
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+	assert(ok_json)
+
+	let .Some(sc) = assets.decode_gltf_scene(glb.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(sc.default_scene == .Some(1u32))
+	assert(sc.scenes.len() == 2u64)
+	assert(sc.scenes[0].name == "AltScene" && sc.scenes[1].name == "MainScene")
+	assert(sc.meshes.len() == 2u64)
+	assert(sc.nodes.len() == 4u64)
+	// Parent-child hierarchy
+	assert(sc.nodes[0].parent == -1i32 && sc.nodes[0].children.len() == 3u64)
+	assert(sc.nodes[1].parent == 0i32 && sc.nodes[2].parent == 0i32 && sc.nodes[3].parent == 0i32)
+	// Shared mesh instancing: both nodes 1 and 2 reference mesh 0
+	assert(sc.nodes[1].mesh == .Some(0u32))
+	assert(sc.nodes[2].mesh == .Some(0u32))
+	assert(sc.nodes[3].mesh == .Some(1u32))
+	// Transforms match
+	assert(std.f32.abs(sc.nodes[0].translation.x - 1.0f32) < 0.0001f32)
+	assert(std.f32.abs(sc.nodes[0].translation.y - 2.0f32) < 0.0001f32)
+	assert(std.f32.abs(sc.nodes[0].translation.z - 3.0f32) < 0.0001f32)
+	assert(std.f32.abs(sc.nodes[1].translation.x - (-2.5f32)) < 0.0001f32)
+	assert(std.f32.abs(sc.nodes[1].rotation.y - 0.70710677f32) < 0.001f32)
+	assert(std.f32.abs(sc.nodes[1].scale.y - 2.0f32) < 0.0001f32)
+	let m2 = sc.nodes[2].local_matrix()
+	assert(std.f32.abs(m2.m[12] - 4.0f32) < 0.0001f32)
+	assert(std.f32.abs(m2.m[13] - 5.0f32) < 0.0001f32)
+	assert(std.f32.abs(m2.m[14] - 6.0f32) < 0.0001f32)
+	// Mesh vertex/index counts preserved
+	assert(sc.meshes[0].primitives[0].mesh.vertices.len() == cube_vlen)
+	assert(sc.meshes[0].primitives[0].mesh.indices.len() == cube_ilen)
+	assert(sc.meshes[1].primitives[0].mesh.vertices.len() == quad_vlen)
+}
+
+test "encode_glb_scene round-trips multi-material primitives with clearcoat and emissive strength" {
+	let tri_a = assets.MeshData {
+		vertices: [
+			assets.Vertex3D { px: -2.0f32, py: 0.0f32, pz: 1.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.0f32, v: 0.0f32 },
+			assets.Vertex3D { px: 3.5f32, py: -1.5f32, pz: 1.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 1.0f32, v: 0.0f32 },
+			assets.Vertex3D { px: 0.0f32, py: 4.25f32, pz: -3.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.5f32, v: 1.0f32 },
+		],
+		indices: [0u32, 1u32, 2u32],
+	}
+	let tri_b = assets.MeshData {
+		vertices: [
+			assets.Vertex3D { px: 0.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 0.0f32 },
+			assets.Vertex3D { px: 2.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 1.0f32, v: 0.0f32 },
+			assets.Vertex3D { px: 0.0f32, py: 0.0f32, pz: 2.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 1.0f32 },
+		],
+		indices: [0u32, 1u32, 2u32],
+	}
+	let mat_car_paint = assets.GltfMaterial {
+		name: "CarPaintClearcoat",
+		base_color_factor: spatial.Vec4 { x: 0.9f32, y: 0.1f32, z: 0.15f32, w: 1.0f32 },
+		metallic_factor: 0.4f32,
+		roughness_factor: 0.2f32,
+		clearcoat_factor: 0.85f32,
+		clearcoat_roughness_factor: 0.12f32,
+		double_sided: true,
+	}
+	let mat_neon = assets.GltfMaterial {
+		name: "NeonBeacon",
+		base_color_factor: spatial.Vec4 { x: 0.1f32, y: 0.9f32, z: 1.0f32, w: 0.8f32 },
+		metallic_factor: 0.0f32,
+		roughness_factor: 0.5f32,
+		emissive_factor: spatial.Vec3 { x: 0.2f32, y: 0.8f32, z: 1.0f32 },
+		emissive_strength: 6.5f32,
+		clearcoat_factor: 0.5f32,
+		clearcoat_roughness_factor: 0.05f32,
+		alpha_mode: assets.GltfAlphaMode.Mask,
+		alpha_cutoff: 0.35f32,
+	}
+	let mat_glass = assets.GltfMaterial {
+		name: "TintGlass",
+		base_color_factor: spatial.Vec4 { x: 0.8f32, y: 0.9f32, z: 1.0f32, w: 0.3f32 },
+		metallic_factor: 0.0f32,
+		roughness_factor: 0.05f32,
+		alpha_mode: assets.GltfAlphaMode.Blend,
+	}
+
+	let multi_mesh = assets.GltfMesh {
+		name: "BeaconAssembly",
+		primitives: [
+			assets.GltfPrimitive { mesh: tri_a, material: .Some(0u32) },
+			assets.GltfPrimitive { mesh: tri_b, material: .Some(1u32) },
+		],
+	}
+	let scene_in = assets.GltfSceneData {
+		default_scene: .Some(0u32),
+		scenes: [assets.GltfScene { name: "Showcase", nodes: [0u32] }],
+		nodes: [assets.GltfNode { name: "BeaconNode", mesh: .Some(0u32) }],
+		meshes: [multi_mesh],
+		materials: [mat_car_paint, mat_neon, mat_glass],
+	}
+
+	let glb = assets.encode_glb_scene(scene_in)
+	let json_chunk = test_extract_glb_json(glb.view_of())
+
+	// Verify extensionsUsed and primitive 0 POSITION bounds
+	let ok_ext = try {
+		let root = std.json.Cursor.new(json_chunk.view_of())
+		let exts = root.field("extensionsUsed")?
+		let has_es = false
+		let has_cc = false
+		let ecur = exts
+		while ecur.next_elem()? is .Some(it) {
+			let s = it.as_str()?
+			if s == "KHR_materials_emissive_strength" { has_es = true }
+			if s == "KHR_materials_clearcoat" { has_cc = true }
+		}
+		assert(has_es && has_cc)
+		// Primitive 0 POSITION accessor is accessor 0
+		let pos0 = root.field("accessors")?.index(0u64)?
+		let min0 = pos0.field("min")?
+		let max0 = pos0.field("max")?
+		assert(std.f32.abs(min0.index(0u64)?.as_f64()?.to_f32() - (-2.0f32)) < 0.001f32)
+		assert(std.f32.abs(min0.index(1u64)?.as_f64()?.to_f32() - (-1.5f32)) < 0.001f32)
+		assert(std.f32.abs(min0.index(2u64)?.as_f64()?.to_f32() - (-3.0f32)) < 0.001f32)
+		assert(std.f32.abs(max0.index(0u64)?.as_f64()?.to_f32() - 3.5f32) < 0.001f32)
+		assert(std.f32.abs(max0.index(1u64)?.as_f64()?.to_f32() - 4.25f32) < 0.001f32)
+		assert(std.f32.abs(max0.index(2u64)?.as_f64()?.to_f32() - 1.0f32) < 0.001f32)
+		true
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+	assert(ok_ext)
+
+	let .Some(sc) = assets.decode_gltf_scene(glb.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(sc.meshes.len() == 1u64 && sc.meshes[0].primitives.len() == 2u64)
+	assert(sc.meshes[0].primitives[0].material == .Some(0u32))
+	assert(sc.meshes[0].primitives[1].material == .Some(1u32))
+	assert(sc.materials.len() == 3u64)
+
+	let d0 = sc.materials[0]
+	assert(d0.name == "CarPaintClearcoat" && d0.double_sided)
+	assert(d0.alpha_mode == assets.GltfAlphaMode.Opaque)
+	assert(std.f32.abs(d0.emissive_strength - 1.0f32) < 0.001f32)
+	assert(std.f32.abs(d0.clearcoat_factor - 0.85f32) < 0.001f32)
+	assert(std.f32.abs(d0.clearcoat_roughness_factor - 0.12f32) < 0.001f32)
+
+	let d1 = sc.materials[1]
+	assert(d1.name == "NeonBeacon" && d1.alpha_mode == assets.GltfAlphaMode.Mask)
+	assert(std.f32.abs(d1.alpha_cutoff - 0.35f32) < 0.001f32)
+	assert(std.f32.abs(d1.emissive_factor.y - 0.8f32) < 0.001f32)
+	assert(std.f32.abs(d1.emissive_strength - 6.5f32) < 0.001f32)
+	assert(std.f32.abs(d1.clearcoat_factor - 0.5f32) < 0.001f32)
+	assert(std.f32.abs(d1.clearcoat_roughness_factor - 0.05f32) < 0.001f32)
+
+	let d2 = sc.materials[2]
+	assert(d2.name == "TintGlass" && d2.alpha_mode == assets.GltfAlphaMode.Blend)
+	assert(std.f32.abs(d2.emissive_strength - 1.0f32) < 0.001f32)
+	assert(std.f32.abs(d2.clearcoat_factor) < 0.001f32)
+}
+
+test "encode_glb_scene round-trips node extras_json, string escaping, and non-finite float sanitization" {
+	let ex0 = "{\"socket\":true,\"kind\":\"muzzle\",\"offset\":[0,1,2]}"
+	let ex1 = "{\"joint\":\"hinge\",\"limits\":[-45,45]}"
+	let tricky_name = "Arm \"Left\" \\ Joint\n01"
+	let bad_tri = assets.MeshData {
+		vertices: [
+			assets.Vertex3D { px: std.f32.NAN, py: -0.0f32, pz: std.f32.INFINITY, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 0.0f32 },
+			assets.Vertex3D { px: 1.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 1.0f32, v: 0.0f32 },
+			assets.Vertex3D { px: 0.0f32, py: 1.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 1.0f32 },
+		],
+		indices: [0u32, 1u32, 2u32],
+	}
+	let scene_in = assets.GltfSceneData {
+		default_scene: .Some(0u32),
+		scenes: [assets.GltfScene { name: "Scene \"A\"", nodes: [0u32] }],
+		nodes: [
+			assets.GltfNode {
+				name: tricky_name.clone(),
+				children: [1u32],
+				mesh: .Some(0u32),
+				translation: spatial.Vec3 { x: std.f32.NAN, y: 2.0f32, z: std.f32.NEG_INFINITY },
+				extras_json: ex0.clone(),
+			},
+			assets.GltfNode {
+				name: "HingeChild",
+				extras_json: ex1.clone(),
+			},
+		],
+		meshes: [assets.GltfMesh {
+			name: "Mesh\\0",
+			primitives: [assets.GltfPrimitive { mesh: bad_tri, material: .Some(0u32) }],
+		}],
+		materials: [assets.GltfMaterial {
+			name: "Mat \"Glow\"",
+			emissive_strength: std.f32.INFINITY,
+			clearcoat_factor: std.f32.NAN,
+		}],
+	}
+
+	let glb = assets.encode_glb_scene(scene_in)
+	let .Some(sc) = assets.decode_gltf_scene(glb.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(sc.scenes.len() == 1u64 && sc.scenes[0].name == "Scene \"A\"")
+	assert(sc.nodes.len() == 2u64)
+	assert(sc.nodes[0].name == tricky_name)
+	assert(sc.nodes[0].extras_json == ex0)
+	assert(sc.nodes[1].extras_json == ex1)
+	assert(sc.nodes[1].parent == 0i32)
+	// Non-finite translation components sanitized to 0.0 while finite y=2.0 preserved
+	assert(std.f32.is_finite(sc.nodes[0].translation.x) && sc.nodes[0].translation.x == 0.0f32)
+	assert(std.f32.abs(sc.nodes[0].translation.y - 2.0f32) < 0.0001f32)
+	assert(std.f32.is_finite(sc.nodes[0].translation.z) && sc.nodes[0].translation.z == 0.0f32)
+	// Non-finite vertex positions sanitized to finite 0.0
+	let v0 = sc.meshes[0].primitives[0].mesh.vertices[0]
+	assert(std.f32.is_finite(v0.px) && std.f32.is_finite(v0.py) && std.f32.is_finite(v0.pz))
+	// Material name escaped properly and non-finite extensions sanitized to defaults
+	assert(sc.materials[0].name == "Mat \"Glow\"")
+	assert(sc.materials[0].emissive_strength == 1.0f32)
+	assert(sc.materials[0].clearcoat_factor == 0.0f32)
+}
+
+test "encode_glb_scene handles node-only scene without BIN chunk and text glTF decodes extensions and extras" {
+	// 1. Node-only GLB (no meshes/images -> no BIN chunk, JSON padded with spaces to 4 bytes)
+	let node_only = assets.GltfSceneData {
+		default_scene: .Some(0u32),
+		scenes: [assets.GltfScene { name: "Markers", nodes: [0u32] }],
+		nodes: [assets.GltfNode {
+			name: "SpawnSocket",
+			translation: spatial.Vec3 { x: 1.5f32, y: 0.0f32, z: -2.0f32 },
+			extras_json: "{\"socket\":true}",
+		}],
+		materials: [assets.GltfMaterial {
+			name: "DarkMat",
+			emissive_strength: 0.0f32,
+		}],
+	}
+	let glb = assets.encode_glb_scene(node_only)
+	let json_chunk = test_extract_glb_json(glb.view_of())
+	// No BIN chunk present
+	assert(20u64 + json_chunk.len() == glb.len())
+	// Verify any trailing JSON padding bytes after '}' are ASCII spaces (0x20)
+	let last_brace = json_chunk.len()
+	let idx = json_chunk.len()
+	while idx > 0u64 {
+		idx -= 1u64
+		if json_chunk[idx] == 125u8 {
+			last_brace = idx
+			break
+		}
+	}
+	assert(last_brace < json_chunk.len())
+	for p in (last_brace + 1u64)..json_chunk.len() {
+		assert(json_chunk[p] == 32u8)
+	}
+	let .Some(dec) = assets.decode_gltf_scene(glb.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec.nodes.len() == 1u64 && dec.nodes[0].extras_json == "{\"socket\":true}")
+	assert(dec.materials.len() == 1u64 && dec.materials[0].emissive_strength == 0.0f32)
+
+	// 2. Text .gltf JSON directly decoded with KHR_materials_emissive_strength, KHR_materials_clearcoat, and node extras
+	let text_gltf = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_materials_emissive_strength\",\"KHR_materials_clearcoat\"],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"Socket\",\"extras\":{\"socket\":true,\"tier\":3}}],\"materials\":[{\"name\":\"CoatGlow\",\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":4.25},\"KHR_materials_clearcoat\":{\"clearcoatFactor\":0.9,\"clearcoatRoughnessFactor\":0.15}}}]}"
+	let tbytes = std.bytes.of_str(text_gltf)
+	let .Some(tsc) = assets.decode_gltf_scene(tbytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(tsc.nodes.len() == 1u64 && tsc.nodes[0].extras_json == "{\"socket\":true,\"tier\":3}")
+	assert(tsc.materials.len() == 1u64)
+	assert(std.f32.abs(tsc.materials[0].emissive_strength - 4.25f32) < 0.001f32)
+	assert(std.f32.abs(tsc.materials[0].clearcoat_factor - 0.9f32) < 0.001f32)
+	assert(std.f32.abs(tsc.materials[0].clearcoat_roughness_factor - 0.15f32) < 0.001f32)
+}

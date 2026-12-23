@@ -908,6 +908,7 @@ pub struct assets.GltfNode {
 	pub scale: spatial.Vec3 = spatial.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
 	pub matrix: Option<spatial.Mat4> = .None
 	pub weights: Vec<f32> = []
+	pub extras_json: str = ""
 }
 
 /// Returns the local 4x4 transform matrix of a `GltfNode` (`matrix` if specified, else `T * R * S`).
@@ -936,6 +937,9 @@ pub struct assets.GltfMaterial {
 	pub normal_texture: Option<u32> = .None
 	pub occlusion_texture: Option<u32> = .None
 	pub emissive_texture: Option<u32> = .None
+	pub emissive_strength: f32 = 1.0f32
+	pub clearcoat_factor: f32 = 0.0f32
+	pub clearcoat_roughness_factor: f32 = 0.0f32
 }
 
 @derive(std.Eq, std.Show)
@@ -1490,6 +1494,11 @@ priv fn decode_gltf_scene_inner(json_bytes: [u8], glb_bin: Vec<u8>) -> Option<as
 			} else {
 				Vec.new<f32>()
 			}
+			let extras_json = ""
+			if nobj.opt_field("extras")? is .Some(ex_cur) {
+				let raw_bytes = ex_cur.raw()?
+				extras_json = std.text.from_utf8_lossy(raw_bytes)
+			}
 			nodes.push(assets.GltfNode {
 				name: nname,
 				parent: -1i32,
@@ -1501,6 +1510,7 @@ priv fn decode_gltf_scene_inner(json_bytes: [u8], glb_bin: Vec<u8>) -> Option<as
 				scale: scl,
 				matrix: mat_opt,
 				weights: weights,
+				extras_json: extras_json,
 			})
 		}
 	}
@@ -1551,6 +1561,21 @@ priv fn decode_gltf_scene_inner(json_bytes: [u8], glb_bin: Vec<u8>) -> Option<as
 			mat.normal_texture = parse_opt_tex_index(mobj, "normalTexture")?
 			mat.occlusion_texture = parse_opt_tex_index(mobj, "occlusionTexture")?
 			mat.emissive_texture = parse_opt_tex_index(mobj, "emissiveTexture")?
+			if mobj.opt_field("extensions")? is .Some(exts) {
+				if exts.kind()? == std.json.Kind.Object {
+					if exts.opt_field("KHR_materials_emissive_strength")? is .Some(es_obj) {
+						if es_obj.kind()? == std.json.Kind.Object {
+							mat.emissive_strength = es_obj.f64_or("emissiveStrength", 1.0)?.to_f32()
+						}
+					}
+					if exts.opt_field("KHR_materials_clearcoat")? is .Some(cc_obj) {
+						if cc_obj.kind()? == std.json.Kind.Object {
+							mat.clearcoat_factor = cc_obj.f64_or("clearcoatFactor", 0.0)?.to_f32()
+							mat.clearcoat_roughness_factor = cc_obj.f64_or("clearcoatRoughnessFactor", 0.0)?.to_f32()
+						}
+					}
+				}
+			}
 			materials.push(mat)
 		}
 	}
@@ -1951,6 +1976,849 @@ pub fn assets.decode_gltf_scene(bytes: [u8]) -> Option<assets.GltfSceneData> {
 	} catch {
 		std.json.Bad { .. } => .None,
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 2c. Pure-Blood Multi-Node, Multi-Mesh, Multi-Material GLB Scene Encoder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+priv struct GlbOutBufferView {
+	pub byte_offset: u64
+	pub byte_length: u64
+	pub target: u32
+}
+
+@derive(std.Eq, std.Show)
+priv struct GlbOutAccessor {
+	pub buffer_view: u64
+	pub component_type: u32
+	pub count: u64
+	pub acc_type: str
+	pub has_bounds: bool = false
+	pub min_x: f32 = 0.0f32
+	pub min_y: f32 = 0.0f32
+	pub min_z: f32 = 0.0f32
+	pub max_x: f32 = 0.0f32
+	pub max_y: f32 = 0.0f32
+	pub max_z: f32 = 0.0f32
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct GlbOutPrimitive {
+	pub pos_acc: u64
+	pub norm_acc: u64
+	pub uv_acc: u64
+	pub tan_acc: Option<u64> = .None
+	pub col_acc: Option<u64> = .None
+	pub joints_acc: Option<u64> = .None
+	pub weights_acc: Option<u64> = .None
+	pub idx_acc: Option<u64> = .None
+	pub material: Option<u32> = .None
+	pub mode: u32 = 4u32
+}
+
+priv struct GlbOutMesh {
+	pub name: str
+	pub primitives: Vec<GlbOutPrimitive>
+	pub weights: Vec<f32>
+}
+
+priv fn gltf_sanitize_f32(x: f32, fallback: f32) -> f32 {
+	if !std.f32.is_finite(x) {
+		return fallback
+	}
+	if x == 0.0f32 {
+		0.0f32
+	} else {
+		x
+	}
+}
+
+priv fn gltf_sanitize_non_neg_f32(x: f32, fallback: f32) -> f32 {
+	let v = gltf_sanitize_f32(x, fallback)
+	if v < 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn gltf_json_sep(mut out: std.bytes.Bytes, mut first: bool) {
+	if !first {
+		out.push_byte(44u8)
+	}
+	first = false
+}
+
+priv fn gltf_json_push_f32(mut out: std.bytes.Bytes, x: f32, fallback: f32) {
+	let v = gltf_sanitize_f32(x, fallback)
+	out.push_str(std.json.encode<f32>(v))
+}
+
+priv fn gltf_json_push_u32_array(mut out: std.bytes.Bytes, vals: Vec<u32>) {
+	out.push_byte(91u8)
+	for i in 0..vals.len() {
+		if i > 0u64 {
+			out.push_byte(44u8)
+		}
+		out.push_u64(vals[i].to_u64())
+	}
+	out.push_byte(93u8)
+}
+
+priv fn gltf_json_push_f32_array(mut out: std.bytes.Bytes, vals: Vec<f32>, fallback: f32) {
+	out.push_byte(91u8)
+	for i in 0..vals.len() {
+		if i > 0u64 {
+			out.push_byte(44u8)
+		}
+		gltf_json_push_f32(mut out, vals[i], fallback)
+	}
+	out.push_byte(93u8)
+}
+
+priv fn gltf_is_valid_json_value(s: str) -> bool {
+	let b = std.bytes.of_str(s)
+	let cur = std.json.Cursor.new(b.view_of())
+	try {
+		cur.skip_value()?
+		cur.at_end()
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+}
+
+priv fn glb_pad4_zero(mut bin: std.bytes.Bytes) {
+	while (bin.len() % 4u64) != 0u64 {
+		bin.push_byte(0u8)
+	}
+}
+
+/// Encodes a complete multi-node, multi-mesh, multi-material `assets.GltfSceneData`
+/// into a self-contained binary glTF 2.0 (`.glb`) container.
+pub fn assets.encode_glb_scene(scene: assets.GltfSceneData) -> Vec<u8> {
+	let bin = std.bytes.Bytes.new()
+	let bvs: Vec<GlbOutBufferView> = []
+	let accs: Vec<GlbOutAccessor> = []
+	let out_meshes: Vec<GlbOutMesh> = []
+
+	// Pass 1: Pack geometry and embedded image binary data into BIN chunk
+	for m in 0..scene.meshes.len() {
+		let mesh = scene.meshes[m]
+		let out_prims: Vec<GlbOutPrimitive> = []
+		for p in 0..mesh.primitives.len() {
+			let prim = mesh.primitives[p]
+			let vcount = prim.mesh.vertices.len()
+			if vcount == 0u64 {
+				continue
+			}
+
+			// POSITION (VEC3 float, with required min/max bounds)
+			glb_pad4_zero(mut bin)
+			let pos_off = bin.len()
+			let v0 = prim.mesh.vertices[0]
+			let min_x = gltf_sanitize_f32(v0.px, 0.0f32)
+			let min_y = gltf_sanitize_f32(v0.py, 0.0f32)
+			let min_z = gltf_sanitize_f32(v0.pz, 0.0f32)
+			let max_x = min_x
+			let max_y = min_y
+			let max_z = min_z
+			for i in 0..vcount {
+				let v = prim.mesh.vertices[i]
+				let px = gltf_sanitize_f32(v.px, 0.0f32)
+				let py = gltf_sanitize_f32(v.py, 0.0f32)
+				let pz = gltf_sanitize_f32(v.pz, 0.0f32)
+				if px < min_x { min_x = px }
+				if py < min_y { min_y = py }
+				if pz < min_z { min_z = pz }
+				if px > max_x { max_x = px }
+				if py > max_y { max_y = py }
+				if pz > max_z { max_z = pz }
+				bin.push_u32_le(std.f32.to_bits(px))
+				bin.push_u32_le(std.f32.to_bits(py))
+				bin.push_u32_le(std.f32.to_bits(pz))
+			}
+			let pos_bv = bvs.len()
+			bvs.push(GlbOutBufferView { byte_offset: pos_off, byte_length: vcount * 12u64, target: 34962u32 })
+			let pos_acc = accs.len()
+			accs.push(GlbOutAccessor {
+				buffer_view: pos_bv,
+				component_type: GLTF_COMP_FLOAT,
+				count: vcount,
+				acc_type: "VEC3",
+				has_bounds: true,
+				min_x: min_x,
+				min_y: min_y,
+				min_z: min_z,
+				max_x: max_x,
+				max_y: max_y,
+				max_z: max_z,
+			})
+
+			// NORMAL (VEC3 float)
+			glb_pad4_zero(mut bin)
+			let norm_off = bin.len()
+			for i in 0..vcount {
+				let v = prim.mesh.vertices[i]
+				bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(v.nx, 0.0f32)))
+				bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(v.ny, 1.0f32)))
+				bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(v.nz, 0.0f32)))
+			}
+			let norm_bv = bvs.len()
+			bvs.push(GlbOutBufferView { byte_offset: norm_off, byte_length: vcount * 12u64, target: 34962u32 })
+			let norm_acc = accs.len()
+			accs.push(GlbOutAccessor {
+				buffer_view: norm_bv,
+				component_type: GLTF_COMP_FLOAT,
+				count: vcount,
+				acc_type: "VEC3",
+			})
+
+			// TEXCOORD_0 (VEC2 float)
+			glb_pad4_zero(mut bin)
+			let uv_off = bin.len()
+			for i in 0..vcount {
+				let v = prim.mesh.vertices[i]
+				bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(v.u, 0.0f32)))
+				bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(v.v, 0.0f32)))
+			}
+			let uv_bv = bvs.len()
+			bvs.push(GlbOutBufferView { byte_offset: uv_off, byte_length: vcount * 8u64, target: 34962u32 })
+			let uv_acc = accs.len()
+			accs.push(GlbOutAccessor {
+				buffer_view: uv_bv,
+				component_type: GLTF_COMP_FLOAT,
+				count: vcount,
+				acc_type: "VEC2",
+			})
+
+			// Optional TANGENT (VEC4 float)
+			let tan_acc: Option<u64> = if prim.tangents.len() == vcount {
+				glb_pad4_zero(mut bin)
+				let off = bin.len()
+				for i in 0..vcount {
+					let t = prim.tangents[i]
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(t.x, 1.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(t.y, 0.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(t.z, 0.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(t.w, 1.0f32)))
+				}
+				let bv = bvs.len()
+				bvs.push(GlbOutBufferView { byte_offset: off, byte_length: vcount * 16u64, target: 34962u32 })
+				let ai = accs.len()
+				accs.push(GlbOutAccessor { buffer_view: bv, component_type: GLTF_COMP_FLOAT, count: vcount, acc_type: "VEC4" })
+				.Some(ai)
+			} else {
+				.None
+			}
+
+			// Optional COLOR_0 (VEC4 float)
+			let col_acc: Option<u64> = if prim.colors.len() == vcount {
+				glb_pad4_zero(mut bin)
+				let off = bin.len()
+				for i in 0..vcount {
+					let c = prim.colors[i]
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(c.x, 1.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(c.y, 1.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(c.z, 1.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(c.w, 1.0f32)))
+				}
+				let bv = bvs.len()
+				bvs.push(GlbOutBufferView { byte_offset: off, byte_length: vcount * 16u64, target: 34962u32 })
+				let ai = accs.len()
+				accs.push(GlbOutAccessor { buffer_view: bv, component_type: GLTF_COMP_FLOAT, count: vcount, acc_type: "VEC4" })
+				.Some(ai)
+			} else {
+				.None
+			}
+
+			// Optional JOINTS_0 (VEC4 u16)
+			let joints_acc: Option<u64> = if prim.joints.len() == vcount {
+				glb_pad4_zero(mut bin)
+				let off = bin.len()
+				for i in 0..vcount {
+					let j = prim.joints[i]
+					bin.push_u16_le(j.j0)
+					bin.push_u16_le(j.j1)
+					bin.push_u16_le(j.j2)
+					bin.push_u16_le(j.j3)
+				}
+				let bv = bvs.len()
+				bvs.push(GlbOutBufferView { byte_offset: off, byte_length: vcount * 8u64, target: 34962u32 })
+				let ai = accs.len()
+				accs.push(GlbOutAccessor { buffer_view: bv, component_type: GLTF_COMP_UNSIGNED_SHORT, count: vcount, acc_type: "VEC4" })
+				.Some(ai)
+			} else {
+				.None
+			}
+
+			// Optional WEIGHTS_0 (VEC4 float)
+			let weights_acc: Option<u64> = if prim.weights.len() == vcount {
+				glb_pad4_zero(mut bin)
+				let off = bin.len()
+				for i in 0..vcount {
+					let w = prim.weights[i]
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(w.x, 0.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(w.y, 0.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(w.z, 0.0f32)))
+					bin.push_u32_le(std.f32.to_bits(gltf_sanitize_f32(w.w, 0.0f32)))
+				}
+				let bv = bvs.len()
+				bvs.push(GlbOutBufferView { byte_offset: off, byte_length: vcount * 16u64, target: 34962u32 })
+				let ai = accs.len()
+				accs.push(GlbOutAccessor { buffer_view: bv, component_type: GLTF_COMP_FLOAT, count: vcount, acc_type: "VEC4" })
+				.Some(ai)
+			} else {
+				.None
+			}
+
+			// Indices (SCALAR u32)
+			let icount = prim.mesh.indices.len()
+			let idx_acc: Option<u64> = if icount > 0u64 {
+				glb_pad4_zero(mut bin)
+				let idx_off = bin.len()
+				for i in 0..icount {
+					bin.push_u32_le(prim.mesh.indices[i])
+				}
+				let idx_bv = bvs.len()
+				bvs.push(GlbOutBufferView { byte_offset: idx_off, byte_length: icount * 4u64, target: 34963u32 })
+				let ai = accs.len()
+				accs.push(GlbOutAccessor { buffer_view: idx_bv, component_type: GLTF_COMP_UNSIGNED_INT, count: icount, acc_type: "SCALAR" })
+				.Some(ai)
+			} else {
+				.None
+			}
+
+			out_prims.push(GlbOutPrimitive {
+				pos_acc: pos_acc,
+				norm_acc: norm_acc,
+				uv_acc: uv_acc,
+				tan_acc: tan_acc,
+				col_acc: col_acc,
+				joints_acc: joints_acc,
+				weights_acc: weights_acc,
+				idx_acc: idx_acc,
+				material: prim.material,
+				mode: prim.mode,
+			})
+		}
+		out_meshes.push(GlbOutMesh {
+			name: mesh.name.clone(),
+			primitives: out_prims,
+			weights: mesh.weights.clone(),
+		})
+	}
+
+	let img_bvs: Vec<Option<u64>> = []
+	for i in 0..scene.images.len() {
+		let img = scene.images[i]
+		if !img.data.is_empty() {
+			glb_pad4_zero(mut bin)
+			let off = bin.len()
+			bin.push_bytes(img.data.view_of())
+			let bv_idx = bvs.len()
+			bvs.push(GlbOutBufferView { byte_offset: off, byte_length: img.data.len(), target: 0u32 })
+			img_bvs.push(.Some(bv_idx))
+		} else {
+			img_bvs.push(.None)
+		}
+	}
+
+	glb_pad4_zero(mut bin)
+	let bin_len = bin.len()
+
+	// Detect used material extensions
+	let uses_emissive_strength = false
+	let uses_clearcoat = false
+	for i in 0..scene.materials.len() {
+		let mat = scene.materials[i]
+		if gltf_sanitize_non_neg_f32(mat.emissive_strength, 1.0f32) != 1.0f32 {
+			uses_emissive_strength = true
+		}
+		if gltf_sanitize_non_neg_f32(mat.clearcoat_factor, 0.0f32) > 0.0f32 {
+			uses_clearcoat = true
+		}
+	}
+
+	// Pass 2: Serialize JSON chunk
+	let json_buf = std.bytes.Bytes.new()
+	json_buf.push_str("{\"asset\":{\"version\":\"2.0\"}")
+
+	if uses_emissive_strength || uses_clearcoat {
+		json_buf.push_str(",\"extensionsUsed\":[")
+		let ext_first = true
+		if uses_emissive_strength {
+			gltf_json_sep(mut json_buf, mut ext_first)
+			json_buf.push_str("\"KHR_materials_emissive_strength\"")
+		}
+		if uses_clearcoat {
+			gltf_json_sep(mut json_buf, mut ext_first)
+			json_buf.push_str("\"KHR_materials_clearcoat\"")
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if !scene.scenes.is_empty() {
+		if scene.default_scene is .Some(ds) {
+			if ds.to_u64() < scene.scenes.len() {
+				json_buf.push_str(",\"scene\":")
+				json_buf.push_u64(ds.to_u64())
+			}
+		}
+		json_buf.push_str(",\"scenes\":[")
+		for s in 0..scene.scenes.len() {
+			if s > 0u64 {
+				json_buf.push_byte(44u8)
+			}
+			let sc = scene.scenes[s]
+			json_buf.push_byte(123u8)
+			let sfirst = true
+			if !sc.name.is_empty() {
+				gltf_json_sep(mut json_buf, mut sfirst)
+				json_buf.push_str("\"name\":")
+				std.json.push_str(mut json_buf, sc.name)
+			}
+			if !sc.nodes.is_empty() {
+				gltf_json_sep(mut json_buf, mut sfirst)
+				json_buf.push_str("\"nodes\":")
+				gltf_json_push_u32_array(mut json_buf, sc.nodes)
+			}
+			json_buf.push_byte(125u8)
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if !scene.nodes.is_empty() {
+		json_buf.push_str(",\"nodes\":[")
+		for n in 0..scene.nodes.len() {
+			if n > 0u64 {
+				json_buf.push_byte(44u8)
+			}
+			let node = scene.nodes[n]
+			json_buf.push_byte(123u8)
+			let nfirst = true
+			if !node.name.is_empty() {
+				gltf_json_sep(mut json_buf, mut nfirst)
+				json_buf.push_str("\"name\":")
+				std.json.push_str(mut json_buf, node.name)
+			}
+			if !node.children.is_empty() {
+				gltf_json_sep(mut json_buf, mut nfirst)
+				json_buf.push_str("\"children\":")
+				gltf_json_push_u32_array(mut json_buf, node.children)
+			}
+			if node.mesh is .Some(mi) {
+				gltf_json_sep(mut json_buf, mut nfirst)
+				json_buf.push_str("\"mesh\":")
+				json_buf.push_u64(mi.to_u64())
+			}
+			if node.skin is .Some(si) {
+				gltf_json_sep(mut json_buf, mut nfirst)
+				json_buf.push_str("\"skin\":")
+				json_buf.push_u64(si.to_u64())
+			}
+			if node.matrix is .Some(mat) {
+				gltf_json_sep(mut json_buf, mut nfirst)
+				json_buf.push_str("\"matrix\":[")
+				for k in 0..16u64 {
+					if k > 0u64 {
+						json_buf.push_byte(44u8)
+					}
+					let diag_fb = if k == 0u64 || k == 5u64 || k == 10u64 || k == 15u64 { 1.0f32 } else { 0.0f32 }
+					gltf_json_push_f32(mut json_buf, mat.m[k], diag_fb)
+				}
+				json_buf.push_byte(93u8)
+			} else {
+				let tx = gltf_sanitize_f32(node.translation.x, 0.0f32)
+				let ty = gltf_sanitize_f32(node.translation.y, 0.0f32)
+				let tz = gltf_sanitize_f32(node.translation.z, 0.0f32)
+				if tx != 0.0f32 || ty != 0.0f32 || tz != 0.0f32 {
+					gltf_json_sep(mut json_buf, mut nfirst)
+					json_buf.push_str("\"translation\":[")
+					gltf_json_push_f32(mut json_buf, tx, 0.0f32)
+					json_buf.push_byte(44u8)
+					gltf_json_push_f32(mut json_buf, ty, 0.0f32)
+					json_buf.push_byte(44u8)
+					gltf_json_push_f32(mut json_buf, tz, 0.0f32)
+					json_buf.push_byte(93u8)
+				}
+				let rx = gltf_sanitize_f32(node.rotation.x, 0.0f32)
+				let ry = gltf_sanitize_f32(node.rotation.y, 0.0f32)
+				let rz = gltf_sanitize_f32(node.rotation.z, 0.0f32)
+				let rw = gltf_sanitize_f32(node.rotation.w, 1.0f32)
+				if rx != 0.0f32 || ry != 0.0f32 || rz != 0.0f32 || rw != 1.0f32 {
+					gltf_json_sep(mut json_buf, mut nfirst)
+					json_buf.push_str("\"rotation\":[")
+					gltf_json_push_f32(mut json_buf, rx, 0.0f32)
+					json_buf.push_byte(44u8)
+					gltf_json_push_f32(mut json_buf, ry, 0.0f32)
+					json_buf.push_byte(44u8)
+					gltf_json_push_f32(mut json_buf, rz, 0.0f32)
+					json_buf.push_byte(44u8)
+					gltf_json_push_f32(mut json_buf, rw, 1.0f32)
+					json_buf.push_byte(93u8)
+				}
+				let sx = gltf_sanitize_f32(node.scale.x, 1.0f32)
+				let sy = gltf_sanitize_f32(node.scale.y, 1.0f32)
+				let sz = gltf_sanitize_f32(node.scale.z, 1.0f32)
+				if sx != 1.0f32 || sy != 1.0f32 || sz != 1.0f32 {
+					gltf_json_sep(mut json_buf, mut nfirst)
+					json_buf.push_str("\"scale\":[")
+					gltf_json_push_f32(mut json_buf, sx, 1.0f32)
+					json_buf.push_byte(44u8)
+					gltf_json_push_f32(mut json_buf, sy, 1.0f32)
+					json_buf.push_byte(44u8)
+					gltf_json_push_f32(mut json_buf, sz, 1.0f32)
+					json_buf.push_byte(93u8)
+				}
+			}
+			if !node.weights.is_empty() {
+				gltf_json_sep(mut json_buf, mut nfirst)
+				json_buf.push_str("\"weights\":")
+				gltf_json_push_f32_array(mut json_buf, node.weights, 0.0f32)
+			}
+			let ex_trimmed = node.extras_json.trim()
+			if !ex_trimmed.is_empty() {
+				gltf_json_sep(mut json_buf, mut nfirst)
+				json_buf.push_str("\"extras\":")
+				if gltf_is_valid_json_value(ex_trimmed) {
+					json_buf.push_str(ex_trimmed)
+				} else {
+					std.json.push_str(mut json_buf, ex_trimmed)
+				}
+			}
+			json_buf.push_byte(125u8)
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if !scene.materials.is_empty() {
+		json_buf.push_str(",\"materials\":[")
+		for i in 0..scene.materials.len() {
+			if i > 0u64 {
+				json_buf.push_byte(44u8)
+			}
+			let mat = scene.materials[i]
+			json_buf.push_byte(123u8)
+			let mfirst = true
+			if !mat.name.is_empty() {
+				gltf_json_sep(mut json_buf, mut mfirst)
+				json_buf.push_str("\"name\":")
+				std.json.push_str(mut json_buf, mat.name)
+			}
+			gltf_json_sep(mut json_buf, mut mfirst)
+			json_buf.push_str("\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+			gltf_json_push_f32(mut json_buf, mat.base_color_factor.x, 1.0f32)
+			json_buf.push_byte(44u8)
+			gltf_json_push_f32(mut json_buf, mat.base_color_factor.y, 1.0f32)
+			json_buf.push_byte(44u8)
+			gltf_json_push_f32(mut json_buf, mat.base_color_factor.z, 1.0f32)
+			json_buf.push_byte(44u8)
+			gltf_json_push_f32(mut json_buf, mat.base_color_factor.w, 1.0f32)
+			json_buf.push_str("],\"metallicFactor\":")
+			gltf_json_push_f32(mut json_buf, mat.metallic_factor, 1.0f32)
+			json_buf.push_str(",\"roughnessFactor\":")
+			gltf_json_push_f32(mut json_buf, mat.roughness_factor, 1.0f32)
+			if mat.base_color_texture is .Some(ti) {
+				json_buf.push_str(",\"baseColorTexture\":{\"index\":")
+				json_buf.push_u64(ti.to_u64())
+				json_buf.push_byte(125u8)
+			}
+			if mat.metallic_roughness_texture is .Some(ti) {
+				json_buf.push_str(",\"metallicRoughnessTexture\":{\"index\":")
+				json_buf.push_u64(ti.to_u64())
+				json_buf.push_byte(125u8)
+			}
+			json_buf.push_byte(125u8)
+
+			let ex = gltf_sanitize_f32(mat.emissive_factor.x, 0.0f32)
+			let ey = gltf_sanitize_f32(mat.emissive_factor.y, 0.0f32)
+			let ez = gltf_sanitize_f32(mat.emissive_factor.z, 0.0f32)
+			if ex != 0.0f32 || ey != 0.0f32 || ez != 0.0f32 {
+				json_buf.push_str(",\"emissiveFactor\":[")
+				gltf_json_push_f32(mut json_buf, ex, 0.0f32)
+				json_buf.push_byte(44u8)
+				gltf_json_push_f32(mut json_buf, ey, 0.0f32)
+				json_buf.push_byte(44u8)
+				gltf_json_push_f32(mut json_buf, ez, 0.0f32)
+				json_buf.push_byte(93u8)
+			}
+			match mat.alpha_mode {
+				assets.GltfAlphaMode.Opaque => {},
+				assets.GltfAlphaMode.Mask => {
+					json_buf.push_str(",\"alphaMode\":\"MASK\",\"alphaCutoff\":")
+					gltf_json_push_f32(mut json_buf, mat.alpha_cutoff, 0.5f32)
+				},
+				assets.GltfAlphaMode.Blend => {
+					json_buf.push_str(",\"alphaMode\":\"BLEND\"")
+				},
+			}
+			if mat.double_sided {
+				json_buf.push_str(",\"doubleSided\":true")
+			}
+			if mat.normal_texture is .Some(ti) {
+				json_buf.push_str(",\"normalTexture\":{\"index\":")
+				json_buf.push_u64(ti.to_u64())
+				json_buf.push_byte(125u8)
+			}
+			if mat.occlusion_texture is .Some(ti) {
+				json_buf.push_str(",\"occlusionTexture\":{\"index\":")
+				json_buf.push_u64(ti.to_u64())
+				json_buf.push_byte(125u8)
+			}
+			if mat.emissive_texture is .Some(ti) {
+				json_buf.push_str(",\"emissiveTexture\":{\"index\":")
+				json_buf.push_u64(ti.to_u64())
+				json_buf.push_byte(125u8)
+			}
+
+			let es = gltf_sanitize_non_neg_f32(mat.emissive_strength, 1.0f32)
+			let cc = gltf_sanitize_non_neg_f32(mat.clearcoat_factor, 0.0f32)
+			let ccr = gltf_sanitize_non_neg_f32(mat.clearcoat_roughness_factor, 0.0f32)
+			let has_es = es != 1.0f32
+			let has_cc = cc > 0.0f32
+			if has_es || has_cc {
+				json_buf.push_str(",\"extensions\":{")
+				let efirst = true
+				if has_es {
+					gltf_json_sep(mut json_buf, mut efirst)
+					json_buf.push_str("\"KHR_materials_emissive_strength\":{\"emissiveStrength\":")
+					gltf_json_push_f32(mut json_buf, es, 1.0f32)
+					json_buf.push_byte(125u8)
+				}
+				if has_cc {
+					gltf_json_sep(mut json_buf, mut efirst)
+					json_buf.push_str("\"KHR_materials_clearcoat\":{\"clearcoatFactor\":")
+					gltf_json_push_f32(mut json_buf, cc, 0.0f32)
+					json_buf.push_str(",\"clearcoatRoughnessFactor\":")
+					gltf_json_push_f32(mut json_buf, ccr, 0.0f32)
+					json_buf.push_byte(125u8)
+				}
+				json_buf.push_byte(125u8)
+			}
+			json_buf.push_byte(125u8)
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if !scene.textures.is_empty() {
+		json_buf.push_str(",\"textures\":[")
+		for i in 0..scene.textures.len() {
+			if i > 0u64 {
+				json_buf.push_byte(44u8)
+			}
+			let tex = scene.textures[i]
+			json_buf.push_byte(123u8)
+			let tfirst = true
+			if !tex.name.is_empty() {
+				gltf_json_sep(mut json_buf, mut tfirst)
+				json_buf.push_str("\"name\":")
+				std.json.push_str(mut json_buf, tex.name)
+			}
+			if tex.source is .Some(src) {
+				gltf_json_sep(mut json_buf, mut tfirst)
+				json_buf.push_str("\"source\":")
+				json_buf.push_u64(src.to_u64())
+			}
+			if tex.sampler is .Some(smp) {
+				gltf_json_sep(mut json_buf, mut tfirst)
+				json_buf.push_str("\"sampler\":")
+				json_buf.push_u64(smp.to_u64())
+			}
+			json_buf.push_byte(125u8)
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if !scene.images.is_empty() {
+		json_buf.push_str(",\"images\":[")
+		for i in 0..scene.images.len() {
+			if i > 0u64 {
+				json_buf.push_byte(44u8)
+			}
+			let img = scene.images[i]
+			json_buf.push_byte(123u8)
+			let ifirst = true
+			if !img.name.is_empty() {
+				gltf_json_sep(mut json_buf, mut ifirst)
+				json_buf.push_str("\"name\":")
+				std.json.push_str(mut json_buf, img.name)
+			}
+			if img_bvs[i] is .Some(bv_idx) {
+				gltf_json_sep(mut json_buf, mut ifirst)
+				json_buf.push_str("\"bufferView\":")
+				json_buf.push_u64(bv_idx)
+				gltf_json_sep(mut json_buf, mut ifirst)
+				json_buf.push_str("\"mimeType\":")
+				let mime = if img.mime_type.is_empty() { "application/octet-stream" } else { img.mime_type }
+				std.json.push_str(mut json_buf, mime)
+			} else if !img.uri.is_empty() {
+				gltf_json_sep(mut json_buf, mut ifirst)
+				json_buf.push_str("\"uri\":")
+				std.json.push_str(mut json_buf, img.uri)
+				if !img.mime_type.is_empty() {
+					gltf_json_sep(mut json_buf, mut ifirst)
+					json_buf.push_str("\"mimeType\":")
+					std.json.push_str(mut json_buf, img.mime_type)
+				}
+			}
+			json_buf.push_byte(125u8)
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if !out_meshes.is_empty() {
+		json_buf.push_str(",\"meshes\":[")
+		for m in 0..out_meshes.len() {
+			if m > 0u64 {
+				json_buf.push_byte(44u8)
+			}
+			let om = out_meshes[m]
+			json_buf.push_byte(123u8)
+			let mfirst = true
+			if !om.name.is_empty() {
+				gltf_json_sep(mut json_buf, mut mfirst)
+				json_buf.push_str("\"name\":")
+				std.json.push_str(mut json_buf, om.name)
+			}
+			gltf_json_sep(mut json_buf, mut mfirst)
+			json_buf.push_str("\"primitives\":[")
+			for p in 0..om.primitives.len() {
+				if p > 0u64 {
+					json_buf.push_byte(44u8)
+				}
+				let op = om.primitives[p]
+				json_buf.push_str("{\"attributes\":{\"POSITION\":")
+				json_buf.push_u64(op.pos_acc)
+				json_buf.push_str(",\"NORMAL\":")
+				json_buf.push_u64(op.norm_acc)
+				json_buf.push_str(",\"TEXCOORD_0\":")
+				json_buf.push_u64(op.uv_acc)
+				if op.tan_acc is .Some(a) {
+					json_buf.push_str(",\"TANGENT\":")
+					json_buf.push_u64(a)
+				}
+				if op.col_acc is .Some(a) {
+					json_buf.push_str(",\"COLOR_0\":")
+					json_buf.push_u64(a)
+				}
+				if op.joints_acc is .Some(a) {
+					json_buf.push_str(",\"JOINTS_0\":")
+					json_buf.push_u64(a)
+				}
+				if op.weights_acc is .Some(a) {
+					json_buf.push_str(",\"WEIGHTS_0\":")
+					json_buf.push_u64(a)
+				}
+				json_buf.push_byte(125u8)
+				if op.idx_acc is .Some(a) {
+					json_buf.push_str(",\"indices\":")
+					json_buf.push_u64(a)
+				}
+				if op.material is .Some(mi) {
+					json_buf.push_str(",\"material\":")
+					json_buf.push_u64(mi.to_u64())
+				}
+				if op.mode != 4u32 {
+					json_buf.push_str(",\"mode\":")
+					json_buf.push_u64(op.mode.to_u64())
+				}
+				json_buf.push_byte(125u8)
+			}
+			json_buf.push_byte(93u8)
+			if !om.weights.is_empty() {
+				json_buf.push_str(",\"weights\":")
+				gltf_json_push_f32_array(mut json_buf, om.weights, 0.0f32)
+			}
+			json_buf.push_byte(125u8)
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if !accs.is_empty() {
+		json_buf.push_str(",\"accessors\":[")
+		for i in 0..accs.len() {
+			if i > 0u64 {
+				json_buf.push_byte(44u8)
+			}
+			let acc = accs[i]
+			json_buf.push_str("{\"bufferView\":")
+			json_buf.push_u64(acc.buffer_view)
+			json_buf.push_str(",\"componentType\":")
+			json_buf.push_u64(acc.component_type.to_u64())
+			json_buf.push_str(",\"count\":")
+			json_buf.push_u64(acc.count)
+			json_buf.push_str(",\"type\":")
+			std.json.push_str(mut json_buf, acc.acc_type)
+			if acc.has_bounds {
+				json_buf.push_str(",\"min\":[")
+				gltf_json_push_f32(mut json_buf, acc.min_x, 0.0f32)
+				json_buf.push_byte(44u8)
+				gltf_json_push_f32(mut json_buf, acc.min_y, 0.0f32)
+				json_buf.push_byte(44u8)
+				gltf_json_push_f32(mut json_buf, acc.min_z, 0.0f32)
+				json_buf.push_str("],\"max\":[")
+				gltf_json_push_f32(mut json_buf, acc.max_x, 0.0f32)
+				json_buf.push_byte(44u8)
+				gltf_json_push_f32(mut json_buf, acc.max_y, 0.0f32)
+				json_buf.push_byte(44u8)
+				gltf_json_push_f32(mut json_buf, acc.max_z, 0.0f32)
+				json_buf.push_byte(93u8)
+			}
+			json_buf.push_byte(125u8)
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if !bvs.is_empty() {
+		json_buf.push_str(",\"bufferViews\":[")
+		for i in 0..bvs.len() {
+			if i > 0u64 {
+				json_buf.push_byte(44u8)
+			}
+			let bv = bvs[i]
+			json_buf.push_str("{\"buffer\":0,\"byteOffset\":")
+			json_buf.push_u64(bv.byte_offset)
+			json_buf.push_str(",\"byteLength\":")
+			json_buf.push_u64(bv.byte_length)
+			if bv.target != 0u32 {
+				json_buf.push_str(",\"target\":")
+				json_buf.push_u64(bv.target.to_u64())
+			}
+			json_buf.push_byte(125u8)
+		}
+		json_buf.push_byte(93u8)
+	}
+
+	if bin_len > 0u64 {
+		json_buf.push_str(",\"buffers\":[{\"byteLength\":")
+		json_buf.push_u64(bin_len)
+		json_buf.push_str("}]")
+	}
+
+	json_buf.push_byte(125u8)
+
+	// Pad JSON chunk with ASCII spaces (0x20) to 4-byte boundary
+	while (json_buf.len() % 4u64) != 0u64 {
+		json_buf.push_byte(32u8)
+	}
+	let json_len = json_buf.len()
+	let total_len = if bin_len > 0u64 {
+		(12u64 + 8u64 + json_len + 8u64 + bin_len).to_u32()
+	} else {
+		(12u64 + 8u64 + json_len).to_u32()
+	}
+
+	let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+	out.push_u32_le(GLB_MAGIC)
+	out.push_u32_le(2u32)
+	out.push_u32_le(total_len)
+	out.push_u32_le(json_len.to_u32())
+	out.push_u32_le(GLB_CHUNK_JSON)
+	out.push_bytes(json_buf.view_of())
+	if bin_len > 0u64 {
+		out.push_u32_le(bin_len.to_u32())
+		out.push_u32_le(GLB_CHUNK_BIN)
+		out.push_bytes(bin.view_of())
+	}
+	std.bytes.Bytes.into_vec(move out)
 }
 
 // ---------------------------------------------------------------------------
