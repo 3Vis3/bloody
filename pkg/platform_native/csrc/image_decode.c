@@ -2,9 +2,22 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__has_include)
+#if __has_include(<png.h>)
 #include <png.h>
+#define BPN_HAS_LIBPNG 1
+#endif
+#elif !defined(_WIN32)
+#include <png.h>
+#define BPN_HAS_LIBPNG 1
+#endif
+
 #if defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #endif
 
 /*
@@ -18,6 +31,7 @@ typedef struct BpnImage {
     int from_webp;
 } BpnImage;
 
+#ifdef BPN_HAS_LIBPNG
 typedef struct PngMemReader {
     const uint8_t *data;
     size_t len;
@@ -83,12 +97,22 @@ static uint64_t decode_png(const uint8_t *bytes, size_t len) {
     png_destroy_read_struct(&png, &info, NULL);
 
     BpnImage *img = (BpnImage *)calloc(1, sizeof(BpnImage));
+    if (!img) {
+        free(rgba);
+        return 0;
+    }
     img->rgba = rgba;
     img->width = (uint32_t)w;
     img->height = (uint32_t)h;
     img->from_webp = 0;
     return (uint64_t)(uintptr_t)img;
 }
+#else
+static uint64_t decode_png(const uint8_t *bytes, size_t len) {
+    (void)bytes; (void)len;
+    return 0;
+}
+#endif
 
 typedef uint8_t *(*WebPDecodeRGBAFn)(const uint8_t *, size_t, int *, int *);
 typedef void (*WebPFreeFn)(void *);
@@ -102,7 +126,11 @@ static void ensure_webp_loaded(void) {
     g_webp_probed = 1;
 #if defined(__linux__) || defined(__APPLE__)
 #ifdef __APPLE__
-    void *h = dlopen("/opt/homebrew/opt/webp/lib/libwebp.dylib", RTLD_LAZY);
+    /* Probe DYLD_LIBRARY_PATH / default loader first, then Apple Silicon and Intel Homebrew paths. */
+    void *h = dlopen("libwebp.7.dylib", RTLD_LAZY);
+    if (!h) h = dlopen("libwebp.dylib", RTLD_LAZY);
+    if (!h) h = dlopen("/opt/homebrew/opt/webp/lib/libwebp.dylib", RTLD_LAZY);
+    if (!h) h = dlopen("/usr/local/opt/webp/lib/libwebp.dylib", RTLD_LAZY);
 #else
     void *h = dlopen("libwebp.so.7", RTLD_LAZY);
     if (!h) h = dlopen("libwebp.so", RTLD_LAZY);
@@ -110,6 +138,13 @@ static void ensure_webp_loaded(void) {
     if (h) {
         g_webp_decode = (WebPDecodeRGBAFn)dlsym(h, "WebPDecodeRGBA");
         g_webp_free = (WebPFreeFn)dlsym(h, "WebPFree");
+    }
+#elif defined(_WIN32)
+    HMODULE h = LoadLibraryA("libwebp.dll");
+    if (!h) h = LoadLibraryA("webp.dll");
+    if (h) {
+        g_webp_decode = (WebPDecodeRGBAFn)(void *)GetProcAddress(h, "WebPDecodeRGBA");
+        g_webp_free = (WebPFreeFn)(void *)GetProcAddress(h, "WebPFree");
     }
 #endif
 }
@@ -123,6 +158,11 @@ static uint64_t decode_webp(const uint8_t *bytes, size_t len) {
     uint8_t *rgba = g_webp_decode(bytes, len, &w, &h);
     if (!rgba || w <= 0 || h <= 0) return 0;
     BpnImage *img = (BpnImage *)calloc(1, sizeof(BpnImage));
+    if (!img) {
+        if (g_webp_free) g_webp_free(rgba);
+        else free(rgba);
+        return 0;
+    }
     img->rgba = rgba;
     img->width = (uint32_t)w;
     img->height = (uint32_t)h;

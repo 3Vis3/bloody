@@ -13,12 +13,20 @@ pub extern service WasmBridgeC {
 	fn rumble_low(slot: u32) -> f32 = "bloody_wasm_rumble_low"
 	fn rumble_high(slot: u32) -> f32 = "bloody_wasm_rumble_high"
 	fn pointer_set(x: f32, y: f32, buttons: u32, wheel: f32) = "bloody_wasm_pointer_set"
+	fn pointer_add_delta(dx: f32, dy: f32) = "bloody_wasm_pointer_add_delta"
 	fn pointer_x() -> f32 = "bloody_wasm_pointer_x"
 	fn pointer_y() -> f32 = "bloody_wasm_pointer_y"
+	fn pointer_dx() -> f32 = "bloody_wasm_pointer_dx"
+	fn pointer_dy() -> f32 = "bloody_wasm_pointer_dy"
 	fn pointer_buttons() -> u32 = "bloody_wasm_pointer_buttons"
 	fn pointer_down_edges() -> u32 = "bloody_wasm_pointer_down_edges"
 	fn pointer_up_edges() -> u32 = "bloody_wasm_pointer_up_edges"
 	fn pointer_wheel() -> f32 = "bloody_wasm_pointer_wheel"
+	fn hid_set_word(word_idx: u32, bits: u64) = "bloody_wasm_hid_set_word"
+	fn hid_get_word(word_idx: u32) -> u64 = "bloody_wasm_hid_get_word"
+	fn hid_set_u32(half_idx: u32, bits: u32) = "bloody_wasm_hid_set_u32"
+	fn hid_set_key(hid_code: u32, down: u32) = "bloody_wasm_hid_set_key"
+	fn hid_clear() = "bloody_wasm_hid_clear"
 	fn canvas_set(width: u32, height: u32, dpr: f32) = "bloody_wasm_canvas_set"
 	fn canvas_width() -> u32 = "bloody_wasm_canvas_width"
 	fn canvas_height() -> u32 = "bloody_wasm_canvas_height"
@@ -107,10 +115,24 @@ pub struct platform_wasm.PointerState {
 	pub wheel: f32
 	pub down_edges: u32 = 0u32
 	pub up_edges: u32 = 0u32
+	pub dx: f32 = 0.0f32
+	pub dy: f32 = 0.0f32
 }
 
 pub fn platform_wasm.write_pointer(x: f32, y: f32, buttons: u32, wheel: f32) needs { platform_wasm.WasmBridgeC } {
 	platform_wasm.WasmBridgeC.pointer_set(x, y, buttons, wheel)
+}
+
+pub fn platform_wasm.add_pointer_delta(dx: f32, dy: f32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.pointer_add_delta(dx, dy)
+}
+
+pub fn platform_wasm.read_pointer_dx() -> f32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.pointer_dx()
+}
+
+pub fn platform_wasm.read_pointer_dy() -> f32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.pointer_dy()
 }
 
 pub fn platform_wasm.read_pointer() -> platform_wasm.PointerState needs { platform_wasm.WasmBridgeC } {
@@ -121,7 +143,35 @@ pub fn platform_wasm.read_pointer() -> platform_wasm.PointerState needs { platfo
 		wheel: platform_wasm.WasmBridgeC.pointer_wheel(),
 		down_edges: platform_wasm.WasmBridgeC.pointer_down_edges(),
 		up_edges: platform_wasm.WasmBridgeC.pointer_up_edges(),
+		dx: platform_wasm.WasmBridgeC.pointer_dx(),
+		dy: platform_wasm.WasmBridgeC.pointer_dy(),
 	}
+}
+
+// ---- Full 256-bit USB HID keyboard words ----
+
+pub fn platform_wasm.write_hid_keys(keys: input.HidKeys) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.hid_set_word(0u32, keys.w0)
+	platform_wasm.WasmBridgeC.hid_set_word(1u32, keys.w1)
+	platform_wasm.WasmBridgeC.hid_set_word(2u32, keys.w2)
+	platform_wasm.WasmBridgeC.hid_set_word(3u32, keys.w3)
+}
+
+pub fn platform_wasm.read_hid_keys() -> input.HidKeys needs { platform_wasm.WasmBridgeC } {
+	input.HidKeys {
+		w0: platform_wasm.WasmBridgeC.hid_get_word(0u32),
+		w1: platform_wasm.WasmBridgeC.hid_get_word(1u32),
+		w2: platform_wasm.WasmBridgeC.hid_get_word(2u32),
+		w3: platform_wasm.WasmBridgeC.hid_get_word(3u32),
+	}
+}
+
+pub fn platform_wasm.set_hid_key(code: u8, down: bool) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.hid_set_key(code.to_u32(), if down { 1u32 } else { 0u32 })
+}
+
+pub fn platform_wasm.clear_hid_keys() needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.hid_clear()
 }
 
 // ---- Canvas metrics ----
@@ -283,17 +333,41 @@ test "platform_wasm slot, gamepad bridge, rumble, and command buffer" {
 		assert(platform_wasm.gpu_cmd_ptr(gbox) != 0u32)
 		gpu_api.wasm_state_drop(gbox)
 
-		// Pointer state round-trip including latched down/up edges across fast clicks
+		// Pointer state round-trip including latched down/up edges and relative mouse deltas
 		platform_wasm.write_pointer(120.5f32, 240.25f32, 0b101u32, 1.5f32)
 		platform_wasm.write_pointer(120.5f32, 240.25f32, 0u32, 0.0f32)
+		platform_wasm.add_pointer_delta(3.5f32, -2.25f32)
+		platform_wasm.add_pointer_delta(1.5f32, 0.25f32)
 		let ptr = platform_wasm.read_pointer()
 		assert(ptr.x == 120.5f32 && ptr.y == 240.25f32)
 		assert(ptr.buttons == 0u32)
 		assert(ptr.down_edges == 0b101u32 && ptr.up_edges == 0b101u32)
 		assert(ptr.wheel == 1.5f32)
-		// Wheel and edges are consumed on read
+		assert(ptr.dx == 5.0f32 && ptr.dy == -2.0f32)
+		// Wheel, edges, and deltas are consumed on read
 		let ptr2 = platform_wasm.read_pointer()
 		assert(ptr2.wheel == 0.0f32 && ptr2.down_edges == 0u32 && ptr2.up_edges == 0u32)
+		assert(ptr2.dx == 0.0f32 && ptr2.dy == 0.0f32)
+
+		// Full 256-bit HID keyboard words round-trip
+		platform_wasm.clear_hid_keys()
+		let keys = input.HidKeys.empty()
+		keys.set(input.HID_W)
+		keys.set(input.HID_UP)
+		keys.set(input.HID_LSHIFT)
+		platform_wasm.write_hid_keys(keys)
+		let got_hid = platform_wasm.read_hid_keys()
+		assert(got_hid.is_set(input.HID_W))
+		assert(got_hid.is_set(input.HID_UP))
+		assert(got_hid.is_set(input.HID_LSHIFT))
+		assert(!got_hid.is_set(input.HID_A))
+		platform_wasm.set_hid_key(input.HID_W, false)
+		platform_wasm.set_hid_key(input.HID_SPACE, true)
+		let got_hid2 = platform_wasm.read_hid_keys()
+		assert(!got_hid2.is_set(input.HID_W))
+		assert(got_hid2.is_set(input.HID_SPACE))
+		platform_wasm.clear_hid_keys()
+		assert(!platform_wasm.read_hid_keys().any_set())
 
 		// Canvas metrics
 		platform_wasm.write_canvas(1920u32, 1080u32, 2.0f32)

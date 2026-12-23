@@ -31,16 +31,21 @@
  *   1 = Linux PipeWire / PulseAudio (runtime-loaded libpulse-simple.so.0)
  *   2 = Linux ALSA (snd_pcm)
  *   3 = macOS CoreAudio (Audio Queue Services)
- *   4 = Windows waveOut / WASAPI
+ *   4 = Windows WinMM (waveOut)
+ *   5 = Windows WASAPI
  *
- * Implements audio_api.Audio with 64 voices, sampled PCM clips (up to 64 clips),
- * persistent per-bus looping tracks (set_track), linear pitch resampling, stereo
- * panning, ADSR envelopes, 4 bus volumes, and per-bus DSP effects (low-pass, delay).
+ * Implements audio_api.Audio with 64 voices, oldest/quietest voice stealing,
+ * sampled PCM clips (up to 256 clips with unload), live voice controls
+ * (pause/resume/seek/fade/params), streaming PCM ring buffers, persistent
+ * per-bus looping tracks (set_track), linear pitch resampling, stereo panning,
+ * ADSR envelopes, 4 bus volumes, and per-bus DSP effects (low-pass, delay).
  */
 
 #define BAN_MAX_VOICES 64
-#define BAN_MAX_CLIPS 64
+#define BAN_MAX_CLIPS 256
 #define BAN_MAX_BUSES 4
+#define BAN_MAX_STREAMS 8
+#define BAN_STREAM_CAP_FRAMES 65536u
 #define BAN_SAMPLE_RATE 48000u
 #define BAN_PERIOD_FRAMES 1024u
 #define BAN_SUBBLOCK_FRAMES 256u
@@ -54,7 +59,8 @@
 #define BAN_BACKEND_PIPEWIRE  1u
 #define BAN_BACKEND_ALSA      2u
 #define BAN_BACKEND_COREAUDIO 3u
-#define BAN_BACKEND_WASAPI    4u
+#define BAN_BACKEND_WINMM     4u
+#define BAN_BACKEND_WASAPI    5u
 
 #ifdef _WIN32
 typedef CRITICAL_SECTION BanMutex;
@@ -117,10 +123,12 @@ typedef struct BanClip {
 typedef struct BanVoice {
     uint32_t id;
     uint32_t active;
+    uint32_t paused;
     uint32_t is_clip;
     uint32_t sound_id;
     uint32_t clip_id;
     uint32_t bus; /* 0 = sfx, 1 = music, 2 = voice, 3 = ambient */
+    uint64_t start_seq;
     float freq_hz;
     float gain;
     float pan;
@@ -130,6 +138,11 @@ typedef struct BanVoice {
     double playhead_frames;
     uint32_t looping;
     uint32_t wave_kind; /* 0 = tri, 1 = sine, 2 = saw, 3 = square */
+    uint32_t fade_active;
+    float fade_start_gain;
+    float fade_target_gain;
+    float fade_elapsed_sec;
+    float fade_duration_sec;
 } BanVoice;
 
 typedef struct BanTrack {
@@ -139,6 +152,18 @@ typedef struct BanTrack {
     double phase;
     double playhead_frames;
 } BanTrack;
+
+typedef struct BanStream {
+    uint32_t in_use;
+    uint32_t stream_id;
+    uint32_t sample_rate;
+    float *ring_l;
+    float *ring_r;
+    uint32_t read_pos;
+    uint32_t write_pos;
+    uint32_t count;
+    double frac_pos;
+} BanStream;
 
 typedef struct BanBusFx {
     uint32_t kind;
@@ -176,11 +201,13 @@ typedef struct BanDevice {
     uint32_t sample_rate;
     uint32_t next_voice;
     uint32_t next_clip;
+    uint64_t voice_seq;
     uint64_t total_played;
     float master_gain;
     float bus_gain[BAN_MAX_BUSES];
     BanBusFx bus_fx[BAN_MAX_BUSES];
     BanTrack tracks[BAN_MAX_BUSES];
+    BanStream streams[BAN_MAX_STREAMS];
     BanVoice voices[BAN_MAX_VOICES];
     BanClip clips[BAN_MAX_CLIPS];
 } BanDevice;
@@ -202,6 +229,39 @@ static BanClip *ban_find_clip(BanDevice *d, uint32_t clip_id) {
         }
     }
     return NULL;
+}
+
+/*
+ * Selects a free voice slot, or steals the quietest active voice (tie-broken
+ * by oldest start_seq, preferring non-looping voices over looping voices).
+ */
+static int ban_alloc_voice_slot_locked(BanDevice *d) {
+    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
+        if (!d->voices[i].active) return i;
+    }
+    int best = 0;
+    for (int i = 1; i < BAN_MAX_VOICES; ++i) {
+        const BanVoice *cand = &d->voices[i];
+        const BanVoice *cur = &d->voices[best];
+        /* Prefer stealing non-looping voices over looping voices. */
+        if (cand->looping != cur->looping) {
+            if (!cand->looping) best = i;
+            continue;
+        }
+        /* Next prefer strictly quieter voices (epsilon avoids float noise). */
+        if (cand->gain + 0.001f < cur->gain) {
+            best = i;
+            continue;
+        }
+        if (cur->gain + 0.001f < cand->gain) {
+            continue;
+        }
+        /* Tie-break: evict the oldest active voice. */
+        if (cand->start_seq < cur->start_seq) {
+            best = i;
+        }
+    }
+    return best;
 }
 
 static void ban_sample_clip_frame(const BanClip *clip, double ph, uint32_t looping, float *out_l, float *out_r) {
@@ -251,14 +311,29 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
         /* Mix active one-shot / looping voices */
         for (int i = 0; i < BAN_MAX_VOICES; ++i) {
             BanVoice *v = &d->voices[i];
-            if (!v->active) continue;
+            if (!v->active || v->paused) continue;
             uint32_t bi = v->bus < BAN_MAX_BUSES ? v->bus : 0u;
             float pan_l = v->pan > 0.0f ? (1.0f - v->pan) : 1.0f;
             float pan_r = v->pan < 0.0f ? (1.0f + v->pan) : 1.0f;
+            float cur_gain = v->gain;
+            uint32_t fade_on = v->fade_active;
+            float fade_t = v->fade_elapsed_sec;
 
             if (!v->is_clip) {
                 float t = v->elapsed_sec;
+                float pitch = v->pitch > 0.05f ? v->pitch : 1.0f;
+                float freq = v->freq_hz * pitch;
                 for (uint64_t f = 0; f < chunk; ++f) {
+                    if (fade_on) {
+                        fade_t += dt;
+                        if (v->fade_duration_sec <= 0.0f || fade_t >= v->fade_duration_sec) {
+                            cur_gain = v->fade_target_gain;
+                            fade_on = 0u;
+                        } else {
+                            float frac = fade_t / v->fade_duration_sec;
+                            cur_gain = v->fade_start_gain + (v->fade_target_gain - v->fade_start_gain) * frac;
+                        }
+                    }
                     if (!v->looping && t >= v->duration_sec) break;
                     float env = 1.0f;
                     if (t < 0.004f) env = t / 0.004f;
@@ -266,12 +341,15 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
                         float rem = (v->duration_sec - t) / 0.01f;
                         if (rem < env) env = rem < 0.0f ? 0.0f : rem;
                     }
-                    float s = ban_osc(v->wave_kind, t * v->freq_hz) * v->gain * env;
+                    float s = ban_osc(v->wave_kind, t * freq) * cur_gain * env;
                     bus_l[bi][f] += s * pan_l;
                     bus_r[bi][f] += s * pan_r;
                     t += dt;
                 }
                 v->elapsed_sec = t;
+                v->gain = cur_gain;
+                v->fade_active = fade_on;
+                v->fade_elapsed_sec = fade_t;
                 if (!v->looping && t >= v->duration_sec) {
                     v->active = 0;
                 }
@@ -288,6 +366,16 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
                 int finished = 0;
 
                 for (uint64_t f = 0; f < chunk; ++f) {
+                    if (fade_on) {
+                        fade_t += dt;
+                        if (v->fade_duration_sec <= 0.0f || fade_t >= v->fade_duration_sec) {
+                            cur_gain = v->fade_target_gain;
+                            fade_on = 0u;
+                        } else {
+                            float frac = fade_t / v->fade_duration_sec;
+                            cur_gain = v->fade_start_gain + (v->fade_target_gain - v->fade_start_gain) * frac;
+                        }
+                    }
                     if (ph >= cf) {
                         if (v->looping) {
                             while (ph >= cf) ph -= cf;
@@ -298,11 +386,14 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
                     }
                     float sl, sr_s;
                     ban_sample_clip_frame(clip, ph, v->looping, &sl, &sr_s);
-                    bus_l[bi][f] += sl * v->gain * pan_l;
-                    bus_r[bi][f] += sr_s * v->gain * pan_r;
+                    bus_l[bi][f] += sl * cur_gain * pan_l;
+                    bus_r[bi][f] += sr_s * cur_gain * pan_r;
                     ph += step;
                 }
                 v->playhead_frames = ph;
+                v->gain = cur_gain;
+                v->fade_active = fade_on;
+                v->fade_elapsed_sec = fade_t;
                 if (!v->looping && (finished || ph >= cf)) {
                     v->active = 0;
                 }
@@ -348,6 +439,35 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
                 }
                 tr->phase = t;
             }
+        }
+
+        /* Mix streaming PCM ring buffers into BUS_MUSIC (bus 1) */
+        for (int si = 0; si < BAN_MAX_STREAMS; ++si) {
+            BanStream *st = &d->streams[si];
+            if (!st->in_use || st->count == 0u || !st->ring_l || !st->ring_r) continue;
+            double step = (double)(st->sample_rate > 0u ? st->sample_rate : sr) / (double)sr;
+            uint32_t rpos = st->read_pos;
+            uint32_t cnt = st->count;
+            double fp = st->frac_pos;
+            for (uint64_t f = 0; f < chunk; ++f) {
+                if (cnt == 0u) break;
+                uint32_t r1 = (cnt > 1u) ? ((rpos + 1u) % BAN_STREAM_CAP_FRAMES) : rpos;
+                float fr = (float)fp;
+                float sl = st->ring_l[rpos] + (st->ring_l[r1] - st->ring_l[rpos]) * fr;
+                float sr_s = st->ring_r[rpos] + (st->ring_r[r1] - st->ring_r[rpos]) * fr;
+                bus_l[1][f] += sl;
+                bus_r[1][f] += sr_s;
+                fp += step;
+                while (fp >= 1.0 && cnt > 0u) {
+                    fp -= 1.0;
+                    rpos = (rpos + 1u) % BAN_STREAM_CAP_FRAMES;
+                    cnt -= 1u;
+                }
+                if (cnt == 0u) fp = 0.0;
+            }
+            st->read_pos = rpos;
+            st->count = cnt;
+            st->frac_pos = fp;
         }
 
         /* Apply per-bus gain + DSP effect chain and sum to master stereo output */
@@ -498,7 +618,7 @@ static void *ban_alsa_thread(void *arg) {
 static void ban_output(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer) {
     BanDevice *d = (BanDevice *)context;
     float *samples = (float *)buffer->mAudioData;
-    /* Avoid waiting for game code to finish a clip upload on the audio thread. */
+    /* Avoid blocking the real-time audio callback on lock contention. */
     if (pthread_mutex_trylock(&d->mu) == 0) {
         ban_mix_locked(d, BAN_SAMPLE_RATE, samples, BAN_PERIOD_FRAMES);
         pthread_mutex_unlock(&d->mu);
@@ -573,6 +693,7 @@ uint64_t ban_init(uint32_t open_hw) {
     d->sample_rate = BAN_SAMPLE_RATE;
     d->next_voice = 1u;
     d->next_clip = 1u;
+    d->voice_seq = 1u;
     d->master_gain = 1.0f;
     d->bus_gain[0] = 1.0f;
     d->bus_gain[1] = 0.7f;
@@ -667,7 +788,7 @@ uint64_t ban_init(uint32_t open_hw) {
             d->thread = CreateThread(NULL, 0, ban_win32_thread, d, 0, NULL);
             if (d->thread) {
                 d->has_hw = 1;
-                d->backend_code = BAN_BACKEND_WASAPI;
+                d->backend_code = BAN_BACKEND_WINMM;
             } else {
                 d->running = 0;
                 for (int i = 0; i < 3; ++i) {
@@ -741,6 +862,12 @@ void ban_shutdown(uint64_t dev_h) {
         free(d->clips[i].samples);
         d->clips[i].samples = NULL;
     }
+    for (int si = 0; si < BAN_MAX_STREAMS; ++si) {
+        free(d->streams[si].ring_l);
+        free(d->streams[si].ring_r);
+        d->streams[si].ring_l = NULL;
+        d->streams[si].ring_r = NULL;
+    }
     for (int b = 0; b < BAN_MAX_BUSES; ++b) {
         free(d->bus_fx[b].delay_l);
         free(d->bus_fx[b].delay_r);
@@ -761,33 +888,38 @@ uint32_t ban_backend_code(uint64_t dev_h) {
     return d ? d->backend_code : BAN_BACKEND_HEADLESS;
 }
 
-uint32_t ban_play(uint64_t dev_h, uint32_t sound_id, float freq_hz, float gain, float pan, float duration_sec, uint32_t looping) {
+uint32_t ban_play_bus(uint64_t dev_h, uint32_t sound_id, float freq_hz, float gain, float pan, float duration_sec, uint32_t looping, uint32_t bus) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d) return 0u;
     ban_mutex_lock(&d->mu);
     uint32_t id = d->next_voice++;
     d->total_played += 1u;
-    int slot = -1;
-    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
-        if (!d->voices[i].active) { slot = i; break; }
-    }
-    if (slot < 0) slot = 0;
+    int slot = ban_alloc_voice_slot_locked(d);
     BanVoice *v = &d->voices[slot];
     memset(v, 0, sizeof(*v));
     v->id = id;
     v->active = 1u;
+    v->paused = 0u;
     v->is_clip = 0u;
     v->sound_id = sound_id;
-    v->bus = sound_id >= 200u ? 1u : (sound_id >= 100u ? 2u : 0u);
+    v->bus = bus < BAN_MAX_BUSES ? bus : 0u;
+    v->start_seq = d->voice_seq++;
     v->freq_hz = freq_hz;
     v->gain = gain;
     v->pan = pan;
+    v->pitch = 1.0f;
     v->duration_sec = duration_sec;
     v->elapsed_sec = 0.0f;
     v->looping = looping;
     v->wave_kind = sound_id % 4u;
     ban_mutex_unlock(&d->mu);
     return id;
+}
+
+/* Legacy 7-argument entry point kept for backwards compatibility (e.g. tests/macos.m). */
+uint32_t ban_play(uint64_t dev_h, uint32_t sound_id, float freq_hz, float gain, float pan, float duration_sec, uint32_t looping) {
+    uint32_t inferred_bus = sound_id >= 200u ? 1u : (sound_id >= 100u ? 2u : 0u);
+    return ban_play_bus(dev_h, sound_id, freq_hz, gain, pan, duration_sec, looping, inferred_bus);
 }
 
 uint32_t ban_upload_clip(uint64_t dev_h, const float *samples, size_t sample_len, uint32_t sample_rate, uint32_t channels) {
@@ -798,6 +930,11 @@ uint32_t ban_upload_clip(uint64_t dev_h, const float *samples, size_t sample_len
     size_t num_frames = sample_len / (size_t)channels;
     if (num_frames == 0) return 0u;
 
+    /* Allocate and copy PCM outside the audio mutex so uploads never stall the callback. */
+    float *copy = (float *)malloc(sample_len * sizeof(float));
+    if (!copy) return 0u;
+    memcpy(copy, samples, sample_len * sizeof(float));
+
     ban_mutex_lock(&d->mu);
     int slot = -1;
     for (int i = 0; i < BAN_MAX_CLIPS; ++i) {
@@ -805,14 +942,9 @@ uint32_t ban_upload_clip(uint64_t dev_h, const float *samples, size_t sample_len
     }
     if (slot < 0) {
         ban_mutex_unlock(&d->mu);
+        free(copy);
         return 0u;
     }
-    float *copy = (float *)malloc(sample_len * sizeof(float));
-    if (!copy) {
-        ban_mutex_unlock(&d->mu);
-        return 0u;
-    }
-    memcpy(copy, samples, sample_len * sizeof(float));
     uint32_t cid = d->next_clip++;
     d->clips[slot].id = cid;
     d->clips[slot].in_use = 1u;
@@ -822,6 +954,32 @@ uint32_t ban_upload_clip(uint64_t dev_h, const float *samples, size_t sample_len
     d->clips[slot].samples = copy;
     ban_mutex_unlock(&d->mu);
     return cid;
+}
+
+void ban_unload_clip(uint64_t dev_h, uint32_t clip_id) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || clip_id == 0u) return;
+    float *old_samples = NULL;
+    ban_mutex_lock(&d->mu);
+    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
+        if (d->voices[i].active && d->voices[i].is_clip && d->voices[i].clip_id == clip_id) {
+            d->voices[i].active = 0u;
+        }
+    }
+    for (int b = 0; b < BAN_MAX_BUSES; ++b) {
+        if (d->tracks[b].active && d->tracks[b].track_id == clip_id) {
+            memset(&d->tracks[b], 0, sizeof(d->tracks[b]));
+        }
+    }
+    for (int i = 0; i < BAN_MAX_CLIPS; ++i) {
+        if (d->clips[i].in_use && d->clips[i].id == clip_id) {
+            old_samples = d->clips[i].samples;
+            memset(&d->clips[i], 0, sizeof(d->clips[i]));
+            break;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+    free(old_samples);
 }
 
 uint32_t ban_play_clip(uint64_t dev_h, uint32_t clip_id, float gain, float pan, float pitch, uint32_t bus, uint32_t looping) {
@@ -834,18 +992,16 @@ uint32_t ban_play_clip(uint64_t dev_h, uint32_t clip_id, float gain, float pan, 
     }
     uint32_t id = d->next_voice++;
     d->total_played += 1u;
-    int slot = -1;
-    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
-        if (!d->voices[i].active) { slot = i; break; }
-    }
-    if (slot < 0) slot = 0;
+    int slot = ban_alloc_voice_slot_locked(d);
     BanVoice *v = &d->voices[slot];
     memset(v, 0, sizeof(*v));
     v->id = id;
     v->active = 1u;
+    v->paused = 0u;
     v->is_clip = 1u;
     v->clip_id = clip_id;
     v->bus = bus < BAN_MAX_BUSES ? bus : 0u;
+    v->start_seq = d->voice_seq++;
     v->gain = gain;
     v->pan = pan;
     v->pitch = pitch > 0.05f ? pitch : 0.05f;
@@ -853,6 +1009,211 @@ uint32_t ban_play_clip(uint64_t dev_h, uint32_t clip_id, float gain, float pan, 
     v->looping = looping;
     ban_mutex_unlock(&d->mu);
     return id;
+}
+
+void ban_pause_voice(uint64_t dev_h, uint32_t voice_id) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || voice_id == 0u) return;
+    ban_mutex_lock(&d->mu);
+    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
+        if (d->voices[i].active && d->voices[i].id == voice_id) {
+            d->voices[i].paused = 1u;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+}
+
+void ban_resume_voice(uint64_t dev_h, uint32_t voice_id) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || voice_id == 0u) return;
+    ban_mutex_lock(&d->mu);
+    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
+        if (d->voices[i].active && d->voices[i].id == voice_id) {
+            d->voices[i].paused = 0u;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+}
+
+void ban_set_voice_params(uint64_t dev_h, uint32_t voice_id, float gain, float pan, float pitch) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || voice_id == 0u) return;
+    if (gain < 0.0f) gain = 0.0f;
+    if (gain > 4.0f) gain = 4.0f;
+    if (pan < -1.0f) pan = -1.0f;
+    if (pan > 1.0f) pan = 1.0f;
+    if (pitch < 0.05f) pitch = 0.05f;
+    if (pitch > 8.0f) pitch = 8.0f;
+    ban_mutex_lock(&d->mu);
+    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
+        if (d->voices[i].active && d->voices[i].id == voice_id) {
+            d->voices[i].gain = gain;
+            d->voices[i].pan = pan;
+            d->voices[i].pitch = pitch;
+            d->voices[i].fade_active = 0u;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+}
+
+void ban_seek_voice(uint64_t dev_h, uint32_t voice_id, uint64_t frame_pos) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || voice_id == 0u) return;
+    ban_mutex_lock(&d->mu);
+    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
+        BanVoice *v = &d->voices[i];
+        if (!v->active || v->id != voice_id) continue;
+        if (!v->is_clip) {
+            v->elapsed_sec = (float)frame_pos / (float)(d->sample_rate > 0u ? d->sample_rate : BAN_SAMPLE_RATE);
+        } else {
+            BanClip *clip = ban_find_clip(d, v->clip_id);
+            if (clip && clip->num_frames > 0u) {
+                uint64_t pos = frame_pos;
+                if (v->looping) {
+                    pos = pos % (uint64_t)clip->num_frames;
+                } else if (pos > (uint64_t)clip->num_frames) {
+                    pos = (uint64_t)clip->num_frames;
+                }
+                v->playhead_frames = (double)pos;
+            }
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+}
+
+void ban_fade_voice(uint64_t dev_h, uint32_t voice_id, float target_gain, uint32_t duration_ms) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || voice_id == 0u) return;
+    if (target_gain < 0.0f) target_gain = 0.0f;
+    if (target_gain > 4.0f) target_gain = 4.0f;
+    float dur_sec = (float)duration_ms * 0.001f;
+    ban_mutex_lock(&d->mu);
+    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
+        BanVoice *v = &d->voices[i];
+        if (!v->active || v->id != voice_id) continue;
+        if (duration_ms == 0u) {
+            v->gain = target_gain;
+            v->fade_active = 0u;
+        } else {
+            v->fade_start_gain = v->gain;
+            v->fade_target_gain = target_gain;
+            v->fade_elapsed_sec = 0.0f;
+            v->fade_duration_sec = dur_sec;
+            v->fade_active = 1u;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+}
+
+uint32_t ban_voice_is_playing(uint64_t dev_h, uint32_t voice_id) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || voice_id == 0u) return 0u;
+    uint32_t playing = 0u;
+    ban_mutex_lock(&d->mu);
+    for (int i = 0; i < BAN_MAX_VOICES; ++i) {
+        if (d->voices[i].active && d->voices[i].id == voice_id) {
+            playing = d->voices[i].paused ? 0u : 1u;
+            break;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+    return playing;
+}
+
+void ban_push_stream_pcm(uint64_t dev_h, uint32_t stream_id, const float *samples, size_t sample_len, uint32_t channels, uint32_t sample_rate) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || stream_id == 0u) return;
+    if (!samples || sample_len == 0u) {
+        ban_mutex_lock(&d->mu);
+        for (int i = 0; i < BAN_MAX_STREAMS; ++i) {
+            if (d->streams[i].in_use && d->streams[i].stream_id == stream_id) {
+                d->streams[i].read_pos = 0u;
+                d->streams[i].write_pos = 0u;
+                d->streams[i].count = 0u;
+                d->streams[i].frac_pos = 0.0;
+                break;
+            }
+        }
+        ban_mutex_unlock(&d->mu);
+        return;
+    }
+
+    if (channels == 0u) channels = 1u;
+    if (sample_rate == 0u) sample_rate = BAN_SAMPLE_RATE;
+    size_t in_frames = sample_len / (size_t)channels;
+    if (in_frames == 0u) return;
+
+    /* Speculatively check if we need ring buffers before holding mutex. */
+    float *new_l = NULL;
+    float *new_r = NULL;
+    int need_alloc = 1;
+    ban_mutex_lock(&d->mu);
+    for (int i = 0; i < BAN_MAX_STREAMS; ++i) {
+        if (d->streams[i].in_use && d->streams[i].stream_id == stream_id && d->streams[i].ring_l && d->streams[i].ring_r) {
+            need_alloc = 0;
+            break;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+
+    if (need_alloc) {
+        new_l = (float *)calloc(BAN_STREAM_CAP_FRAMES, sizeof(float));
+        new_r = (float *)calloc(BAN_STREAM_CAP_FRAMES, sizeof(float));
+        if (!new_l || !new_r) {
+            free(new_l);
+            free(new_r);
+            return;
+        }
+    }
+
+    ban_mutex_lock(&d->mu);
+    BanStream *st = NULL;
+    for (int i = 0; i < BAN_MAX_STREAMS; ++i) {
+        if (d->streams[i].in_use && d->streams[i].stream_id == stream_id) {
+            st = &d->streams[i];
+            break;
+        }
+    }
+    if (!st) {
+        for (int i = 0; i < BAN_MAX_STREAMS; ++i) {
+            if (!d->streams[i].in_use) {
+                st = &d->streams[i];
+                st->in_use = 1u;
+                st->stream_id = stream_id;
+                st->read_pos = 0u;
+                st->write_pos = 0u;
+                st->count = 0u;
+                st->frac_pos = 0.0;
+                break;
+            }
+        }
+    }
+    if (st) {
+        if (!st->ring_l && new_l && new_r) {
+            st->ring_l = new_l;
+            st->ring_r = new_r;
+            new_l = NULL;
+            new_r = NULL;
+        }
+        if (st->ring_l && st->ring_r) {
+            st->sample_rate = sample_rate;
+            for (size_t f = 0; f < in_frames; ++f) {
+                float sl = samples[f * channels];
+                float sr_s = (channels == 1u) ? sl : samples[f * channels + 1u];
+                if (st->count >= BAN_STREAM_CAP_FRAMES) {
+                    st->read_pos = (st->read_pos + 1u) % BAN_STREAM_CAP_FRAMES;
+                    st->count -= 1u;
+                }
+                st->ring_l[st->write_pos] = sl;
+                st->ring_r[st->write_pos] = sr_s;
+                st->write_pos = (st->write_pos + 1u) % BAN_STREAM_CAP_FRAMES;
+                st->count += 1u;
+            }
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+    free(new_l);
+    free(new_r);
 }
 
 void ban_set_track(uint64_t dev_h, uint32_t bus, uint32_t track_id, float gain) {
@@ -880,6 +1241,16 @@ void ban_set_track(uint64_t dev_h, uint32_t bus, uint32_t track_id, float gain) 
 void ban_set_bus_effect(uint64_t dev_h, uint32_t bus, uint32_t kind, float p0, float p1, float p2) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d || bus >= BAN_MAX_BUSES) return;
+    float *new_dl = NULL;
+    float *new_dr = NULL;
+    if (kind == BAN_FX_DELAY) {
+        ban_mutex_lock(&d->mu);
+        int need_dl = (d->bus_fx[bus].delay_l == NULL);
+        int need_dr = (d->bus_fx[bus].delay_r == NULL);
+        ban_mutex_unlock(&d->mu);
+        if (need_dl) new_dl = (float *)calloc(BAN_DELAY_BUF_FRAMES, sizeof(float));
+        if (need_dr) new_dr = (float *)calloc(BAN_DELAY_BUF_FRAMES, sizeof(float));
+    }
     ban_mutex_lock(&d->mu);
     BanBusFx *fx = &d->bus_fx[bus];
     fx->kind = kind;
@@ -891,17 +1262,21 @@ void ban_set_bus_effect(uint64_t dev_h, uint32_t bus, uint32_t kind, float p0, f
     fx->delay_pos = 0u;
     if (kind == BAN_FX_DELAY) {
         if (!fx->delay_l) {
-            fx->delay_l = (float *)calloc(BAN_DELAY_BUF_FRAMES, sizeof(float));
+            fx->delay_l = new_dl;
+            new_dl = NULL;
         } else {
             memset(fx->delay_l, 0, BAN_DELAY_BUF_FRAMES * sizeof(float));
         }
         if (!fx->delay_r) {
-            fx->delay_r = (float *)calloc(BAN_DELAY_BUF_FRAMES, sizeof(float));
+            fx->delay_r = new_dr;
+            new_dr = NULL;
         } else {
             memset(fx->delay_r, 0, BAN_DELAY_BUF_FRAMES * sizeof(float));
         }
     }
     ban_mutex_unlock(&d->mu);
+    free(new_dl);
+    free(new_dr);
 }
 
 void ban_stop(uint64_t dev_h, uint32_t voice_id) {

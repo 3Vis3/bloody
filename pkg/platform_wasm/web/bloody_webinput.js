@@ -1,27 +1,106 @@
-// Bloody WebInput: Keyboard, pointer, gamepad, canvas DPR, and fixed-timestep loop.
+// Bloody WebInput: Keyboard (256-bit USB HID), pointer + pointer-lock, gamepad + rumble,
+// blur key-release reset, canvas DPR observer, localStorage persistence driver, and fixed-timestep loop.
 
 const BTN_LMB = 1;
 const BTN_RMB = 2;
 const BTN_MMB = 4;
+const BTN_X1 = 8;
+const BTN_X2 = 16;
+
+const PAD_SOUTH = 1 << 0;
+const PAD_EAST = 1 << 1;
+const PAD_WEST = 1 << 2;
+const PAD_NORTH = 1 << 3;
+const PAD_LB = 1 << 4;
+const PAD_RB = 1 << 5;
+const PAD_SELECT = 1 << 6;
+const PAD_START = 1 << 7;
+const PAD_LSTICK = 1 << 8;
+const PAD_RSTICK = 1 << 9;
+const PAD_DPAD_UP = 1 << 10;
+const PAD_DPAD_DOWN = 1 << 11;
+const PAD_DPAD_LEFT = 1 << 12;
+const PAD_DPAD_RIGHT = 1 << 13;
+
+const DOM_CODE_TO_HID = Object.freeze({
+  KeyA: 4, KeyB: 5, KeyC: 6, KeyD: 7, KeyE: 8, KeyF: 9, KeyG: 10, KeyH: 11,
+  KeyI: 12, KeyJ: 13, KeyK: 14, KeyL: 15, KeyM: 16, KeyN: 17, KeyO: 18, KeyP: 19,
+  KeyQ: 20, KeyR: 21, KeyS: 22, KeyT: 23, KeyU: 24, KeyV: 25, KeyW: 26, KeyX: 27,
+  KeyY: 28, KeyZ: 29,
+  Digit1: 30, Digit2: 31, Digit3: 32, Digit4: 33, Digit5: 34,
+  Digit6: 35, Digit7: 36, Digit8: 37, Digit9: 38, Digit0: 39,
+  Enter: 40, Escape: 41, Backspace: 42, Tab: 43, Space: 44,
+  Minus: 45, Equal: 46, BracketLeft: 47, BracketRight: 48, Backslash: 49,
+  Semicolon: 51, Quote: 52, Backquote: 53, Comma: 54, Period: 55, Slash: 56,
+  CapsLock: 57,
+  F1: 58, F2: 59, F3: 60, F4: 61, F5: 62, F6: 63,
+  F7: 64, F8: 65, F9: 66, F10: 67, F11: 68, F12: 69,
+  PrintScreen: 70, ScrollLock: 71, Pause: 72,
+  Insert: 73, Home: 74, PageUp: 75, Delete: 76, End: 77, PageDown: 78,
+  ArrowRight: 79, ArrowLeft: 80, ArrowDown: 81, ArrowUp: 82,
+  NumLock: 83, NumpadDivide: 84, NumpadMultiply: 85, NumpadSubtract: 86,
+  NumpadAdd: 87, NumpadEnter: 88,
+  Numpad1: 89, Numpad2: 90, Numpad3: 91, Numpad4: 92, Numpad5: 93,
+  Numpad6: 94, Numpad7: 95, Numpad8: 96, Numpad9: 97, Numpad0: 98,
+  NumpadDecimal: 99,
+  ControlLeft: 224, ShiftLeft: 225, AltLeft: 226, MetaLeft: 227,
+  ControlRight: 228, ShiftRight: 229, AltRight: 230, MetaRight: 231,
+});
 
 /**
- * Attach keyboard, pointer, and gamepad input to a canvas.
- * Gamepad polling only runs when gamepads are connected (zero wasted work otherwise).
- *
- * handlers: {
- *   onKeyDown(code), onKeyUp(code),
- *   onPointerMove(x, y), onPointerDown(x, y, button), onPointerUp(x, y, button),
- *   onWheel(delta),
- *   getGamepads() -> array of { connected, buttons, axes } (called each poll)
- * }
+ * Maps a DOM KeyboardEvent.code string (e.g. "KeyW", "ShiftLeft") to a USB HID Usage Page 0x07 scancode.
  */
-export function attachWebInput(canvas, handlers) {
+export function domCodeToHid(code) {
+  return DOM_CODE_TO_HID[code] || 0;
+}
+
+function mouseButtonBit(button) {
+  if (button === 0) return BTN_LMB;
+  if (button === 2) return BTN_RMB;
+  if (button === 1) return BTN_MMB;
+  if (button === 3) return BTN_X1;
+  if (button === 4) return BTN_X2;
+  return 0;
+}
+
+/**
+ * Attach keyboard (with 256-bit USB HID state and blur release), pointer + pointer-lock,
+ * and gamepad + rumble input to a canvas.
+ */
+export function attachWebInput(canvas, handlers = {}) {
   const keysDown = new Set();
+  // 8 x u32 = 256 bits (words 0..3 as [lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3])
+  const hidU32 = new Uint32Array(8);
   let pointerX = 0;
   let pointerY = 0;
+  let mouseDx = 0;
+  let mouseDy = 0;
   let pointerButtons = 0;
   let wheelDelta = 0;
+  let wheelXDelta = 0;
   let gamepadsSeen = false;
+  let pointerLocked = false;
+
+  function setHidBit(hid, down) {
+    if (hid <= 0 || hid >= 256) return;
+    const idx = hid >>> 5;
+    const bit = 1 << (hid & 31);
+    if (down) hidU32[idx] = (hidU32[idx] | bit) >>> 0;
+    else hidU32[idx] = (hidU32[idx] & ~bit) >>> 0;
+  }
+
+  function releaseAllInputs() {
+    if (keysDown.size > 0) {
+      for (const code of Array.from(keysDown)) {
+        keysDown.delete(code);
+        if (handlers.onKeyUp) handlers.onKeyUp(code);
+      }
+    }
+    hidU32.fill(0);
+    pointerButtons = 0;
+    mouseDx = 0;
+    mouseDy = 0;
+  }
 
   function toCanvasCoords(e) {
     const rect = canvas.getBoundingClientRect();
@@ -33,43 +112,69 @@ export function attachWebInput(canvas, handlers) {
 
   function onKeyDown(e) {
     keysDown.add(e.code);
-    if (handlers.onKeyDown) handlers.onKeyDown(e.code);
+    setHidBit(domCodeToHid(e.code), true);
+    if (handlers.onKeyDown) handlers.onKeyDown(e.code, e);
     if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
   }
 
   function onKeyUp(e) {
     keysDown.delete(e.code);
-    if (handlers.onKeyUp) handlers.onKeyUp(e.code);
+    setHidBit(domCodeToHid(e.code), false);
+    if (handlers.onKeyUp) handlers.onKeyUp(e.code, e);
+  }
+
+  function onBlur() {
+    releaseAllInputs();
+    if (handlers.onBlur) handlers.onBlur();
+  }
+
+  function onVisibilityChange() {
+    if (typeof document !== "undefined" && document.hidden) {
+      releaseAllInputs();
+    }
+  }
+
+  function onPointerLockChange() {
+    pointerLocked = typeof document !== "undefined" && document.pointerLockElement === canvas;
+    if (handlers.onPointerLockChange) handlers.onPointerLockChange(pointerLocked);
   }
 
   function onPointerMove(e) {
-    const { x, y } = toCanvasCoords(e);
-    pointerX = x;
-    pointerY = y;
-    if (handlers.onPointerMove) handlers.onPointerMove(x, y);
+    if (pointerLocked) {
+      mouseDx += e.movementX || 0;
+      mouseDy += e.movementY || 0;
+    } else {
+      const { x, y } = toCanvasCoords(e);
+      if (typeof e.movementX === "number" && typeof e.movementY === "number") {
+        mouseDx += e.movementX;
+        mouseDy += e.movementY;
+      } else {
+        mouseDx += x - pointerX;
+        mouseDy += y - pointerY;
+      }
+      pointerX = x;
+      pointerY = y;
+    }
+    if (handlers.onPointerMove) handlers.onPointerMove(pointerX, pointerY, mouseDx, mouseDy);
   }
 
   function onPointerDown(e) {
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
-    let bit = 0;
-    if (e.button === 0) bit = BTN_LMB;
-    else if (e.button === 2) bit = BTN_RMB;
-    else if (e.button === 1) bit = BTN_MMB;
+    const bit = mouseButtonBit(e.button);
     pointerButtons |= bit;
     if (handlers.onPointerDown) handlers.onPointerDown(x, y, bit);
-    canvas.setPointerCapture(e.pointerId);
+    if (!pointerLocked && typeof canvas.setPointerCapture === "function") {
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    }
   }
 
   function onPointerUp(e) {
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
-    let bit = 0;
-    if (e.button === 0) bit = BTN_LMB;
-    else if (e.button === 2) bit = BTN_RMB;
-    else if (e.button === 1) bit = BTN_MMB;
+    const bit = mouseButtonBit(e.button);
     pointerButtons &= ~bit;
     if (handlers.onPointerUp) handlers.onPointerUp(x, y, bit);
   }
@@ -77,7 +182,8 @@ export function attachWebInput(canvas, handlers) {
   function onWheel(e) {
     e.preventDefault();
     wheelDelta += e.deltaY;
-    if (handlers.onWheel) handlers.onWheel(e.deltaY);
+    wheelXDelta += e.deltaX || 0;
+    if (handlers.onWheel) handlers.onWheel(e.deltaY, e.deltaX || 0);
   }
 
   function onContextMenu(e) {
@@ -86,25 +192,83 @@ export function attachWebInput(canvas, handlers) {
 
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("keyup", onKeyUp);
+  window.addEventListener("blur", onBlur);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    document.addEventListener("pointerlockchange", onPointerLockChange);
+  }
   canvas.addEventListener("pointermove", onPointerMove);
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointerup", onPointerUp);
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("contextmenu", onContextMenu);
 
+  function mapGamepad(gp) {
+    if (!gp || !gp.connected) return null;
+    const b = gp.buttons || [];
+    const pressed = (idx) => !!(b[idx] && (b[idx].pressed || b[idx].value > 0.5));
+    let buttons = 0;
+    if (pressed(0)) buttons |= PAD_SOUTH;
+    if (pressed(1)) buttons |= PAD_EAST;
+    if (pressed(2)) buttons |= PAD_WEST;
+    if (pressed(3)) buttons |= PAD_NORTH;
+    if (pressed(4)) buttons |= PAD_LB;
+    if (pressed(5)) buttons |= PAD_RB;
+    if (pressed(8)) buttons |= PAD_SELECT;
+    if (pressed(9)) buttons |= PAD_START;
+    if (pressed(10)) buttons |= PAD_LSTICK;
+    if (pressed(11)) buttons |= PAD_RSTICK;
+    if (pressed(12)) buttons |= PAD_DPAD_UP;
+    if (pressed(13)) buttons |= PAD_DPAD_DOWN;
+    if (pressed(14)) buttons |= PAD_DPAD_LEFT;
+    if (pressed(15)) buttons |= PAD_DPAD_RIGHT;
+    const axes = gp.axes || [];
+    return {
+      connected: true,
+      buttons: buttons >>> 0,
+      lx: axes[0] || 0,
+      ly: axes[1] || 0,
+      rx: axes[2] || 0,
+      ry: axes[3] || 0,
+      lt: b[6] ? b[6].value : 0,
+      rt: b[7] ? b[7].value : 0,
+    };
+  }
+
   return {
     keysDown,
+    getHidWords() {
+      return new Uint32Array(hidU32);
+    },
     getPointer() {
       const wheel = wheelDelta;
+      const wheelX = wheelXDelta;
+      const dx = mouseDx;
+      const dy = mouseDy;
       wheelDelta = 0;
-      return { x: pointerX, y: pointerY, buttons: pointerButtons, wheel };
+      wheelXDelta = 0;
+      mouseDx = 0;
+      mouseDy = 0;
+      return { x: pointerX, y: pointerY, dx, dy, buttons: pointerButtons, wheel, wheelX };
+    },
+    requestPointerLock() {
+      if (typeof canvas.requestPointerLock === "function") {
+        canvas.requestPointerLock();
+      }
+    },
+    exitPointerLock() {
+      if (typeof document !== "undefined" && typeof document.exitPointerLock === "function") {
+        document.exitPointerLock();
+      }
+    },
+    isPointerLocked() {
+      return pointerLocked;
     },
     /**
      * Poll gamepads. Returns null when no gamepads have ever been seen (zero cost).
-     * Once a gamepad is detected, polling runs every frame.
      */
     pollGamepads() {
-      if (typeof navigator.getGamepads !== "function") return null;
+      if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return null;
       const pads = navigator.getGamepads();
       if (!gamepadsSeen) {
         let any = false;
@@ -116,35 +280,63 @@ export function attachWebInput(canvas, handlers) {
       }
       const result = [];
       for (let i = 0; i < 4; i++) {
-        const gp = pads[i];
-        if (!gp || !gp.connected) {
-          result.push(null);
-          continue;
-        }
-        let buttons = 0;
-        const b = gp.buttons || [];
-        for (let bi = 0; bi < b.length && bi < 16; bi++) {
-          if (b[bi] && (b[bi].pressed || b[bi].value > 0.5)) {
-            buttons |= (1 << bi);
-          }
-        }
-        const axes = gp.axes || [];
-        result.push({
-          connected: true,
-          buttons,
-          lx: axes[0] || 0,
-          ly: axes[1] || 0,
-          rx: axes[2] || 0,
-          ry: axes[3] || 0,
-          lt: b[6] ? b[6].value : 0,
-          rt: b[7] ? b[7].value : 0,
-        });
+        result.push(mapGamepad(pads[i]));
       }
       return result;
+    },
+    /**
+     * Unified per-frame bridge: pushes HID keys, pointer + deltas, and gamepads into Wasm exports,
+     * and drains dual-rumble haptics back out to connected browser controllers.
+     */
+    syncToWasm(exp) {
+      if (!exp) return;
+      if (typeof exp.bloody_wasm_hid_set_u32 === "function") {
+        for (let i = 0; i < 8; i++) exp.bloody_wasm_hid_set_u32(i, hidU32[i]);
+      }
+      const ptr = this.getPointer();
+      if (typeof exp.bloody_wasm_pointer_set === "function") {
+        exp.bloody_wasm_pointer_set(ptr.x, ptr.y, ptr.buttons, ptr.wheel);
+      }
+      if (typeof exp.bloody_wasm_pointer_add_delta === "function" && (ptr.dx !== 0 || ptr.dy !== 0)) {
+        exp.bloody_wasm_pointer_add_delta(ptr.dx, ptr.dy);
+      }
+      if (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function") {
+        const pads = navigator.getGamepads();
+        const setPad = exp.set_gamepad || exp.bloody_wasm_pad_set;
+        const popMs = exp.pop_rumble_ms || exp.bloody_wasm_rumble_pop_ms;
+        const getLow = exp.rumble_low || exp.bloody_wasm_rumble_low;
+        const getHigh = exp.rumble_high || exp.bloody_wasm_rumble_high;
+        for (let slot = 0; slot < 4; slot++) {
+          const gp = pads[slot] || null;
+          const st = mapGamepad(gp);
+          if (typeof setPad === "function") {
+            if (st) setPad(slot, 1, st.buttons, st.lx, st.ly, st.rx, st.ry, st.lt, st.rt);
+            else setPad(slot, 0, 0, 0, 0, 0, 0, 0, 0);
+          }
+          if (gp && gp.vibrationActuator && typeof popMs === "function") {
+            const ms = popMs(slot) >>> 0;
+            if (ms > 0) {
+              const strong = typeof getLow === "function" ? getLow(slot) : 0.5;
+              const weak = typeof getHigh === "function" ? getHigh(slot) : 0.5;
+              gp.vibrationActuator.playEffect("dual-rumble", {
+                startDelay: 0,
+                duration: ms,
+                strongMagnitude: Math.max(0, Math.min(1, strong)),
+                weakMagnitude: Math.max(0, Math.min(1, weak)),
+              }).catch(() => {});
+            }
+          }
+        }
+      }
     },
     detach() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        document.removeEventListener("pointerlockchange", onPointerLockChange);
+      }
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointerup", onPointerUp);
@@ -157,14 +349,9 @@ export function attachWebInput(canvas, handlers) {
 /**
  * Resize canvas backing store to match CSS size times devicePixelRatio.
  * Returns the effective DPR used.
- *
- * For responsive containers (canvas CSS-sized at 100vw x 100vh or similar),
- * call this on every resize (or via autoFitCanvas) so the backing store always
- * equals cssPixels * dpr and the browser never stretches a stale buffer.
- * Hidden or not-yet-laid-out canvases (zero rect) keep their previous size.
  */
 export function fitCanvasDpr(canvas, maxDpr = 2.0) {
-  const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+  const dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, maxDpr);
   const rect = canvas.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return dpr;
   const w = Math.max(1, Math.round(rect.width * dpr));
@@ -177,28 +364,44 @@ export function fitCanvasDpr(canvas, maxDpr = 2.0) {
 }
 
 /**
- * Keep a CSS-sized canvas sharp across container resizes and DPR changes.
+ * Keep a CSS-sized canvas sharp across container resizes and monitor DPR changes.
  * Returns an unsubscribe function.
  */
 export function autoFitCanvas(canvas, maxDpr = 2.0, onFit) {
+  let mqCleanup = null;
   const apply = () => {
     const dpr = fitCanvasDpr(canvas, maxDpr);
-    if (onFit) onFit(dpr);
+    if (onFit) onFit(dpr, canvas.width, canvas.height);
   };
+  function watchDpr() {
+    if (mqCleanup) { mqCleanup(); mqCleanup = null; }
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const cur = window.devicePixelRatio || 1;
+    const mq = window.matchMedia(`(resolution: ${cur}dppx)`);
+    const onChange = () => {
+      apply();
+      watchDpr();
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange, { once: true });
+      mqCleanup = () => mq.removeEventListener("change", onChange);
+    }
+  }
   apply();
-  if (typeof ResizeObserver !== "function") return () => {};
-  const ro = new ResizeObserver(apply);
-  ro.observe(canvas);
-  return () => ro.disconnect();
+  watchDpr();
+  let ro = null;
+  if (typeof ResizeObserver === "function") {
+    ro = new ResizeObserver(apply);
+    ro.observe(canvas);
+  }
+  return () => {
+    if (ro) ro.disconnect();
+    if (mqCleanup) mqCleanup();
+  };
 }
 
 const CURSOR_CSS = ["default", "pointer", "crosshair"];
 
-/**
- * Apply a cursor style hint to a canvas.
- * Maps 0 -> "default", 1 -> "pointer", 2 -> "crosshair"; unknown ids fall
- * back to "default". Matches platform_wasm.CURSOR_* constants.
- */
 export function setCursorStyle(canvas, cursorId) {
   const css = CURSOR_CSS[cursorId] || "default";
   if (canvas.style.cursor !== css) {
@@ -207,17 +410,81 @@ export function setCursorStyle(canvas, cursorId) {
 }
 
 /**
+ * Creates a localStorage persistence driver for the 4096-byte Bloody Wasm storage buffer.
+ * Works with any `Storage`-like backend (defaults to `window.localStorage`).
+ */
+export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", storageBackend = null) {
+  const store = storageBackend || (typeof localStorage !== "undefined" ? localStorage : null);
+
+  function bytesToBase64(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    if (typeof btoa === "function") return btoa(bin);
+    return Buffer.from(bytes).toString("base64");
+  }
+
+  function base64ToBytes(b64) {
+    if (typeof atob === "function") {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    return new Uint8Array(Buffer.from(b64, "base64"));
+  }
+
+  return {
+    load() {
+      if (!store || !wasmExports || !wasmExports.memory) return 0;
+      const getPtr = wasmExports.storage_ptr || wasmExports.bloody_wasm_storage_ptr;
+      const getCap = wasmExports.storage_cap || wasmExports.bloody_wasm_storage_cap;
+      const setLen = wasmExports.storage_set_len || wasmExports.bloody_wasm_storage_set_len;
+      if (typeof getPtr !== "function" || typeof getCap !== "function" || typeof setLen !== "function") return 0;
+      try {
+        const raw = store.getItem(storageKey);
+        if (!raw) {
+          setLen(0);
+          return 0;
+        }
+        const bytes = base64ToBytes(raw);
+        const cap = getCap() >>> 0;
+        const n = Math.min(bytes.length, cap);
+        const ptr = getPtr() >>> 0;
+        new Uint8Array(wasmExports.memory.buffer, ptr, n).set(bytes.subarray(0, n));
+        setLen(n);
+        return n;
+      } catch (_) {
+        return 0;
+      }
+    },
+    flush() {
+      if (!store || !wasmExports || !wasmExports.memory) return false;
+      const takeDirty = wasmExports.storage_take_dirty || wasmExports.bloody_wasm_storage_take_dirty;
+      const getPtr = wasmExports.storage_ptr || wasmExports.bloody_wasm_storage_ptr;
+      if (typeof takeDirty !== "function" || typeof getPtr !== "function") return false;
+      const dirtyLen = takeDirty() >>> 0;
+      if (dirtyLen === 0) return false;
+      try {
+        const ptr = getPtr() >>> 0;
+        const slice = new Uint8Array(wasmExports.memory.buffer, ptr, dirtyLen);
+        store.setItem(storageKey, bytesToBase64(slice));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
+    clear() {
+      if (store) {
+        try { store.removeItem(storageKey); } catch (_) {}
+      }
+      const setLen = wasmExports && (wasmExports.storage_set_len || wasmExports.bloody_wasm_storage_set_len);
+      if (typeof setLen === "function") setLen(0);
+    },
+  };
+}
+
+/**
  * Fixed-timestep game loop with dt clamping and interpolation alpha.
- * Keep `onStep` simulation-only (no GPU command buffer reset) and encode/execute
- * GPU commands exclusively in `onRender` so one-shot RT bakes and texture uploads
- * are never overwritten when multiple fixed steps run in a single animation frame.
- *
- * createFixedLoop({
- *   stepHz: 60,
- *   maxSteps: 5,
- *   onStep(alpha) -> void,   // called once per fixed step
- *   onRender(alpha) -> void, // called once per animation frame
- * })
  */
 export function createFixedLoop({ stepHz = 60, maxSteps = 5, onStep, onRender }) {
   const stepSec = 1 / stepHz;
@@ -231,7 +498,7 @@ export function createFixedLoop({ stepHz = 60, maxSteps = 5, onStep, onRender })
     if (lastTime === 0) lastTime = now;
     let dt = (now - lastTime) / 1000;
     lastTime = now;
-    if (dt > 0.1) dt = 0.1; // clamp to 100ms
+    if (dt > 0.1) dt = 0.1;
     if (dt < 0) dt = 0;
 
     accumulator += dt;
@@ -241,7 +508,6 @@ export function createFixedLoop({ stepHz = 60, maxSteps = 5, onStep, onRender })
       accumulator -= stepSec;
       steps++;
     }
-    // Prevent spiral of death: drop excess time
     if (accumulator > stepSec * maxSteps) {
       accumulator = 0;
     }

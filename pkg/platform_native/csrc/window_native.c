@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <unistd.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <X11/keysym.h>
 #elif defined(__APPLE__)
 #include <objc/runtime.h>
@@ -26,10 +27,10 @@
  * Cross-platform native OS window and input event loop shim for Bloody platform_native.
  * Backends:
  *   0 = headless (fallback when no display server is present)
- *   1 = Linux Wayland (runtime-loaded libwayland-client.so.0 + xdg-shell)
+ *   1 = Linux Wayland (runtime-loaded libwayland-client.so.0 + xdg-shell + pointer constraints)
  *   2 = Linux X11 (Xlib)
  *   3 = macOS Cocoa + CAMetalLayer (pure C11 via Objective-C runtime)
- *   4 = Windows Win32 (CreateWindowExA + PeekMessageA)
+ *   4 = Windows Win32 (CreateWindowExW + PeekMessageW + WM_INPUT + DPI awareness)
  */
 
 #define BPN_BACKEND_HEADLESS 0u
@@ -37,6 +38,9 @@
 #define BPN_BACKEND_X11      2u
 #define BPN_BACKEND_METAL    3u
 #define BPN_BACKEND_WIN32    4u
+
+#define BPN_TEXT_BUF_CAP 256u
+#define BPN_CLIPBOARD_CAP 65536u
 
 /* Key bitmask bits shared with platform_native.blood */
 #define BPN_BIT_W      (1ULL << 0)
@@ -68,6 +72,16 @@
 #define BPN_BIT_5      (1ULL << 26)
 #define BPN_BIT_TAB    (1ULL << 27)
 #define BPN_BIT_M      (1ULL << 28)
+
+static void bpn_hid_set(uint64_t words[4], uint8_t hid) {
+    if (hid == 0u) return;
+    words[hid >> 6] |= (1ULL << (hid & 63u));
+}
+
+static void bpn_hid_clear(uint64_t words[4], uint8_t hid) {
+    if (hid == 0u) return;
+    words[hid >> 6] &= ~(1ULL << (hid & 63u));
+}
 
 /* ============================================================================
  * Linux Wayland runtime ABI (loaded via dlopen("libwayland-client.so.0"))
@@ -132,12 +146,18 @@ typedef struct BpnWlApi {
 static const struct bpn_wl_interface bpn_xdg_wm_base_interface;
 static const struct bpn_wl_interface bpn_xdg_surface_interface;
 static const struct bpn_wl_interface bpn_xdg_toplevel_interface;
+static const struct bpn_wl_interface bpn_zwp_pointer_constraints_v1_interface;
+static const struct bpn_wl_interface bpn_zwp_locked_pointer_v1_interface;
+static const struct bpn_wl_interface bpn_zwp_relative_pointer_manager_v1_interface;
+static const struct bpn_wl_interface bpn_zwp_relative_pointer_v1_interface;
 
-static const struct bpn_wl_interface *bpn_xdg_null_types[4] = { NULL, NULL, NULL, NULL };
+static const struct bpn_wl_interface *bpn_xdg_null_types[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
 static const struct bpn_wl_interface *bpn_xdg_get_surface_types[2] = { &bpn_xdg_surface_interface, NULL };
 static const struct bpn_wl_interface *bpn_xdg_get_toplevel_types[1] = { &bpn_xdg_toplevel_interface };
 static const struct bpn_wl_interface *bpn_xdg_get_popup_types[3] = { NULL, &bpn_xdg_surface_interface, NULL };
 static const struct bpn_wl_interface *bpn_xdg_set_parent_types[1] = { &bpn_xdg_toplevel_interface };
+static const struct bpn_wl_interface *bpn_lock_pointer_types[5] = { &bpn_zwp_locked_pointer_v1_interface, NULL, NULL, NULL, NULL };
+static const struct bpn_wl_interface *bpn_get_rel_pointer_types[2] = { &bpn_zwp_relative_pointer_v1_interface, NULL };
 
 static const struct bpn_wl_message bpn_xdg_wm_base_requests[] = {
     { "destroy", "", bpn_xdg_null_types },
@@ -202,6 +222,62 @@ static const struct bpn_wl_interface bpn_xdg_toplevel_interface = {
     2, bpn_xdg_toplevel_events,
 };
 
+/* zwp_pointer_constraints_v1 / zwp_locked_pointer_v1 protocol interfaces */
+static const struct bpn_wl_message bpn_zwp_pointer_constraints_requests[] = {
+    { "destroy", "", bpn_xdg_null_types },
+    { "lock_pointer", "noo?ou", bpn_lock_pointer_types },
+    { "confine_pointer", "noo?ou", bpn_xdg_null_types },
+};
+
+static const struct bpn_wl_interface bpn_zwp_pointer_constraints_v1_interface = {
+    "zwp_pointer_constraints_v1", 1,
+    3, bpn_zwp_pointer_constraints_requests,
+    0, NULL,
+};
+
+static const struct bpn_wl_message bpn_zwp_locked_pointer_requests[] = {
+    { "destroy", "", bpn_xdg_null_types },
+    { "set_cursor_position_hint", "ff", bpn_xdg_null_types },
+    { "set_region", "?o", bpn_xdg_null_types },
+};
+
+static const struct bpn_wl_message bpn_zwp_locked_pointer_events[] = {
+    { "locked", "", bpn_xdg_null_types },
+    { "unlocked", "", bpn_xdg_null_types },
+};
+
+static const struct bpn_wl_interface bpn_zwp_locked_pointer_v1_interface = {
+    "zwp_locked_pointer_v1", 1,
+    3, bpn_zwp_locked_pointer_requests,
+    2, bpn_zwp_locked_pointer_events,
+};
+
+/* zwp_relative_pointer_manager_v1 / zwp_relative_pointer_v1 protocol interfaces */
+static const struct bpn_wl_message bpn_zwp_rel_mgr_requests[] = {
+    { "destroy", "", bpn_xdg_null_types },
+    { "get_relative_pointer", "no", bpn_get_rel_pointer_types },
+};
+
+static const struct bpn_wl_interface bpn_zwp_relative_pointer_manager_v1_interface = {
+    "zwp_relative_pointer_manager_v1", 1,
+    2, bpn_zwp_rel_mgr_requests,
+    0, NULL,
+};
+
+static const struct bpn_wl_message bpn_zwp_rel_ptr_requests[] = {
+    { "destroy", "", bpn_xdg_null_types },
+};
+
+static const struct bpn_wl_message bpn_zwp_rel_ptr_events[] = {
+    { "relative_motion", "uuffff", bpn_xdg_null_types },
+};
+
+static const struct bpn_wl_interface bpn_zwp_relative_pointer_v1_interface = {
+    "zwp_relative_pointer_v1", 1,
+    1, bpn_zwp_rel_ptr_requests,
+    1, bpn_zwp_rel_ptr_events,
+};
+
 #define BPN_LOAD_SYM(lib_h, dst, name) do { \
     void *_sym = dlsym((lib_h), (name)); \
     if (!_sym) return 0; \
@@ -244,6 +320,9 @@ static int bpn_wl_load_api(BpnWlApi *api) {
     }
 
     bpn_xdg_get_surface_types[1] = api->wl_surface_interface;
+    bpn_lock_pointer_types[1] = api->wl_surface_interface;
+    bpn_lock_pointer_types[2] = api->wl_pointer_interface;
+    bpn_get_rel_pointer_types[1] = api->wl_pointer_interface;
     return 1;
 }
 
@@ -273,6 +352,10 @@ typedef struct BpnWindow {
     struct bpn_wl_proxy *wl_seat;
     struct bpn_wl_proxy *wl_keyboard;
     struct bpn_wl_proxy *wl_pointer;
+    struct bpn_wl_proxy *wl_ptr_constraints;
+    struct bpn_wl_proxy *wl_locked_ptr;
+    struct bpn_wl_proxy *wl_rel_ptr_mgr;
+    struct bpn_wl_proxy *wl_rel_ptr;
     uint32_t wl_pointer_enter_serial;
     uint32_t wl_configured;
     int32_t wl_pending_w;
@@ -285,24 +368,49 @@ typedef struct BpnWindow {
 #elif defined(_WIN32)
     HINSTANCE hinstance;
     HWND hwnd;
+    WINDOWPLACEMENT saved_placement;
+    DWORD saved_style;
+    int raw_input_registered;
+    int cursor_hidden_by_us;
 #endif
     uint32_t width;
     uint32_t height;
+    float scale_factor;
     uint64_t keys_mask;
+    uint64_t hid_words[4];
     float mouse_x;
     float mouse_y;
     float mouse_dx;
     float mouse_dy;
     float scroll_delta;
+    float scroll_x;
     float last_raw_x;
     float last_raw_y;
     uint32_t has_last_raw;
     uint32_t cursor_grabbed;
+    uint32_t cursor_visible;
+    uint32_t fullscreen;
     uint32_t ignore_next_warp;
     uint32_t mouse_buttons;
     uint32_t should_close;
     uint32_t resized;
+    uint8_t text_buf[BPN_TEXT_BUF_CAP];
+    uint32_t text_len;
 } BpnWindow;
+
+#if defined(__linux__) || defined(_WIN32)
+static void bpn_text_append(BpnWindow *w, const uint8_t *bytes, size_t len) {
+    if (!w || !bytes || len == 0u) return;
+    if (w->text_len + (uint32_t)len > BPN_TEXT_BUF_CAP) return;
+    memcpy(w->text_buf + w->text_len, bytes, len);
+    w->text_len += (uint32_t)len;
+}
+#endif
+
+#ifndef _WIN32
+static uint8_t g_fallback_clipboard[BPN_CLIPBOARD_CAP];
+static uint32_t g_fallback_clipboard_len = 0u;
+#endif
 
 /* ============================================================================
  * Linux key mapping + Wayland listeners
@@ -344,39 +452,175 @@ static uint64_t map_x11_keysym(KeySym ks) {
     }
 }
 
+static uint8_t map_x11_keysym_hid(KeySym ks) {
+    if (ks >= XK_a && ks <= XK_z) return (uint8_t)(4 + (ks - XK_a));
+    if (ks >= XK_A && ks <= XK_Z) return (uint8_t)(4 + (ks - XK_A));
+    if (ks >= XK_1 && ks <= XK_9) return (uint8_t)(30 + (ks - XK_1));
+    if (ks == XK_0) return 39u;
+    if (ks >= XK_F1 && ks <= XK_F12) return (uint8_t)(58 + (ks - XK_F1));
+    switch (ks) {
+        case XK_Return: return 40u;
+        case XK_Escape: return 41u;
+        case XK_BackSpace: return 42u;
+        case XK_Tab: return 43u;
+        case XK_space: return 44u;
+        case XK_minus: return 45u;
+        case XK_equal: return 46u;
+        case XK_bracketleft: return 47u;
+        case XK_bracketright: return 48u;
+        case XK_backslash: return 49u;
+        case XK_semicolon: return 51u;
+        case XK_apostrophe: return 52u;
+        case XK_grave: return 53u;
+        case XK_comma: return 54u;
+        case XK_period: return 55u;
+        case XK_slash: return 56u;
+        case XK_Caps_Lock: return 57u;
+        case XK_Insert: return 73u;
+        case XK_Home: return 74u;
+        case XK_Page_Up: return 75u;
+        case XK_Delete: return 76u;
+        case XK_End: return 77u;
+        case XK_Page_Down: return 78u;
+        case XK_Right: return 79u;
+        case XK_Left: return 80u;
+        case XK_Down: return 81u;
+        case XK_Up: return 82u;
+        case XK_Control_L: return 224u;
+        case XK_Shift_L: return 225u;
+        case XK_Alt_L: return 226u;
+        case XK_Super_L: return 227u;
+        case XK_Control_R: return 228u;
+        case XK_Shift_R: return 229u;
+        case XK_Alt_R: return 230u;
+        case XK_Super_R: return 231u;
+        default: return 0u;
+    }
+}
+
 /* Linux evdev / input-event-codes keycodes delivered by wl_keyboard::key */
 static uint64_t map_linux_keycode(uint32_t key) {
     switch (key) {
-        case 17u:  return BPN_BIT_W;      /* KEY_W */
-        case 31u:  return BPN_BIT_S;      /* KEY_S */
-        case 30u:  return BPN_BIT_A;      /* KEY_A */
-        case 32u:  return BPN_BIT_D;      /* KEY_D */
-        case 103u: return BPN_BIT_UP;     /* KEY_UP */
-        case 108u: return BPN_BIT_DOWN;   /* KEY_DOWN */
-        case 105u: return BPN_BIT_LEFT;   /* KEY_LEFT */
-        case 106u: return BPN_BIT_RIGHT;  /* KEY_RIGHT */
-        case 57u:  return BPN_BIT_SPACE;  /* KEY_SPACE */
-        case 42u:  case 54u: return BPN_BIT_LSHIFT; /* KEY_LEFTSHIFT / RIGHTSHIFT */
-        case 29u:  case 97u: return BPN_BIT_LCTRL;  /* KEY_LEFTCTRL / RIGHTCTRL */
-        case 28u:  return BPN_BIT_ENTER;  /* KEY_ENTER */
-        case 1u:   return BPN_BIT_ESC;    /* KEY_ESC */
-        case 15u:  return BPN_BIT_TAB;    /* KEY_TAB */
-        case 36u:  case 33u: return BPN_BIT_J;      /* KEY_J / KEY_F */
-        case 37u:  return BPN_BIT_K;      /* KEY_K */
-        case 18u:  return BPN_BIT_E;      /* KEY_E */
-        case 25u:  return BPN_BIT_P;      /* KEY_P */
-        case 46u:  return BPN_BIT_C;      /* KEY_C */
-        case 48u:  return BPN_BIT_B;      /* KEY_B */
-        case 34u:  return BPN_BIT_G;      /* KEY_G */
-        case 50u:  return BPN_BIT_M;      /* KEY_M */
-        case 2u:   return BPN_BIT_1;      /* KEY_1 */
-        case 3u:   return BPN_BIT_2;      /* KEY_2 */
-        case 4u:   return BPN_BIT_3;      /* KEY_3 */
-        case 5u:   return BPN_BIT_4;      /* KEY_4 */
-        case 6u:   return BPN_BIT_5;      /* KEY_5 */
-        case 16u:  return BPN_BIT_Q;      /* KEY_Q */
-        case 19u:  return BPN_BIT_R;      /* KEY_R */
+        case 17u:  return BPN_BIT_W;
+        case 31u:  return BPN_BIT_S;
+        case 30u:  return BPN_BIT_A;
+        case 32u:  return BPN_BIT_D;
+        case 103u: return BPN_BIT_UP;
+        case 108u: return BPN_BIT_DOWN;
+        case 105u: return BPN_BIT_LEFT;
+        case 106u: return BPN_BIT_RIGHT;
+        case 57u:  return BPN_BIT_SPACE;
+        case 42u:  case 54u: return BPN_BIT_LSHIFT;
+        case 29u:  case 97u: return BPN_BIT_LCTRL;
+        case 28u:  return BPN_BIT_ENTER;
+        case 1u:   return BPN_BIT_ESC;
+        case 15u:  return BPN_BIT_TAB;
+        case 36u:  case 33u: return BPN_BIT_J;
+        case 37u:  return BPN_BIT_K;
+        case 18u:  return BPN_BIT_E;
+        case 25u:  return BPN_BIT_P;
+        case 46u:  return BPN_BIT_C;
+        case 48u:  return BPN_BIT_B;
+        case 34u:  return BPN_BIT_G;
+        case 50u:  return BPN_BIT_M;
+        case 2u:   return BPN_BIT_1;
+        case 3u:   return BPN_BIT_2;
+        case 4u:   return BPN_BIT_3;
+        case 5u:   return BPN_BIT_4;
+        case 6u:   return BPN_BIT_5;
+        case 16u:  return BPN_BIT_Q;
+        case 19u:  return BPN_BIT_R;
         default:   return 0ULL;
+    }
+}
+
+/* Maps Linux evdev keycodes (input-event-codes.h) to USB HID Usage Page 0x07. */
+static uint8_t map_linux_keycode_hid(uint32_t key) {
+    switch (key) {
+        case 30u: return 4u;   /* A */
+        case 48u: return 5u;   /* B */
+        case 46u: return 6u;   /* C */
+        case 32u: return 7u;   /* D */
+        case 18u: return 8u;   /* E */
+        case 33u: return 9u;   /* F */
+        case 34u: return 10u;  /* G */
+        case 35u: return 11u;  /* H */
+        case 23u: return 12u;  /* I */
+        case 36u: return 13u;  /* J */
+        case 37u: return 14u;  /* K */
+        case 38u: return 15u;  /* L */
+        case 50u: return 16u;  /* M */
+        case 49u: return 17u;  /* N */
+        case 24u: return 18u;  /* O */
+        case 25u: return 19u;  /* P */
+        case 16u: return 20u;  /* Q */
+        case 19u: return 21u;  /* R */
+        case 31u: return 22u;  /* S */
+        case 20u: return 23u;  /* T */
+        case 22u: return 24u;  /* U */
+        case 47u: return 25u;  /* V */
+        case 17u: return 26u;  /* W */
+        case 45u: return 27u;  /* X */
+        case 21u: return 28u;  /* Y */
+        case 44u: return 29u;  /* Z */
+        case 2u:  return 30u;  /* 1 */
+        case 3u:  return 31u;  /* 2 */
+        case 4u:  return 32u;  /* 3 */
+        case 5u:  return 33u;  /* 4 */
+        case 6u:  return 34u;  /* 5 */
+        case 7u:  return 35u;  /* 6 */
+        case 8u:  return 36u;  /* 7 */
+        case 9u:  return 37u;  /* 8 */
+        case 10u: return 38u;  /* 9 */
+        case 11u: return 39u;  /* 0 */
+        case 28u: return 40u;  /* Enter */
+        case 1u:  return 41u;  /* Esc */
+        case 14u: return 42u;  /* Backspace */
+        case 15u: return 43u;  /* Tab */
+        case 57u: return 44u;  /* Space */
+        case 12u: return 45u;  /* - */
+        case 13u: return 46u;  /* = */
+        case 26u: return 47u;  /* [ */
+        case 27u: return 48u;  /* ] */
+        case 43u: return 49u;  /* \ */
+        case 39u: return 51u;  /* ; */
+        case 40u: return 52u;  /* ' */
+        case 41u: return 53u;  /* ` */
+        case 51u: return 54u;  /* , */
+        case 52u: return 55u;  /* . */
+        case 53u: return 56u;  /* / */
+        case 58u: return 57u;  /* CapsLock */
+        case 59u: return 58u;  /* F1 */
+        case 60u: return 59u;  /* F2 */
+        case 61u: return 60u;  /* F3 */
+        case 62u: return 61u;  /* F4 */
+        case 63u: return 62u;  /* F5 */
+        case 64u: return 63u;  /* F6 */
+        case 65u: return 64u;  /* F7 */
+        case 66u: return 65u;  /* F8 */
+        case 67u: return 66u;  /* F9 */
+        case 68u: return 67u;  /* F10 */
+        case 87u: return 68u;  /* F11 */
+        case 88u: return 69u;  /* F12 */
+        case 110u: return 73u; /* Insert */
+        case 102u: return 74u; /* Home */
+        case 104u: return 75u; /* PageUp */
+        case 111u: return 76u; /* Delete */
+        case 107u: return 77u; /* End */
+        case 109u: return 78u; /* PageDown */
+        case 106u: return 79u; /* Right */
+        case 105u: return 80u; /* Left */
+        case 108u: return 81u; /* Down */
+        case 103u: return 82u; /* Up */
+        case 29u:  return 224u; /* LCtrl */
+        case 42u:  return 225u; /* LShift */
+        case 56u:  return 226u; /* LAlt */
+        case 125u: return 227u; /* LMeta */
+        case 97u:  return 228u; /* RCtrl */
+        case 54u:  return 229u; /* RShift */
+        case 100u: return 230u; /* RAlt */
+        case 126u: return 231u; /* RMeta */
+        default: return 0u;
     }
 }
 
@@ -392,7 +636,10 @@ static void bpn_wl_kbd_enter(void *data, struct bpn_wl_proxy *kbd, uint32_t seri
 static void bpn_wl_kbd_leave(void *data, struct bpn_wl_proxy *kbd, uint32_t serial, struct bpn_wl_proxy *surf) {
     (void)kbd; (void)serial; (void)surf;
     BpnWindow *w = (BpnWindow *)data;
-    if (w) w->keys_mask = 0ULL;
+    if (w) {
+        w->keys_mask = 0ULL;
+        memset(w->hid_words, 0, sizeof(w->hid_words));
+    }
 }
 
 static void bpn_wl_kbd_key(void *data, struct bpn_wl_proxy *kbd, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state) {
@@ -403,6 +650,11 @@ static void bpn_wl_kbd_key(void *data, struct bpn_wl_proxy *kbd, uint32_t serial
     if (bit) {
         if (state != 0u) w->keys_mask |= bit;
         else w->keys_mask &= ~bit;
+    }
+    uint8_t hid = map_linux_keycode_hid(key);
+    if (hid) {
+        if (state != 0u) bpn_hid_set(w->hid_words, hid);
+        else bpn_hid_clear(w->hid_words, hid);
     }
 }
 
@@ -432,6 +684,39 @@ static const struct bpn_wl_keyboard_listener bpn_wl_kbd_listener = {
     bpn_wl_kbd_repeat_info,
 };
 
+static void bpn_wl_rel_motion(
+    void *data, struct bpn_wl_proxy *rp,
+    uint32_t utime_hi, uint32_t utime_lo,
+    bpn_wl_fixed_t dx, bpn_wl_fixed_t dy,
+    bpn_wl_fixed_t dx_unaccel, bpn_wl_fixed_t dy_unaccel) {
+    (void)rp; (void)utime_hi; (void)utime_lo; (void)dx; (void)dy;
+    BpnWindow *w = (BpnWindow *)data;
+    if (!w) return;
+    w->mouse_dx += (float)dx_unaccel / 256.0f;
+    w->mouse_dy += (float)dy_unaccel / 256.0f;
+}
+
+struct bpn_wl_rel_ptr_listener {
+    void (*relative_motion)(void *, struct bpn_wl_proxy *, uint32_t, uint32_t, bpn_wl_fixed_t, bpn_wl_fixed_t, bpn_wl_fixed_t, bpn_wl_fixed_t);
+};
+
+static const struct bpn_wl_rel_ptr_listener bpn_wl_rel_listener = {
+    bpn_wl_rel_motion,
+};
+
+static void bpn_wl_locked_on(void *data, struct bpn_wl_proxy *lp) { (void)data; (void)lp; }
+static void bpn_wl_locked_off(void *data, struct bpn_wl_proxy *lp) { (void)data; (void)lp; }
+
+struct bpn_wl_locked_ptr_listener {
+    void (*locked)(void *, struct bpn_wl_proxy *);
+    void (*unlocked)(void *, struct bpn_wl_proxy *);
+};
+
+static const struct bpn_wl_locked_ptr_listener bpn_wl_locked_listener = {
+    bpn_wl_locked_on,
+    bpn_wl_locked_off,
+};
+
 static void bpn_wl_ptr_enter(void *data, struct bpn_wl_proxy *ptr, uint32_t serial, struct bpn_wl_proxy *surf, bpn_wl_fixed_t sx, bpn_wl_fixed_t sy) {
     (void)ptr; (void)surf;
     BpnWindow *w = (BpnWindow *)data;
@@ -446,7 +731,7 @@ static void bpn_wl_ptr_enter(void *data, struct bpn_wl_proxy *ptr, uint32_t seri
         w->mouse_x = (rx / (float)w->width) * 2.0f - 1.0f;
         w->mouse_y = 1.0f - (ry / (float)w->height) * 2.0f;
     }
-    if (w->cursor_grabbed && w->wl_pointer) {
+    if ((w->cursor_grabbed || !w->cursor_visible) && w->wl_pointer) {
         w->wl.proxy_marshal(w->wl_pointer, 0u, serial, NULL, 0, 0);
     }
 }
@@ -467,7 +752,7 @@ static void bpn_wl_ptr_motion(void *data, struct bpn_wl_proxy *ptr, uint32_t tim
         w->mouse_x = (rx / (float)w->width) * 2.0f - 1.0f;
         w->mouse_y = 1.0f - (ry / (float)w->height) * 2.0f;
     }
-    if (w->has_last_raw) {
+    if (!w->wl_rel_ptr && w->has_last_raw) {
         w->mouse_dx += rx - w->last_raw_x;
         w->mouse_dy += ry - w->last_raw_y;
     }
@@ -480,13 +765,16 @@ static void bpn_wl_ptr_button(void *data, struct bpn_wl_proxy *ptr, uint32_t ser
     (void)ptr; (void)serial; (void)time_ms;
     BpnWindow *w = (BpnWindow *)data;
     if (!w) return;
-    /* BTN_LEFT = 0x110 (272), BTN_RIGHT = 0x111 (273) */
-    if (button == 0x110u) {
-        if (state != 0u) w->mouse_buttons |= 1u;
-        else w->mouse_buttons &= ~1u;
-    } else if (button == 0x111u) {
-        if (state != 0u) w->mouse_buttons |= 2u;
-        else w->mouse_buttons &= ~2u;
+    /* BTN_LEFT=0x110, BTN_RIGHT=0x111, BTN_MIDDLE=0x112, BTN_SIDE=0x113, BTN_EXTRA=0x114 */
+    uint32_t bit = 0u;
+    if (button == 0x110u) bit = 1u;
+    else if (button == 0x111u) bit = 2u;
+    else if (button == 0x112u) bit = 4u;
+    else if (button == 0x113u) bit = 8u;
+    else if (button == 0x114u) bit = 16u;
+    if (bit) {
+        if (state != 0u) w->mouse_buttons |= bit;
+        else w->mouse_buttons &= ~bit;
     }
 }
 
@@ -494,10 +782,12 @@ static void bpn_wl_ptr_axis(void *data, struct bpn_wl_proxy *ptr, uint32_t time_
     (void)ptr; (void)time_ms;
     BpnWindow *w = (BpnWindow *)data;
     if (!w) return;
+    float v = (float)value / 256.0f;
     if (axis == 0u) {
-        float v = (float)value / 256.0f;
         /* Wayland vertical scroll positive is downward; invert to match X11 up=+1 */
         w->scroll_delta -= v * 0.1f;
+    } else if (axis == 1u) {
+        w->scroll_x += v * 0.1f;
     }
 }
 
@@ -542,13 +832,22 @@ static const struct bpn_wl_pointer_listener bpn_wl_ptr_listener = {
 static void bpn_wl_seat_caps(void *data, struct bpn_wl_proxy *seat, uint32_t caps) {
     BpnWindow *w = (BpnWindow *)data;
     if (!w) return;
-    /* WL_SEAT_CAPABILITY_POINTER = 1, WL_SEAT_CAPABILITY_KEYBOARD = 2 */
     if ((caps & 1u) && !w->wl_pointer) {
         w->wl_pointer = w->wl.proxy_marshal_constructor(seat, 0u, w->wl.wl_pointer_interface, NULL);
         if (w->wl_pointer) {
             w->wl.proxy_add_listener(w->wl_pointer, (void (**)(void))&bpn_wl_ptr_listener, w);
         }
     } else if (!(caps & 1u) && w->wl_pointer) {
+        if (w->wl_rel_ptr) {
+            w->wl.proxy_marshal(w->wl_rel_ptr, 0u);
+            w->wl.proxy_destroy(w->wl_rel_ptr);
+            w->wl_rel_ptr = NULL;
+        }
+        if (w->wl_locked_ptr) {
+            w->wl.proxy_marshal(w->wl_locked_ptr, 0u);
+            w->wl.proxy_destroy(w->wl_locked_ptr);
+            w->wl_locked_ptr = NULL;
+        }
         w->wl.proxy_destroy(w->wl_pointer);
         w->wl_pointer = NULL;
     }
@@ -667,6 +966,12 @@ static void bpn_wl_reg_global(void *data, struct bpn_wl_proxy *reg, uint32_t nam
         if (w->wl_seat) {
             w->wl.proxy_add_listener(w->wl_seat, (void (**)(void))&bpn_wl_seat_listener, w);
         }
+    } else if (strcmp(iface, "zwp_pointer_constraints_v1") == 0 && !w->wl_ptr_constraints) {
+        w->wl_ptr_constraints = w->wl.proxy_marshal_constructor_versioned(
+            reg, 0u, &bpn_zwp_pointer_constraints_v1_interface, 1u, name, iface, 1u, NULL);
+    } else if (strcmp(iface, "zwp_relative_pointer_manager_v1") == 0 && !w->wl_rel_ptr_mgr) {
+        w->wl_rel_ptr_mgr = w->wl.proxy_marshal_constructor_versioned(
+            reg, 0u, &bpn_zwp_relative_pointer_manager_v1_interface, 1u, name, iface, 1u, NULL);
     }
 }
 
@@ -686,6 +991,26 @@ static const struct bpn_wl_registry_listener bpn_wl_reg_listener = {
 
 static void bpn_close_wayland(BpnWindow *w) {
     if (!w || !w->wl.lib) return;
+    if (w->wl_rel_ptr) {
+        w->wl.proxy_marshal(w->wl_rel_ptr, 0u);
+        w->wl.proxy_destroy(w->wl_rel_ptr);
+        w->wl_rel_ptr = NULL;
+    }
+    if (w->wl_locked_ptr) {
+        w->wl.proxy_marshal(w->wl_locked_ptr, 0u);
+        w->wl.proxy_destroy(w->wl_locked_ptr);
+        w->wl_locked_ptr = NULL;
+    }
+    if (w->wl_rel_ptr_mgr) {
+        w->wl.proxy_marshal(w->wl_rel_ptr_mgr, 0u);
+        w->wl.proxy_destroy(w->wl_rel_ptr_mgr);
+        w->wl_rel_ptr_mgr = NULL;
+    }
+    if (w->wl_ptr_constraints) {
+        w->wl.proxy_marshal(w->wl_ptr_constraints, 0u);
+        w->wl.proxy_destroy(w->wl_ptr_constraints);
+        w->wl_ptr_constraints = NULL;
+    }
     if (w->wl_keyboard) { w->wl.proxy_destroy(w->wl_keyboard); w->wl_keyboard = NULL; }
     if (w->wl_pointer) { w->wl.proxy_destroy(w->wl_pointer); w->wl_pointer = NULL; }
     if (w->wl_seat) { w->wl.proxy_destroy(w->wl_seat); w->wl_seat = NULL; }
@@ -737,6 +1062,8 @@ static BpnWindow *bpn_try_open_wayland(const char *title_buf, uint32_t width, ui
     w->backend_kind = BPN_BACKEND_WAYLAND;
     w->width = width;
     w->height = height;
+    w->scale_factor = 1.0f;
+    w->cursor_visible = 1u;
 
     w->wl_registry = w->wl.proxy_marshal_constructor(
         (struct bpn_wl_proxy *)w->wl_display, 1u, w->wl.wl_registry_interface, NULL);
@@ -907,12 +1234,76 @@ static uint64_t map_macos_keycode(unsigned short kc) {
     }
 }
 
+static uint8_t map_macos_keycode_hid(unsigned short kc) {
+    switch (kc) {
+        case 0x00u: return 4u;  case 0x0Bu: return 5u;  case 0x08u: return 6u;  case 0x02u: return 7u;
+        case 0x0Eu: return 8u;  case 0x03u: return 9u;  case 0x05u: return 10u; case 0x04u: return 11u;
+        case 0x22u: return 12u; case 0x26u: return 13u; case 0x28u: return 14u; case 0x25u: return 15u;
+        case 0x2Eu: return 16u; case 0x2Du: return 17u; case 0x1Fu: return 18u; case 0x23u: return 19u;
+        case 0x0Cu: return 20u; case 0x0Fu: return 21u; case 0x01u: return 22u; case 0x11u: return 23u;
+        case 0x20u: return 24u; case 0x09u: return 25u; case 0x0Du: return 26u; case 0x07u: return 27u;
+        case 0x10u: return 28u; case 0x06u: return 29u;
+        case 0x12u: return 30u; case 0x13u: return 31u; case 0x14u: return 32u; case 0x15u: return 33u;
+        case 0x17u: return 34u; case 0x16u: return 35u; case 0x1Au: return 36u; case 0x1Cu: return 37u;
+        case 0x19u: return 38u; case 0x1Du: return 39u;
+        case 0x24u: return 40u; case 0x35u: return 41u; case 0x33u: return 42u; case 0x30u: return 43u;
+        case 0x31u: return 44u;
+        case 0x7Cu: return 79u; case 0x7Bu: return 80u; case 0x7Du: return 81u; case 0x7Eu: return 82u;
+        case 0x3Bu: return 224u; case 0x38u: return 225u; case 0x3Au: return 226u; case 0x37u: return 227u;
+        case 0x3Eu: return 228u; case 0x3Cu: return 229u; case 0x3Du: return 230u; case 0x36u: return 231u;
+        default: return 0u;
+    }
+}
+
 #endif /* __APPLE__ */
 
 /* ============================================================================
  * Windows Win32 backend
  * ========================================================================== */
 #ifdef _WIN32
+
+static void bpn_win32_enable_dpi(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (!u32) return;
+    typedef BOOL (WINAPI *SetDpiCtxFn)(HANDLE);
+    SetDpiCtxFn set_ctx = (SetDpiCtxFn)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+    if (set_ctx) {
+        /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4 */
+        set_ctx((HANDLE)(intptr_t)-4);
+    } else {
+        typedef BOOL (WINAPI *SetDpiAwareFn)(void);
+        SetDpiAwareFn set_aware = (SetDpiAwareFn)GetProcAddress(u32, "SetProcessDPIAware");
+        if (set_aware) set_aware();
+    }
+}
+
+static float bpn_win32_window_scale(HWND hwnd) {
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (u32 && hwnd) {
+        typedef UINT (WINAPI *GetDpiFn)(HWND);
+        GetDpiFn get_dpi = (GetDpiFn)GetProcAddress(u32, "GetDpiForWindow");
+        if (get_dpi) {
+            UINT dpi = get_dpi(hwnd);
+            if (dpi >= 96u) return (float)dpi / 96.0f;
+        }
+    }
+    return 1.0f;
+}
+
+static void bpn_win32_sync_cursor(BpnWindow *w) {
+    if (!w) return;
+    int should_hide = (w->cursor_grabbed || !w->cursor_visible) ? 1 : 0;
+    if (should_hide && !w->cursor_hidden_by_us) {
+        ShowCursor(FALSE);
+        w->cursor_hidden_by_us = 1;
+    } else if (!should_hide && w->cursor_hidden_by_us) {
+        ShowCursor(TRUE);
+        w->cursor_hidden_by_us = 0;
+    }
+}
 
 static uint64_t map_win32_vk(WPARAM vk) {
     switch (vk) {
@@ -949,10 +1340,59 @@ static uint64_t map_win32_vk(WPARAM vk) {
     }
 }
 
+static uint8_t map_win32_vk_hid(WPARAM vk, LPARAM lp) {
+    if (vk >= 'A' && vk <= 'Z') return (uint8_t)(4 + (vk - 'A'));
+    if (vk >= '1' && vk <= '9') return (uint8_t)(30 + (vk - '1'));
+    if (vk == '0') return 39u;
+    if (vk >= VK_F1 && vk <= VK_F12) return (uint8_t)(58 + (vk - VK_F1));
+    int ext = (int)((lp >> 24) & 1);
+    switch (vk) {
+        case VK_RETURN: return ext ? 88u : 40u;
+        case VK_ESCAPE: return 41u;
+        case VK_BACK: return 42u;
+        case VK_TAB: return 43u;
+        case VK_SPACE: return 44u;
+        case VK_OEM_MINUS: return 45u;
+        case VK_OEM_PLUS: return 46u;
+        case VK_OEM_4: return 47u;
+        case VK_OEM_6: return 48u;
+        case VK_OEM_5: return 49u;
+        case VK_OEM_1: return 51u;
+        case VK_OEM_7: return 52u;
+        case VK_OEM_3: return 53u;
+        case VK_OEM_COMMA: return 54u;
+        case VK_OEM_PERIOD: return 55u;
+        case VK_OEM_2: return 56u;
+        case VK_CAPITAL: return 57u;
+        case VK_INSERT: return 73u;
+        case VK_HOME: return 74u;
+        case VK_PRIOR: return 75u;
+        case VK_DELETE: return 76u;
+        case VK_END: return 77u;
+        case VK_NEXT: return 78u;
+        case VK_RIGHT: return 79u;
+        case VK_LEFT: return 80u;
+        case VK_DOWN: return 81u;
+        case VK_UP: return 82u;
+        case VK_CONTROL: return ext ? 228u : 224u;
+        case VK_LCONTROL: return 224u;
+        case VK_RCONTROL: return 228u;
+        case VK_SHIFT: return (((lp >> 16) & 0xFF) == 0x36) ? 229u : 225u;
+        case VK_LSHIFT: return 225u;
+        case VK_RSHIFT: return 229u;
+        case VK_MENU: return ext ? 230u : 226u;
+        case VK_LMENU: return 226u;
+        case VK_RMENU: return 230u;
+        case VK_LWIN: return 227u;
+        case VK_RWIN: return 231u;
+        default: return 0u;
+    }
+}
+
 static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    BpnWindow *w = (BpnWindow *)(uintptr_t)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+    BpnWindow *w = (BpnWindow *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (!w) {
-        return DefWindowProcA(hwnd, msg, wp, lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
     switch (msg) {
         case WM_CLOSE:
@@ -961,9 +1401,15 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_DESTROY:
             w->should_close = 1u;
             return 0;
+        case WM_KILLFOCUS:
+            w->keys_mask = 0ULL;
+            memset(w->hid_words, 0, sizeof(w->hid_words));
+            w->mouse_buttons = 0u;
+            return 0;
         case WM_SIZE: {
             uint32_t nw = (uint32_t)(lp & 0xFFFFu);
             uint32_t nh = (uint32_t)((lp >> 16) & 0xFFFFu);
+            w->scale_factor = bpn_win32_window_scale(hwnd);
             if (nw > 0u && nh > 0u && (nw != w->width || nh != w->height)) {
                 w->width = nw;
                 w->height = nh;
@@ -975,14 +1421,45 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_SYSKEYDOWN: {
             uint64_t bit = map_win32_vk(wp);
             if (bit) w->keys_mask |= bit;
+            bpn_hid_set(w->hid_words, map_win32_vk_hid(wp, lp));
             return 0;
         }
         case WM_KEYUP:
         case WM_SYSKEYUP: {
             uint64_t bit = map_win32_vk(wp);
             if (bit) w->keys_mask &= ~bit;
+            bpn_hid_clear(w->hid_words, map_win32_vk_hid(wp, lp));
             return 0;
         }
+        case WM_CHAR: {
+            wchar_t ch = (wchar_t)wp;
+            if (ch >= 0x20 && ch != 0x7F) {
+                char utf8[8];
+                int n = WideCharToMultiByte(CP_UTF8, 0, &ch, 1, utf8, sizeof(utf8), NULL, NULL);
+                if (n > 0) bpn_text_append(w, (const uint8_t *)utf8, (size_t)n);
+            }
+            return 0;
+        }
+#ifdef WM_INPUT
+        case WM_INPUT: {
+            if (w->cursor_grabbed && w->raw_input_registered) {
+                UINT sz = 0;
+                if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, NULL, &sz, sizeof(RAWINPUTHEADER)) == 0 &&
+                    sz > 0 && sz <= 128) {
+                    uint8_t raw_buf[128];
+                    if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, raw_buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
+                        const RAWINPUT *ri = (const RAWINPUT *)raw_buf;
+                        if (ri->header.dwType == RIM_TYPEMOUSE &&
+                            !(ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+                            w->mouse_dx += (float)ri->data.mouse.lLastX;
+                            w->mouse_dy += (float)ri->data.mouse.lLastY;
+                        }
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+#endif
         case WM_MOUSEMOVE: {
             int ix = (int)(short)(lp & 0xFFFFu);
             int iy = (int)(short)((lp >> 16) & 0xFFFFu);
@@ -993,19 +1470,21 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 w->mouse_y = 1.0f - (ry / (float)w->height) * 2.0f;
             }
             if (w->cursor_grabbed) {
-                float cx = (float)(w->width / 2u);
-                float cy = (float)(w->height / 2u);
-                if (w->ignore_next_warp && ix == (int)cx && iy == (int)cy) {
-                    w->ignore_next_warp = 0u;
-                } else {
-                    w->mouse_dx += rx - cx;
-                    w->mouse_dy += ry - cy;
-                    POINT pt;
-                    pt.x = (LONG)cx;
-                    pt.y = (LONG)cy;
-                    ClientToScreen(hwnd, &pt);
-                    SetCursorPos(pt.x, pt.y);
-                    w->ignore_next_warp = 1u;
+                if (!w->raw_input_registered) {
+                    float cx = (float)(w->width / 2u);
+                    float cy = (float)(w->height / 2u);
+                    if (w->ignore_next_warp && ix == (int)cx && iy == (int)cy) {
+                        w->ignore_next_warp = 0u;
+                    } else {
+                        w->mouse_dx += rx - cx;
+                        w->mouse_dy += ry - cy;
+                        POINT pt;
+                        pt.x = (LONG)cx;
+                        pt.y = (LONG)cy;
+                        ClientToScreen(hwnd, &pt);
+                        SetCursorPos(pt.x, pt.y);
+                        w->ignore_next_warp = 1u;
+                    }
                 }
             } else {
                 if (w->has_last_raw) {
@@ -1022,13 +1501,34 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_LBUTTONUP:   w->mouse_buttons &= ~1u; return 0;
         case WM_RBUTTONDOWN: w->mouse_buttons |= 2u; return 0;
         case WM_RBUTTONUP:   w->mouse_buttons &= ~2u; return 0;
+        case WM_MBUTTONDOWN: w->mouse_buttons |= 4u; return 0;
+        case WM_MBUTTONUP:   w->mouse_buttons &= ~4u; return 0;
+        case WM_XBUTTONDOWN: {
+            WORD xb = HIWORD(wp);
+            if (xb == XBUTTON1) w->mouse_buttons |= 8u;
+            else if (xb == XBUTTON2) w->mouse_buttons |= 16u;
+            return TRUE;
+        }
+        case WM_XBUTTONUP: {
+            WORD xb = HIWORD(wp);
+            if (xb == XBUTTON1) w->mouse_buttons &= ~8u;
+            else if (xb == XBUTTON2) w->mouse_buttons &= ~16u;
+            return TRUE;
+        }
         case WM_MOUSEWHEEL: {
             short delta = (short)((wp >> 16) & 0xFFFFu);
             w->scroll_delta += (float)delta / 120.0f;
             return 0;
         }
+#ifdef WM_MOUSEHWHEEL
+        case WM_MOUSEHWHEEL: {
+            short delta = (short)((wp >> 16) & 0xFFFFu);
+            w->scroll_x += (float)delta / 120.0f;
+            return 0;
+        }
+#endif
         default:
-            return DefWindowProcA(hwnd, msg, wp, lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
     }
 }
 
@@ -1045,13 +1545,11 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     title_buf[n] = '\0';
 
 #ifdef __linux__
-    /* Prefer Wayland when WAYLAND_DISPLAY is set and libwayland-client is available. */
     BpnWindow *wl_win = bpn_try_open_wayland(title_buf, width, height);
     if (wl_win) {
         return (uint64_t)(uintptr_t)wl_win;
     }
 
-    /* Fall back cleanly to X11 when DISPLAY is available. */
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) return 0;
 
@@ -1070,7 +1568,7 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
     XSelectInput(dpy, win,
-        ExposureMask | StructureNotifyMask |
+        ExposureMask | StructureNotifyMask | FocusChangeMask |
         KeyPressMask | KeyReleaseMask |
         ButtonPressMask | ButtonReleaseMask | PointerMotionMask);
     XMapWindow(dpy, win);
@@ -1088,6 +1586,8 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     w->wm_delete = wm_delete;
     w->width = width;
     w->height = height;
+    w->scale_factor = 1.0f;
+    w->cursor_visible = 1u;
     return (uint64_t)(uintptr_t)w;
 
 #elif defined(__APPLE__)
@@ -1102,13 +1602,12 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     ((signed char (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0L);
 
     BpnNSRect rect = { { 100.0, 100.0 }, { (double)width, (double)height } };
-    /* Titled (1) | Closable (2) | Miniaturizable (4) | Resizable (8) = 15 */
     unsigned long style = 15UL;
     id raw_win = bpn_msg_id((id)cls_win, "alloc");
     id ns_win = ((id (*)(id, SEL, BpnNSRect, unsigned long, unsigned long, signed char))objc_msgSend)(
         raw_win,
         sel_registerName("initWithContentRect:styleMask:backing:defer:"),
-        rect, style, 2UL /* NSBackingStoreBuffered */, 0);
+        rect, style, 2UL, 0);
     if (!ns_win) return 0;
 
     bpn_msg_void_bool(ns_win, "setReleasedWhenClosed:", 0);
@@ -1141,24 +1640,35 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     w->metal_layer = layer;
     w->width = width;
     w->height = height;
+    w->scale_factor = (float)bpn_msg_double(ns_win, "backingScaleFactor");
+    if (w->scale_factor < 1.0f) w->scale_factor = 1.0f;
+    w->cursor_visible = 1u;
     return (uint64_t)(uintptr_t)w;
 
 #elif defined(_WIN32)
-    HINSTANCE hinst = GetModuleHandleA(NULL);
-    WNDCLASSA wc;
+    bpn_win32_enable_dpi();
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = bpn_win32_wndproc;
     wc.hInstance = hinst;
-    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
-    wc.lpszClassName = "BloodyPlatformWindow";
-    RegisterClassA(&wc);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.lpszClassName = L"BloodyPlatformWindowW";
+    RegisterClassW(&wc);
+
+    wchar_t wtitle[256];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, title_buf, -1, wtitle, 256);
+    if (wn <= 0) {
+        wtitle[0] = L'B'; wtitle[1] = L'l'; wtitle[2] = L'o';
+        wtitle[3] = L'o'; wtitle[4] = L'd'; wtitle[5] = L'y'; wtitle[6] = L'\0';
+    }
 
     DWORD style = WS_OVERLAPPEDWINDOW;
     RECT rc = { 0, 0, (LONG)width, (LONG)height };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
-    HWND hwnd = CreateWindowExA(
-        0, wc.lpszClassName, title_buf, style,
+    HWND hwnd = CreateWindowExW(
+        0, wc.lpszClassName, wtitle, style,
         CW_USEDEFAULT, CW_USEDEFAULT,
         rc.right - rc.left, rc.bottom - rc.top,
         NULL, NULL, hinst, NULL);
@@ -1174,7 +1684,22 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     w->hwnd = hwnd;
     w->width = width;
     w->height = height;
-    SetWindowLongPtrA(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)w);
+    w->scale_factor = bpn_win32_window_scale(hwnd);
+    w->cursor_visible = 1u;
+    w->saved_placement.length = sizeof(WINDOWPLACEMENT);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)w);
+
+#ifdef WM_INPUT
+    RAWINPUTDEVICE rid;
+    rid.usUsagePage = 0x01; /* HID_USAGE_PAGE_GENERIC */
+    rid.usUsage = 0x02;     /* HID_USAGE_GENERIC_MOUSE */
+    rid.dwFlags = 0;
+    rid.hwndTarget = hwnd;
+    if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+        w->raw_input_registered = 1;
+    }
+#endif
+
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     return (uint64_t)(uintptr_t)w;
@@ -1207,12 +1732,12 @@ void bpn_window_close(uint64_t win_h) {
         bpn_msg_void(w->ns_window, "release");
     }
 #elif defined(_WIN32)
-    if (w->cursor_grabbed) {
-        ClipCursor(NULL);
-        ShowCursor(TRUE);
-    }
+    w->cursor_grabbed = 0u;
+    w->cursor_visible = 1u;
+    bpn_win32_sync_cursor(w);
+    ClipCursor(NULL);
     if (w->hwnd) {
-        SetWindowLongPtrA(w->hwnd, GWLP_USERDATA, 0);
+        SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, 0);
         DestroyWindow(w->hwnd);
     }
 #endif
@@ -1226,6 +1751,7 @@ uint32_t bpn_window_poll(uint64_t win_h) {
     w->mouse_dx = 0.0f;
     w->mouse_dy = 0.0f;
     w->scroll_delta = 0.0f;
+    w->scroll_x = 0.0f;
 
 #ifdef __linux__
     if (w->backend_kind == BPN_BACKEND_WAYLAND && w->wl_display) {
@@ -1251,6 +1777,10 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 if ((Atom)ev.xclient.data.l[0] == w->wm_delete) {
                     w->should_close = 1u;
                 }
+            } else if (ev.type == FocusOut) {
+                w->keys_mask = 0ULL;
+                memset(w->hid_words, 0, sizeof(w->hid_words));
+                w->mouse_buttons = 0u;
             } else if (ev.type == ConfigureNotify) {
                 uint32_t nw = (uint32_t)ev.xconfigure.width;
                 uint32_t nh = (uint32_t)ev.xconfigure.height;
@@ -1262,9 +1792,17 @@ uint32_t bpn_window_poll(uint64_t win_h) {
             } else if (ev.type == KeyPress) {
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
                 w->keys_mask |= map_x11_keysym(ks);
+                bpn_hid_set(w->hid_words, map_x11_keysym_hid(ks));
+                char txt[16];
+                KeySym txt_ks = NoSymbol;
+                int n = XLookupString(&ev.xkey, txt, (int)sizeof(txt), &txt_ks, NULL);
+                if (n > 0 && (unsigned char)txt[0] >= 0x20u && (unsigned char)txt[0] != 0x7Fu) {
+                    bpn_text_append(w, (const uint8_t *)txt, (size_t)n);
+                }
             } else if (ev.type == KeyRelease) {
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
                 w->keys_mask &= ~map_x11_keysym(ks);
+                bpn_hid_clear(w->hid_words, map_x11_keysym_hid(ks));
             } else if (ev.type == MotionNotify) {
                 float rx = (float)ev.xmotion.x;
                 float ry = (float)ev.xmotion.y;
@@ -1276,7 +1814,6 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                     float cx = (float)w->width * 0.5f;
                     float cy = (float)w->height * 0.5f;
                     if (w->ignore_next_warp && rx == cx && ry == cy) {
-                        /* Synthetic event from our own warp back to center. */
                         w->ignore_next_warp = 0u;
                     } else {
                         w->mouse_dx += rx - cx;
@@ -1295,12 +1832,20 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 }
             } else if (ev.type == ButtonPress) {
                 if (ev.xbutton.button == 1) w->mouse_buttons |= 1u;
+                if (ev.xbutton.button == 2) w->mouse_buttons |= 4u;
                 if (ev.xbutton.button == 3) w->mouse_buttons |= 2u;
                 if (ev.xbutton.button == 4) w->scroll_delta += 1.0f;
                 if (ev.xbutton.button == 5) w->scroll_delta -= 1.0f;
+                if (ev.xbutton.button == 6) w->scroll_x -= 1.0f;
+                if (ev.xbutton.button == 7) w->scroll_x += 1.0f;
+                if (ev.xbutton.button == 8) w->mouse_buttons |= 8u;
+                if (ev.xbutton.button == 9) w->mouse_buttons |= 16u;
             } else if (ev.type == ButtonRelease) {
                 if (ev.xbutton.button == 1) w->mouse_buttons &= ~1u;
+                if (ev.xbutton.button == 2) w->mouse_buttons &= ~4u;
                 if (ev.xbutton.button == 3) w->mouse_buttons &= ~2u;
+                if (ev.xbutton.button == 8) w->mouse_buttons &= ~8u;
+                if (ev.xbutton.button == 9) w->mouse_buttons &= ~16u;
             }
         }
     }
@@ -1317,27 +1862,29 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 ~0ULL, (id)0, mode, 1);
             if (!ev) break;
             unsigned long etype = bpn_msg_ulong(ev, "type");
-            if (etype == 10UL) { /* NSEventTypeKeyDown */
+            if (etype == 10UL) {
                 unsigned short kc = bpn_msg_ushort(ev, "keyCode");
                 w->keys_mask |= map_macos_keycode(kc);
-            } else if (etype == 11UL) { /* NSEventTypeKeyUp */
+                bpn_hid_set(w->hid_words, map_macos_keycode_hid(kc));
+            } else if (etype == 11UL) {
                 unsigned short kc = bpn_msg_ushort(ev, "keyCode");
                 w->keys_mask &= ~map_macos_keycode(kc);
-            } else if (etype == 12UL) { /* NSEventTypeFlagsChanged */
+                bpn_hid_clear(w->hid_words, map_macos_keycode_hid(kc));
+            } else if (etype == 12UL) {
                 unsigned long flags = bpn_msg_ulong(ev, "modifierFlags");
-                if (flags & (1UL << 17)) w->keys_mask |= BPN_BIT_LSHIFT;
-                else w->keys_mask &= ~BPN_BIT_LSHIFT;
-                if (flags & (1UL << 18)) w->keys_mask |= BPN_BIT_LCTRL;
-                else w->keys_mask &= ~BPN_BIT_LCTRL;
-            } else if (etype == 1UL) { /* LeftMouseDown */
+                if (flags & (1UL << 17)) { w->keys_mask |= BPN_BIT_LSHIFT; bpn_hid_set(w->hid_words, 225u); }
+                else { w->keys_mask &= ~BPN_BIT_LSHIFT; bpn_hid_clear(w->hid_words, 225u); }
+                if (flags & (1UL << 18)) { w->keys_mask |= BPN_BIT_LCTRL; bpn_hid_set(w->hid_words, 224u); }
+                else { w->keys_mask &= ~BPN_BIT_LCTRL; bpn_hid_clear(w->hid_words, 224u); }
+            } else if (etype == 1UL) {
                 w->mouse_buttons |= 1u;
-            } else if (etype == 2UL) { /* LeftMouseUp */
+            } else if (etype == 2UL) {
                 w->mouse_buttons &= ~1u;
-            } else if (etype == 3UL) { /* RightMouseDown */
+            } else if (etype == 3UL) {
                 w->mouse_buttons |= 2u;
-            } else if (etype == 4UL) { /* RightMouseUp */
+            } else if (etype == 4UL) {
                 w->mouse_buttons &= ~2u;
-            } else if (etype == 5UL || etype == 6UL || etype == 7UL) { /* MouseMoved / Dragged */
+            } else if (etype == 5UL || etype == 6UL || etype == 7UL) {
                 BpnNSPoint pt = bpn_msg_point(ev, "locationInWindow");
                 if (w->width > 0u && w->height > 0u) {
                     w->mouse_x = ((float)pt.x / (float)w->width) * 2.0f - 1.0f;
@@ -1345,8 +1892,9 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 }
                 w->mouse_dx += (float)bpn_msg_double(ev, "deltaX");
                 w->mouse_dy += (float)bpn_msg_double(ev, "deltaY");
-            } else if (etype == 22UL) { /* ScrollWheel */
+            } else if (etype == 22UL) {
                 w->scroll_delta += (float)bpn_msg_double(ev, "scrollingDeltaY");
+                w->scroll_x += (float)bpn_msg_double(ev, "scrollingDeltaX");
             }
             if (etype != 10UL && etype != 11UL) {
                 bpn_msg_void_id(w->ns_app, "sendEvent:", ev);
@@ -1371,12 +1919,12 @@ uint32_t bpn_window_poll(uint64_t win_h) {
 #elif defined(_WIN32)
     if (w->hwnd) {
         MSG msg;
-        while (PeekMessageA(&msg, w->hwnd, 0, 0, PM_REMOVE)) {
+        while (PeekMessageW(&msg, w->hwnd, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 w->should_close = 1u;
             } else {
                 TranslateMessage(&msg);
-                DispatchMessageA(&msg);
+                DispatchMessageW(&msg);
             }
         }
     }
@@ -1422,8 +1970,13 @@ uint64_t bpn_window_handle_b(uint64_t win_h) {
 }
 
 uint64_t bpn_window_metal_layer(uint64_t win_h) {
+#ifdef __APPLE__
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return w ? (uint64_t)(uintptr_t)w->metal_layer : 0u;
+#else
     (void)win_h;
     return 0u;
+#endif
 }
 
 uint64_t bpn_window_x11_display(uint64_t win_h) {
@@ -1457,6 +2010,12 @@ uint32_t bpn_window_height(uint64_t win_h) {
 uint64_t bpn_window_keys_mask(uint64_t win_h) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
     return w ? w->keys_mask : 0u;
+}
+
+uint64_t bpn_window_hid_word(uint64_t win_h, uint32_t word_idx) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w || word_idx >= 4u) return 0u;
+    return w->hid_words[word_idx];
 }
 
 float bpn_window_mouse_x(uint64_t win_h) {
@@ -1494,15 +2053,193 @@ float bpn_window_scroll_delta(uint64_t win_h) {
     return w ? w->scroll_delta : 0.0f;
 }
 
+float bpn_window_scroll_x(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return w ? w->scroll_x : 0.0f;
+}
+
+float bpn_window_scale_factor(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return (w && w->scale_factor > 0.0f) ? w->scale_factor : 1.0f;
+}
+
+uint32_t bpn_window_poll_text(uint64_t win_h, uint8_t *dst, size_t dst_len) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w || w->text_len == 0u) return 0u;
+    uint32_t n = w->text_len;
+    if (dst && dst_len > 0u) {
+        if ((size_t)n > dst_len) n = (uint32_t)dst_len;
+        memcpy(dst, w->text_buf, n);
+    } else {
+        n = 0u;
+    }
+    w->text_len = 0u;
+    return n;
+}
+
+void bpn_window_set_title(uint64_t win_h, const uint8_t *title, size_t len) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w || !title) return;
+    char buf[256];
+    size_t n = len < 255u ? len : 255u;
+    if (n > 0u) memcpy(buf, title, n);
+    buf[n] = '\0';
+#ifdef __linux__
+    if (w->backend_kind == BPN_BACKEND_WAYLAND && w->xdg_toplevel) {
+        w->wl.proxy_marshal(w->xdg_toplevel, 2u, buf);
+        w->wl.display_flush(w->wl_display);
+    } else if (w->backend_kind == BPN_BACKEND_X11 && w->dpy && w->win) {
+        XStoreName(w->dpy, w->win, buf);
+        XFlush(w->dpy);
+    }
+#elif defined(__APPLE__)
+    if (w->ns_window) {
+        Class cls_str = objc_getClass("NSString");
+        id ns_title = ((id (*)(id, SEL, const char *))objc_msgSend)(
+            (id)cls_str, sel_registerName("stringWithUTF8String:"), buf);
+        if (ns_title) bpn_msg_void_id(w->ns_window, "setTitle:", ns_title);
+    }
+#elif defined(_WIN32)
+    if (w->hwnd) {
+        wchar_t wbuf[256];
+        if (MultiByteToWideChar(CP_UTF8, 0, buf, -1, wbuf, 256) > 0) {
+            SetWindowTextW(w->hwnd, wbuf);
+        }
+    }
+#endif
+}
+
+void bpn_window_set_fullscreen(uint64_t win_h, uint32_t fullscreen) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w) return;
+    uint32_t want = fullscreen ? 1u : 0u;
+    if (want == w->fullscreen) return;
+    w->fullscreen = want;
+#ifdef __linux__
+    if (w->backend_kind == BPN_BACKEND_WAYLAND && w->xdg_toplevel) {
+        if (want) w->wl.proxy_marshal(w->xdg_toplevel, 11u, NULL); /* set_fullscreen */
+        else w->wl.proxy_marshal(w->xdg_toplevel, 12u);            /* unset_fullscreen */
+        w->wl.display_flush(w->wl_display);
+    } else if (w->backend_kind == BPN_BACKEND_X11 && w->dpy && w->win) {
+        Atom wm_state = XInternAtom(w->dpy, "_NET_WM_STATE", False);
+        Atom fs_atom = XInternAtom(w->dpy, "_NET_WM_STATE_FULLSCREEN", False);
+        XEvent xev;
+        memset(&xev, 0, sizeof(xev));
+        xev.type = ClientMessage;
+        xev.xclient.window = w->win;
+        xev.xclient.message_type = wm_state;
+        xev.xclient.format = 32;
+        xev.xclient.data.l[0] = want ? 1 : 0; /* _NET_WM_STATE_ADD / REMOVE */
+        xev.xclient.data.l[1] = (long)fs_atom;
+        xev.xclient.data.l[2] = 0;
+        xev.xclient.data.l[3] = 1;
+        XSendEvent(w->dpy, DefaultRootWindow(w->dpy), False,
+                   SubstructureRedirectMask | SubstructureNotifyMask, &xev);
+        XFlush(w->dpy);
+    }
+#elif defined(__APPLE__)
+    if (w->ns_window) {
+        bpn_msg_void_id(w->ns_window, "toggleFullScreen:", (id)0);
+    }
+#elif defined(_WIN32)
+    if (w->hwnd) {
+        if (want) {
+            w->saved_style = (DWORD)GetWindowLongPtrW(w->hwnd, GWL_STYLE);
+            w->saved_placement.length = sizeof(WINDOWPLACEMENT);
+            GetWindowPlacement(w->hwnd, &w->saved_placement);
+            MONITORINFO mi;
+            memset(&mi, 0, sizeof(mi));
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+                SetWindowLongPtrW(w->hwnd, GWL_STYLE, (LONG_PTR)(w->saved_style & ~WS_OVERLAPPEDWINDOW));
+                SetWindowPos(
+                    w->hwnd, HWND_TOP,
+                    mi.rcMonitor.left, mi.rcMonitor.top,
+                    mi.rcMonitor.right - mi.rcMonitor.left,
+                    mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            }
+        } else {
+            SetWindowLongPtrW(w->hwnd, GWL_STYLE, (LONG_PTR)w->saved_style);
+            SetWindowPlacement(w->hwnd, &w->saved_placement);
+            SetWindowPos(
+                w->hwnd, NULL, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+    }
+#endif
+}
+
+void bpn_window_set_cursor_visible(uint64_t win_h, uint32_t visible) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w) return;
+    w->cursor_visible = visible ? 1u : 0u;
+#ifdef __linux__
+    if (w->backend_kind == BPN_BACKEND_WAYLAND && w->wl_pointer) {
+        if (!w->cursor_visible) {
+            w->wl.proxy_marshal(w->wl_pointer, 0u, w->wl_pointer_enter_serial, NULL, 0, 0);
+            w->wl.display_flush(w->wl_display);
+        }
+    } else if (w->backend_kind == BPN_BACKEND_X11 && w->dpy && w->win) {
+        if (!w->cursor_visible || w->cursor_grabbed) {
+            if (!w->blank_cursor) w->blank_cursor = bpn_make_blank_cursor(w->dpy, w->win);
+            if (w->blank_cursor) XDefineCursor(w->dpy, w->win, w->blank_cursor);
+        } else {
+            XUndefineCursor(w->dpy, w->win);
+        }
+        XFlush(w->dpy);
+    }
+#elif defined(__APPLE__)
+    if (!w->cursor_visible || w->cursor_grabbed) {
+        CGDisplayHideCursor(kCGDirectMainDisplay);
+    } else {
+        CGDisplayShowCursor(kCGDirectMainDisplay);
+    }
+#elif defined(_WIN32)
+    bpn_win32_sync_cursor(w);
+#endif
+}
+
 void bpn_window_set_cursor_grab(uint64_t win_h, uint32_t grabbed) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
     if (!w) return;
 #ifdef __linux__
     if (w->backend_kind == BPN_BACKEND_WAYLAND) {
         w->cursor_grabbed = grabbed ? 1u : 0u;
-        if (grabbed && w->wl_pointer) {
-            w->wl.proxy_marshal(w->wl_pointer, 0u, w->wl_pointer_enter_serial, NULL, 0, 0);
-            w->wl.display_flush(w->wl_display);
+        if (grabbed) {
+            if (w->wl_pointer) {
+                w->wl.proxy_marshal(w->wl_pointer, 0u, w->wl_pointer_enter_serial, NULL, 0, 0);
+                if (w->wl_ptr_constraints && w->wl_surface && !w->wl_locked_ptr) {
+                    /* lifetime = 2 (persistent) */
+                    w->wl_locked_ptr = w->wl.proxy_marshal_constructor(
+                        w->wl_ptr_constraints, 1u, &bpn_zwp_locked_pointer_v1_interface,
+                        NULL, w->wl_surface, w->wl_pointer, NULL, 2u);
+                    if (w->wl_locked_ptr) {
+                        w->wl.proxy_add_listener(w->wl_locked_ptr, (void (**)(void))&bpn_wl_locked_listener, w);
+                    }
+                }
+                if (w->wl_rel_ptr_mgr && !w->wl_rel_ptr) {
+                    w->wl_rel_ptr = w->wl.proxy_marshal_constructor(
+                        w->wl_rel_ptr_mgr, 1u, &bpn_zwp_relative_pointer_v1_interface,
+                        NULL, w->wl_pointer);
+                    if (w->wl_rel_ptr) {
+                        w->wl.proxy_add_listener(w->wl_rel_ptr, (void (**)(void))&bpn_wl_rel_listener, w);
+                    }
+                }
+                w->wl.display_flush(w->wl_display);
+            }
+        } else {
+            if (w->wl_rel_ptr) {
+                w->wl.proxy_marshal(w->wl_rel_ptr, 0u);
+                w->wl.proxy_destroy(w->wl_rel_ptr);
+                w->wl_rel_ptr = NULL;
+            }
+            if (w->wl_locked_ptr) {
+                w->wl.proxy_marshal(w->wl_locked_ptr, 0u);
+                w->wl.proxy_destroy(w->wl_locked_ptr);
+                w->wl_locked_ptr = NULL;
+            }
+            if (w->wl_display) w->wl.display_flush(w->wl_display);
         }
         return;
     }
@@ -1521,12 +2258,11 @@ void bpn_window_set_cursor_grab(uint64_t win_h, uint32_t grabbed) {
         int cx = (int)(w->width / 2u);
         int cy = (int)(w->height / 2u);
         XWarpPointer(w->dpy, None, w->win, 0, 0, 0, 0, cx, cy);
-        /* Skip the synthetic motion event produced by the warp above. */
         w->ignore_next_warp = 1u;
         XFlush(w->dpy);
     } else if (!grabbed && w->cursor_grabbed) {
         XUngrabPointer(w->dpy, CurrentTime);
-        XUndefineCursor(w->dpy, w->win);
+        if (w->cursor_visible) XUndefineCursor(w->dpy, w->win);
         w->cursor_grabbed = 0u;
         w->ignore_next_warp = 0u;
         w->has_last_raw = 0u;
@@ -1539,7 +2275,7 @@ void bpn_window_set_cursor_grab(uint64_t win_h, uint32_t grabbed) {
         w->cursor_grabbed = 1u;
     } else if (!grabbed && w->cursor_grabbed) {
         CGAssociateMouseAndMouseCursorPosition(true);
-        CGDisplayShowCursor(kCGDirectMainDisplay);
+        if (w->cursor_visible) CGDisplayShowCursor(kCGDirectMainDisplay);
         w->cursor_grabbed = 0u;
     }
 #elif defined(_WIN32)
@@ -1553,20 +2289,73 @@ void bpn_window_set_cursor_grab(uint64_t win_h, uint32_t grabbed) {
         ClientToScreen(w->hwnd, &br);
         RECT clip = { tl.x, tl.y, br.x, br.y };
         ClipCursor(&clip);
-        ShowCursor(FALSE);
         w->cursor_grabbed = 1u;
+        bpn_win32_sync_cursor(w);
         w->has_last_raw = 0u;
         POINT center = { (tl.x + br.x) / 2, (tl.y + br.y) / 2 };
         SetCursorPos(center.x, center.y);
         w->ignore_next_warp = 1u;
     } else if (!grabbed && w->cursor_grabbed) {
         ClipCursor(NULL);
-        ShowCursor(TRUE);
         w->cursor_grabbed = 0u;
+        bpn_win32_sync_cursor(w);
         w->ignore_next_warp = 0u;
         w->has_last_raw = 0u;
     }
 #else
     (void)grabbed;
+#endif
+}
+
+uint32_t bpn_clipboard_get(uint8_t *dst, size_t dst_len) {
+    if (!dst || dst_len == 0u) return 0u;
+#ifdef _WIN32
+    if (!OpenClipboard(NULL)) return 0u;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    uint32_t out_n = 0u;
+    if (h) {
+        const wchar_t *ws = (const wchar_t *)GlobalLock(h);
+        if (ws) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, (char *)dst, (int)dst_len, NULL, NULL);
+            if (n > 1) out_n = (uint32_t)(n - 1);
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out_n;
+#else
+    uint32_t n = g_fallback_clipboard_len;
+    if ((size_t)n > dst_len) n = (uint32_t)dst_len;
+    if (n > 0u) memcpy(dst, g_fallback_clipboard, n);
+    return n;
+#endif
+}
+
+uint32_t bpn_clipboard_set(const uint8_t *src, size_t src_len) {
+    if (!src) return 0u;
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)src_len, NULL, 0);
+    if (wlen < 0) return 0u;
+    if (!OpenClipboard(NULL)) return 0u;
+    EmptyClipboard();
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, ((size_t)wlen + 1u) * sizeof(wchar_t));
+    if (!hg) { CloseClipboard(); return 0u; }
+    wchar_t *ws = (wchar_t *)GlobalLock(hg);
+    if (!ws) { GlobalFree(hg); CloseClipboard(); return 0u; }
+    if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)src_len, ws, wlen);
+    ws[wlen] = L'\0';
+    GlobalUnlock(hg);
+    if (!SetClipboardData(CF_UNICODETEXT, hg)) {
+        GlobalFree(hg);
+        CloseClipboard();
+        return 0u;
+    }
+    CloseClipboard();
+    return 1u;
+#else
+    size_t n = src_len < BPN_CLIPBOARD_CAP ? src_len : BPN_CLIPBOARD_CAP;
+    if (n > 0u) memcpy(g_fallback_clipboard, src, n);
+    g_fallback_clipboard_len = (uint32_t)n;
+    return 1u;
 #endif
 }

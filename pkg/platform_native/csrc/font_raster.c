@@ -2,16 +2,30 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__) || defined(__APPLE__)
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#if defined(__has_include)
+#if __has_include(<ft2build.h>)
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#define BPN_HAVE_FREETYPE 1
+#endif
+#endif
+#elif defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#define BPN_HAVE_FREETYPE 1
 #endif
 
 /*
- * Native TrueType font rasterizer for Bloody using FreeType.
- * Rasterizes ASCII 32..126 plus U+00B7 (middle dot) at slot 95 into a 16x6 grid of 72x72 RGBA8 cells
- * with smooth circular dark outlines and subtle downward drop shadows.
+ * Native TrueType font rasterizer for Bloody using dynamically loaded FreeType.
+ * Rasterizes ASCII 32..126 plus U+00B7 (middle dot) at slot 95 into a 16x6 grid of 72x72 RGBA8 cells:
+ * - Standard mode (`bpn_font_load`): smooth anti-aliased glyphs with optional circular dark outline + drop shadow.
+ * - SDF mode (`bpn_font_raster_sdf`): signed distance field stored in the alpha channel (0.5 = edge).
+ * - Kerning table (`bpn_font_kerning_px`): precomputed via FT_Get_Kerning for O(1) pair lookup.
  */
 
 enum {
@@ -37,6 +51,7 @@ typedef struct BpnFont {
     float origin_x_ratio;
     float advances[BPN_FONT_SLOTS];
     float bearing_x[BPN_FONT_SLOTS];
+    float kerning_px[BPN_FONT_SLOTS][BPN_FONT_SLOTS];
 } BpnFont;
 
 static float bpn_sqrtf(float x) {
@@ -55,11 +70,19 @@ static uint8_t bpn_clamp_u8(float v) {
     return (uint8_t)(v + 0.5f);
 }
 
-#if defined(__linux__) || defined(__APPLE__)
+static int bpn_cp_to_slot(uint32_t cp) {
+    if (cp >= 32u && cp <= 126u) return (int)(cp - 32u);
+    if (cp == 0x00B7u) return 95;
+    return -1;
+}
+
+#ifdef BPN_HAVE_FREETYPE
 typedef FT_Error (*FtInitFn)(FT_Library *);
 typedef FT_Error (*FtNewFaceFn)(FT_Library, const char *, FT_Long, FT_Face *);
 typedef FT_Error (*FtSetPixelSizesFn)(FT_Face, FT_UInt, FT_UInt);
 typedef FT_Error (*FtLoadCharFn)(FT_Face, FT_ULong, FT_Int32);
+typedef FT_UInt (*FtGetCharIndexFn)(FT_Face, FT_ULong);
+typedef FT_Error (*FtGetKerningFn)(FT_Face, FT_UInt, FT_UInt, FT_UInt, FT_Vector *);
 typedef FT_Error (*FtDoneFaceFn)(FT_Face);
 typedef FT_Error (*FtDoneFreeTypeFn)(FT_Library);
 
@@ -67,6 +90,8 @@ static FtInitFn g_ft_init = NULL;
 static FtNewFaceFn g_ft_new_face = NULL;
 static FtSetPixelSizesFn g_ft_set_pixel_sizes = NULL;
 static FtLoadCharFn g_ft_load_char = NULL;
+static FtGetCharIndexFn g_ft_get_char_index = NULL;
+static FtGetKerningFn g_ft_get_kerning = NULL;
 static FtDoneFaceFn g_ft_done_face = NULL;
 static FtDoneFreeTypeFn g_ft_done_freetype = NULL;
 static int g_ft_probed = 0;
@@ -74,8 +99,25 @@ static int g_ft_probed = 0;
 static void ensure_ft_loaded(void) {
     if (g_ft_probed) return;
     g_ft_probed = 1;
+#ifdef _WIN32
+    HMODULE h = LoadLibraryA("freetype.dll");
+    if (!h) h = LoadLibraryA("libfreetype-6.dll");
+    if (!h) return;
+    g_ft_init = (FtInitFn)(void *)GetProcAddress(h, "FT_Init_FreeType");
+    g_ft_new_face = (FtNewFaceFn)(void *)GetProcAddress(h, "FT_New_Face");
+    g_ft_set_pixel_sizes = (FtSetPixelSizesFn)(void *)GetProcAddress(h, "FT_Set_Pixel_Sizes");
+    g_ft_load_char = (FtLoadCharFn)(void *)GetProcAddress(h, "FT_Load_Char");
+    g_ft_get_char_index = (FtGetCharIndexFn)(void *)GetProcAddress(h, "FT_Get_Char_Index");
+    g_ft_get_kerning = (FtGetKerningFn)(void *)GetProcAddress(h, "FT_Get_Kerning");
+    g_ft_done_face = (FtDoneFaceFn)(void *)GetProcAddress(h, "FT_Done_Face");
+    g_ft_done_freetype = (FtDoneFreeTypeFn)(void *)GetProcAddress(h, "FT_Done_FreeType");
+#else
 #ifdef __APPLE__
-    void *h = dlopen("/opt/homebrew/opt/freetype/lib/libfreetype.dylib", RTLD_LAZY);
+    /* Probe default loader / DYLD_LIBRARY_PATH first, then Apple Silicon and Intel Homebrew paths. */
+    void *h = dlopen("libfreetype.6.dylib", RTLD_LAZY);
+    if (!h) h = dlopen("libfreetype.dylib", RTLD_LAZY);
+    if (!h) h = dlopen("/opt/homebrew/opt/freetype/lib/libfreetype.dylib", RTLD_LAZY);
+    if (!h) h = dlopen("/usr/local/opt/freetype/lib/libfreetype.dylib", RTLD_LAZY);
 #else
     void *h = dlopen("libfreetype.so.6", RTLD_LAZY);
     if (!h) h = dlopen("libfreetype.so", RTLD_LAZY);
@@ -85,13 +127,35 @@ static void ensure_ft_loaded(void) {
     g_ft_new_face = (FtNewFaceFn)dlsym(h, "FT_New_Face");
     g_ft_set_pixel_sizes = (FtSetPixelSizesFn)dlsym(h, "FT_Set_Pixel_Sizes");
     g_ft_load_char = (FtLoadCharFn)dlsym(h, "FT_Load_Char");
+    g_ft_get_char_index = (FtGetCharIndexFn)dlsym(h, "FT_Get_Char_Index");
+    g_ft_get_kerning = (FtGetKerningFn)dlsym(h, "FT_Get_Kerning");
     g_ft_done_face = (FtDoneFaceFn)dlsym(h, "FT_Done_Face");
     g_ft_done_freetype = (FtDoneFreeTypeFn)dlsym(h, "FT_Done_FreeType");
-}
 #endif
+}
 
-uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size, uint32_t outline_px) {
-#if defined(__linux__) || defined(__APPLE__)
+static void bpn_fill_kerning(FT_Face face, BpnFont *font) {
+    if (!FT_HAS_KERNING(face) || !g_ft_get_char_index || !g_ft_get_kerning) return;
+    FT_UInt gidx[BPN_FONT_SLOTS];
+    for (uint32_t s = 0u; s < BPN_FONT_SLOTS; ++s) {
+        FT_ULong cp = (s < 95u) ? (FT_ULong)(32u + s) : (FT_ULong)0x00B7u;
+        gidx[s] = g_ft_get_char_index(face, cp);
+    }
+    for (uint32_t l = 0u; l < BPN_FONT_SLOTS; ++l) {
+        if (gidx[l] == 0u) continue;
+        for (uint32_t r = 0u; r < BPN_FONT_SLOTS; ++r) {
+            if (gidx[r] == 0u) continue;
+            FT_Vector delta;
+            delta.x = 0;
+            delta.y = 0;
+            if (g_ft_get_kerning(face, gidx[l], gidx[r], FT_KERNING_DEFAULT, &delta) == 0) {
+                font->kerning_px[l][r] = (float)delta.x / 64.0f;
+            }
+        }
+    }
+}
+
+static uint64_t bpn_font_load_internal(const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size, uint32_t param, int sdf_mode) {
     if (!path_bytes || path_len == 0u || path_len > 4095u) return 0u;
     ensure_ft_loaded();
     if (!g_ft_init || !g_ft_new_face || !g_ft_set_pixel_sizes || !g_ft_load_char || !g_ft_done_face || !g_ft_done_freetype) {
@@ -104,7 +168,15 @@ uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixe
 
     if (pixel_size < 12u) pixel_size = 12u;
     if (pixel_size > 54u) pixel_size = 54u;
-    if (outline_px > 7u) outline_px = 7u;
+
+    uint32_t outline_px = param;
+    uint32_t spread_px = param;
+    if (!sdf_mode) {
+        if (outline_px > 7u) outline_px = 7u;
+    } else {
+        if (spread_px < 2u) spread_px = 8u;
+        if (spread_px > 16u) spread_px = 16u;
+    }
 
     FT_Library lib = NULL;
     if (g_ft_init(&lib) != 0 || !lib) return 0u;
@@ -150,6 +222,8 @@ uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixe
     font->baseline_ratio = (float)BPN_FONT_BASELINE_Y / (float)BPN_FONT_CELL_H;
     font->origin_x_ratio = (float)BPN_FONT_ORIGIN_X / (float)BPN_FONT_CELL_W;
 
+    bpn_fill_kerning(face, font);
+
     float fg[BPN_FONT_CELL_H][BPN_FONT_CELL_W];
     float inv_px = 1.0f / (float)pixel_size;
     int rad_i = (int)outline_px + 1;
@@ -189,6 +263,48 @@ uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixe
         uint32_t cell_x0 = (slot % BPN_FONT_COLS) * BPN_FONT_CELL_W;
         uint32_t cell_y0 = (slot / BPN_FONT_COLS) * BPN_FONT_CELL_H;
 
+        if (sdf_mode) {
+            int sp = (int)spread_px;
+            float inv_2sp = 1.0f / (2.0f * (float)spread_px);
+            for (int y = 0; y < BPN_FONT_CELL_H; ++y) {
+                uint8_t *dst_row = rgba + ((size_t)(cell_y0 + (uint32_t)y) * (size_t)atlas_w + (size_t)cell_x0) * 4u;
+                for (int x = 0; x < BPN_FONT_CELL_W; ++x) {
+                    float fa = fg[y][x];
+                    int inside = fa >= 0.5f ? 1 : 0;
+                    int min_d2 = sp * sp;
+                    int y_min = y - sp; if (y_min < 0) y_min = 0;
+                    int y_max = y + sp; if (y_max >= BPN_FONT_CELL_H) y_max = BPN_FONT_CELL_H - 1;
+                    int x_min = x - sp; if (x_min < 0) x_min = 0;
+                    int x_max = x + sp; if (x_max >= BPN_FONT_CELL_W) x_max = BPN_FONT_CELL_W - 1;
+                    for (int sy = y_min; sy <= y_max; ++sy) {
+                        int ddy = y - sy;
+                        int ddy2 = ddy * ddy;
+                        if (ddy2 >= min_d2) continue;
+                        for (int sx = x_min; sx <= x_max; ++sx) {
+                            int s_in = fg[sy][sx] >= 0.5f ? 1 : 0;
+                            if (s_in != inside) {
+                                int ddx = x - sx;
+                                int d2 = ddx * ddx + ddy2;
+                                if (d2 < min_d2) min_d2 = d2;
+                            }
+                        }
+                    }
+                    float dist = bpn_sqrtf((float)min_d2);
+                    float signed_d = inside ? dist : -dist;
+                    /* Sub-pixel edge refinement on anti-aliased boundary pixels. */
+                    if (min_d2 <= 1) {
+                        signed_d = (fa - 0.5f);
+                    }
+                    float norm = 0.5f + signed_d * inv_2sp;
+                    dst_row[x * 4 + 0] = 255u;
+                    dst_row[x * 4 + 1] = 255u;
+                    dst_row[x * 4 + 2] = 255u;
+                    dst_row[x * 4 + 3] = bpn_clamp_u8(norm * 255.0f);
+                }
+            }
+            continue;
+        }
+
         for (int y = 0; y < BPN_FONT_CELL_H; ++y) {
             uint8_t *dst_row = rgba + ((size_t)(cell_y0 + (uint32_t)y) * (size_t)atlas_w + (size_t)cell_x0) * 4u;
             for (int x = 0; x < BPN_FONT_CELL_W; ++x) {
@@ -216,14 +332,12 @@ uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixe
                             float s = fg[sy][sx];
                             if (s <= 0.001f) continue;
                             int ddx = x - sx;
-                            /* Circular smooth outline */
                             float dist = bpn_sqrtf((float)(ddx * ddx + ddy * ddy));
                             if (dist < rad_f + 0.75f) {
                                 float w = (dist <= rad_f - 0.45f) ? 1.0f : (rad_f + 0.75f - dist) / 1.20f;
                                 float cov = s * w;
                                 if (cov > bg_a) bg_a = cov;
                             }
-                            /* Subtle +2px downward drop shadow */
                             float sdist = bpn_sqrtf((float)(ddx * ddx + sdy * sdy));
                             if (sdist < rad_f + 0.75f) {
                                 float sw = (sdist <= rad_f - 0.45f) ? 1.0f : (rad_f + 0.75f - sdist) / 1.20f;
@@ -233,7 +347,6 @@ uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixe
                         }
                     }
 
-                    /* Alpha-over: white interior over #090a15 outline/shadow */
                     float inv_fa = 1.0f - fa;
                     float final_a = fa + bg_a * inv_fa;
                     float r = 9.0f, g = 10.0f, b = 21.0f;
@@ -255,10 +368,34 @@ uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixe
     g_ft_done_face(face);
     g_ft_done_freetype(lib);
     return (uint64_t)(uintptr_t)font;
+}
+#endif /* BPN_HAVE_FREETYPE */
+
+uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size, uint32_t outline_px) {
+#ifdef BPN_HAVE_FREETYPE
+    return bpn_font_load_internal(path_bytes, path_len, pixel_size, outline_px, 0);
 #else
     (void)path_bytes; (void)path_len; (void)pixel_size; (void)outline_px;
     return 0u;
 #endif
+}
+
+uint64_t bpn_font_raster_sdf(const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size, uint32_t spread_px) {
+#ifdef BPN_HAVE_FREETYPE
+    return bpn_font_load_internal(path_bytes, path_len, pixel_size, spread_px, 1);
+#else
+    (void)path_bytes; (void)path_len; (void)pixel_size; (void)spread_px;
+    return 0u;
+#endif
+}
+
+float bpn_font_kerning_px(uint64_t h, uint32_t left_cp, uint32_t right_cp) {
+    BpnFont *f = (BpnFont *)(uintptr_t)h;
+    if (!f) return 0.0f;
+    int sl = bpn_cp_to_slot(left_cp);
+    int sr = bpn_cp_to_slot(right_cp);
+    if (sl < 0 || sr < 0) return 0.0f;
+    return f->kerning_px[sl][sr];
 }
 
 uint32_t bpn_font_width(uint64_t h) {

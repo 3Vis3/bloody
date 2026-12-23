@@ -1,14 +1,23 @@
 // Bloody WebAudio: Pull-ABI event ring consumer for Audio.Wasm.
 // Drains binary events from Wasm memory and executes them on WebAudio nodes.
 
-const OP_PLAY_TONE = 1;
-const OP_PLAY_CLIP = 2;
-const OP_STOP_VOICE = 3;
-const OP_SET_MASTER = 4;
-const OP_SET_BUS_FX = 5;
-const OP_DEFINE_CLIP = 6;
-const OP_SET_BUS_GAIN = 7;
-const OP_SET_TRACK = 8;
+export const AUDIO_OP = Object.freeze({
+  PLAY_TONE: 1,
+  PLAY_CLIP: 2,
+  STOP_VOICE: 3,
+  SET_MASTER: 4,
+  SET_BUS_FX: 5,
+  DEFINE_CLIP: 6,
+  SET_BUS_GAIN: 7,
+  SET_TRACK: 8,
+  UNLOAD_CLIP: 9,
+  PAUSE_VOICE: 10,
+  RESUME_VOICE: 11,
+  SET_VOICE_PARAMS: 12,
+  SEEK_VOICE: 13,
+  FADE_VOICE: 14,
+  PUSH_STREAM_PCM: 15,
+});
 
 const BUS_SFX = 0;
 const BUS_MUSIC = 1;
@@ -16,7 +25,7 @@ const BUS_VOICE = 2;
 const BUS_AMBIENT = 3;
 const BUS_COUNT = 4;
 
-const MAX_POLYPHONY = 18;
+export const MAX_POLYPHONY = 64;
 const PAN_CLAMP = 0.8;
 
 export class BloodyWebAudio {
@@ -30,10 +39,11 @@ export class BloodyWebAudio {
     this.busFilters = [];
     this.busDelays = [];
     this.busDelayAux = []; // { fb, wet } nodes paired with busDelays[bus]
-    this.voices = new Map(); // voice_id -> { stop(), gainNode }
+    this.voices = new Map(); // voice_id -> voice record (insertion order = oldest first)
     this.clips = new Map();  // clip_id -> AudioBuffer
     this.tracks = new Map(); // track_id -> AudioBuffer registered via registerTrack
     this.busTracks = new Map(); // bus -> active track handle
+    this.streams = new Map(); // stream_id -> { nextTime, sources: Set<AudioBufferSourceNode> }
     this.muted = false;
     this.polyphony = 0;
     this._visibilityHooked = false;
@@ -123,18 +133,84 @@ export class BloodyWebAudio {
     const prev = this.busTracks.get(bus);
     if (prev) {
       if (prev.trackId === trackId && trackId !== 0) {
-        // Same track already playing: retarget gain without retriggering.
         prev.out.gain.setTargetAtTime(clampedGain, now, 0.015);
         return;
       }
       this.busTracks.delete(bus);
       prev.stop(now);
     }
-    if (trackId === 0) return;
-    const buffer = this.tracks.get(trackId);
+    if (trackId === 0 || clampedGain <= 0) return;
+    // Fall back to clips uploaded via Audio.upload_clip if not registered via registerTrack.
+    const buffer = this.tracks.get(trackId) || this.clips.get(trackId);
     if (!buffer) return;
     const track = this._startBufferTrack(bus, trackId, buffer, clampedGain, now);
     this.busTracks.set(bus, track);
+  }
+
+  /**
+   * Creates an HRTF 3D spatial PannerNode configured for game distance attenuation.
+   */
+  createSpatialPanner({ refDistance = 1, maxDistance = 50, rolloffFactor = 1, distanceModel = "inverse" } = {}) {
+    if (!this.ctx || typeof this.ctx.createPanner !== "function") return null;
+    const p = this.ctx.createPanner();
+    p.panningModel = "HRTF";
+    p.distanceModel = distanceModel;
+    p.refDistance = refDistance;
+    p.maxDistance = maxDistance;
+    p.rolloffFactor = rolloffFactor;
+    return p;
+  }
+
+  /**
+   * Updates the WebAudio 3D listener position and orientation.
+   */
+  setListenerPosition(x, y, z, fwdX = 0, fwdY = 0, fwdZ = -1, upX = 0, upY = 1, upZ = 0) {
+    if (!this.ctx || !this.ctx.listener) return;
+    const l = this.ctx.listener;
+    const now = this.ctx.currentTime;
+    if (l.positionX) {
+      l.positionX.setValueAtTime(x, now);
+      l.positionY.setValueAtTime(y, now);
+      l.positionZ.setValueAtTime(z, now);
+      l.forwardX.setValueAtTime(fwdX, now);
+      l.forwardY.setValueAtTime(fwdY, now);
+      l.forwardZ.setValueAtTime(fwdZ, now);
+      l.upX.setValueAtTime(upX, now);
+      l.upY.setValueAtTime(upY, now);
+      l.upZ.setValueAtTime(upZ, now);
+    } else if (typeof l.setPosition === "function") {
+      l.setPosition(x, y, z);
+      if (typeof l.setOrientation === "function") {
+        l.setOrientation(fwdX, fwdY, fwdZ, upX, upY, upZ);
+      }
+    }
+  }
+
+  /**
+   * Upgrades an active voice's panning stage to a 3D HRTF PannerNode (lazily) and sets its world position.
+   */
+  setVoicePosition3D(voiceId, x, y, z) {
+    const v = this.voices.get(voiceId);
+    if (!v || !this.ctx) return;
+    if (!v.panner3d) {
+      const p3 = this.createSpatialPanner();
+      if (!p3) return;
+      try {
+        v.gainNode.disconnect(v.panner);
+        v.panner.disconnect();
+      } catch (e) {}
+      v.gainNode.connect(p3);
+      p3.connect(this.busInputs[v.busIdx]);
+      v.panner3d = p3;
+    }
+    const now = this.ctx.currentTime;
+    if (v.panner3d.positionX) {
+      v.panner3d.positionX.setValueAtTime(x, now);
+      v.panner3d.positionY.setValueAtTime(y, now);
+      v.panner3d.positionZ.setValueAtTime(z, now);
+    } else if (typeof v.panner3d.setPosition === "function") {
+      v.panner3d.setPosition(x, y, z);
+    }
   }
 
   _ensureViews(memory) {
@@ -145,16 +221,40 @@ export class BloodyWebAudio {
   }
 
   _normGain(gain) {
-    return gain / Math.sqrt(1 + this.polyphony * 0.11);
+    return gain / Math.sqrt(1 + this.polyphony * 0.06);
   }
 
   _clampPan(pan) {
     return Math.max(-PAN_CLAMP, Math.min(PAN_CLAMP, pan));
   }
 
-  _trackVoice(voiceId, nodes) {
+  _stealOldestVoiceIfFull() {
+    if (this.polyphony < MAX_POLYPHONY) return;
+    let victimId = null;
+    // Prefer stealing the oldest non-looping voice; fall back to oldest overall.
+    for (const [id, v] of this.voices) {
+      if (!v.looping) {
+        victimId = id;
+        break;
+      }
+    }
+    if (victimId === null) {
+      victimId = this.voices.keys().next().value ?? null;
+    }
+    if (victimId !== null) {
+      const v = this.voices.get(victimId);
+      if (v) v.stop();
+      this._untrackVoice(victimId);
+    }
+  }
+
+  _trackVoice(voiceId, rec) {
+    if (this.voices.has(voiceId)) {
+      this.voices.set(voiceId, rec);
+      return;
+    }
     this.polyphony++;
-    this.voices.set(voiceId, nodes);
+    this.voices.set(voiceId, rec);
   }
 
   _untrackVoice(voiceId) {
@@ -175,7 +275,7 @@ export class BloodyWebAudio {
     const voiceId = dv.getUint32(off + 24, true);
     const bus = plen >= 32 ? dv.getUint32(off + 28, true) : BUS_SFX;
 
-    if (this.polyphony >= MAX_POLYPHONY) return;
+    this._stealOldestVoiceIfFull();
 
     const ctx = this.ctx;
     const now = ctx.currentTime;
@@ -217,7 +317,43 @@ export class BloodyWebAudio {
       osc.onended = () => this._untrackVoice(voiceId);
     }
 
-    this._trackVoice(voiceId, { stop: () => { try { osc.stop(); } catch (e) {} }, gainNode });
+    this._trackVoice(voiceId, {
+      kind: "tone",
+      osc,
+      baseFreq,
+      gainNode,
+      panner,
+      panner3d: null,
+      busIdx,
+      looping,
+      gain,
+      paused: false,
+      stop: () => {
+        try { osc.onended = null; osc.stop(); } catch (e) {}
+      },
+    });
+  }
+
+  _startClipSource(rec, offsetSec) {
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource();
+    src.buffer = rec.buffer;
+    src.loop = rec.looping;
+    src.playbackRate.value = Math.max(0.05, rec.pitch);
+    src.connect(rec.gainNode);
+    const dur = rec.buffer.duration || 0;
+    const startOff = dur > 0
+      ? (rec.looping ? ((offsetSec % dur) + dur) % dur : Math.max(0, Math.min(dur, offsetSec)))
+      : 0;
+    rec.src = src;
+    rec.startTime = ctx.currentTime;
+    rec.startOffset = startOff;
+    src.onended = () => {
+      if (rec.src === src && !rec.paused && !rec.looping) {
+        this._untrackVoice(rec.voiceId);
+      }
+    };
+    src.start(ctx.currentTime, startOff);
   }
 
   _playClip(dv, off) {
@@ -231,31 +367,48 @@ export class BloodyWebAudio {
 
     const buf = this.clips.get(clipId);
     if (!buf) return;
-    if (this.polyphony >= MAX_POLYPHONY) return;
+
+    this._stealOldestVoiceIfFull();
 
     const ctx = this.ctx;
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.loop = looping;
-    src.playbackRate.value = Math.max(0.05, pitch);
-
     const gainNode = ctx.createGain();
     gainNode.gain.value = this._normGain(gain);
 
     const panner = ctx.createStereoPanner();
     panner.pan.value = this._clampPan(pan);
 
-    src.connect(gainNode);
-    gainNode.connect(panner);
     const busIdx = bus < BUS_COUNT ? bus : BUS_SFX;
+    gainNode.connect(panner);
     panner.connect(this.busInputs[busIdx]);
 
-    src.start();
-    if (!looping) {
-      src.onended = () => this._untrackVoice(voiceId);
-    }
-
-    this._trackVoice(voiceId, { stop: () => { try { src.stop(); } catch (e) {} }, gainNode });
+    const rec = {
+      kind: "clip",
+      voiceId,
+      clipId,
+      buffer: buf,
+      src: null,
+      gainNode,
+      panner,
+      panner3d: null,
+      busIdx,
+      looping,
+      gain,
+      pitch: Math.max(0.05, pitch),
+      paused: false,
+      startTime: ctx.currentTime,
+      startOffset: 0,
+      pausedOffset: 0,
+      stop: () => {
+        if (rec.src) {
+          const s = rec.src;
+          rec.src = null;
+          s.onended = null;
+          try { s.stop(); } catch (e) {}
+        }
+      },
+    };
+    this._startClipSource(rec, 0);
+    this._trackVoice(voiceId, rec);
   }
 
   _stopVoice(dv, off) {
@@ -265,6 +418,161 @@ export class BloodyWebAudio {
       v.stop();
       this._untrackVoice(voiceId);
     }
+  }
+
+  _unloadClip(dv, off) {
+    const clipId = dv.getUint32(off, true);
+    this.clips.delete(clipId);
+    for (const [vid, v] of Array.from(this.voices.entries())) {
+      if (v.kind === "clip" && v.clipId === clipId) {
+        v.stop();
+        this._untrackVoice(vid);
+      }
+    }
+  }
+
+  _pauseVoice(dv, off) {
+    const voiceId = dv.getUint32(off, true);
+    const v = this.voices.get(voiceId);
+    if (!v || v.paused) return;
+    v.paused = true;
+    const now = this.ctx.currentTime;
+    if (v.kind === "clip") {
+      const elapsed = Math.max(0, (now - v.startTime) * v.pitch);
+      v.pausedOffset = v.startOffset + elapsed;
+      if (v.src) {
+        const s = v.src;
+        v.src = null;
+        s.onended = null;
+        try { s.stop(); } catch (e) {}
+      }
+    } else if (v.gainNode) {
+      v.gainNode.gain.cancelScheduledValues(now);
+      v.gainNode.gain.setTargetAtTime(0, now, 0.01);
+    }
+  }
+
+  _resumeVoice(dv, off) {
+    const voiceId = dv.getUint32(off, true);
+    const v = this.voices.get(voiceId);
+    if (!v || !v.paused) return;
+    v.paused = false;
+    const now = this.ctx.currentTime;
+    if (v.kind === "clip") {
+      this._startClipSource(v, v.pausedOffset);
+    } else if (v.gainNode) {
+      v.gainNode.gain.cancelScheduledValues(now);
+      v.gainNode.gain.setTargetAtTime(this._normGain(v.gain), now, 0.01);
+    }
+  }
+
+  _setVoiceParams(dv, off) {
+    const voiceId = dv.getUint32(off, true);
+    const gain = Math.max(0, Math.min(4, dv.getFloat32(off + 4, true)));
+    const pan = dv.getFloat32(off + 8, true);
+    const pitch = Math.max(0.05, Math.min(8, dv.getFloat32(off + 12, true)));
+    const v = this.voices.get(voiceId);
+    if (!v) return;
+    const now = this.ctx.currentTime;
+    v.gain = gain;
+    if (!v.paused && v.gainNode) {
+      v.gainNode.gain.cancelScheduledValues(now);
+      v.gainNode.gain.setTargetAtTime(this._normGain(gain), now, 0.01);
+    }
+    if (v.panner && !v.panner3d) {
+      v.panner.pan.setTargetAtTime(this._clampPan(pan), now, 0.01);
+    }
+    if (v.kind === "clip") {
+      v.pitch = pitch;
+      if (v.src) v.src.playbackRate.setTargetAtTime(pitch, now, 0.01);
+    } else if (v.osc) {
+      v.osc.frequency.setTargetAtTime(Math.max(20, v.baseFreq * pitch), now, 0.01);
+    }
+  }
+
+  _seekVoice(dv, off) {
+    const voiceId = dv.getUint32(off, true);
+    const lo = dv.getUint32(off + 4, true);
+    const hi = dv.getUint32(off + 8, true);
+    const framePos = hi * 4294967296 + lo;
+    const v = this.voices.get(voiceId);
+    if (!v || v.kind !== "clip" || !v.buffer) return;
+    const sec = framePos / (v.buffer.sampleRate || 48000);
+    if (v.paused) {
+      v.pausedOffset = sec;
+    } else {
+      if (v.src) {
+        const s = v.src;
+        v.src = null;
+        s.onended = null;
+        try { s.stop(); } catch (e) {}
+      }
+      this._startClipSource(v, sec);
+    }
+  }
+
+  _fadeVoice(dv, off) {
+    const voiceId = dv.getUint32(off, true);
+    const targetGain = Math.max(0, Math.min(4, dv.getFloat32(off + 4, true)));
+    const durationMs = dv.getUint32(off + 8, true);
+    const v = this.voices.get(voiceId);
+    if (!v || !v.gainNode) return;
+    const now = this.ctx.currentTime;
+    v.gain = targetGain;
+    const normTarget = this._normGain(targetGain);
+    v.gainNode.gain.cancelScheduledValues(now);
+    if (durationMs === 0) {
+      v.gainNode.gain.setValueAtTime(normTarget, now);
+    } else {
+      v.gainNode.gain.setValueAtTime(v.gainNode.gain.value, now);
+      v.gainNode.gain.linearRampToValueAtTime(normTarget, now + durationMs * 0.001);
+    }
+  }
+
+  _pushStreamPcm(dv, off, plen) {
+    const streamId = dv.getUint32(off, true);
+    const sampleRate = dv.getUint32(off + 4, true) || 48000;
+    const channels = Math.max(1, dv.getUint32(off + 8, true));
+    const sampleCount = Math.floor((plen - 12) / 4);
+    if (streamId === 0) return;
+
+    let st = this.streams.get(streamId);
+    if (sampleCount === 0) {
+      if (st) {
+        for (const s of st.sources) {
+          try { s.stop(); } catch (e) {}
+        }
+        st.sources.clear();
+        st.nextTime = 0;
+      }
+      return;
+    }
+
+    const frameCount = Math.floor(sampleCount / channels);
+    if (frameCount <= 0) return;
+
+    if (!st) {
+      st = { nextTime: 0, sources: new Set() };
+      this.streams.set(streamId, st);
+    }
+
+    const buf = this.ctx.createBuffer(channels, frameCount, sampleRate);
+    for (let c = 0; c < channels; c++) {
+      const data = buf.getChannelData(c);
+      for (let i = 0; i < frameCount; i++) {
+        data[i] = dv.getFloat32(off + 12 + (i * channels + c) * 4, true);
+      }
+    }
+
+    const now = this.ctx.currentTime;
+    const startAt = Math.max(now + 0.015, st.nextTime);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.busInputs[BUS_MUSIC]);
+    st.sources.add(src);
+    src.onended = () => st.sources.delete(src);
+    src.start(startAt);
+    st.nextTime = startAt + buf.duration;
   }
 
   _setMaster(dv, off) {
@@ -284,7 +592,6 @@ export class BloodyWebAudio {
     if (bus >= BUS_COUNT || !this.ctx) return;
     const input = this.busInputs[bus];
 
-    // Reset the input to dry-only, then tear down the old FX nodes.
     input.disconnect();
     input.connect(this.busDry[bus]);
     this.busDry[bus].gain.value = 1.0;
@@ -303,7 +610,6 @@ export class BloodyWebAudio {
     }
 
     if (kind === 1) {
-      // LowPass: input -> filter -> bus, dry path muted
       const filter = this.ctx.createBiquadFilter();
       filter.type = "lowpass";
       filter.frequency.value = Math.max(20, Math.min(p0, this.ctx.sampleRate * 0.45));
@@ -312,8 +618,6 @@ export class BloodyWebAudio {
       this.busDry[bus].gain.value = 0.0;
       this.busFilters[bus] = filter;
     } else if (kind === 2) {
-      // Delay: input feeds the delay line, wet returns to the bus, and the
-      // dry path keeps (1 - mix) so the effect matches the Audio.Sim mix.
       const delay = this.ctx.createDelay(1.0);
       delay.delayTime.value = Math.max(0.001, p0 * 0.001);
       const fb = this.ctx.createGain();
@@ -404,14 +708,21 @@ export class BloodyWebAudio {
       const plen = dv.getUint32(off + 4, true);
       off += 8;
       switch (op) {
-        case OP_PLAY_TONE: this._playTone(dv, off, plen); break;
-        case OP_PLAY_CLIP: this._playClip(dv, off); break;
-        case OP_STOP_VOICE: this._stopVoice(dv, off); break;
-        case OP_SET_MASTER: this._setMaster(dv, off); break;
-        case OP_SET_BUS_FX: this._setBusFx(dv, off); break;
-        case OP_DEFINE_CLIP: this._defineClip(dv, off, plen); break;
-        case OP_SET_BUS_GAIN: this._setBusGain(dv, off); break;
-        case OP_SET_TRACK: this._setTrack(dv, off); break;
+        case AUDIO_OP.PLAY_TONE: this._playTone(dv, off, plen); break;
+        case AUDIO_OP.PLAY_CLIP: this._playClip(dv, off); break;
+        case AUDIO_OP.STOP_VOICE: this._stopVoice(dv, off); break;
+        case AUDIO_OP.SET_MASTER: this._setMaster(dv, off); break;
+        case AUDIO_OP.SET_BUS_FX: this._setBusFx(dv, off); break;
+        case AUDIO_OP.DEFINE_CLIP: this._defineClip(dv, off, plen); break;
+        case AUDIO_OP.SET_BUS_GAIN: this._setBusGain(dv, off); break;
+        case AUDIO_OP.SET_TRACK: this._setTrack(dv, off); break;
+        case AUDIO_OP.UNLOAD_CLIP: this._unloadClip(dv, off); break;
+        case AUDIO_OP.PAUSE_VOICE: this._pauseVoice(dv, off); break;
+        case AUDIO_OP.RESUME_VOICE: this._resumeVoice(dv, off); break;
+        case AUDIO_OP.SET_VOICE_PARAMS: this._setVoiceParams(dv, off); break;
+        case AUDIO_OP.SEEK_VOICE: this._seekVoice(dv, off); break;
+        case AUDIO_OP.FADE_VOICE: this._fadeVoice(dv, off); break;
+        case AUDIO_OP.PUSH_STREAM_PCM: this._pushStreamPcm(dv, off, plen); break;
       }
       off += plen;
     }

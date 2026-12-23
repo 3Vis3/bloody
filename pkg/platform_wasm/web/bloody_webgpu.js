@@ -39,6 +39,7 @@ export const WASM_OP = Object.freeze({
   DISPATCH: 34,
   END_COMPUTE: 35,
   COPY_BUFFER: 36,
+  SET_VIEWPORT: 37,
 });
 
 const PIPE_FLAG_CULL_BACK = 1;
@@ -132,6 +133,17 @@ function textureFormatFromCode(code) {
     case 3: return "rgba16float";
     case 4: return "rgba8unorm-srgb";
     case 5: return "bgra8unorm-srgb";
+    case 6: return "r8unorm";
+    case 7: return "rg8unorm";
+    case 8: return "r16float";
+    case 9: return "rg16float";
+    case 10: return "r32float";
+    case 11: return "rg32float";
+    case 12: return "rgba32float";
+    case 13: return "depth24plus";
+    case 14: return "depth24plus-stencil8";
+    case 15: return "rgb10a2unorm";
+    case 16: return "rg11b10ufloat";
     default: return "rgba8unorm";
   }
 }
@@ -141,6 +153,19 @@ function vertexFormatFromCode(code) {
     case 0: return "float32x2";
     case 1: return "float32x3";
     case 2: return "float32x4";
+    case 3: return "float32";
+    case 4: return "uint32";
+    case 5: return "uint32x2";
+    case 6: return "uint32x3";
+    case 7: return "uint32x4";
+    case 8: return "sint32";
+    case 9: return "sint32x2";
+    case 10: return "sint32x3";
+    case 11: return "sint32x4";
+    case 12: return "unorm8x4";
+    case 13: return "uint8x4";
+    case 14: return "uint16x2";
+    case 15: return "uint16x4";
     default: return "float32x3";
   }
 }
@@ -288,6 +313,28 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         { binding: 1, resource: getSampler(true) },
       ],
     }));
+  }
+
+  function invalidateBindGroupsForResource(kind, handleId) {
+    for (const spec of bindGroupSpecs.values()) {
+      for (const e of spec.entries) {
+        if (e.kind === kind && e.handle === handleId) {
+          spec.cached.clear();
+          break;
+        }
+      }
+    }
+  }
+
+  function invalidateBindGroupsForPipeline(pipeKind, pipeId) {
+    const prefix = `${pipeKind}:${pipeId}:`;
+    for (const spec of bindGroupSpecs.values()) {
+      for (const key of Array.from(spec.cached.keys())) {
+        if (key.startsWith(prefix)) {
+          spec.cached.delete(key);
+        }
+      }
+    }
   }
 
   function materializeBindGroup(pipeKind, pipeId, pipe, groupIndex, bgId) {
@@ -556,7 +603,10 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const w = Math.max(1, dv.getUint32(off + 4, true));
           const h = Math.max(1, dv.getUint32(off + 8, true));
           const prev = textures.get(texId);
-          if (prev) prev.texture.destroy();
+          if (prev) {
+            prev.texture.destroy();
+            invalidateBindGroupsForResource(BG_KIND_TEXTURE, texId);
+          }
           const texture = device.createTexture({
             size: [w, h, 1],
             format: "rgba8unorm",
@@ -597,7 +647,10 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const h = Math.max(1, dv.getUint32(off + 8, true));
           let rec = textures.get(rtId);
           if (!rec || rec.width !== w || rec.height !== h) {
-            if (rec) rec.texture.destroy();
+            if (rec) {
+              rec.texture.destroy();
+              invalidateBindGroupsForResource(BG_KIND_TEXTURE, rtId);
+            }
             const texture = device.createTexture({
               size: [w, h, 1],
               format,
@@ -628,13 +681,16 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           break;
         }
 
-        // ---- Unified 3D/PBR/shadow/depth/bind-group/compute opcodes (13..36) ----
+        // ---- Unified 3D/PBR/shadow/depth/bind-group/compute opcodes (13..37) ----
         case WASM_OP.CREATE_BUFFER: {
           const id = dv.getUint32(off, true);
           const size = readU64Le(dv, off + 4);
           const usage = readU64Le(dv, off + 12);
           const prev = buffers.get(id);
-          if (prev) prev.destroy();
+          if (prev) {
+            prev.destroy();
+            invalidateBindGroupsForResource(BG_KIND_BUFFER, id);
+          }
           const buf = device.createBuffer({ size, usage });
           buffers.set(id, buf);
           break;
@@ -646,6 +702,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             buf.destroy();
             buffers.delete(id);
           }
+          invalidateBindGroupsForResource(BG_KIND_BUFFER, id);
           break;
         }
         case WASM_OP.CREATE_TEXTURE_FULL: {
@@ -657,7 +714,10 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const mipLevelCount = dv.getUint32(off + 24, true);
           const sampleCount = dv.getUint32(off + 28, true);
           const prev = textures.get(id);
-          if (prev) prev.texture.destroy();
+          if (prev) {
+            prev.texture.destroy();
+            invalidateBindGroupsForResource(BG_KIND_TEXTURE, id);
+          }
           const texture = device.createTexture({
             size: [width, height, 1],
             format: texFormat,
@@ -675,6 +735,8 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             rec.texture.destroy();
             textures.delete(id);
           }
+          if (legacy2d) legacy2d.texBindGroups.delete(id);
+          invalidateBindGroupsForResource(BG_KIND_TEXTURE, id);
           break;
         }
         case WASM_OP.COMPILE_SHADER: {
@@ -788,6 +850,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         case WASM_OP.DESTROY_RENDER_PIPELINE: {
           const id = dv.getUint32(off, true);
           renderPipelines.delete(id);
+          invalidateBindGroupsForPipeline("r", id);
           break;
         }
         case WASM_OP.CREATE_COMPUTE_PIPELINE: {
@@ -809,6 +872,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         case WASM_OP.DESTROY_COMPUTE_PIPELINE: {
           const id = dv.getUint32(off, true);
           computePipelines.delete(id);
+          invalidateBindGroupsForPipeline("c", id);
           break;
         }
         case WASM_OP.CREATE_BIND_GROUP: {
@@ -1032,6 +1096,18 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const enc = ensureEncoder();
           enc.copyBufferToBuffer(srcBuf, srcOff, dstBuf, dstOff, copyLen);
           stats.bufferCopies++;
+          break;
+        }
+        case WASM_OP.SET_VIEWPORT: {
+          const vx = dv.getFloat32(off, true);
+          const vy = dv.getFloat32(off + 4, true);
+          const vw = dv.getFloat32(off + 8, true);
+          const vh = dv.getFloat32(off + 12, true);
+          const minDepth = dv.getFloat32(off + 16, true);
+          const maxDepth = dv.getFloat32(off + 20, true);
+          if (activeRenderPass && typeof activeRenderPass.setViewport === "function") {
+            activeRenderPass.setViewport(vx, vy, vw, vh, minDepth, maxDepth);
+          }
           break;
         }
         default:

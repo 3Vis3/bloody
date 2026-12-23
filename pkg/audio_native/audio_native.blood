@@ -6,8 +6,17 @@ pub extern service AudioShim {
 	fn has_hardware(dev: u64) -> u32 = "ban_has_hardware"
 	fn backend_code(dev: u64) -> u32 = "ban_backend_code"
 	fn play(dev: u64, sound_id: u32, freq_hz: f32, gain: f32, pan: f32, duration_sec: f32, looping: u32) -> u32 = "ban_play"
+	fn play_bus(dev: u64, sound_id: u32, freq_hz: f32, gain: f32, pan: f32, duration_sec: f32, looping: u32, bus: u32) -> u32 = "ban_play_bus"
 	fn upload_clip(dev: u64, samples: [f32], sample_rate: u32, channels: u32) -> u32 = "ban_upload_clip"
+	fn unload_clip(dev: u64, clip_id: u32) = "ban_unload_clip"
 	fn play_clip(dev: u64, clip_id: u32, gain: f32, pan: f32, pitch: f32, bus: u32, looping: u32) -> u32 = "ban_play_clip"
+	fn pause_voice(dev: u64, voice_id: u32) = "ban_pause_voice"
+	fn resume_voice(dev: u64, voice_id: u32) = "ban_resume_voice"
+	fn set_voice_params(dev: u64, voice_id: u32, gain: f32, pan: f32, pitch: f32) = "ban_set_voice_params"
+	fn seek_voice(dev: u64, voice_id: u32, frame_pos: u64) = "ban_seek_voice"
+	fn fade_voice(dev: u64, voice_id: u32, target_gain: f32, duration_ms: u32) = "ban_fade_voice"
+	fn voice_is_playing(dev: u64, voice_id: u32) -> u32 = "ban_voice_is_playing"
+	fn push_stream_pcm(dev: u64, stream_id: u32, samples: [f32], channels: u32, sample_rate: u32) = "ban_push_stream_pcm"
 	fn set_track(dev: u64, bus: u32, track_id: u32, gain: f32) = "ban_set_track"
 	fn set_bus_effect(dev: u64, bus: u32, kind: u32, p0: f32, p1: f32, p2: f32) = "ban_set_bus_effect"
 	fn stop(dev: u64, voice_id: u32) = "ban_stop"
@@ -40,7 +49,8 @@ pub fn audio_native.backend_name(dev: u64) -> str needs { audio_native.AudioShim
 		1u32 => "pipewire/pulse",
 		2u32 => "alsa",
 		3u32 => "coreaudio",
-		4u32 => "wasapi",
+		4u32 => "winmm",
+		5u32 => "wasapi",
 		_ => "headless",
 	}
 }
@@ -53,10 +63,10 @@ pub fn audio_native.total_played(dev: u64) -> u64 needs { audio_native.AudioShim
 	audio_native.AudioShim.total_played(dev)
 }
 
-/// Real-time native audio mixer layer (PipeWire/PulseAudio, ALSA, CoreAudio, WASAPI, or headless fallback).
+/// Real-time native audio mixer layer (PipeWire/PulseAudio, ALSA, CoreAudio, WinMM, or headless fallback).
 pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim } {
 	fn play(desc: audio_api.PlayDesc) -> audio_api.VoiceId {
-		let id = audio_native.AudioShim.play(
+		let id = audio_native.AudioShim.play_bus(
 			dev,
 			desc.sound.id,
 			desc.freq_hz,
@@ -64,6 +74,7 @@ pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim
 			desc.pan,
 			desc.duration_sec,
 			if desc.looping { 1u32 } else { 0u32 },
+			desc.bus,
 		)
 		audio_api.VoiceId { id: id }
 	}
@@ -88,6 +99,9 @@ pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim
 	fn upload_clip(samples: [f32], sample_rate: u32, channels: u16) -> u32 {
 		audio_native.AudioShim.upload_clip(dev, samples, sample_rate, channels.to_u32())
 	}
+	fn unload_clip(clip_id: u32) {
+		audio_native.AudioShim.unload_clip(dev, clip_id)
+	}
 	fn play_clip(desc: audio_api.PlayClipDesc) -> u32 {
 		audio_native.AudioShim.play_clip(
 			dev,
@@ -98,6 +112,27 @@ pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim
 			desc.bus,
 			if desc.looping { 1u32 } else { 0u32 },
 		)
+	}
+	fn pause_voice(voice_id: u32) {
+		audio_native.AudioShim.pause_voice(dev, voice_id)
+	}
+	fn resume_voice(voice_id: u32) {
+		audio_native.AudioShim.resume_voice(dev, voice_id)
+	}
+	fn set_voice_params(voice_id: u32, gain: f32, pan: f32, pitch: f32) {
+		audio_native.AudioShim.set_voice_params(dev, voice_id, gain, pan, pitch)
+	}
+	fn seek_voice(voice_id: u32, frame_pos: u64) {
+		audio_native.AudioShim.seek_voice(dev, voice_id, frame_pos)
+	}
+	fn fade_voice(voice_id: u32, target_gain: f32, duration_ms: u32) {
+		audio_native.AudioShim.fade_voice(dev, voice_id, target_gain, duration_ms)
+	}
+	fn voice_is_playing(voice_id: u32) -> bool {
+		audio_native.AudioShim.voice_is_playing(dev, voice_id) != 0u32
+	}
+	fn push_stream_pcm(stream_id: u32, samples: [f32], channels: u16, sample_rate: u32) {
+		audio_native.AudioShim.push_stream_pcm(dev, stream_id, samples, channels.to_u32(), sample_rate)
 	}
 	fn set_bus_effect(bus: u32, fx: audio_api.DspEffect) {
 		match fx {
@@ -307,6 +342,142 @@ test "audio_native set_track synthesizes procedural track when no clip matches a
 			for i in 0..pcm.len() {
 				assert(pcm[i] == 0.0f32)
 			}
+		}
+	}
+}
+
+test "audio_native honors PlayDesc.bus, voice stealing, 256 clip slots, live voice controls, and streaming PCM" {
+	provide { audio_native.AudioShim } {
+		let dev = audio_native.device_init(false)
+		assert(dev != 0u64)
+		defer audio_native.device_shutdown(dev)
+
+		provide { audio_native.Audio.Native(dev) } {
+			// 1. PlayDesc.bus is honored regardless of sound_id
+			audio_api.Audio.set_bus_gain(audio_native.BUS_SFX, 1.0f32)
+			audio_api.Audio.set_bus_gain(audio_native.BUS_AMBIENT, 0.0f32)
+			let v_amb = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				freq_hz: 440.0f32,
+				gain: 0.8f32,
+				duration_sec: 1.0f32,
+				looping: true,
+				bus: audio_native.BUS_AMBIENT,
+			})
+			let pcm: Vec<f32> = Vec.with_capacity<f32>(512u64)
+			for _ in 0..512u64 { pcm.push(0.0f32) }
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			for i in 0..pcm.len() { assert(pcm[i] == 0.0f32) }
+			audio_api.Audio.set_bus_gain(audio_native.BUS_AMBIENT, 1.0f32)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			let amb_energy = 0.0f32
+			for i in 0..pcm.len() { amb_energy = amb_energy + std.f32.abs(pcm[i]) }
+			assert(amb_energy > 5.0f32)
+			audio_api.Audio.stop(v_amb)
+
+			// 2. Voice stealing evicts oldest/quietest voice instead of repeatedly overwriting slot 0
+			let ids: Vec<u32> = []
+			for i in 0..64u32 {
+				let g = if i == 5u32 { 0.05f32 } else { 0.5f32 }
+				let v = audio_api.Audio.play(audio_api.PlayDesc {
+					sound: audio_api.SoundId { id: 1u32 },
+					freq_hz: 300.0f32,
+					gain: g,
+					duration_sec: 5.0f32,
+					looping: false,
+				})
+				ids.push(v.id)
+			}
+			assert(audio_api.Audio.active_voices() == 64u64)
+			// 65th voice steals the quietest voice (index 5)
+			let v65 = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				freq_hz: 300.0f32,
+				gain: 0.5f32,
+				duration_sec: 5.0f32,
+				looping: false,
+			})
+			assert(audio_api.Audio.voice_is_playing(v65.id))
+			assert(!audio_api.Audio.voice_is_playing(ids[5]))
+			assert(audio_api.Audio.voice_is_playing(ids[0]))
+			// 66th voice steals the oldest remaining (index 0), 67th steals index 1 (not v66)
+			let v66 = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				freq_hz: 300.0f32,
+				gain: 0.5f32,
+				duration_sec: 5.0f32,
+				looping: false,
+			})
+			assert(!audio_api.Audio.voice_is_playing(ids[0]))
+			assert(audio_api.Audio.voice_is_playing(v66.id))
+			let v67 = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				freq_hz: 300.0f32,
+				gain: 0.5f32,
+				duration_sec: 5.0f32,
+				looping: false,
+			})
+			assert(!audio_api.Audio.voice_is_playing(ids[1]))
+			assert(audio_api.Audio.voice_is_playing(v66.id))
+			assert(audio_api.Audio.voice_is_playing(v67.id))
+			for i in 0..ids.len() { audio_api.Audio.stop(audio_api.VoiceId { id: ids[i] }) }
+			audio_api.Audio.stop(v65)
+			audio_api.Audio.stop(v66)
+			audio_api.Audio.stop(v67)
+			assert(audio_api.Audio.active_voices() == 0u64)
+
+			// 3. Up to 256 clips + unload frees slots for reuse
+			let tiny: Vec<f32> = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
+			let cids: Vec<u32> = []
+			for _ in 0..80u32 {
+				let c = audio_api.Audio.upload_clip(tiny.view_of(), 48000u32, 1u16)
+				assert(c > 0u32)
+				cids.push(c)
+			}
+			for i in 0..cids.len() {
+				audio_api.Audio.unload_clip(cids[i])
+			}
+
+			// 4. Live voice pause / resume / seek / set_voice_params / fade
+			let ramp: Vec<f32> = Vec.with_capacity<f32>(1000u64)
+			for i in 0..1000u32 { ramp.push((i.to_f32() + 1.0f32) / 1000.0f32) }
+			let cid = audio_api.Audio.upload_clip(ramp.view_of(), 48000u32, 1u16)
+			let vid = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+				clip_id: cid,
+				gain: 1.0f32,
+				pan: 0.0f32,
+				pitch: 1.0f32,
+				bus: audio_native.BUS_SFX,
+				looping: true,
+			})
+			assert(audio_api.Audio.voice_is_playing(vid))
+			audio_api.Audio.pause_voice(vid)
+			assert(!audio_api.Audio.voice_is_playing(vid))
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			for i in 0..pcm.len() { assert(pcm[i] == 0.0f32) }
+
+			audio_api.Audio.resume_voice(vid)
+			audio_api.Audio.seek_voice(vid, 500u64)
+			audio_api.Audio.set_voice_params(vid, 1.0f32, -1.0f32, 1.0f32)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 16u64))
+			assert(pcm[0] > 0.49f32 && pcm[0] < 0.52f32)
+			assert(pcm[1] == 0.0f32)
+
+			audio_api.Audio.fade_voice(vid, 0.2f32, 4u32)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			assert(pcm[510u64] > 0.05f32 && pcm[510u64] < 0.25f32)
+			audio_api.Audio.unload_clip(cid)
+			assert(!audio_api.Audio.voice_is_playing(vid))
+
+			// 5. Streaming PCM ring mixes on BUS_MUSIC and drains cleanly
+			audio_api.Audio.set_bus_gain(audio_native.BUS_MUSIC, 1.0f32)
+			let stream_buf: Vec<f32> = Vec.with_capacity<f32>(256u64)
+			for _ in 0..256u32 { stream_buf.push(0.6f32) }
+			audio_api.Audio.push_stream_pcm(1u32, stream_buf.view_of(), 1u16, 48000u32)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			assert(pcm[0] > 0.59f32 && pcm[0] < 0.61f32)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			assert(pcm[0] == 0.0f32)
 		}
 	}
 }

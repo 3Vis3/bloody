@@ -6,6 +6,8 @@ namespace platform_native;
 
 pub extern service FontShim {
 	fn font_load(path: [u8], pixel_size: u32, outline_px: u32) -> u64 = "bpn_font_load"
+	fn font_raster_sdf(path: [u8], pixel_size: u32, spread_px: u32) -> u64 = "bpn_font_raster_sdf"
+	fn font_kerning_px(h: u64, left_cp: u32, right_cp: u32) -> f32 = "bpn_font_kerning_px"
 	fn font_width(h: u64) -> u32 = "bpn_font_width"
 	fn font_height(h: u64) -> u32 = "bpn_font_height"
 	fn font_cell_w(h: u64) -> u32 = "bpn_font_cell_w"
@@ -19,14 +21,7 @@ pub extern service FontShim {
 	fn font_copy_and_free(h: u64, mut dst: [u8]) -> u64 = "bpn_font_copy_and_free"
 }
 
-/// Rasterizes a system TrueType font file into a high-resolution RGBA8 `render.FontAtlasData`
-/// with smooth anti-aliased glyphs and optional circular dark outline (`outline_px`).
-pub fn platform_native.load_ttf_font_atlas(
-	path: str,
-	pixel_size: u32,
-	outline_px: u32,
-) -> Option<render.FontAtlasData> needs { platform_native.FontShim } {
-	let h = platform_native.FontShim.font_load(path, pixel_size, outline_px)
+priv fn finalize_font_handle(h: u64, pixel_size: u32) -> Option<render.FontAtlasData> needs { platform_native.FontShim } {
 	if h == 0u64 { return .None }
 
 	let w = platform_native.FontShim.font_width(h)
@@ -65,6 +60,28 @@ pub fn platform_native.load_ttf_font_atlas(
 	})
 }
 
+/// Rasterizes a system TrueType font file into a high-resolution RGBA8 `render.FontAtlasData`
+/// with smooth anti-aliased glyphs and optional circular dark outline (`outline_px`).
+pub fn platform_native.load_ttf_font_atlas(
+	path: str,
+	pixel_size: u32,
+	outline_px: u32,
+) -> Option<render.FontAtlasData> needs { platform_native.FontShim } {
+	let h = platform_native.FontShim.font_load(path, pixel_size, outline_px)
+	finalize_font_handle(h, pixel_size)
+}
+
+/// Rasterizes a system TrueType font file into a signed distance field (SDF) `render.FontAtlasData`
+/// where the alpha channel stores normalized signed distance (`0.5` = glyph edge, `spread_px` radius).
+pub fn platform_native.load_ttf_font_sdf_atlas(
+	path: str,
+	pixel_size: u32,
+	spread_px: u32,
+) -> Option<render.FontAtlasData> needs { platform_native.FontShim } {
+	let h = platform_native.FontShim.font_raster_sdf(path, pixel_size, spread_px)
+	finalize_font_handle(h, pixel_size)
+}
+
 /// Loads a TrueType font from the first existing path in `candidates` and registers it in `rw`,
 /// falling back cleanly to `render.FontAtlas.fallback()`.
 pub fn platform_native.register_ttf_font(
@@ -81,13 +98,17 @@ pub fn platform_native.register_ttf_font(
 	render.FontAtlas.fallback()
 }
 
-test "platform_native load_ttf_font_atlas rasterizes a system font" {
+test "platform_native load_ttf_font_atlas, SDF rasterization, and kerning lookup" {
 	provide { platform_native.FontShim } {
 		let missing = platform_native.load_ttf_font_atlas("/nonexistent/font.ttf", 44u32, 3u32)
 		assert(missing.is_none())
-		let loaded = platform_native.load_ttf_font_atlas("/usr/share/fonts/rsms-inter-fonts/Inter-Black.ttf", 44u32, 3u32)
+		assert(platform_native.FontShim.font_kerning_px(0u64, 65u32, 86u32) == 0.0f32)
+
+		let font_path = "/usr/share/fonts/rsms-inter-fonts/Inter-Black.ttf"
+		let loaded = platform_native.load_ttf_font_atlas(font_path, 44u32, 3u32)
 		if loaded.is_none() {
-			loaded = platform_native.load_ttf_font_atlas("/System/Library/Fonts/Supplemental/Arial Black.ttf", 44u32, 3u32)
+			font_path = "/System/Library/Fonts/Supplemental/Arial Black.ttf"
+			loaded = platform_native.load_ttf_font_atlas(font_path, 44u32, 3u32)
 		}
 		assert(loaded.is_some())
 		if loaded is .Some(data) {
@@ -95,6 +116,32 @@ test "platform_native load_ttf_font_atlas rasterizes a system font" {
 			assert(data.texture.height == 432u32)
 			assert(data.advances.len() == 96u64)
 			assert(data.advances[33] > 0.4f32 && data.advances[33] < 1.2f32) // 'A'
+		}
+
+		// SDF mode produces an atlas with both inside (>128) and outside (<128) alpha values
+		let h_sdf = platform_native.FontShim.font_raster_sdf(font_path, 44u32, 8u32)
+		assert(h_sdf != 0u64)
+		let kern_av = platform_native.FontShim.font_kerning_px(h_sdf, 65u32, 86u32) // 'A', 'V'
+		assert(kern_av <= 0.0f32)
+		let sdf_opt = finalize_font_handle(h_sdf, 44u32)
+		assert(sdf_opt.is_some())
+		if sdf_opt is .Some(sdf) {
+			assert(sdf.texture.width == 1152u32 && sdf.texture.height == 432u32)
+			let has_inside = false
+			let has_outside = false
+			let has_edge = false
+			// Inspect cell for 'A' (slot 33 -> col 1, row 2)
+			let x0: u64 = 72u64
+			let y0: u64 = 144u64
+			for y in 0..72u64 {
+				for x in 0..72u64 {
+					let a = sdf.texture.rgba[((y0 + y) * 1152u64 + (x0 + x)) * 4u64 + 3u64]
+					if a > 160u8 { has_inside = true }
+					if a < 80u8 { has_outside = true }
+					if a >= 100u8 && a <= 155u8 { has_edge = true }
+				}
+			}
+			assert(has_inside && has_outside && has_edge)
 		}
 	}
 }

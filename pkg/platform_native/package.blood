@@ -15,7 +15,7 @@ Package {
 		macos: Link {
 			c_sources: ["csrc/window_mac.m", "csrc/image_decode.c", "csrc/font_raster.c", "csrc/gamepad_native.c"]
 			c_flags: ["-I/opt/homebrew/include", "-I/opt/homebrew/include/freetype2", "-std=c11", "-Wall", "-Wextra"]
-			frameworks: ["AppKit", "QuartzCore", "Metal", "CoreGraphics"]
+			frameworks: ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "IOKit", "CoreFoundation"]
 			ld_flags: ["-L/opt/homebrew/lib"]
 			libs: ["png"]
 		}

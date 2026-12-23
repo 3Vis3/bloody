@@ -13,12 +13,21 @@ pub extern service WindowShim {
 	fn width(win: u64) -> u32 = "bpn_window_width"
 	fn height(win: u64) -> u32 = "bpn_window_height"
 	fn keys_mask(win: u64) -> u64 = "bpn_window_keys_mask"
+	fn hid_word(win: u64, word_idx: u32) -> u64 = "bpn_window_hid_word"
 	fn mouse_x(win: u64) -> f32 = "bpn_window_mouse_x"
 	fn mouse_y(win: u64) -> f32 = "bpn_window_mouse_y"
 	fn mouse_dx(win: u64) -> f32 = "bpn_window_mouse_dx"
 	fn mouse_dy(win: u64) -> f32 = "bpn_window_mouse_dy"
 	fn scroll_delta(win: u64) -> f32 = "bpn_window_scroll_delta"
+	fn scroll_x(win: u64) -> f32 = "bpn_window_scroll_x"
+	fn poll_text(win: u64, mut dst: [u8]) -> u32 = "bpn_window_poll_text"
+	fn scale_factor(win: u64) -> f32 = "bpn_window_scale_factor"
 	fn set_cursor_grab(win: u64, grabbed: u32) = "bpn_window_set_cursor_grab"
+	fn set_cursor_visible(win: u64, visible: u32) = "bpn_window_set_cursor_visible"
+	fn set_fullscreen(win: u64, fullscreen: u32) = "bpn_window_set_fullscreen"
+	fn set_title(win: u64, title: [u8]) = "bpn_window_set_title"
+	fn clipboard_get(mut dst: [u8]) -> u32 = "bpn_clipboard_get"
+	fn clipboard_set(src: [u8]) -> u32 = "bpn_clipboard_set"
 	fn mouse_buttons(win: u64) -> u32 = "bpn_window_mouse_buttons"
 	fn resized(win: u64) -> u32 = "bpn_window_resized"
 	fn img_decode(bytes: [u8]) -> u64 = "bpn_img_decode"
@@ -26,6 +35,13 @@ pub extern service WindowShim {
 	fn img_height(img: u64) -> u32 = "bpn_img_height"
 	fn img_copy_and_free(img: u64, mut dst: [u8]) -> u64 = "bpn_img_copy_and_free"
 }
+
+/// Mouse button bitmask constants returned in `InputFrame.pointer_buttons`.
+pub const platform_native.MOUSE_BTN_LEFT: u8 = 1u8
+pub const platform_native.MOUSE_BTN_RIGHT: u8 = 2u8
+pub const platform_native.MOUSE_BTN_MIDDLE: u8 = 4u8
+pub const platform_native.MOUSE_BTN_X1: u8 = 8u8
+pub const platform_native.MOUSE_BTN_X2: u8 = 16u8
 
 /// Opaque native window handle passed from platform windowing to `pkg/gpu_native`.
 @derive(Copy, std.Eq, std.Show)
@@ -112,6 +128,70 @@ pub fn platform_native.set_cursor_grab(win: platform_native.NativeWindow, grabbe
 	}
 }
 
+/// Shows or hides the OS cursor over `win`.
+pub fn platform_native.set_cursor_visible(win: platform_native.NativeWindow, visible: bool) needs { platform_native.WindowShim } {
+	if win.raw != 0u64 {
+		platform_native.WindowShim.set_cursor_visible(win.raw, if visible { 1u32 } else { 0u32 })
+	}
+}
+
+/// Toggles fullscreen mode on `win`.
+pub fn platform_native.set_fullscreen(win: platform_native.NativeWindow, fullscreen: bool) needs { platform_native.WindowShim } {
+	if win.raw != 0u64 {
+		platform_native.WindowShim.set_fullscreen(win.raw, if fullscreen { 1u32 } else { 0u32 })
+	}
+}
+
+/// Updates the title bar text of `win`.
+pub fn platform_native.set_title(win: platform_native.NativeWindow, title: str) needs { platform_native.WindowShim } {
+	if win.raw != 0u64 {
+		platform_native.WindowShim.set_title(win.raw, title)
+	}
+}
+
+/// Returns the HiDPI backing scale factor for `win` (1.0 on standard displays, 2.0 on Retina).
+pub fn platform_native.scale_factor(win: platform_native.NativeWindow) -> f32 needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return 1.0f32 }
+	platform_native.WindowShim.scale_factor(win.raw)
+}
+
+/// Reads the full 256-bit USB HID keyboard scancode state for `win`.
+pub fn platform_native.poll_hid_keys(win: platform_native.NativeWindow) -> input.HidKeys needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return input.HidKeys.empty() }
+	input.HidKeys {
+		w0: platform_native.WindowShim.hid_word(win.raw, 0u32),
+		w1: platform_native.WindowShim.hid_word(win.raw, 1u32),
+		w2: platform_native.WindowShim.hid_word(win.raw, 2u32),
+		w3: platform_native.WindowShim.hid_word(win.raw, 3u32),
+	}
+}
+
+/// Drains UTF-8 text input typed into `win` since the last poll.
+pub fn platform_native.poll_text(win: platform_native.NativeWindow) -> Vec<u8> needs { platform_native.WindowShim } {
+	if win.raw == 0u64 { return [] }
+	let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+	for _ in 0..256u64 { buf.push(0u8) }
+	let n = platform_native.WindowShim.poll_text(win.raw, mut buf.items.slice_mut(0u64, 256u64)).to_u64()
+	let out: Vec<u8> = Vec.with_capacity<u8>(n)
+	for i in 0..n { out.push(buf[i]) }
+	out
+}
+
+/// Reads up to 4096 UTF-8 bytes from the OS clipboard.
+pub fn platform_native.clipboard_get_bytes() -> Vec<u8> needs { platform_native.WindowShim } {
+	let buf: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+	for _ in 0..4096u64 { buf.push(0u8) }
+	let n = platform_native.WindowShim.clipboard_get(mut buf.items.slice_mut(0u64, 4096u64)).to_u64()
+	let out: Vec<u8> = Vec.with_capacity<u8>(n)
+	for i in 0..n { out.push(buf[i]) }
+	out
+}
+
+/// Copies UTF-8 text into the OS clipboard.
+pub fn platform_native.clipboard_set(text: str) -> bool needs { platform_native.WindowShim } {
+	platform_native.WindowShim.clipboard_set(text) != 0u32
+}
+
 @derive(std.Eq, std.Show)
 pub struct platform_native.PollResult {
 	pub should_close: bool
@@ -120,6 +200,9 @@ pub struct platform_native.PollResult {
 	pub width: u32
 	pub height: u32
 	pub frame: input.InputFrame
+	pub hid_keys: input.HidKeys = input.HidKeys.empty()
+	pub scroll_x: f32 = 0.0f32
+	pub scale_factor: f32 = 1.0f32
 }
 
 /// Polls live window input and maps OS key/pointer state into a deterministic `input.InputFrame`.
@@ -174,7 +257,21 @@ pub fn platform_native.poll_input(win: platform_native.NativeWindow, tick: u64) 
 	f.mouse_dy = platform_native.WindowShim.mouse_dy(win.raw)
 	f.scroll_delta = platform_native.WindowShim.scroll_delta(win.raw)
 
-	platform_native.PollResult { should_close: status == 1u32, occluded: status == 2u32, resized: resized, width: w, height: h, frame: f }
+	let hid = platform_native.poll_hid_keys(win)
+	let sx = platform_native.WindowShim.scroll_x(win.raw)
+	let sf = platform_native.WindowShim.scale_factor(win.raw)
+
+	platform_native.PollResult {
+		should_close: status == 1u32,
+		occluded: status == 2u32,
+		resized: resized,
+		width: w,
+		height: h,
+		frame: f,
+		hid_keys: hid,
+		scroll_x: sx,
+		scale_factor: sf,
+	}
 }
 
 /// Native filesystem `AssetSource` layer loading assets from `root_dir` on disk.
@@ -226,7 +323,7 @@ pub fn platform_native.load_image_file(path: str) -> Option<assets.TextureData> 
 	platform_native.decode_image_rgba8(raw.view_of())
 }
 
-test "platform_native live window open/fallback, poll, and fs asset source" {
+test "platform_native live window open/fallback, poll, HID, controls, and fs asset source" {
 	let h = platform_native.open_headless(640u32, 480u32)
 	assert(h == platform_native.RawWindowHandle.Headless { width: 640u32, height: 480u32 })
 	let w32 = platform_native.RawWindowHandle.Win32 { hinstance: 1u64, hwnd: 2u64, width: 800u32, height: 600u32 }
@@ -236,10 +333,22 @@ test "platform_native live window open/fallback, poll, and fs asset source" {
 		assert(platform_native.WindowShim.backend_kind(0u64) == 0u32)
 		assert(platform_native.WindowShim.handle_a(0u64) == 0u64)
 		assert(platform_native.WindowShim.handle_b(0u64) == 0u64)
+		assert(platform_native.WindowShim.hid_word(0u64, 0u32) == 0u64)
+		assert(platform_native.WindowShim.hid_word(0u64, 3u32) == 0u64)
+		assert(platform_native.WindowShim.hid_word(0u64, 9u32) == 0u64)
+		assert(platform_native.WindowShim.scroll_x(0u64) == 0.0f32)
+		assert(platform_native.WindowShim.scale_factor(0u64) == 1.0f32)
 
 		let win = platform_native.open_window(platform_native.WindowConfig { title: "Bloody Test", width: 320u32, height: 240u32, headless: false })
+		platform_native.set_title(win, "Bloody Updated Title")
+		platform_native.set_cursor_visible(win, true)
+		let sf = platform_native.scale_factor(win)
+		assert(sf >= 1.0f32)
 		let polled = platform_native.poll_input(win, 1u64)
 		assert(!polled.should_close)
+		assert(polled.scale_factor >= 1.0f32)
+		let txt = platform_native.poll_text(win)
+		assert(txt.len() == 0u64)
 		platform_native.close_window(win)
 	}
 

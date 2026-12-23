@@ -84,10 +84,12 @@ float bloody_wasm_rumble_high(uint32_t slot) {
     return slot < 4u ? g_bloody_wasm_pads[slot].rumble_high : 0.0f;
 }
 
-// ---- Pointer state (mouse/touch) ----
+// ---- Pointer state (mouse/touch + relative deltas) ----
 
 static float g_pointer_x = 0.0f;
 static float g_pointer_y = 0.0f;
+static float g_pointer_dx = 0.0f;
+static float g_pointer_dy = 0.0f;
 static uint32_t g_pointer_buttons = 0u;
 static uint32_t g_pointer_down_edges = 0u;
 static uint32_t g_pointer_up_edges = 0u;
@@ -104,12 +106,29 @@ void bloody_wasm_pointer_set(float x, float y, uint32_t buttons, float wheel) {
     g_pointer_wheel += wheel;
 }
 
+void bloody_wasm_pointer_add_delta(float dx, float dy) {
+    g_pointer_dx += dx;
+    g_pointer_dy += dy;
+}
+
 float bloody_wasm_pointer_x(void) {
     return g_pointer_x;
 }
 
 float bloody_wasm_pointer_y(void) {
     return g_pointer_y;
+}
+
+float bloody_wasm_pointer_dx(void) {
+    float dx = g_pointer_dx;
+    g_pointer_dx = 0.0f;
+    return dx;
+}
+
+float bloody_wasm_pointer_dy(void) {
+    float dy = g_pointer_dy;
+    g_pointer_dy = 0.0f;
+    return dy;
 }
 
 uint32_t bloody_wasm_pointer_buttons(void) {
@@ -132,6 +151,45 @@ float bloody_wasm_pointer_wheel(void) {
     float w = g_pointer_wheel;
     g_pointer_wheel = 0.0f;
     return w;
+}
+
+// ---- Full 256-bit USB HID keyboard words ----
+
+static uint64_t g_hid_words[4];
+
+void bloody_wasm_hid_set_word(uint32_t word_idx, uint64_t bits) {
+    if (word_idx < 4u) {
+        g_hid_words[word_idx] = bits;
+    }
+}
+
+uint64_t bloody_wasm_hid_get_word(uint32_t word_idx) {
+    return word_idx < 4u ? g_hid_words[word_idx] : 0u;
+}
+
+void bloody_wasm_hid_set_u32(uint32_t half_idx, uint32_t bits) {
+    if (half_idx >= 8u) return;
+    uint32_t w = half_idx >> 1;
+    if ((half_idx & 1u) == 0u) {
+        g_hid_words[w] = (g_hid_words[w] & 0xFFFFFFFF00000000ULL) | (uint64_t)bits;
+    } else {
+        g_hid_words[w] = (g_hid_words[w] & 0x00000000FFFFFFFFULL) | ((uint64_t)bits << 32);
+    }
+}
+
+void bloody_wasm_hid_set_key(uint32_t hid_code, uint32_t down) {
+    if (hid_code == 0u || hid_code >= 256u) return;
+    uint32_t w = hid_code >> 6;
+    uint64_t mask = 1ULL << (hid_code & 63u);
+    if (down) g_hid_words[w] |= mask;
+    else g_hid_words[w] &= ~mask;
+}
+
+void bloody_wasm_hid_clear(void) {
+    g_hid_words[0] = 0u;
+    g_hid_words[1] = 0u;
+    g_hid_words[2] = 0u;
+    g_hid_words[3] = 0u;
 }
 
 // ---- Canvas metrics ----

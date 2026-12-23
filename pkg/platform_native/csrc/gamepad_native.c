@@ -21,14 +21,18 @@
 #include <xinput.h>
 #elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/hid/IOHIDManager.h>
+#include <IOKit/hid/IOHIDKeys.h>
+#include <IOKit/hid/IOHIDUsageTables.h>
 #endif
 
 /*
  * Cross-platform Gamepad driver for Bloody platform_native.
  * - Linux: evdev hot-plug scanning of /dev/input/event0..event63, per-axis
  *   EVIOCGABS normalization, standard button mapping, and FF_RUMBLE force feedback.
- * - Windows: XInput (XInputGetState + XInputSetState rumble) for slots 0..3.
- * - macOS: CoreFoundation/IOKit-safe stub path with synthetic injection support.
+ * - Windows: XInput (XInputGetState + XInputSetState rumble with duration timer) for slots 0..3.
+ * - macOS: IOKit HID Manager (`IOHIDManager`) real hot-plug controller polling for slots 0..3,
+ *   plus synthetic injection support for headless tests.
  */
 
 #define BPN_MAX_PADS 4
@@ -76,6 +80,12 @@ typedef struct BpnPadSlot {
     BpnAxisCal ax_ry;
     BpnAxisCal ax_lt;
     BpnAxisCal ax_rt;
+#ifdef __APPLE__
+    IOHIDDeviceRef hid_dev;
+#elif defined(_WIN32)
+    int rumble_active;
+    ULONGLONG rumble_end_tick;
+#endif
 } BpnPadSlot;
 
 typedef struct BpnGamepadMgr {
@@ -83,6 +93,7 @@ typedef struct BpnGamepadMgr {
     uint32_t scan_countdown;
 #ifdef __APPLE__
     CFRunLoopRef run_loop;
+    IOHIDManagerRef hid_mgr;
 #endif
 } BpnGamepadMgr;
 
@@ -269,6 +280,223 @@ static void scan_evdev_devices(BpnGamepadMgr *m) {
 }
 #endif
 
+#ifdef __APPLE__
+static const CFStringRef BPN_HID_RUNLOOP_MODE = CFSTR("BloodyGamepadHIDMode");
+
+static float bpn_hid_norm_signed(CFIndex val, CFIndex lmin, CFIndex lmax) {
+    if (lmax <= lmin) return 0.0f;
+    double mid = 0.5 * ((double)lmin + (double)lmax);
+    double half = 0.5 * ((double)lmax - (double)lmin);
+    if (half < 1.0) return 0.0f;
+    float v = (float)(((double)val - mid) / half);
+    if (v < -1.0f) v = -1.0f;
+    if (v > 1.0f) v = 1.0f;
+    return v;
+}
+
+static float bpn_hid_norm_unit(CFIndex val, CFIndex lmin, CFIndex lmax) {
+    if (lmax <= lmin) return 0.0f;
+    float v = (float)(((double)val - (double)lmin) / ((double)lmax - (double)lmin));
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    return v;
+}
+
+static BpnPadSlot *bpn_hid_find_slot(BpnGamepadMgr *m, IOHIDDeviceRef dev) {
+    for (int i = 0; i < BPN_MAX_PADS; ++i) {
+        if (!m->slots[i].synthetic && m->slots[i].hid_dev == dev) {
+            return &m->slots[i];
+        }
+    }
+    return NULL;
+}
+
+static void bpn_hid_device_matched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    (void)res; (void)sender;
+    BpnGamepadMgr *m = (BpnGamepadMgr *)ctx;
+    if (!m || !dev) return;
+    if (bpn_hid_find_slot(m, dev) != NULL) return;
+    for (int i = 0; i < BPN_MAX_PADS; ++i) {
+        BpnPadSlot *s = &m->slots[i];
+        if (!s->connected && !s->synthetic && !s->hid_dev) {
+            memset(s, 0, sizeof(*s));
+            s->fd = -1;
+            s->event_num = -1;
+            s->ff_id = -1;
+            s->connected = 1;
+            s->hid_dev = dev;
+            break;
+        }
+    }
+}
+
+static void bpn_hid_device_removed(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    (void)res; (void)sender;
+    BpnGamepadMgr *m = (BpnGamepadMgr *)ctx;
+    if (!m || !dev) return;
+    BpnPadSlot *s = bpn_hid_find_slot(m, dev);
+    if (!s) return;
+    memset(s, 0, sizeof(*s));
+    s->fd = -1;
+    s->event_num = -1;
+    s->ff_id = -1;
+}
+
+static void bpn_hid_input_value(void *ctx, IOReturn res, void *sender, IOHIDValueRef val) {
+    (void)res; (void)sender;
+    BpnGamepadMgr *m = (BpnGamepadMgr *)ctx;
+    if (!m || !val) return;
+    IOHIDElementRef elem = IOHIDValueGetElement(val);
+    if (!elem) return;
+    IOHIDDeviceRef dev = IOHIDElementGetDevice(elem);
+    BpnPadSlot *s = bpn_hid_find_slot(m, dev);
+    if (!s) return;
+
+    uint32_t page = IOHIDElementGetUsagePage(elem);
+    uint32_t usage = IOHIDElementGetUsage(elem);
+    CFIndex ival = IOHIDValueGetIntegerValue(val);
+    CFIndex lmin = IOHIDElementGetLogicalMin(elem);
+    CFIndex lmax = IOHIDElementGetLogicalMax(elem);
+
+    if (page == kHIDPage_Button) {
+        uint32_t bit = 0u;
+        switch (usage) {
+            case 1u:  bit = BPN_PAD_SOUTH; break;
+            case 2u:  bit = BPN_PAD_EAST; break;
+            case 3u:  bit = BPN_PAD_WEST; break;
+            case 4u:  bit = BPN_PAD_NORTH; break;
+            case 5u:  bit = BPN_PAD_LB; break;
+            case 6u:  bit = BPN_PAD_RB; break;
+            case 7u:  s->lt = ival ? 1.0f : 0.0f; return;
+            case 8u:  s->rt = ival ? 1.0f : 0.0f; return;
+            case 9u:  bit = BPN_PAD_SELECT; break;
+            case 10u: bit = BPN_PAD_START; break;
+            case 11u: bit = BPN_PAD_LSTICK; break;
+            case 12u: bit = BPN_PAD_RSTICK; break;
+            default: break;
+        }
+        if (bit != 0u) {
+            if (ival != 0) s->buttons |= bit;
+            else s->buttons &= ~bit;
+        }
+    } else if (page == kHIDPage_GenericDesktop) {
+        switch (usage) {
+            case kHIDUsage_GD_X:
+                s->lx = bpn_hid_norm_signed(ival, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Y:
+                s->ly = bpn_hid_norm_signed(ival, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Z:
+                s->rx = bpn_hid_norm_signed(ival, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Rz:
+                s->ry = bpn_hid_norm_signed(ival, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Rx:
+                s->lt = bpn_hid_norm_unit(ival, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Ry:
+                s->rt = bpn_hid_norm_unit(ival, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Hatswitch: {
+                s->buttons &= ~(BPN_PAD_DPAD_UP | BPN_PAD_DPAD_DOWN | BPN_PAD_DPAD_LEFT | BPN_PAD_DPAD_RIGHT);
+                CFIndex dir = ival - lmin;
+                if (ival >= lmin && ival <= lmax) {
+                    if (lmax - lmin == 7) {
+                        /* 8-direction hat: 0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW */
+                        if (dir == 0 || dir == 1 || dir == 7) s->buttons |= BPN_PAD_DPAD_UP;
+                        if (dir == 1 || dir == 2 || dir == 3) s->buttons |= BPN_PAD_DPAD_RIGHT;
+                        if (dir == 3 || dir == 4 || dir == 5) s->buttons |= BPN_PAD_DPAD_DOWN;
+                        if (dir == 5 || dir == 6 || dir == 7) s->buttons |= BPN_PAD_DPAD_LEFT;
+                    } else if (lmax - lmin == 3) {
+                        /* 4-direction hat: 0=N, 1=E, 2=S, 3=W */
+                        if (dir == 0) s->buttons |= BPN_PAD_DPAD_UP;
+                        else if (dir == 1) s->buttons |= BPN_PAD_DPAD_RIGHT;
+                        else if (dir == 2) s->buttons |= BPN_PAD_DPAD_DOWN;
+                        else if (dir == 3) s->buttons |= BPN_PAD_DPAD_LEFT;
+                    }
+                }
+                break;
+            }
+            case kHIDUsage_GD_DPadUp:
+                if (ival) s->buttons |= BPN_PAD_DPAD_UP; else s->buttons &= ~BPN_PAD_DPAD_UP;
+                break;
+            case kHIDUsage_GD_DPadDown:
+                if (ival) s->buttons |= BPN_PAD_DPAD_DOWN; else s->buttons &= ~BPN_PAD_DPAD_DOWN;
+                break;
+            case kHIDUsage_GD_DPadLeft:
+                if (ival) s->buttons |= BPN_PAD_DPAD_LEFT; else s->buttons &= ~BPN_PAD_DPAD_LEFT;
+                break;
+            case kHIDUsage_GD_DPadRight:
+                if (ival) s->buttons |= BPN_PAD_DPAD_RIGHT; else s->buttons &= ~BPN_PAD_DPAD_RIGHT;
+                break;
+            default: break;
+        }
+    } else if (page == kHIDPage_Simulation) {
+        if (usage == kHIDUsage_Sim_Brake) {
+            s->lt = bpn_hid_norm_unit(ival, lmin, lmax);
+        } else if (usage == kHIDUsage_Sim_Accelerator) {
+            s->rt = bpn_hid_norm_unit(ival, lmin, lmax);
+        }
+    } else if (page == kHIDPage_Consumer) {
+        if (usage == kHIDUsage_Csmr_ACBack) {
+            if (ival) s->buttons |= BPN_PAD_SELECT; else s->buttons &= ~BPN_PAD_SELECT;
+        } else if (usage == kHIDUsage_Csmr_Menu || usage == kHIDUsage_Csmr_ACHome) {
+            if (ival) s->buttons |= BPN_PAD_START; else s->buttons &= ~BPN_PAD_START;
+        }
+    }
+}
+
+static CFDictionaryRef bpn_make_hid_match(uint32_t page, uint32_t usage) {
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!dict) return NULL;
+    CFNumberRef pnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+    CFNumberRef unum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+    if (pnum) {
+        CFDictionarySetValue(dict, CFSTR(kIOHIDDeviceUsagePageKey), pnum);
+        CFRelease(pnum);
+    }
+    if (unum) {
+        CFDictionarySetValue(dict, CFSTR(kIOHIDDeviceUsageKey), unum);
+        CFRelease(unum);
+    }
+    return dict;
+}
+
+static void bpn_mac_init_hid(BpnGamepadMgr *m) {
+    m->run_loop = CFRunLoopGetCurrent();
+    m->hid_mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!m->hid_mgr) return;
+
+    CFDictionaryRef matches[3];
+    matches[0] = bpn_make_hid_match(kHIDPage_GenericDesktop, kHIDUsage_GD_GamePad);
+    matches[1] = bpn_make_hid_match(kHIDPage_GenericDesktop, kHIDUsage_GD_Joystick);
+    matches[2] = bpn_make_hid_match(kHIDPage_GenericDesktop, kHIDUsage_GD_MultiAxisController);
+    CFArrayRef arr = CFArrayCreate(
+        kCFAllocatorDefault, (const void **)matches, 3, &kCFTypeArrayCallBacks);
+    for (int i = 0; i < 3; ++i) {
+        if (matches[i]) CFRelease(matches[i]);
+    }
+    if (arr) {
+        IOHIDManagerSetDeviceMatchingMultiple(m->hid_mgr, arr);
+        CFRelease(arr);
+    }
+
+    IOHIDManagerRegisterDeviceMatchingCallback(m->hid_mgr, bpn_hid_device_matched, m);
+    IOHIDManagerRegisterDeviceRemovalCallback(m->hid_mgr, bpn_hid_device_removed, m);
+    IOHIDManagerRegisterInputValueCallback(m->hid_mgr, bpn_hid_input_value, m);
+    IOHIDManagerScheduleWithRunLoop(m->hid_mgr, m->run_loop, BPN_HID_RUNLOOP_MODE);
+    IOReturn ret = IOHIDManagerOpen(m->hid_mgr, kIOHIDOptionsTypeNone);
+    if (ret != kIOReturnSuccess) {
+        IOHIDManagerUnscheduleFromRunLoop(m->hid_mgr, m->run_loop, BPN_HID_RUNLOOP_MODE);
+        CFRelease(m->hid_mgr);
+        m->hid_mgr = NULL;
+    }
+}
+#endif
+
 #ifdef _WIN32
 static float norm_xinput_axis(SHORT raw) {
     float v = raw < 0 ? ((float)raw / 32768.0f) : ((float)raw / 32767.0f);
@@ -278,9 +506,17 @@ static float norm_xinput_axis(SHORT raw) {
 }
 
 static void poll_xinput_slots(BpnGamepadMgr *m) {
+    ULONGLONG now = GetTickCount64();
     for (DWORD i = 0; i < BPN_MAX_PADS; ++i) {
         BpnPadSlot *s = &m->slots[i];
         if (s->synthetic) continue;
+        if (s->rumble_active && now >= s->rumble_end_tick) {
+            XINPUT_VIBRATION vib;
+            vib.wLeftMotorSpeed = 0;
+            vib.wRightMotorSpeed = 0;
+            (void)XInputSetState(i, &vib);
+            s->rumble_active = 0;
+        }
         XINPUT_STATE st;
         memset(&st, 0, sizeof(st));
         if (XInputGetState(i, &st) == ERROR_SUCCESS) {
@@ -313,6 +549,7 @@ static void poll_xinput_slots(BpnGamepadMgr *m) {
         } else {
             s->connected = 0;
             s->has_rumble = 0;
+            s->rumble_active = 0;
             s->buttons = 0u;
             s->lx = s->ly = s->rx = s->ry = s->lt = s->rt = 0.0f;
         }
@@ -334,7 +571,7 @@ uint64_t bpn_pad_init(void) {
 #elif defined(_WIN32)
     poll_xinput_slots(m);
 #elif defined(__APPLE__)
-    m->run_loop = CFRunLoopGetCurrent();
+    bpn_mac_init_hid(m);
 #endif
     return (uint64_t)(uintptr_t)m;
 }
@@ -356,6 +593,14 @@ void bpn_pad_shutdown(uint64_t mgr_h) {
         }
     }
 #elif defined(__APPLE__)
+    if (m->hid_mgr) {
+        if (m->run_loop) {
+            IOHIDManagerUnscheduleFromRunLoop(m->hid_mgr, m->run_loop, BPN_HID_RUNLOOP_MODE);
+        }
+        IOHIDManagerClose(m->hid_mgr, kIOHIDOptionsTypeNone);
+        CFRelease(m->hid_mgr);
+        m->hid_mgr = NULL;
+    }
     m->run_loop = NULL;
 #endif
     free(m);
@@ -395,8 +640,8 @@ void bpn_pad_poll(uint64_t mgr_h) {
 #elif defined(_WIN32)
     poll_xinput_slots(m);
 #elif defined(__APPLE__)
-    if (m->run_loop) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
+    if (m->hid_mgr && m->run_loop) {
+        CFRunLoopRunInMode(BPN_HID_RUNLOOP_MODE, 0.0, false);
     }
 #endif
 }
@@ -461,15 +706,25 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
 #elif defined(_WIN32)
     BpnPadSlot *s = &m->slots[slot];
     if (!s->connected || s->synthetic) return 0u;
-    (void)duration_ms;
     if (low_freq < 0.0f) low_freq = 0.0f;
     if (low_freq > 1.0f) low_freq = 1.0f;
     if (high_freq < 0.0f) high_freq = 0.0f;
     if (high_freq > 1.0f) high_freq = 1.0f;
     XINPUT_VIBRATION vib;
+    if (duration_ms == 0u || (low_freq <= 0.0f && high_freq <= 0.0f)) {
+        vib.wLeftMotorSpeed = 0;
+        vib.wRightMotorSpeed = 0;
+        s->rumble_active = 0;
+        return XInputSetState((DWORD)slot, &vib) == ERROR_SUCCESS ? 1u : 0u;
+    }
     vib.wLeftMotorSpeed = (WORD)(low_freq * 65535.0f);
     vib.wRightMotorSpeed = (WORD)(high_freq * 65535.0f);
-    return XInputSetState((DWORD)slot, &vib) == ERROR_SUCCESS ? 1u : 0u;
+    if (XInputSetState((DWORD)slot, &vib) == ERROR_SUCCESS) {
+        s->rumble_active = 1;
+        s->rumble_end_tick = GetTickCount64() + (ULONGLONG)(duration_ms > 60000u ? 60000u : duration_ms);
+        return 1u;
+    }
+    return 0u;
 #else
     (void)low_freq; (void)high_freq; (void)duration_ms;
     return 0u;

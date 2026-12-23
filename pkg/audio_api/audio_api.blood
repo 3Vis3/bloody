@@ -15,6 +15,10 @@ pub const audio_api.BUS_MUSIC: u32 = 1u32
 pub const audio_api.BUS_VOICE: u32 = 2u32
 pub const audio_api.BUS_AMBIENT: u32 = 3u32
 
+pub const audio_api.ROLLOFF_INVERSE: u32 = 0u32
+pub const audio_api.ROLLOFF_LINEAR: u32 = 1u32
+pub const audio_api.ROLLOFF_EXPONENTIAL: u32 = 2u32
+
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct audio_api.PlayDesc {
 	pub sound: audio_api.SoundId
@@ -48,6 +52,13 @@ pub struct audio_api.ActiveVoice {
 	pub voice: audio_api.VoiceId
 	pub desc: audio_api.PlayDesc
 	pub elapsed_sec: f32 = 0.0f32
+	pub pitch: f32 = 1.0f32
+	pub paused: bool = false
+	pub fade_active: bool = false
+	pub fade_start_gain: f32 = 0.0f32
+	pub fade_target_gain: f32 = 0.0f32
+	pub fade_elapsed_sec: f32 = 0.0f32
+	pub fade_duration_sec: f32 = 0.0f32
 }
 
 pub struct audio_api.ClipBuffer {
@@ -62,6 +73,31 @@ pub struct audio_api.ActiveClipVoice {
 	pub voice_id: u32
 	pub desc: audio_api.PlayClipDesc
 	pub playhead_frames: f64 = 0.0
+	pub paused: bool = false
+	pub fade_active: bool = false
+	pub fade_start_gain: f32 = 0.0f32
+	pub fade_target_gain: f32 = 0.0f32
+	pub fade_elapsed_sec: f32 = 0.0f32
+	pub fade_duration_sec: f32 = 0.0f32
+}
+
+pub struct audio_api.AudioStreamChunk {
+	pub stream_id: u32
+	pub sample_rate: u32 = 48000u32
+	pub channels: u16 = 2u16
+	pub samples: Vec<f32> = []
+}
+
+pub struct audio_api.AudioStreamRing {
+	pub stream_id: u32
+	pub sample_rate: u32
+	pub cap: u64
+	pub read_pos: u64 = 0u64
+	pub write_pos: u64 = 0u64
+	pub count: u64 = 0u64
+	pub frac_pos: f64 = 0.0
+	pub ring_l: Vec<f32> = []
+	pub ring_r: Vec<f32> = []
 }
 
 pub struct audio_api.BusDspState {
@@ -69,11 +105,54 @@ pub struct audio_api.BusDspState {
 	pub gain: f32 = 1.0f32
 	pub active_track: u32 = 0u32
 	pub track_gain: f32 = 1.0f32
+	pub track_phase: f64 = 0.0
+	pub track_playhead: f64 = 0.0
 	pub lp_l: f32 = 0.0f32
 	pub lp_r: f32 = 0.0f32
 	pub delay_l: Vec<f32> = []
 	pub delay_r: Vec<f32> = []
 	pub delay_pos: u64 = 0u64
+}
+
+/// ECS 3D spatial sound emitter component stored in Structure-of-Arrays columns.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct audio_api.AudioSource3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub clip_id: u32 = 0u32
+	pub voice_id: u32 = 0u32
+	pub bus: u32 = 0u32
+	pub ref_dist: f32 = 1.0f32
+	pub max_dist: f32 = 50.0f32
+	pub rolloff_mode: u32 = 0u32
+	pub rolloff_factor: f32 = 1.0f32
+	pub doppler_factor: f32 = 1.0f32
+	pub gain: f32 = 1.0f32
+	pub pitch: f32 = 1.0f32
+	pub looping: bool = false
+	pub active: bool = true
+}
+
+/// ECS 3D spatial audio listener component stored in Structure-of-Arrays columns.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct audio_api.AudioListener3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub right_x: f32 = 1.0f32
+	pub right_y: f32 = 0.0f32
+	pub right_z: f32 = 0.0f32
+	pub fwd_x: f32 = 0.0f32
+	pub fwd_y: f32 = 0.0f32
+	pub fwd_z: f32 = -1.0f32
+	pub speed_of_sound: f32 = 343.0f32
 }
 
 pub service Audio {
@@ -87,6 +166,14 @@ pub service Audio {
 	fn upload_clip(samples: [f32], sample_rate: u32, channels: u16) -> u32
 	fn play_clip(desc: audio_api.PlayClipDesc) -> u32
 	fn set_bus_effect(bus: u32, fx: audio_api.DspEffect)
+	fn unload_clip(clip_id: u32)
+	fn pause_voice(voice_id: u32)
+	fn resume_voice(voice_id: u32)
+	fn set_voice_params(voice_id: u32, gain: f32, pan: f32, pitch: f32)
+	fn seek_voice(voice_id: u32, frame_pos: u64)
+	fn fade_voice(voice_id: u32, target_gain: f32, duration_ms: u32)
+	fn voice_is_playing(voice_id: u32) -> bool
+	fn push_stream_pcm(stream_id: u32, samples: [f32], channels: u16, sample_rate: u32)
 }
 
 pub struct audio_api.AudioSimState {
@@ -97,7 +184,14 @@ pub struct audio_api.AudioSimState {
 	pub clips: Vec<audio_api.ClipBuffer>
 	pub clip_voices: Vec<audio_api.ActiveClipVoice>
 	pub buses: Vec<audio_api.BusDspState>
+	pub streams: Vec<audio_api.AudioStreamRing>
+	pub scratch_bus_pcm: Vec<f32>
 	pub total_played: u64
+}
+
+/// Pushes an `AudioStreamChunk` into the active `Audio` service.
+pub fn audio_api.push_stream_chunk(chunk: audio_api.AudioStreamChunk) needs { audio_api.Audio } {
+	audio_api.Audio.push_stream_pcm(chunk.stream_id, chunk.samples.view_of(), chunk.channels, chunk.sample_rate)
 }
 
 /// Computes `(attenuation_gain, stereo_pan)` for a 3D sound source relative to a listener.
@@ -133,6 +227,125 @@ pub fn audio_api.compute_spatial_3d(
 	(gain, pan)
 }
 
+/// Computes `(attenuation_gain, stereo_pan, doppler_pitch)` with inverse, linear, or exponential
+/// rolloff and relative-velocity Doppler shift.
+pub fn audio_api.compute_spatial_3d_ex(
+	listener_pos: spatial.WorldPos,
+	listener_vel: spatial.Vec3,
+	listener_right: spatial.Vec3,
+	source_pos: spatial.WorldPos,
+	source_vel: spatial.Vec3,
+	ref_dist: f32,
+	max_dist: f32,
+	rolloff_mode: u32,
+	rolloff_factor: f32,
+	doppler_factor: f32,
+	speed_of_sound: f32,
+) -> (f32, f32, f32) {
+	let rel = source_pos.to_camera_relative(listener_pos)
+	let dist = rel.len()
+	let r_ref = if ref_dist < 0.001f32 { 0.001f32 } else { ref_dist }
+	let r_max = if max_dist <= r_ref { r_ref + 1.0f32 } else { max_dist }
+	let rf = if rolloff_factor < 0.0f32 { 0.0f32 } else { rolloff_factor }
+
+	let gain = if dist <= r_ref {
+		1.0f32
+	} else if dist >= r_max {
+		0.0f32
+	} else if rolloff_mode == audio_api.ROLLOFF_LINEAR {
+		let t = (dist - r_ref) / (r_max - r_ref)
+		std.f32.clamp(1.0f32 - rf * t, 0.0f32, 1.0f32)
+	} else if rolloff_mode == audio_api.ROLLOFF_EXPONENTIAL {
+		let norm_d = (dist - r_ref) / r_ref
+		std.f32.clamp(std.f32.exp(-rf * norm_d), 0.0f32, 1.0f32)
+	} else {
+		let denom = r_ref + rf * (dist - r_ref)
+		if denom <= 0.0001f32 { 1.0f32 } else { std.f32.clamp(r_ref / denom, 0.0f32, 1.0f32) }
+	}
+
+	let pan = if dist <= 0.0001f32 {
+		0.0f32
+	} else {
+		let dir = rel.scale(1.0f32 / dist)
+		let right_n = listener_right.normalize()
+		std.f32.clamp(dir.dot(right_n), -1.0f32, 1.0f32)
+	}
+
+	let c = if speed_of_sound < 1.0f32 { 343.0f32 } else { speed_of_sound }
+	let doppler = if dist <= 0.0001f32 || doppler_factor <= 0.0f32 {
+		1.0f32
+	} else {
+		let dir = rel.scale(1.0f32 / dist)
+		let max_v = c * 0.9f32
+		let v_l = std.f32.clamp(listener_vel.dot(dir), -max_v, max_v)
+		let v_s = std.f32.clamp(source_vel.dot(dir), -max_v, max_v)
+		let df = std.f32.clamp(doppler_factor, 0.0f32, 4.0f32)
+		let num = c + df * v_l
+		let den = c + df * v_s
+		if den <= 0.01f32 { 4.0f32 } else { std.f32.clamp(num / den, 0.25f32, 4.0f32) }
+	}
+
+	(gain, pan, doppler)
+}
+
+/// Steps all 3D spatial audio sources in `sources` relative to `listener`, auto-starting
+/// inactive voices when `clip_id != 0` and updating live gain, pan, and Doppler pitch.
+pub fn audio_api.step_spatial_audio(
+	mut sources: audio_api.AudioSource3D.Columns,
+	listener: audio_api.AudioListener3D,
+) needs { audio_api.Audio } {
+	let lpos = spatial.WorldPos.new(listener.px, listener.py, listener.pz)
+	let lvel = spatial.Vec3.new(listener.vx, listener.vy, listener.vz)
+	let lright = spatial.Vec3.new(listener.right_x, listener.right_y, listener.right_z)
+	let sos = listener.speed_of_sound
+
+	for i in 0..sources.len() {
+		if !sources.active[i] {
+			let vid = sources.voice_id[i]
+			if vid != 0u32 {
+				audio_api.Audio.stop(audio_api.VoiceId { id: vid })
+				sources.voice_id[i] = 0u32
+			}
+			continue
+		}
+		let spos = spatial.WorldPos.new(sources.px[i], sources.py[i], sources.pz[i])
+		let svel = spatial.Vec3.new(sources.vx[i], sources.vy[i], sources.vz[i])
+		let (atten, pan, doppler) = audio_api.compute_spatial_3d_ex(
+			lpos,
+			lvel,
+			lright,
+			spos,
+			svel,
+			sources.ref_dist[i],
+			sources.max_dist[i],
+			sources.rolloff_mode[i],
+			sources.rolloff_factor[i],
+			sources.doppler_factor[i],
+			sos,
+		)
+		let eff_gain = sources.gain[i] * atten
+		let eff_pitch = std.f32.clamp(sources.pitch[i] * doppler, 0.05f32, 4.0f32)
+
+		let vid = sources.voice_id[i]
+		if vid == 0u32 {
+			let cid = sources.clip_id[i]
+			if cid != 0u32 {
+				let started = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+					clip_id: cid,
+					gain: eff_gain,
+					pan: pan,
+					pitch: eff_pitch,
+					bus: sources.bus[i],
+					looping: sources.looping[i],
+				})
+				sources.voice_id[i] = started
+			}
+		} else {
+			audio_api.Audio.set_voice_params(vid, eff_gain, pan, eff_pitch)
+		}
+	}
+}
+
 pub fn audio_api.sim_state_new() -> u64 {
 	let buses: Vec<audio_api.BusDspState> = []
 	for _ in 0..4u64 {
@@ -146,6 +359,8 @@ pub fn audio_api.sim_state_new() -> u64 {
 		clips: [],
 		clip_voices: [],
 		buses: buses,
+		streams: [],
+		scratch_bus_pcm: [],
 		total_played: 0u64,
 	}
 	std.hot.box_new<audio_api.AudioSimState>(move st)
@@ -168,13 +383,25 @@ priv fn find_clip_index(clips: Vec<audio_api.ClipBuffer>, clip_id: u32) -> Optio
 	.None
 }
 
-priv fn osc_bus_of(sound_id: u32) -> u64 {
-	if sound_id >= 200u32 {
-		1u64
-	} else if sound_id >= 100u32 {
-		2u64
-	} else {
-		0u64
+priv fn find_stream_index(streams: Vec<audio_api.AudioStreamRing>, stream_id: u32) -> Option<u64> {
+	for i in 0..streams.len() {
+		if streams[i].stream_id == stream_id {
+			return .Some(i)
+		}
+	}
+	.None
+}
+
+priv fn track_root_freq(track_id: u32) -> f32 {
+	match track_id % 8u32 {
+		0u32 => 110.00f32,
+		1u32 => 123.47f32,
+		2u32 => 130.81f32,
+		3u32 => 146.83f32,
+		4u32 => 164.81f32,
+		5u32 => 174.61f32,
+		6u32 => 196.00f32,
+		_ => 220.00f32,
 	}
 }
 
@@ -233,8 +460,19 @@ pub layer Audio.Sim(state_box: u64): Audio {
 		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
 			let bi = bus.to_u64()
 			if bi < st.buses.len() {
-				st.buses[bi].active_track = track_id
-				st.buses[bi].track_gain = std.f32.clamp(gain, 0.0f32, 2.0f32)
+				if track_id == 0u32 || gain <= 0.0f32 {
+					st.buses[bi].active_track = 0u32
+					st.buses[bi].track_gain = 0.0f32
+					st.buses[bi].track_phase = 0.0
+					st.buses[bi].track_playhead = 0.0
+				} else {
+					if st.buses[bi].active_track != track_id {
+						st.buses[bi].track_phase = 0.0
+						st.buses[bi].track_playhead = 0.0
+					}
+					st.buses[bi].active_track = track_id
+					st.buses[bi].track_gain = std.f32.clamp(gain, 0.0f32, 2.0f32)
+				}
 			}
 			0u64
 		}
@@ -263,6 +501,34 @@ pub layer Audio.Sim(state_box: u64): Audio {
 			cid
 		}
 	}
+	fn unload_clip(clip_id: u32) {
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			let j: u64 = 0u64
+			while j < st.clip_voices.len() {
+				if st.clip_voices[j].desc.clip_id == clip_id {
+					ecs.vec_swap_remove_drop(mut st.clip_voices, j)
+				} else {
+					j += 1u64
+				}
+			}
+			for bi in 0..st.buses.len() {
+				if st.buses[bi].active_track == clip_id {
+					st.buses[bi].active_track = 0u32
+					st.buses[bi].track_gain = 0.0f32
+					st.buses[bi].track_playhead = 0.0
+				}
+			}
+			let i: u64 = 0u64
+			while i < st.clips.len() {
+				if st.clips[i].id == clip_id {
+					ecs.vec_swap_remove_drop(mut st.clips, i)
+				} else {
+					i += 1u64
+				}
+			}
+			0u64
+		}
+	}
 	fn play_clip(desc: audio_api.PlayClipDesc) -> u32 {
 		std.hot.with_box_mut<audio_api.AudioSimState, u32>(state_box) { mut st =>
 			if find_clip_index(st.clips, desc.clip_id).is_none() {
@@ -277,6 +543,196 @@ pub layer Audio.Sim(state_box: u64): Audio {
 				playhead_frames: 0.0,
 			})
 			id
+		}
+	}
+	fn pause_voice(voice_id: u32) {
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			for i in 0..st.voices.len() {
+				if st.voices[i].voice.id == voice_id {
+					st.voices[i].paused = true
+				}
+			}
+			for j in 0..st.clip_voices.len() {
+				if st.clip_voices[j].voice_id == voice_id {
+					st.clip_voices[j].paused = true
+				}
+			}
+			0u64
+		}
+	}
+	fn resume_voice(voice_id: u32) {
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			for i in 0..st.voices.len() {
+				if st.voices[i].voice.id == voice_id {
+					st.voices[i].paused = false
+				}
+			}
+			for j in 0..st.clip_voices.len() {
+				if st.clip_voices[j].voice_id == voice_id {
+					st.clip_voices[j].paused = false
+				}
+			}
+			0u64
+		}
+	}
+	fn set_voice_params(voice_id: u32, gain: f32, pan: f32, pitch: f32) {
+		let g = std.f32.clamp(gain, 0.0f32, 4.0f32)
+		let p = std.f32.clamp(pan, -1.0f32, 1.0f32)
+		let pt = if pitch < 0.05f32 { 0.05f32 } else if pitch > 8.0f32 { 8.0f32 } else { pitch }
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			for i in 0..st.voices.len() {
+				if st.voices[i].voice.id == voice_id {
+					st.voices[i].desc.gain = g
+					st.voices[i].desc.pan = p
+					st.voices[i].pitch = pt
+					st.voices[i].fade_active = false
+				}
+			}
+			for j in 0..st.clip_voices.len() {
+				if st.clip_voices[j].voice_id == voice_id {
+					st.clip_voices[j].desc.gain = g
+					st.clip_voices[j].desc.pan = p
+					st.clip_voices[j].desc.pitch = pt
+					st.clip_voices[j].fade_active = false
+				}
+			}
+			0u64
+		}
+	}
+	fn seek_voice(voice_id: u32, frame_pos: u64) {
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			for i in 0..st.voices.len() {
+				if st.voices[i].voice.id == voice_id {
+					st.voices[i].elapsed_sec = frame_pos.to_f32() / 48000.0f32
+				}
+			}
+			for j in 0..st.clip_voices.len() {
+				if st.clip_voices[j].voice_id == voice_id {
+					let cid = st.clip_voices[j].desc.clip_id
+					if find_clip_index(st.clips, cid) is .Some(cidx) {
+						let ch = st.clips[cidx].channels.to_u64()
+						let clip_frames = if ch > 0u64 { st.clips[cidx].samples.len() / ch } else { 0u64 }
+						if clip_frames > 0u64 {
+							let pos = if st.clip_voices[j].desc.looping {
+								frame_pos % clip_frames
+							} else if frame_pos > clip_frames {
+								clip_frames
+							} else {
+								frame_pos
+							}
+							st.clip_voices[j].playhead_frames = pos.to_f64()
+						}
+					}
+				}
+			}
+			0u64
+		}
+	}
+	fn fade_voice(voice_id: u32, target_gain: f32, duration_ms: u32) {
+		let tg = std.f32.clamp(target_gain, 0.0f32, 4.0f32)
+		let dur = duration_ms.to_f32() * 0.001f32
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			for i in 0..st.voices.len() {
+				if st.voices[i].voice.id == voice_id {
+					if duration_ms == 0u32 {
+						st.voices[i].desc.gain = tg
+						st.voices[i].fade_active = false
+					} else {
+						st.voices[i].fade_start_gain = st.voices[i].desc.gain
+						st.voices[i].fade_target_gain = tg
+						st.voices[i].fade_elapsed_sec = 0.0f32
+						st.voices[i].fade_duration_sec = dur
+						st.voices[i].fade_active = true
+					}
+				}
+			}
+			for j in 0..st.clip_voices.len() {
+				if st.clip_voices[j].voice_id == voice_id {
+					if duration_ms == 0u32 {
+						st.clip_voices[j].desc.gain = tg
+						st.clip_voices[j].fade_active = false
+					} else {
+						st.clip_voices[j].fade_start_gain = st.clip_voices[j].desc.gain
+						st.clip_voices[j].fade_target_gain = tg
+						st.clip_voices[j].fade_elapsed_sec = 0.0f32
+						st.clip_voices[j].fade_duration_sec = dur
+						st.clip_voices[j].fade_active = true
+					}
+				}
+			}
+			0u64
+		}
+	}
+	fn voice_is_playing(voice_id: u32) -> bool {
+		std.hot.with_box<audio_api.AudioSimState, bool>(state_box) { st =>
+			for i in 0..st.voices.len() {
+				if st.voices[i].voice.id == voice_id {
+					return !st.voices[i].paused
+				}
+			}
+			for j in 0..st.clip_voices.len() {
+				if st.clip_voices[j].voice_id == voice_id {
+					return !st.clip_voices[j].paused
+				}
+			}
+			false
+		}
+	}
+	fn push_stream_pcm(stream_id: u32, samples: [f32], channels: u16, sample_rate: u32) {
+		if stream_id == 0u32 {
+			return ()
+		}
+		let ch = if channels == 0u16 { 1u64 } else { channels.to_u64() }
+		let sr = if sample_rate == 0u32 { 48000u32 } else { sample_rate }
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			let sidx_opt = find_stream_index(st.streams, stream_id)
+			if samples.is_empty() {
+				if sidx_opt is .Some(sidx) {
+					st.streams[sidx].read_pos = 0u64
+					st.streams[sidx].write_pos = 0u64
+					st.streams[sidx].count = 0u64
+					st.streams[sidx].frac_pos = 0.0
+				}
+				return 0u64
+			}
+			let sidx = match sidx_opt {
+				.Some(idx) => idx,
+				.None => {
+					let cap: u64 = 65536u64
+					let rl: Vec<f32> = Vec.with_capacity<f32>(cap)
+					let rr: Vec<f32> = Vec.with_capacity<f32>(cap)
+					for _ in 0..cap {
+						rl.push(0.0f32)
+						rr.push(0.0f32)
+					}
+					st.streams.push(audio_api.AudioStreamRing {
+						stream_id: stream_id,
+						sample_rate: sr,
+						cap: cap,
+						ring_l: rl,
+						ring_r: rr,
+					})
+					st.streams.len() - 1u64
+				},
+			}
+			st.streams[sidx].sample_rate = sr
+			let in_frames = samples.len() / ch
+			let cap = st.streams[sidx].cap
+			for f in 0..in_frames {
+				let sl = samples[f * ch]
+				let sr_s = if ch == 1u64 { sl } else { samples[f * ch + 1u64] }
+				if st.streams[sidx].count >= cap {
+					// Overwrite oldest frame when ring overflows
+					st.streams[sidx].read_pos = (st.streams[sidx].read_pos + 1u64) % cap
+					st.streams[sidx].count -= 1u64
+				}
+				let wp = st.streams[sidx].write_pos
+				st.streams[sidx].ring_l[wp] = sl
+				st.streams[sidx].ring_r[wp] = sr_s
+				st.streams[sidx].write_pos = (wp + 1u64) % cap
+				st.streams[sidx].count += 1u64
+			}
+			0u64
 		}
 	}
 	fn set_bus_effect(bus: u32, fx: audio_api.DspEffect) {
@@ -321,34 +777,66 @@ pub layer Audio.Sim(state_box: u64): Audio {
 		std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
 			let mg = st.master_gain
 			let bus_buf_len = frames * 2u64 * 4u64
-			let bus_pcm: Vec<f32> = Vec.with_capacity<f32>(bus_buf_len)
-			for _ in 0..bus_buf_len {
-				bus_pcm.push(0.0f32)
+			if st.scratch_bus_pcm.len() < bus_buf_len {
+				let extra = bus_buf_len - st.scratch_bus_pcm.len()
+				st.scratch_bus_pcm.reserve(extra)
+				for _ in 0..extra {
+					st.scratch_bus_pcm.push(0.0f32)
+				}
+			}
+			for z in 0..bus_buf_len {
+				st.scratch_bus_pcm[z] = 0.0f32
 			}
 
 			// Mix oscillator voices into their respective bus buffers
 			let v: u64 = 0u64
 			while v < st.voices.len() {
+				if st.voices[v].paused {
+					v += 1u64
+					continue
+				}
 				let desc = st.voices[v].desc
 				let t = st.voices[v].elapsed_sec
+				let vpitch = st.voices[v].pitch
+				let fade_on = st.voices[v].fade_active
+				let fade_s = st.voices[v].fade_start_gain
+				let fade_e = st.voices[v].fade_target_gain
+				let fade_t = st.voices[v].fade_elapsed_sec
+				let fade_d = st.voices[v].fade_duration_sec
+				let cur_gain = desc.gain
+
 				let pan_l = if desc.pan > 0.0f32 { 1.0f32 - desc.pan } else { 1.0f32 }
 				let pan_r = if desc.pan < 0.0f32 { 1.0f32 + desc.pan } else { 1.0f32 }
-				let amp = desc.gain
 				let bi = if desc.bus < 4u32 { desc.bus.to_u64() } else { 0u64 }
 				let b_off = bi * frames * 2u64
+				let freq = desc.freq_hz * vpitch
+
 				for f in 0..frames {
+					if fade_on {
+						fade_t = fade_t + dt
+						if fade_d <= 0.0f32 || fade_t >= fade_d {
+							cur_gain = fade_e
+							fade_on = false
+						} else {
+							let frac = fade_t / fade_d
+							cur_gain = fade_s + (fade_e - fade_s) * frac
+						}
+					}
 					if !desc.looping && t >= desc.duration_sec {
 						// Finished voice
 					} else {
-						let phase = (t * desc.freq_hz) - (t * desc.freq_hz).to_i64().to_f32()
+						let phase = (t * freq) - (t * freq).to_i64().to_f32()
 						let wave = if phase < 0.5f32 { (phase * 4.0f32) - 1.0f32 } else { 3.0f32 - (phase * 4.0f32) }
-						let s = wave * amp
-						bus_pcm[b_off + f * 2u64] = bus_pcm[b_off + f * 2u64] + s * pan_l
-						bus_pcm[b_off + f * 2u64 + 1u64] = bus_pcm[b_off + f * 2u64 + 1u64] + s * pan_r
+						let s = wave * cur_gain
+						st.scratch_bus_pcm[b_off + f * 2u64] = st.scratch_bus_pcm[b_off + f * 2u64] + s * pan_l
+						st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] = st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] + s * pan_r
 					}
 					t = t + dt
 				}
 				st.voices[v].elapsed_sec = t
+				st.voices[v].desc.gain = cur_gain
+				st.voices[v].fade_active = fade_on
+				st.voices[v].fade_elapsed_sec = fade_t
 				if !desc.looping && t >= desc.duration_sec {
 					ecs.vec_swap_remove_drop(mut st.voices, v)
 				} else {
@@ -359,6 +847,10 @@ pub layer Audio.Sim(state_box: u64): Audio {
 			// Mix sampled PCM clip voices with linear-interpolated pitch resampling & stereo pan
 			let cv: u64 = 0u64
 			while cv < st.clip_voices.len() {
+				if st.clip_voices[cv].paused {
+					cv += 1u64
+					continue
+				}
 				let desc = st.clip_voices[cv].desc
 				let .Some(cidx) = find_clip_index(st.clips, desc.clip_id) else {
 					ecs.vec_swap_remove_drop(mut st.clip_voices, cv)
@@ -380,7 +872,24 @@ pub layer Audio.Sim(state_box: u64): Audio {
 				let cf_f = clip_frames.to_f64()
 				let done = false
 
+				let fade_on = st.clip_voices[cv].fade_active
+				let fade_s = st.clip_voices[cv].fade_start_gain
+				let fade_e = st.clip_voices[cv].fade_target_gain
+				let fade_t = st.clip_voices[cv].fade_elapsed_sec
+				let fade_d = st.clip_voices[cv].fade_duration_sec
+				let cur_gain = desc.gain
+
 				for f in 0..frames {
+					if fade_on {
+						fade_t = fade_t + dt
+						if fade_d <= 0.0f32 || fade_t >= fade_d {
+							cur_gain = fade_e
+							fade_on = false
+						} else {
+							let frac_f = fade_t / fade_d
+							cur_gain = fade_s + (fade_e - fade_s) * frac_f
+						}
+					}
 					if ph >= cf_f {
 						if desc.looping {
 							while ph >= cf_f {
@@ -409,24 +918,130 @@ pub layer Audio.Sim(state_box: u64): Audio {
 							let b = st.clips[cidx].samples[i1 * ch]
 							a + (b - a) * frac
 						}
-						let sr: f32 = if ch == 1u64 {
+						let sr_s: f32 = if ch == 1u64 {
 							sl
 						} else {
 							let a = st.clips[cidx].samples[i0 * ch + 1u64]
 							let b = st.clips[cidx].samples[i1 * ch + 1u64]
 							a + (b - a) * frac
 						}
-						bus_pcm[b_off + f * 2u64] = bus_pcm[b_off + f * 2u64] + sl * desc.gain * pan_l
-						bus_pcm[b_off + f * 2u64 + 1u64] = bus_pcm[b_off + f * 2u64 + 1u64] + sr * desc.gain * pan_r
+						st.scratch_bus_pcm[b_off + f * 2u64] = st.scratch_bus_pcm[b_off + f * 2u64] + sl * cur_gain * pan_l
+						st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] = st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] + sr_s * cur_gain * pan_r
 						ph = ph + step
 					}
 				}
 				st.clip_voices[cv].playhead_frames = ph
+				st.clip_voices[cv].desc.gain = cur_gain
+				st.clip_voices[cv].fade_active = fade_on
+				st.clip_voices[cv].fade_elapsed_sec = fade_t
 				if !desc.looping && (done || ph >= cf_f) {
 					ecs.vec_swap_remove_drop(mut st.clip_voices, cv)
 				} else {
 					cv += 1u64
 				}
+			}
+
+			// Mix persistent per-bus looping tracks (uploaded clip or procedural harmonic bed)
+			for bi in 0..4u64 {
+				let tr_id = st.buses[bi].active_track
+				let tr_gain = st.buses[bi].track_gain
+				if tr_id == 0u32 || tr_gain <= 0.0f32 {
+					continue
+				}
+				let b_off = bi * frames * 2u64
+				if find_clip_index(st.clips, tr_id) is .Some(cidx) {
+					let ch = st.clips[cidx].channels.to_u64()
+					let clip_frames = if ch > 0u64 { st.clips[cidx].samples.len() / ch } else { 0u64 }
+					if clip_frames > 0u64 {
+						let step = st.clips[cidx].sample_rate.to_f64() / sample_rate.to_f64()
+						let ph = st.buses[bi].track_playhead
+						let cf_f = clip_frames.to_f64()
+						for f in 0..frames {
+							while ph >= cf_f {
+								ph = ph - cf_f
+							}
+							let i0 = ph.to_u64()
+							let frac = (ph - i0.to_f64()).to_f32()
+							let i1 = if i0 + 1u64 < clip_frames { i0 + 1u64 } else { 0u64 }
+							let sl = if ch == 1u64 {
+								let a = st.clips[cidx].samples[i0]
+								let b = st.clips[cidx].samples[i1]
+								a + (b - a) * frac
+							} else {
+								let a = st.clips[cidx].samples[i0 * ch]
+								let b = st.clips[cidx].samples[i1 * ch]
+								a + (b - a) * frac
+							}
+							let sr_s = if ch == 1u64 {
+								sl
+							} else {
+								let a = st.clips[cidx].samples[i0 * ch + 1u64]
+								let b = st.clips[cidx].samples[i1 * ch + 1u64]
+								a + (b - a) * frac
+							}
+							st.scratch_bus_pcm[b_off + f * 2u64] = st.scratch_bus_pcm[b_off + f * 2u64] + sl * tr_gain
+							st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] = st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] + sr_s * tr_gain
+							ph = ph + step
+						}
+						st.buses[bi].track_playhead = ph
+					}
+				} else {
+					let f0 = track_root_freq(tr_id)
+					let f1 = f0 * 1.5f32
+					let f2 = f0 * 2.0f32
+					let t = st.buses[bi].track_phase
+					let dt64 = dt.to_f64()
+					for f in 0..frames {
+						let lfo = 0.75f32 + 0.25f32 * std.f32.sin((t * 2.5).to_f32())
+						let amp = 0.25f32 * lfo * tr_gain
+						let sl = (0.50f32 * std.f32.sin((t * f0.to_f64() * 6.283185307).to_f32())
+							+ 0.30f32 * std.f32.sin((t * f1.to_f64() * 6.283185307).to_f32())
+							+ 0.20f32 * std.f32.sin((t * f2.to_f64() * 6.283185307).to_f32())) * amp
+						let sr_s = (0.50f32 * std.f32.sin((t * (f0 * 1.002f32).to_f64() * 6.283185307).to_f32())
+							+ 0.30f32 * std.f32.sin((t * (f1 * 0.998f32).to_f64() * 6.283185307).to_f32())
+							+ 0.20f32 * std.f32.sin((t * f2.to_f64() * 6.283185307).to_f32())) * amp
+						st.scratch_bus_pcm[b_off + f * 2u64] = st.scratch_bus_pcm[b_off + f * 2u64] + sl
+						st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] = st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] + sr_s
+						t = t + dt64
+					}
+					st.buses[bi].track_phase = t
+				}
+			}
+
+			// Mix streaming PCM rings into BUS_MUSIC (bus 1)
+			let music_off = 1u64 * frames * 2u64
+			for si in 0..st.streams.len() {
+				if st.streams[si].count == 0u64 {
+					continue
+				}
+				let step = st.streams[si].sample_rate.to_f64() / sample_rate.to_f64()
+				let cap = st.streams[si].cap
+				let rpos = st.streams[si].read_pos
+				let cnt = st.streams[si].count
+				let frac_p = st.streams[si].frac_pos
+				for f in 0..frames {
+					if cnt == 0u64 {
+						break
+					}
+					let r1 = if cnt > 1u64 { (rpos + 1u64) % cap } else { rpos }
+					let fr = frac_p.to_f32()
+					let sl = st.streams[si].ring_l[rpos] + (st.streams[si].ring_l[r1] - st.streams[si].ring_l[rpos]) * fr
+					let sr_s = st.streams[si].ring_r[rpos] + (st.streams[si].ring_r[r1] - st.streams[si].ring_r[rpos]) * fr
+					st.scratch_bus_pcm[music_off + f * 2u64] = st.scratch_bus_pcm[music_off + f * 2u64] + sl
+					st.scratch_bus_pcm[music_off + f * 2u64 + 1u64] = st.scratch_bus_pcm[music_off + f * 2u64 + 1u64] + sr_s
+					frac_p = frac_p + step
+					while frac_p >= 1.0 && cnt > 0u64 {
+						frac_p = frac_p - 1.0
+						rpos = (rpos + 1u64) % cap
+						cnt -= 1u64
+					}
+					if cnt == 0u64 {
+						frac_p = 0.0
+					}
+				}
+				st.streams[si].read_pos = rpos
+				st.streams[si].count = cnt
+				st.streams[si].frac_pos = frac_p
 			}
 
 			// Apply per-bus gain + DSP effects and sum into master output
@@ -437,8 +1052,8 @@ pub layer Audio.Sim(state_box: u64): Audio {
 				match fx {
 					audio_api.DspEffect.None => {
 						for f in 0..frames {
-							out_stereo[f * 2u64] = out_stereo[f * 2u64] + bus_pcm[b_off + f * 2u64] * bg
-							out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + bus_pcm[b_off + f * 2u64 + 1u64] * bg
+							out_stereo[f * 2u64] = out_stereo[f * 2u64] + st.scratch_bus_pcm[b_off + f * 2u64] * bg
+							out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] * bg
 						}
 					},
 					audio_api.DspEffect.LowPass { cutoff_hz } => {
@@ -449,8 +1064,8 @@ pub layer Audio.Sim(state_box: u64): Audio {
 						let lp_l = st.buses[bi].lp_l
 						let lp_r = st.buses[bi].lp_r
 						for f in 0..frames {
-							let in_l = bus_pcm[b_off + f * 2u64]
-							let in_r = bus_pcm[b_off + f * 2u64 + 1u64]
+							let in_l = st.scratch_bus_pcm[b_off + f * 2u64]
+							let in_r = st.scratch_bus_pcm[b_off + f * 2u64 + 1u64]
 							lp_l = lp_l + alpha * (in_l - lp_l)
 							lp_r = lp_r + alpha * (in_r - lp_r)
 							out_stereo[f * 2u64] = out_stereo[f * 2u64] + lp_l * bg
@@ -463,8 +1078,8 @@ pub layer Audio.Sim(state_box: u64): Audio {
 						let buf_len = st.buses[bi].delay_l.len()
 						if buf_len == 0u64 {
 							for f in 0..frames {
-								out_stereo[f * 2u64] = out_stereo[f * 2u64] + bus_pcm[b_off + f * 2u64] * bg
-								out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + bus_pcm[b_off + f * 2u64 + 1u64] * bg
+								out_stereo[f * 2u64] = out_stereo[f * 2u64] + st.scratch_bus_pcm[b_off + f * 2u64] * bg
+								out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + st.scratch_bus_pcm[b_off + f * 2u64 + 1u64] * bg
 							}
 						} else {
 							let d_frames_raw = ((delay_ms * 0.001f32) * sample_rate.to_f32()).to_u64()
@@ -481,8 +1096,8 @@ pub layer Audio.Sim(state_box: u64): Audio {
 							let pos = st.buses[bi].delay_pos
 							for f in 0..frames {
 								let read_pos = (pos + buf_len - d_frames) % buf_len
-								let in_l = bus_pcm[b_off + f * 2u64]
-								let in_r = bus_pcm[b_off + f * 2u64 + 1u64]
+								let in_l = st.scratch_bus_pcm[b_off + f * 2u64]
+								let in_r = st.scratch_bus_pcm[b_off + f * 2u64 + 1u64]
 								let dl = st.buses[bi].delay_l[read_pos]
 								let dr = st.buses[bi].delay_r[read_pos]
 								st.buses[bi].delay_l[pos] = in_l + dl * fb
@@ -622,4 +1237,125 @@ test "audio sim clip playback, panning, lowpass DSP attenuation, and 3D spatiali
 		assert(echo_energy > 0.2f32)
 	}
 	audio_api.sim_state_drop(b_del)
+}
+
+test "audio sim tracks, live voice controls, clip unload, streaming PCM, and ECS spatial audio" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+
+	provide { audio_api.Audio.Sim(box_id) } {
+		// 1. set_track mixes both uploaded clip tracks and procedural fallback tracks
+		let dc_clip: Vec<f32> = Vec.with_capacity<f32>(128u64)
+		for _ in 0..128u32 { dc_clip.push(0.5f32) }
+		let tid = audio_api.Audio.upload_clip(dc_clip.view_of(), 48000u32, 1u16)
+		audio_api.Audio.set_track(audio_api.BUS_MUSIC, tid, 0.8f32)
+
+		let pcm: Vec<f32> = Vec.with_capacity<f32>(512u64)
+		for _ in 0..512u64 { pcm.push(0.0f32) }
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+		let track_energy = 0.0f32
+		for i in 0..pcm.len() { track_energy = track_energy + std.f32.abs(pcm[i]) }
+		assert(track_energy > 200.0f32 && track_energy < 210.0f32)
+
+		// Procedural track fallback
+		audio_api.Audio.set_track(audio_api.BUS_MUSIC, 99u32, 0.6f32)
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+		let proc_energy = 0.0f32
+		for i in 0..pcm.len() { proc_energy = proc_energy + std.f32.abs(pcm[i]) }
+		assert(proc_energy > 5.0f32)
+		audio_api.Audio.set_track(audio_api.BUS_MUSIC, 0u32, 0.0f32)
+
+		// 2. Live voice pause / resume / seek / fade / set_voice_params / voice_is_playing
+		let ramp: Vec<f32> = Vec.with_capacity<f32>(1000u64)
+		for i in 0..1000u32 { ramp.push((i.to_f32() + 1.0f32) / 1000.0f32) }
+		let cid = audio_api.Audio.upload_clip(ramp.view_of(), 48000u32, 1u16)
+		let vid = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+			clip_id: cid,
+			gain: 1.0f32,
+			pan: 0.0f32,
+			pitch: 1.0f32,
+			bus: audio_api.BUS_SFX,
+			looping: true,
+		})
+		assert(audio_api.Audio.voice_is_playing(vid))
+		audio_api.Audio.pause_voice(vid)
+		assert(!audio_api.Audio.voice_is_playing(vid))
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+		for i in 0..pcm.len() { assert(pcm[i] == 0.0f32) }
+
+		audio_api.Audio.resume_voice(vid)
+		assert(audio_api.Audio.voice_is_playing(vid))
+		audio_api.Audio.seek_voice(vid, 500u64)
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 16u64))
+		assert(pcm[0] > 0.49f32 && pcm[0] < 0.52f32)
+
+		audio_api.Audio.fade_voice(vid, 0.2f32, 5u32)
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+		// After 256 frames (~5.33ms > 5ms), gain has reached ~0.2
+		let tail_l = pcm[510u64]
+		assert(tail_l > 0.05f32 && tail_l < 0.25f32)
+
+		// Unloading clip stops active clip voices referencing it
+		audio_api.Audio.unload_clip(cid)
+		assert(!audio_api.Audio.voice_is_playing(vid))
+		assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid }) == 0u32)
+
+		// 3. Streaming PCM ring mixes and drains cleanly
+		let stream_chunk: Vec<f32> = Vec.with_capacity<f32>(256u64)
+		for _ in 0..256u32 { stream_chunk.push(0.4f32) }
+		audio_api.push_stream_chunk(audio_api.AudioStreamChunk {
+			stream_id: 1u32,
+			sample_rate: 48000u32,
+			channels: 1u16,
+			samples: stream_chunk,
+		})
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+		assert(pcm[0] > 0.39f32 && pcm[0] < 0.41f32)
+		// Stream drained cleanly on next block
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+		assert(pcm[0] == 0.0f32)
+
+		// 4. ECS Spatial Audio (rolloff modes + Doppler + step_spatial_audio)
+		let lpos = spatial.WorldPos.new(0.0, 0.0, 0.0)
+		let lvel = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		let lright = spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		let spos = spatial.WorldPos.new(10.0, 0.0, 0.0)
+		let (g_inv, p_inv, d_approach) = audio_api.compute_spatial_3d_ex(
+			lpos, lvel, lright, spos, spatial.Vec3.new(-34.3f32, 0.0f32, 0.0f32),
+			2.0f32, 50.0f32, audio_api.ROLLOFF_INVERSE, 1.0f32, 1.0f32, 343.0f32,
+		)
+		let (g_lin, _, d_recede) = audio_api.compute_spatial_3d_ex(
+			lpos, lvel, lright, spos, spatial.Vec3.new(34.3f32, 0.0f32, 0.0f32),
+			2.0f32, 50.0f32, audio_api.ROLLOFF_LINEAR, 1.0f32, 1.0f32, 343.0f32,
+		)
+		let (g_exp, _, _) = audio_api.compute_spatial_3d_ex(
+			lpos, lvel, lright, spos, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+			2.0f32, 50.0f32, audio_api.ROLLOFF_EXPONENTIAL, 1.0f32, 1.0f32, 343.0f32,
+		)
+		assert(p_inv > 0.99f32)
+		assert(g_inv > 0.1f32 && g_inv < 0.3f32)
+		assert(g_lin > 0.8f32 && g_lin < 0.9f32)
+		assert(g_exp > 0.01f32 && g_exp < 0.05f32)
+		assert(d_approach > 1.05f32 && d_recede < 0.95f32)
+
+		let ents = ecs.Entities.new()
+		let e1 = ents.spawn()
+		let sources = audio_api.AudioSource3D.Columns.new()
+		sources.insert(e1, audio_api.AudioSource3D {
+			px: 5.0, py: 0.0, pz: 0.0,
+			vx: -20.0f32, vy: 0.0f32, vz: 0.0f32,
+			clip_id: tid,
+			ref_dist: 1.0f32, max_dist: 20.0f32,
+			looping: true,
+		}, 1u64)
+		let listener = audio_api.AudioListener3D { px: 0.0, py: 0.0, pz: 0.0 }
+		audio_api.step_spatial_audio(mut sources, listener)
+		assert(sources.voice_id[0] > 0u32)
+		assert(audio_api.Audio.voice_is_playing(sources.voice_id[0]))
+		// Moving source to left updates live voice pan cleanly
+		sources.px[0] = -5.0
+		audio_api.step_spatial_audio(mut sources, listener)
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+		assert(std.f32.abs(pcm[0]) > std.f32.abs(pcm[1]) * 3.0f32)
+	}
 }

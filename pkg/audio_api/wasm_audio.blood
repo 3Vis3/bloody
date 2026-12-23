@@ -12,6 +12,13 @@ pub const audio_api.WASM_AUDIO_OP_SET_BUS_FX: u32 = 5u32
 pub const audio_api.WASM_AUDIO_OP_DEFINE_CLIP: u32 = 6u32
 pub const audio_api.WASM_AUDIO_OP_SET_BUS_GAIN: u32 = 7u32
 pub const audio_api.WASM_AUDIO_OP_SET_TRACK: u32 = 8u32
+pub const audio_api.WASM_AUDIO_OP_UNLOAD_CLIP: u32 = 9u32
+pub const audio_api.WASM_AUDIO_OP_PAUSE_VOICE: u32 = 10u32
+pub const audio_api.WASM_AUDIO_OP_RESUME_VOICE: u32 = 11u32
+pub const audio_api.WASM_AUDIO_OP_SET_VOICE_PARAMS: u32 = 12u32
+pub const audio_api.WASM_AUDIO_OP_SEEK_VOICE: u32 = 13u32
+pub const audio_api.WASM_AUDIO_OP_FADE_VOICE: u32 = 14u32
+pub const audio_api.WASM_AUDIO_OP_PUSH_STREAM_PCM: u32 = 15u32
 
 pub struct audio_api.WasmAudioState {
 	pub events: std.bytes.Bytes
@@ -19,6 +26,8 @@ pub struct audio_api.WasmAudioState {
 	pub next_clip: u32
 	pub total_played: u64
 	pub master_gain: f32
+	pub live_voices: Vec<u32>
+	pub paused_voices: Vec<u32>
 }
 
 pub fn audio_api.wasm_audio_state_new() -> u64 {
@@ -28,6 +37,8 @@ pub fn audio_api.wasm_audio_state_new() -> u64 {
 		next_clip: 1u32,
 		total_played: 0u64,
 		master_gain: 1.0f32,
+		live_voices: [],
+		paused_voices: [],
 	}
 	std.hot.box_new<audio_api.WasmAudioState>(move st)
 }
@@ -55,6 +66,17 @@ priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
 	out.push_u32_le(std.f32.to_bits(v))
 }
 
+priv fn vec_remove_u32(mut items: Vec<u32>, target: u32) {
+	let i: u64 = 0u64
+	while i < items.len() {
+		if items[i] == target {
+			ecs.vec_swap_remove_drop(mut items, i)
+		} else {
+			i += 1u64
+		}
+	}
+}
+
 /// Pull-ABI audio layer: encodes all `Audio` service calls as binary events into a ring
 /// buffer that the browser host drains and executes via WebAudio. No mixing happens here.
 pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
@@ -63,6 +85,7 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			let vid = st.next_voice
 			st.next_voice += 1u32
 			st.total_played += 1u64
+			st.live_voices.push(vid)
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_PLAY_TONE)
 			st.events.push_u32_le(32u32)
 			st.events.push_u32_le(desc.sound.id)
@@ -78,6 +101,8 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 	}
 	fn stop(voice: audio_api.VoiceId) {
 		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			vec_remove_u32(mut st.live_voices, voice.id)
+			vec_remove_u32(mut st.paused_voices, voice.id)
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_STOP_VOICE)
 			st.events.push_u32_le(4u32)
 			st.events.push_u32_le(voice.id)
@@ -112,7 +137,9 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			0u64
 		}
 	}
-	fn active_voices() -> u64 { 0u64 }
+	fn active_voices() -> u64 {
+		std.hot.with_box<audio_api.WasmAudioState, u64>(box_id) { st => st.live_voices.len() }
+	}
 	fn mix_block(_sample_rate: u32, mut _out_stereo: [f32]) -> u64 { 0u64 }
 	fn upload_clip(samples: [f32], sample_rate: u32, channels: u16) -> u32 {
 		std.hot.with_box_mut<audio_api.WasmAudioState, u32>(box_id) { mut st =>
@@ -130,11 +157,20 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			cid
 		}
 	}
+	fn unload_clip(clip_id: u32) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_UNLOAD_CLIP)
+			st.events.push_u32_le(4u32)
+			st.events.push_u32_le(clip_id)
+			0u64
+		}
+	}
 	fn play_clip(desc: audio_api.PlayClipDesc) -> u32 {
 		std.hot.with_box_mut<audio_api.WasmAudioState, u32>(box_id) { mut st =>
 			let vid = st.next_voice
 			st.next_voice += 1u32
 			st.total_played += 1u64
+			st.live_voices.push(vid)
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_PLAY_CLIP)
 			st.events.push_u32_le(28u32)
 			st.events.push_u32_le(desc.clip_id)
@@ -145,6 +181,78 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			st.events.push_u32_le(if desc.looping { 1u32 } else { 0u32 })
 			st.events.push_u32_le(vid)
 			vid
+		}
+	}
+	fn pause_voice(voice_id: u32) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			if !st.paused_voices.contains(voice_id) {
+				st.paused_voices.push(voice_id)
+			}
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_PAUSE_VOICE)
+			st.events.push_u32_le(4u32)
+			st.events.push_u32_le(voice_id)
+			0u64
+		}
+	}
+	fn resume_voice(voice_id: u32) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			vec_remove_u32(mut st.paused_voices, voice_id)
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_RESUME_VOICE)
+			st.events.push_u32_le(4u32)
+			st.events.push_u32_le(voice_id)
+			0u64
+		}
+	}
+	fn set_voice_params(voice_id: u32, gain: f32, pan: f32, pitch: f32) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SET_VOICE_PARAMS)
+			st.events.push_u32_le(16u32)
+			st.events.push_u32_le(voice_id)
+			push_f32_le(mut st.events, gain)
+			push_f32_le(mut st.events, pan)
+			push_f32_le(mut st.events, pitch)
+			0u64
+		}
+	}
+	fn seek_voice(voice_id: u32, frame_pos: u64) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			let lo = (frame_pos & 0xFFFF_FFFFu64).to_u32()
+			let hi = ((frame_pos >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SEEK_VOICE)
+			st.events.push_u32_le(12u32)
+			st.events.push_u32_le(voice_id)
+			st.events.push_u32_le(lo)
+			st.events.push_u32_le(hi)
+			0u64
+		}
+	}
+	fn fade_voice(voice_id: u32, target_gain: f32, duration_ms: u32) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_FADE_VOICE)
+			st.events.push_u32_le(12u32)
+			st.events.push_u32_le(voice_id)
+			push_f32_le(mut st.events, target_gain)
+			st.events.push_u32_le(duration_ms)
+			0u64
+		}
+	}
+	fn voice_is_playing(voice_id: u32) -> bool {
+		std.hot.with_box<audio_api.WasmAudioState, bool>(box_id) { st =>
+			st.live_voices.contains(voice_id) && !st.paused_voices.contains(voice_id)
+		}
+	}
+	fn push_stream_pcm(stream_id: u32, samples: [f32], channels: u16, sample_rate: u32) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			let payload_len = 12u32 + samples.len().to_u32() * 4u32
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_PUSH_STREAM_PCM)
+			st.events.push_u32_le(payload_len)
+			st.events.push_u32_le(stream_id)
+			st.events.push_u32_le(sample_rate)
+			st.events.push_u32_le(channels.to_u32())
+			for i in 0..samples.len() {
+				push_f32_le(mut st.events, samples[i])
+			}
+			0u64
 		}
 	}
 	fn set_bus_effect(bus: u32, fx: audio_api.DspEffect) {
@@ -333,4 +441,55 @@ test "audio wasm encodes SET_BUS_GAIN and SET_TRACK opcodes with exact payloads"
 	// Opcode values stay stable for the JS host
 	assert(audio_api.WASM_AUDIO_OP_SET_BUS_GAIN == 7u32)
 	assert(audio_api.WASM_AUDIO_OP_SET_TRACK == 8u32)
+}
+
+test "audio wasm encodes voice controls, unload_clip, and push_stream_pcm opcodes 9..15" {
+	let box_id = audio_api.wasm_audio_state_new()
+	defer audio_api.wasm_audio_state_drop(box_id)
+
+	provide { audio_api.Audio.Wasm(box_id) } {
+		let samples: Vec<f32> = [0.25f32, -0.25f32]
+		let cid = audio_api.Audio.upload_clip(samples.view_of(), 48000u32, 1u16)
+		let vid = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, looping: true })
+		assert(audio_api.Audio.voice_is_playing(vid))
+		audio_api.Audio.pause_voice(vid)
+		assert(!audio_api.Audio.voice_is_playing(vid))
+		audio_api.Audio.resume_voice(vid)
+		assert(audio_api.Audio.voice_is_playing(vid))
+		audio_api.Audio.set_voice_params(vid, 0.5f32, -0.4f32, 1.25f32)
+		audio_api.Audio.seek_voice(vid, 1234u64)
+		audio_api.Audio.fade_voice(vid, 0.1f32, 250u32)
+		audio_api.Audio.push_stream_pcm(7u32, samples.view_of(), 1u16, 48000u32)
+		audio_api.Audio.unload_clip(cid)
+	}
+
+	let mask = 0u32
+	std.hot.with_box<audio_api.WasmAudioState, u64>(box_id) { st =>
+		let bytes = st.events.view_of()
+		let off: u64 = 0u64
+		while off + 8u64 <= bytes.len() {
+			let op = read_u32_le_at(bytes, off)
+			let plen = read_u32_le_at(bytes, off + 4u64).to_u64()
+			off += 8u64
+			if op >= 9u32 && op <= 15u32 {
+				mask = mask | (1u32 << (op - 9u32))
+			}
+			if op == audio_api.WASM_AUDIO_OP_SET_VOICE_PARAMS {
+				assert(plen == 16u64)
+				assert(std.f32.from_bits(read_u32_le_at(bytes, off + 4u64)) == 0.5f32)
+			} else if op == audio_api.WASM_AUDIO_OP_SEEK_VOICE {
+				assert(plen == 12u64)
+				assert(read_u32_le_at(bytes, off + 4u64) == 1234u32)
+			} else if op == audio_api.WASM_AUDIO_OP_FADE_VOICE {
+				assert(plen == 12u64)
+				assert(read_u32_le_at(bytes, off + 8u64) == 250u32)
+			} else if op == audio_api.WASM_AUDIO_OP_PUSH_STREAM_PCM {
+				assert(plen == 20u64)
+				assert(read_u32_le_at(bytes, off) == 7u32)
+			}
+			off += plen
+		}
+		0u64
+	}
+	assert(mask == 0x7Fu32)
 }
