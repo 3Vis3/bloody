@@ -303,3 +303,168 @@ test "resolve_body_vs_collider_2d, step_ccd_2d anti-tunneling, overlap_circle_2d
 	}
 	assert(sc.entity == thin_wall && approx_eq(sc.dist, 4.5f32, 0.05f32))
 }
+
+test "2D ConvexPoly2D monotone chain hull and gjk_epa_2d separating vs penetrating polygons" {
+	// 1. Andrew's monotone chain filters interior points and duplicates to produce a 4-vertex CCW square
+	let cloud: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(-1.0f32, -1.0f32),
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(0.2f32, -0.3f32),
+		spatial.Vec2.new(1.0f32, -1.0f32),
+		spatial.Vec2.new(1.0f32, 1.0f32),
+		spatial.Vec2.new(1.0f32, 1.0f32),
+		spatial.Vec2.new(-0.4f32, 0.5f32),
+		spatial.Vec2.new(-1.0f32, 1.0f32),
+	]
+	let hull = physics2d.ConvexPoly2D.from_points(cloud.view_of())
+	assert(hull.vertices.len() == 4u64)
+	// Verify strictly CCW orientation via positive signed area
+	let area2 = 0.0f32
+	for i in 0..hull.vertices.len() {
+		let a = hull.vertices[i]
+		let b = hull.vertices[(i + 1u64) % hull.vertices.len()]
+		area2 = area2 + (a.x * b.y - a.y * b.x)
+	}
+	assert(area2 > 7.9f32)
+
+	// 2. Separating vs penetrating box polygons
+	let box_a = physics2d.ConvexPoly2D.box_poly(0.5f32, 0.5f32)
+	let box_b = physics2d.ConvexPoly2D.box_poly(0.5f32, 0.5f32)
+	assert(physics2d.gjk_epa_2d(
+		box_a, spatial.Vec2.new(0.0f32, 0.0f32), 0.0f32,
+		box_b, spatial.Vec2.new(1.5f32, 0.0f32), 0.0f32,
+	).is_none())
+
+	let .Some(hit_y) = physics2d.gjk_epa_2d(
+		box_a, spatial.Vec2.new(0.0f32, 0.0f32), 0.0f32,
+		box_b, spatial.Vec2.new(0.0f32, 0.8f32), 0.0f32,
+	) else {
+		assert(false); return ()
+	}
+	assert(approx_eq(hit_y.depth, 0.2f32, 0.01f32))
+	assert(hit_y.normal.y > 0.99f32)
+
+	// 3. Regular hexagon vs 45-degree rotated square: true MTV is along hexagon's 30-deg face normal (0.8660, +-0.5)
+	//    with exact depth = (0.5 + 0.5*sqrt(2) - 1.0) * cos(30 deg) ~= 0.17936
+	let hex = physics2d.ConvexPoly2D.regular_poly(0.5f32, 6u32)
+	assert(hex.vertices.len() == 6u64)
+	let .Some(hit_rot) = physics2d.gjk_epa_2d(
+		hex, spatial.Vec2.new(0.0f32, 0.0f32), 0.0f32,
+		box_b, spatial.Vec2.new(1.0f32, 0.0f32), std.f32.PI * 0.25f32,
+	) else {
+		assert(false); return ()
+	}
+	assert(approx_eq(hit_rot.normal.x, 0.8660254f32, 0.01f32))
+	assert(approx_eq(std.f32.abs(hit_rot.normal.y), 0.5f32, 0.01f32))
+	assert(approx_eq(hit_rot.depth, 0.17936f32, 0.01f32))
+
+	// 4. Axis-aligned box vs 45-degree rotated box: true MTV is along +X with depth ~= 0.20711
+	let .Some(hit_box_rot) = physics2d.gjk_epa_2d(
+		box_a, spatial.Vec2.new(0.0f32, 0.0f32), 0.0f32,
+		box_b, spatial.Vec2.new(1.0f32, 0.0f32), std.f32.PI * 0.25f32,
+	) else {
+		assert(false); return ()
+	}
+	assert(hit_box_rot.normal.x > 0.99f32)
+	assert(approx_eq(hit_box_rot.depth, 0.20711f32, 0.01f32))
+}
+
+test "2D warm-started 4-box stack with 2-point ManifoldCache2D and Union-Find island sleep & wake" {
+	let es = ecs.Entities.new()
+	let bodies = physics2d.RigidBody2D.Columns.new()
+	let cache = physics2d.ManifoldCache2D.new()
+	let polys = Map.new<u64, physics2d.ConvexPoly2D>()
+	let no_joints: Vec<physics2d.Joint2D> = []
+
+	// Static floor: top at y = 0.0
+	let floor_e = es.spawn()
+	bodies.insert(floor_e, physics2d.RigidBody2D {
+		x: 0.0f32, y: -0.5f32, half_w: 30.0f32, half_h: 0.5f32,
+		inv_mass: 0.0f32, inv_inertia: 0.0f32,
+		friction: 0.7f32, restitution: 0.0f32, shape_kind: physics2d.SHAPE2D_AABB,
+	}, 0u64)
+
+	// 4 dynamic 1x1 boxes stacked vertically at y = 0.5, 1.5, 2.5, 3.5
+	let bi = physics2d.RigidBody2D.box_inv_inertia(1.0f32, 0.5f32, 0.5f32)
+	for k in 0..4u64 {
+		let e = es.spawn()
+		bodies.insert(e, physics2d.RigidBody2D {
+			x: 0.0f32, y: 0.5f32 + k.to_f32() * 1.0f32,
+			half_w: 0.5f32, half_h: 0.5f32,
+			inv_mass: 1.0f32, inv_inertia: bi,
+			friction: 0.7f32, restitution: 0.0f32,
+			linear_damping: 0.05f32, angular_damping: 0.08f32,
+			shape_kind: physics2d.SHAPE2D_OBB,
+		}, 0u64)
+	}
+
+	// Second distant resting box on the same static floor (proves static floor does NOT merge islands)
+	let distant_e = es.spawn()
+	bodies.insert(distant_e, physics2d.RigidBody2D {
+		x: 15.0f32, y: 0.5f32, half_w: 0.5f32, half_h: 0.5f32,
+		inv_mass: 1.0f32, inv_inertia: bi,
+		friction: 0.7f32, restitution: 0.0f32,
+		linear_damping: 0.05f32, angular_damping: 0.08f32,
+		shape_kind: physics2d.SHAPE2D_OBB,
+	}, 0u64)
+
+	let dt = 1.0f32 / 60.0f32
+	let saw_two_pt = false
+	let saw_warm = false
+	let saw_age = false
+
+	for t in 1..=120u64 {
+		physics2d.integrate_rigid_2d(mut bodies, 0.0f32, -9.81f32, dt, t)
+		let _ = physics2d.solve_manifolds_warm_2d(mut bodies, mut cache, polys, no_joints.view_of(), dt, 10u32, t)
+		let _ = physics2d.build_and_sleep_islands_2d(mut bodies, cache, no_joints.view_of(), 0.08f32, 0.08f32, 0.4f32, dt, t)
+
+		if t == 30u64 {
+			for k in 0..cache.active_keys.len() {
+				if cache.manifolds.lookup(cache.active_keys[k]) is .Some(mf) {
+					assert(mf.points.len() <= 2u64)
+					if mf.points.len() == 2u64 { saw_two_pt = true }
+					for p in 0..mf.points.len() {
+						if mf.points[p].normal_impulse > 0.01f32 { saw_warm = true }
+						if mf.points[p].age >= 1u32 { saw_age = true }
+					}
+				}
+			}
+		}
+	}
+
+	assert(saw_two_pt && saw_warm && saw_age)
+	for k in 0..4u64 {
+		let row = 1u64 + k
+		let expected_y = 0.5f32 + k.to_f32() * 1.0f32
+		assert(approx_eq(bodies.x[row], 0.0f32, 0.06f32))
+		assert(approx_eq(bodies.y[row], expected_y, 0.08f32))
+		assert(bodies.sleeping[row])
+	}
+	assert(bodies.sleeping[5])
+
+	let rest_islands = physics2d.build_and_sleep_islands_2d(mut bodies, cache, no_joints.view_of(), 0.08f32, 0.08f32, 0.4f32, dt, 121u64)
+	assert(rest_islands.len() == 2u64)
+	assert(rest_islands[0].body_rows.len() == 4u64 && rest_islands[0].is_sleeping)
+	assert(rest_islands[1].body_rows.len() == 1u64 && rest_islands[1].is_sleeping)
+
+	// Hit bottom box of the sleeping 4-box stack with a fast projectile -> wakes all 4 stacked boxes while distant box sleeps!
+	let proj_e = es.spawn()
+	bodies.insert(proj_e, physics2d.RigidBody2D {
+		x: -0.95f32, y: 0.5f32, vx: 8.0f32, vy: 0.0f32,
+		half_w: 0.5f32, half_h: 0.5f32,
+		inv_mass: 1.0f32, inv_inertia: bi,
+		friction: 0.5f32, restitution: 0.2f32, shape_kind: physics2d.SHAPE2D_OBB,
+	}, 122u64)
+
+	physics2d.integrate_rigid_2d(mut bodies, 0.0f32, -9.81f32, dt, 122u64)
+	let _ = physics2d.solve_manifolds_warm_2d(mut bodies, mut cache, polys, no_joints.view_of(), dt, 10u32, 122u64)
+	let woken_islands = physics2d.build_and_sleep_islands_2d(mut bodies, cache, no_joints.view_of(), 0.08f32, 0.08f32, 0.4f32, dt, 122u64)
+
+	for k in 0..4u64 {
+		assert(!bodies.sleeping[1u64 + k])
+	}
+	assert(bodies.sleeping[5])
+	assert(woken_islands.len() == 2u64)
+	assert(!woken_islands[0].is_sleeping)
+	assert(woken_islands[1].is_sleeping)
+}

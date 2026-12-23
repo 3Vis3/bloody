@@ -1,0 +1,1385 @@
+namespace physics2d;
+
+// Additional 2D shape constant for general convex polygons (extending AABB=0, CIRCLE=1, CAPSULE=2, OBB=3)
+pub const physics2d.SHAPE2D_CONVEX_POLY: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// 1. 2D Convex Polygons (Andrew's Monotone Chain Hull) & GJK / EPA Narrowphase
+// ---------------------------------------------------------------------------
+
+/// Counter-clockwise 2D convex polygon in local space with precomputed centroid and bounding radius.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct physics2d.ConvexPoly2D {
+	pub vertices: Vec<spatial.Vec2>
+	pub centroid: spatial.Vec2
+	pub bounding_radius: f32
+}
+
+/// Extended 2D narrowphase contact record returned by `gjk_epa_2d`.
+/// `normal` points from polygon A toward polygon B.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct physics2d.Contact2DEx {
+	pub normal: spatial.Vec2
+	pub depth: f32
+	pub point_a: spatial.Vec2
+	pub point_b: spatial.Vec2
+}
+
+priv fn poly2d_cross(o: spatial.Vec2, a: spatial.Vec2, b: spatial.Vec2) -> f32 {
+	(a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+priv fn poly2d_finalize(move verts: Vec<spatial.Vec2>) -> physics2d.ConvexPoly2D {
+	let n = verts.len()
+	if n == 0u64 {
+		return physics2d.ConvexPoly2D {
+			vertices: move verts,
+			centroid: spatial.Vec2.new(0.0f32, 0.0f32),
+			bounding_radius: 0.0f32,
+		}
+	}
+	let sx = 0.0f32
+	let sy = 0.0f32
+	for i in 0..n {
+		sx = sx + verts[i].x
+		sy = sy + verts[i].y
+	}
+	let inv = 1.0f32 / n.to_f32()
+	let cent = spatial.Vec2.new(sx * inv, sy * inv)
+	let max_r2 = 0.0f32
+	for i in 0..n {
+		let d2 = verts[i].sub(cent).len_sq()
+		if d2 > max_r2 { max_r2 = d2 }
+	}
+	physics2d.ConvexPoly2D {
+		vertices: move verts,
+		centroid: cent,
+		bounding_radius: std.f32.sqrt(max_r2),
+	}
+}
+
+/// Builds a counter-clockwise `ConvexPoly2D` from arbitrary 2D points using Andrew's monotone chain algorithm.
+pub fn physics2d.ConvexPoly2D.from_points(pts: [spatial.Vec2]) -> physics2d.ConvexPoly2D {
+	// Deduplicate near-identical points
+	let uniq: Vec<spatial.Vec2> = []
+	for i in 0..pts.len() {
+		let p = pts[i]
+		let dup = for j in 0..uniq.len() {
+			if uniq[j].sub(p).len_sq() <= 1e-8f32 {
+				break true
+			}
+		} else {
+			false
+		}
+		if !dup {
+			uniq.push(p)
+		}
+	}
+
+	let n = uniq.len()
+	if n <= 2u64 {
+		return poly2d_finalize(move uniq)
+	}
+
+	// Deterministic lexicographic sort by (x, y)
+	for i in 1u64..n {
+		let key = uniq[i]
+		let j = i
+		while j > 0u64 && (uniq[j - 1u64].x > key.x || (uniq[j - 1u64].x == key.x && uniq[j - 1u64].y > key.y)) {
+			uniq[j] = uniq[j - 1u64]
+			j -= 1u64
+		}
+		uniq[j] = key
+	}
+
+	// Lower hull (CCW)
+	let lower: Vec<spatial.Vec2> = []
+	for i in 0..n {
+		let p = uniq[i]
+		while lower.len() >= 2u64 {
+			let l = lower.len()
+			if poly2d_cross(lower[l - 2u64], lower[l - 1u64], p) <= 1e-6f32 {
+				let _ = lower.pop() catch { std.NotFound { .. } => spatial.Vec2.new(0.0f32, 0.0f32) }
+			} else {
+				break
+			}
+		}
+		lower.push(p)
+	}
+
+	// Upper hull (CCW)
+	let upper: Vec<spatial.Vec2> = []
+	let rev = n
+	while rev > 0u64 {
+		rev -= 1u64
+		let p = uniq[rev]
+		while upper.len() >= 2u64 {
+			let l = upper.len()
+			if poly2d_cross(upper[l - 2u64], upper[l - 1u64], p) <= 1e-6f32 {
+				let _ = upper.pop() catch { std.NotFound { .. } => spatial.Vec2.new(0.0f32, 0.0f32) }
+			} else {
+				break
+			}
+		}
+		upper.push(p)
+	}
+
+	let hull = Vec.with_capacity<spatial.Vec2>(lower.len() + upper.len())
+	if lower.len() > 1u64 {
+		for i in 0..(lower.len() - 1u64) {
+			hull.push(lower[i])
+		}
+	}
+	if upper.len() > 1u64 {
+		for i in 0..(upper.len() - 1u64) {
+			hull.push(upper[i])
+		}
+	}
+	if hull.is_empty() && !lower.is_empty() {
+		hull.push(lower[0])
+	}
+	poly2d_finalize(move hull)
+}
+
+/// Constructs a CCW rectangular `ConvexPoly2D` centered at the origin with half-extents `(hw, hh)`.
+pub fn physics2d.ConvexPoly2D.box_poly(hw: f32, hh: f32) -> physics2d.ConvexPoly2D {
+	let w = std.f32.abs(hw)
+	let h = std.f32.abs(hh)
+	let verts: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(-w, -h),
+		spatial.Vec2.new(w, -h),
+		spatial.Vec2.new(w, h),
+		spatial.Vec2.new(-w, h),
+	]
+	poly2d_finalize(move verts)
+}
+
+/// Constructs a CCW regular N-gon `ConvexPoly2D` centered at the origin (`sides >= 3`).
+pub fn physics2d.ConvexPoly2D.regular_poly(radius: f32, sides: u32) -> physics2d.ConvexPoly2D {
+	let n = if sides < 3u32 { 3u32 } else { sides }
+	let r = std.f32.abs(radius)
+	let verts = Vec.with_capacity<spatial.Vec2>(n.to_u64())
+	let step = std.f32.TAU / n.to_f32()
+	for i in 0u32..n {
+		let ang = i.to_f32() * step
+		verts.push(spatial.Vec2.new(r * std.f32.cos(ang), r * std.f32.sin(ang)))
+	}
+	poly2d_finalize(move verts)
+}
+
+priv fn rot2d(v: spatial.Vec2, ang: f32) -> spatial.Vec2 {
+	let c = std.f32.cos(ang)
+	let s = std.f32.sin(ang)
+	spatial.Vec2.new(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+priv fn unrot2d(v: spatial.Vec2, ang: f32) -> spatial.Vec2 {
+	let c = std.f32.cos(ang)
+	let s = std.f32.sin(ang)
+	spatial.Vec2.new(v.x * c + v.y * s, -v.x * s + v.y * c)
+}
+
+priv fn norm2d(v: spatial.Vec2) -> spatial.Vec2 {
+	let l = v.len()
+	if l <= 1e-6f32 {
+		spatial.Vec2.new(1.0f32, 0.0f32)
+	} else {
+		v.scale(1.0f32 / l)
+	}
+}
+
+priv fn poly2d_support_world(
+	poly: physics2d.ConvexPoly2D,
+	pos: spatial.Vec2,
+	rot: f32,
+	dir: spatial.Vec2,
+) -> spatial.Vec2 {
+	let n = poly.vertices.len()
+	if n == 0u64 {
+		return pos
+	}
+	let ld = unrot2d(dir, rot)
+	let best_v = poly.vertices[0]
+	let best_d = best_v.dot(ld)
+	for i in 1u64..n {
+		let v = poly.vertices[i]
+		let d = v.dot(ld)
+		if d > best_d {
+			best_d = d
+			best_v = v
+		}
+	}
+	pos.add(rot2d(best_v, rot))
+}
+
+@derive(Copy)
+priv struct MinkVert2D {
+	pub p: spatial.Vec2
+	pub sup_a: spatial.Vec2
+	pub sup_b: spatial.Vec2
+}
+
+priv fn mink2d_support(
+	poly_a: physics2d.ConvexPoly2D,
+	pos_a: spatial.Vec2,
+	rot_a: f32,
+	poly_b: physics2d.ConvexPoly2D,
+	pos_b: spatial.Vec2,
+	rot_b: f32,
+	dir: spatial.Vec2,
+) -> MinkVert2D {
+	let sa = poly2d_support_world(poly_a, pos_a, rot_a, dir)
+	let sb = poly2d_support_world(poly_b, pos_b, rot_b, dir.scale(-1.0f32))
+	MinkVert2D { p: sa.sub(sb), sup_a: sa, sup_b: sb }
+}
+
+priv fn triple_perp_2d(a: spatial.Vec2, b: spatial.Vec2, c: spatial.Vec2) -> spatial.Vec2 {
+	// (a x b) x c in 2D = b * (a.dot(c)) - a * (b.dot(c))
+	let ac = a.dot(c)
+	let bc = b.dot(c)
+	spatial.Vec2.new(b.x * ac - a.x * bc, b.y * ac - a.y * bc)
+}
+
+/// Full 2D GJK triangle-simplex intersection + 2D EPA edge-expansion penetration solver.
+/// Returns `Contact2DEx` with `normal` pointing from `poly_a` toward `poly_b`, or `.None` if separated.
+pub fn physics2d.gjk_epa_2d(
+	poly_a: physics2d.ConvexPoly2D,
+	pos_a: spatial.Vec2,
+	rot_a: f32,
+	poly_b: physics2d.ConvexPoly2D,
+	pos_b: spatial.Vec2,
+	rot_b: f32,
+) -> Option<physics2d.Contact2DEx> {
+	if poly_a.vertices.is_empty() || poly_b.vertices.is_empty() {
+		return .None
+	}
+
+	let d = pos_b.sub(pos_a)
+	if d.len_sq() <= 1e-10f32 {
+		d = spatial.Vec2.new(1.0f32, 0.0f32)
+	}
+
+	let simplex: Vec<MinkVert2D> = []
+	let v0 = mink2d_support(poly_a, pos_a, rot_a, poly_b, pos_b, rot_b, d)
+	simplex.push(v0)
+	let intersecting = false
+	if v0.p.len_sq() <= 1e-10f32 {
+		intersecting = true
+	} else {
+		d = v0.p.scale(-1.0f32)
+	}
+
+	// 1. 2D GJK Simplex Evolution (max 32 iterations)
+	let iter: u32 = 0u32
+	while !intersecting && iter < 32u32 {
+		iter += 1u32
+		if d.len_sq() <= 1e-12f32 {
+			intersecting = true
+			break
+		}
+		let a = mink2d_support(poly_a, pos_a, rot_a, poly_b, pos_b, rot_b, d)
+		if a.p.dot(d) < -1e-6f32 {
+			return .None
+		}
+		simplex.push(a)
+
+		if simplex.len() == 2u64 {
+			let b = simplex[0]
+			let ab = b.p.sub(a.p)
+			let ao = a.p.scale(-1.0f32)
+			let ab_perp = triple_perp_2d(ab, ao, ab)
+			if ab_perp.len_sq() <= 1e-12f32 {
+				// Origin is collinear with segment AB: check if it lies on the segment
+				if ab.dot(ao) >= -1e-6f32 && ab.dot(ao) <= ab.dot(ab) + 1e-6f32 {
+					intersecting = true
+					break
+				}
+				// Otherwise search perpendicular to AB
+				d = spatial.Vec2.new(-ab.y, ab.x)
+			} else {
+				d = ab_perp
+			}
+		} else {
+			// Triangle simplex [C, B, A] where A is newest
+			let c = simplex[0]
+			let b = simplex[1]
+			let ab = b.p.sub(a.p)
+			let ac = c.p.sub(a.p)
+			let ao = a.p.scale(-1.0f32)
+			let ab_perp = triple_perp_2d(ac, ab, ab)
+			let ac_perp = triple_perp_2d(ab, ac, ac)
+
+			if ab_perp.dot(ao) > 1e-6f32 {
+				// Origin is outside edge AB: drop C
+				simplex[0] = b
+				simplex[1] = a
+				let _ = simplex.pop() catch { std.NotFound { .. } => a }
+				d = ab_perp
+			} else if ac_perp.dot(ao) > 1e-6f32 {
+				// Origin is outside edge AC: drop B
+				simplex[1] = a
+				let _ = simplex.pop() catch { std.NotFound { .. } => a }
+				d = ac_perp
+			} else {
+				intersecting = true
+				break
+			}
+		}
+	}
+
+	if !intersecting {
+		return .None
+	}
+
+	// 2. Expand degenerate < 3 simplex into a 3-vertex triangle for 2D EPA
+	let axes: [spatial.Vec2; 4] = [
+		spatial.Vec2.new(1.0f32, 0.0f32),
+		spatial.Vec2.new(-1.0f32, 0.0f32),
+		spatial.Vec2.new(0.0f32, 1.0f32),
+		spatial.Vec2.new(0.0f32, -1.0f32),
+	]
+	if simplex.len() == 1u64 {
+		for k in 0..4u64 {
+			let cand = mink2d_support(poly_a, pos_a, rot_a, poly_b, pos_b, rot_b, axes[k])
+			if cand.p.sub(simplex[0].p).len_sq() > 1e-6f32 {
+				simplex.push(cand)
+				break
+			}
+		}
+	}
+	if simplex.len() == 2u64 {
+		let e = simplex[1].p.sub(simplex[0].p)
+		let p1 = spatial.Vec2.new(-e.y, e.x)
+		let p2 = spatial.Vec2.new(e.y, -e.x)
+		let c1 = mink2d_support(poly_a, pos_a, rot_a, poly_b, pos_b, rot_b, p1)
+		let c2 = mink2d_support(poly_a, pos_a, rot_a, poly_b, pos_b, rot_b, p2)
+		let area1 = std.f32.abs(poly2d_cross(simplex[0].p, simplex[1].p, c1.p))
+		let area2 = std.f32.abs(poly2d_cross(simplex[0].p, simplex[1].p, c2.p))
+		if area1 >= area2 && area1 > 1e-6f32 {
+			simplex.push(c1)
+		} else if area2 > 1e-6f32 {
+			simplex.push(c2)
+		}
+	}
+	if simplex.len() < 3u64 {
+		return .None
+	}
+
+	// Ensure strict CCW winding for EPA polygon loop so outward edge normal is (ey, -ex)
+	if poly2d_cross(simplex[0].p, simplex[1].p, simplex[2].p) < 0.0f32 {
+		let tmp = simplex[1]
+		simplex[1] = simplex[2]
+		simplex[2] = tmp
+	}
+
+	// 3. 2D EPA Edge Expansion (max 32 expansions, capped at 64 vertices)
+	let best_idx: u64 = 0u64
+	let best_dist = std.f32.INFINITY
+	let best_normal = spatial.Vec2.new(0.0f32, 1.0f32)
+
+	for _ in 0u32..32u32 {
+		let m = simplex.len()
+		best_dist = std.f32.INFINITY
+		best_idx = 0u64
+		for i in 0..m {
+			let j = (i + 1u64) % m
+			let a = simplex[i].p
+			let b = simplex[j].p
+			let e = b.sub(a)
+			let elen = e.len()
+			if elen > 1e-7f32 {
+				// Right-hand perpendicular of CCW edge points outward
+				let n = spatial.Vec2.new(e.y / elen, -e.x / elen)
+				let dist = n.dot(a)
+				if dist < best_dist {
+					best_dist = dist
+					best_normal = n
+					best_idx = i
+				}
+			}
+		}
+
+		let new_v = mink2d_support(poly_a, pos_a, rot_a, poly_b, pos_b, rot_b, best_normal)
+		let sup_dist = new_v.p.dot(best_normal)
+		if sup_dist - best_dist <= 1e-4f32 || m >= 64u64 {
+			break
+		}
+
+		// Insert `new_v` right after `best_idx` preserving CCW order
+		let insert_pos = best_idx + 1u64
+		simplex.push(new_v)
+		let k = simplex.len() - 1u64
+		while k > insert_pos {
+			simplex[k] = simplex[k - 1u64]
+			k -= 1u64
+		}
+		simplex[insert_pos] = new_v
+	}
+
+	// Compute contact witness points by projecting origin onto closest EPA edge
+	let m_final = simplex.len()
+	let va = simplex[best_idx]
+	let vb = simplex[(best_idx + 1u64) % m_final]
+	let edge = vb.p.sub(va.p)
+	let denom = edge.dot(edge)
+	let t = if denom > 1e-10f32 {
+		std.f32.clamp(-va.p.dot(edge) / denom, 0.0f32, 1.0f32)
+	} else {
+		0.5f32
+	}
+	let u = 1.0f32 - t
+	let pt_a = va.sup_a.scale(u).add(vb.sup_a.scale(t))
+	let pt_b = va.sup_b.scale(u).add(vb.sup_b.scale(t))
+
+	.Some(physics2d.Contact2DEx {
+		normal: best_normal,
+		depth: std.f32.max(0.0f32, best_dist),
+		point_a: pt_a,
+		point_b: pt_b,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// 2D Edge Clipping for Stable 2-Point Flat Face Manifolds
+// ---------------------------------------------------------------------------
+
+priv fn clip_seg_2d(
+	p0: spatial.Vec2,
+	p1: spatial.Vec2,
+	plane_n: spatial.Vec2,
+	plane_offset: f32,
+) -> Vec<spatial.Vec2> {
+	let out: Vec<spatial.Vec2> = []
+	let d0 = p0.dot(plane_n) - plane_offset
+	let d1 = p1.dot(plane_n) - plane_offset
+	if d0 >= -1e-5f32 { out.push(p0) }
+	if d1 >= -1e-5f32 { out.push(p1) }
+	if (d0 < -1e-5f32 && d1 > 1e-5f32) || (d1 < -1e-5f32 && d0 > 1e-5f32) {
+		let denom = d0 - d1
+		if std.f32.abs(denom) > 1e-7f32 {
+			let t = std.f32.clamp(d0 / denom, 0.0f32, 1.0f32)
+			out.push(p0.add(p1.sub(p0).scale(t)))
+		}
+	}
+	out
+}
+
+priv fn best_edge_2d(
+	poly: physics2d.ConvexPoly2D,
+	pos: spatial.Vec2,
+	rot: f32,
+	dir: spatial.Vec2,
+) -> (spatial.Vec2, spatial.Vec2, spatial.Vec2) {
+	let n = poly.vertices.len()
+	let best_v0 = pos
+	let best_v1 = pos
+	let best_en = dir
+	let best_dot = std.f32.NEG_INFINITY
+
+	for i in 0..n {
+		let a = pos.add(rot2d(poly.vertices[i], rot))
+		let b = pos.add(rot2d(poly.vertices[(i + 1u64) % n], rot))
+		let e = b.sub(a)
+		let elen = e.len()
+		if elen > 1e-6f32 {
+			let en = spatial.Vec2.new(e.y / elen, -e.x / elen)
+			let d = en.dot(dir)
+			if d > best_dot {
+				best_dot = d
+				best_v0 = a
+				best_v1 = b
+				best_en = en
+			}
+		}
+	}
+	(best_v0, best_v1, best_en)
+}
+
+@derive(Copy)
+priv struct RawContact2D {
+	pub world_a: spatial.Vec2
+	pub world_b: spatial.Vec2
+	pub depth: f32
+}
+
+priv fn generate_clipped_contacts_2d(
+	poly_a: physics2d.ConvexPoly2D,
+	pos_a: spatial.Vec2,
+	rot_a: f32,
+	poly_b: physics2d.ConvexPoly2D,
+	pos_b: spatial.Vec2,
+	rot_b: f32,
+	epa: physics2d.Contact2DEx,
+) -> Vec<RawContact2D> {
+	let out: Vec<RawContact2D> = []
+	let n = norm2d(epa.normal)
+	if poly_a.vertices.len() >= 3u64 && poly_b.vertices.len() >= 3u64 {
+		let (a0, a1, an) = best_edge_2d(poly_a, pos_a, rot_a, n)
+		let (b0, b1, bn) = best_edge_2d(poly_b, pos_b, rot_b, n.scale(-1.0f32))
+		let a_is_ref = an.dot(n) >= bn.dot(n.scale(-1.0f32)) - 0.01f32
+
+		let (r0, r1, ref_n) = if a_is_ref { (a0, a1, an) } else { (b0, b1, bn) }
+		let (inc0, inc1) = if a_is_ref { (b0, b1) } else { (a0, a1) }
+
+		let ref_dir = norm2d(r1.sub(r0))
+		let c1 = clip_seg_2d(inc0, inc1, ref_dir, ref_dir.dot(r0))
+		if c1.len() >= 2u64 {
+			let c2 = clip_seg_2d(c1[0], c1[1], ref_dir.scale(-1.0f32), -ref_dir.dot(r1))
+			for i in 0..c2.len() {
+				let p = c2[i]
+				let sd = p.sub(r0).dot(ref_n)
+				if sd <= 0.005f32 {
+					let pen = std.f32.max(0.0f32, -sd)
+					if a_is_ref {
+						out.push(RawContact2D {
+							world_a: p.add(ref_n.scale(pen)),
+							world_b: p,
+							depth: pen,
+						})
+					} else {
+						out.push(RawContact2D {
+							world_a: p,
+							world_b: p.add(ref_n.scale(pen)),
+							depth: pen,
+						})
+					}
+				}
+			}
+		}
+	}
+	if out.is_empty() {
+		out.push(RawContact2D {
+			world_a: epa.point_a,
+			world_b: epa.point_b,
+			depth: epa.depth,
+		})
+	}
+	out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Persistent Warm-Started 2-Point Manifolds (`ContactManifold2D`, `ManifoldCache2D`)
+// ---------------------------------------------------------------------------
+
+/// Canonical sorted entity pair key for `ManifoldCache2D`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct physics2d.PairId2D {
+	pub min_id: u64
+	pub max_id: u64
+}
+
+pub fn physics2d.entity_key_2d(e: ecs.Entity) -> u64 {
+	(e.gen.to_u64() << 32u64) | e.index.to_u64()
+}
+
+pub fn physics2d.PairId2D.from_entities(a: ecs.Entity, b: ecs.Entity) -> physics2d.PairId2D {
+	let ka = physics2d.entity_key_2d(a)
+	let kb = physics2d.entity_key_2d(b)
+	if ka <= kb {
+		physics2d.PairId2D { min_id: ka, max_id: kb }
+	} else {
+		physics2d.PairId2D { min_id: kb, max_id: ka }
+	}
+}
+
+/// Persistent 2D contact point storing cached normal and tangential impulses for warm starting.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct physics2d.ManifoldPoint2D {
+	pub local_a: spatial.Vec2
+	pub local_b: spatial.Vec2
+	pub world_a: spatial.Vec2
+	pub world_b: spatial.Vec2
+	pub depth: f32
+	pub normal_impulse: f32 = 0.0f32
+	pub tangent_impulse: f32 = 0.0f32
+	pub age: u32 = 0u32
+}
+
+/// Persistent 2D contact manifold holding up to 2 contact points for a body pair.
+/// `normal` points from `entity_a` toward `entity_b`.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct physics2d.ContactManifold2D {
+	pub entity_a: ecs.Entity
+	pub entity_b: ecs.Entity
+	pub normal: spatial.Vec2
+	pub points: Vec<physics2d.ManifoldPoint2D>
+}
+
+/// Cross-tick persistent 2D manifold cache supporting warm starting and contact pruning.
+pub struct physics2d.ManifoldCache2D {
+	pub manifolds: Map<physics2d.PairId2D, physics2d.ContactManifold2D> = Map.new<physics2d.PairId2D, physics2d.ContactManifold2D>()
+	pub active_keys: Vec<physics2d.PairId2D> = []
+	pub persistence_threshold: f32 = 0.04f32
+	pub warm_start_factor: f32 = 0.85f32
+}
+
+pub fn physics2d.ManifoldCache2D.new() -> physics2d.ManifoldCache2D {
+	physics2d.ManifoldCache2D {}
+}
+
+pub fn physics2d.ManifoldCache2D.len(cache: physics2d.ManifoldCache2D) -> u64 {
+	cache.active_keys.len()
+}
+
+priv fn wm2d_reduce_manifold_2(pts: [physics2d.ManifoldPoint2D]) -> Vec<physics2d.ManifoldPoint2D> {
+	let n = pts.len()
+	if n <= 2u64 {
+		let out = Vec.with_capacity<physics2d.ManifoldPoint2D>(n)
+		for i in 0..n { out.push(pts[i]) }
+		return out
+	}
+	// Keep deepest contact + contact furthest away from deepest
+	let i0: u64 = 0u64
+	let best_d = pts[0].depth
+	for i in 1u64..n {
+		if pts[i].depth > best_d {
+			best_d = pts[i].depth
+			i0 = i
+		}
+	}
+	let i1 = i0
+	let max_d2 = -1.0f32
+	for i in 0..n {
+		if i != i0 {
+			let d2 = pts[i].local_a.sub(pts[i0].local_a).len_sq()
+			if d2 > max_d2 {
+				max_d2 = d2
+				i1 = i
+			}
+		}
+	}
+	let out = Vec.with_capacity<physics2d.ManifoldPoint2D>(2u64)
+	out.push(pts[i0])
+	if i1 != i0 { out.push(pts[i1]) }
+	out
+}
+
+/// Updates `cache` for `(entity_a, entity_b)` with incoming 2D contacts, preserving warm-start impulses
+/// across matched points within `persistence_threshold` and capping each manifold to 2 points.
+pub fn physics2d.ManifoldCache2D.update_pair(
+	mut cache: physics2d.ManifoldCache2D,
+	entity_a: ecs.Entity,
+	entity_b: ecs.Entity,
+	normal: spatial.Vec2,
+	incoming: [physics2d.ManifoldPoint2D],
+	pos_a: spatial.Vec2,
+	rot_a: f32,
+	pos_b: spatial.Vec2,
+	rot_b: f32,
+) {
+	let ka = physics2d.entity_key_2d(entity_a)
+	let kb = physics2d.entity_key_2d(entity_b)
+	let swap = ka > kb
+	let ca = if swap { entity_b } else { entity_a }
+	let cb = if swap { entity_a } else { entity_b }
+	let cn = if swap { normal.scale(-1.0f32) } else { normal }
+	let cpa = if swap { pos_b } else { pos_a }
+	let cpb = if swap { pos_a } else { pos_b }
+	let cra = if swap { rot_b } else { rot_a }
+	let crb = if swap { rot_a } else { rot_b }
+	let key = physics2d.PairId2D.from_entities(ca, cb)
+
+	let thresh_sq = cache.persistence_threshold * cache.persistence_threshold
+	let merged: Vec<physics2d.ManifoldPoint2D> = []
+
+	if cache.manifolds.lookup(key) is .Some(prev) {
+		if prev.normal.dot(cn) > 0.7f32 {
+			for i in 0..prev.points.len() {
+				let pt = prev.points[i]
+				let wa = cpa.add(rot2d(pt.local_a, cra))
+				let wb = cpb.add(rot2d(pt.local_b, crb))
+				let diff = wb.sub(wa)
+				let sep = diff.dot(cn)
+				let tang = diff.sub(cn.scale(sep))
+				if sep <= cache.persistence_threshold && tang.len_sq() <= thresh_sq {
+					merged.push(physics2d.ManifoldPoint2D {
+						local_a: pt.local_a,
+						local_b: pt.local_b,
+						world_a: wa,
+						world_b: wb,
+						depth: std.f32.max(0.0f32, -sep),
+						normal_impulse: pt.normal_impulse,
+						tangent_impulse: pt.tangent_impulse,
+						age: pt.age + 1u32,
+					})
+				}
+			}
+		}
+	}
+
+	for i in 0..incoming.len() {
+		let raw = incoming[i]
+		let inc = if swap {
+			physics2d.ManifoldPoint2D {
+				local_a: raw.local_b,
+				local_b: raw.local_a,
+				world_a: raw.world_b,
+				world_b: raw.world_a,
+				depth: raw.depth,
+				normal_impulse: raw.normal_impulse,
+				tangent_impulse: raw.tangent_impulse,
+				age: 0u32,
+			}
+		} else {
+			raw
+		}
+
+		let matched: Option<u64> = .None
+		let best_d2 = thresh_sq
+		for m in 0..merged.len() {
+			let d2 = std.f32.min(merged[m].local_a.sub(inc.local_a).len_sq(), merged[m].local_b.sub(inc.local_b).len_sq())
+			if d2 <= best_d2 {
+				best_d2 = d2
+				matched = .Some(m)
+			}
+		}
+		if matched is .Some(mi) {
+			let old = merged[mi]
+			merged[mi] = physics2d.ManifoldPoint2D {
+				local_a: inc.local_a,
+				local_b: inc.local_b,
+				world_a: inc.world_a,
+				world_b: inc.world_b,
+				depth: inc.depth,
+				normal_impulse: old.normal_impulse,
+				tangent_impulse: old.tangent_impulse,
+				age: old.age + 1u32,
+			}
+		} else {
+			merged.push(inc)
+		}
+	}
+
+	let reduced = wm2d_reduce_manifold_2(merged.view_of())
+	cache.manifolds.insert(
+		key,
+		physics2d.ContactManifold2D {
+			entity_a: ca,
+			entity_b: cb,
+			normal: cn,
+			points: move reduced,
+		},
+	)
+}
+
+priv fn wm2d_lookup_poly(
+	bodies: physics2d.RigidBody2D.Columns,
+	row: u64,
+	polys: Map<u64, physics2d.ConvexPoly2D>,
+) -> Option<physics2d.ConvexPoly2D> {
+	let e = bodies.entities[row]
+	if polys.lookup(physics2d.entity_key_2d(e)) is .Some(p) {
+		return .Some(p)
+	}
+	if polys.lookup(e.index.to_u64()) is .Some(p) {
+		return .Some(p)
+	}
+	let sh = bodies.shape_kind[row]
+	if sh == physics2d.SHAPE2D_AABB || sh == physics2d.SHAPE2D_OBB {
+		.Some(physics2d.ConvexPoly2D.box_poly(bodies.half_w[row], bodies.half_h[row]))
+	} else {
+		.None
+	}
+}
+
+priv fn wm2d_apply_impulse(
+	mut bodies: physics2d.RigidBody2D.Columns,
+	row: u64,
+	jx: f32,
+	jy: f32,
+	rx: f32,
+	ry: f32,
+	sign: f32,
+) {
+	let im = bodies.inv_mass[row]
+	if im <= 0.0f32 { return () }
+	let sx = jx * sign
+	let sy = jy * sign
+	bodies.vx[row] = bodies.vx[row] + sx * im
+	bodies.vy[row] = bodies.vy[row] + sy * im
+	bodies.ang_vel[row] = bodies.ang_vel[row] + (rx * sy - ry * sx) * bodies.inv_inertia[row]
+}
+
+/// Persistent warm-started 2-point contact solver for `RigidBody2D` columns using GJK/EPA + edge clipping
+/// for convex polygons/boxes, Baumgarte stabilization, Coulomb friction, angular impulse, and `Joint2D` constraints.
+pub fn physics2d.solve_manifolds_warm_2d(
+	mut bodies: physics2d.RigidBody2D.Columns,
+	mut cache: physics2d.ManifoldCache2D,
+	polys: Map<u64, physics2d.ConvexPoly2D>,
+	joints: [physics2d.Joint2D],
+	dt: f32,
+	iterations: u32,
+	tick: u64,
+) -> Vec<physics2d.ContactEvent2D> {
+	let events: Vec<physics2d.ContactEvent2D> = []
+	let n = bodies.len()
+	if n == 0u64 {
+		cache.active_keys = []
+		cache.manifolds = Map.new<physics2d.PairId2D, physics2d.ContactManifold2D>()
+		return events
+	}
+
+	let seen_set = Set.new<physics2d.PairId2D>()
+	let next_keys: Vec<physics2d.PairId2D> = []
+
+	// 1. Pairwise narrowphase (GJK/EPA + 2-point clipping for polygons/boxes, analytical for circles/capsules)
+	let i: u64 = 0u64
+	while i < n {
+		let j = i + 1u64
+		while j < n {
+			if layers_match_2d(bodies.layer_bits[i], bodies.mask_bits[i], bodies.layer_bits[j], bodies.mask_bits[j]) {
+				let im_a = bodies.inv_mass[i]
+				let im_b = bodies.inv_mass[j]
+				if im_a + im_b > 0.0f32 {
+					let ea = bodies.entities[i]
+					let eb = bodies.entities[j]
+					let pkey = physics2d.PairId2D.from_entities(ea, eb)
+					let a_sleep = im_a <= 0.0f32 || bodies.sleeping[i]
+					let b_sleep = im_b <= 0.0f32 || bodies.sleeping[j]
+
+					if a_sleep && b_sleep {
+						if cache.manifolds.lookup(pkey).is_some() {
+							if seen_set.insert(pkey) {
+								next_keys.push(pkey)
+							}
+						}
+					} else {
+						let pos_a = spatial.Vec2.new(bodies.x[i], bodies.y[i])
+						let pos_b = spatial.Vec2.new(bodies.x[j], bodies.y[j])
+						let rot_a = bodies.angle[i]
+						let rot_b = bodies.angle[j]
+
+						let hit_normal = spatial.Vec2.new(0.0f32, 1.0f32)
+						let raw_pts: Vec<RawContact2D> = []
+						let has_hit = false
+
+						let pa_opt = wm2d_lookup_poly(bodies, i, polys)
+						let pb_opt = wm2d_lookup_poly(bodies, j, polys)
+						if pa_opt is .Some(pa) {
+							if pb_opt is .Some(pb) {
+								// Quick bounding-circle broadphase reject before GJK/EPA
+								let max_r = pa.bounding_radius + pb.bounding_radius + 0.05f32
+								let ca = pos_a.add(rot2d(pa.centroid, rot_a))
+								let cb = pos_b.add(rot2d(pb.centroid, rot_b))
+								if cb.sub(ca).len_sq() <= max_r * max_r {
+									if physics2d.gjk_epa_2d(pa, pos_a, rot_a, pb, pos_b, rot_b) is .Some(epa) {
+										has_hit = true
+										hit_normal = epa.normal
+										raw_pts = generate_clipped_contacts_2d(pa, pos_a, rot_a, pb, pos_b, rot_b, epa)
+									}
+								}
+							} else {
+								if narrow_rigid_pair_2d(bodies, i, j) is .Some((nx, ny, pen, cx, cy)) {
+									has_hit = true
+									hit_normal = spatial.Vec2.new(nx, ny)
+									raw_pts.push(RawContact2D {
+										world_a: spatial.Vec2.new(cx, cy),
+										world_b: spatial.Vec2.new(cx, cy),
+										depth: pen,
+									})
+								}
+							}
+						} else {
+							if narrow_rigid_pair_2d(bodies, i, j) is .Some((nx, ny, pen, cx, cy)) {
+								has_hit = true
+								hit_normal = spatial.Vec2.new(nx, ny)
+								raw_pts.push(RawContact2D {
+									world_a: spatial.Vec2.new(cx, cy),
+									world_b: spatial.Vec2.new(cx, cy),
+									depth: pen,
+								})
+							}
+						}
+
+						if has_hit && !raw_pts.is_empty() {
+							let trig = bodies.is_trigger[i] || bodies.is_trigger[j]
+							let rep = raw_pts[0]
+							let mid = rep.world_a.add(rep.world_b).scale(0.5f32)
+							events.push(physics2d.ContactEvent2D {
+								a: ea,
+								b: eb,
+								nx: hit_normal.x,
+								ny: hit_normal.y,
+								penetration: rep.depth,
+								contact_x: mid.x,
+								contact_y: mid.y,
+								is_trigger: trig,
+							})
+
+							if !trig {
+								if im_a > 0.0f32 && bodies.sleeping[i] && im_b > 0.0f32 && !bodies.sleeping[j] {
+									bodies.sleeping[i] = false
+									bodies.sleep_timer[i] = 0.0f32
+								}
+								if im_b > 0.0f32 && bodies.sleeping[j] && im_a > 0.0f32 && !bodies.sleeping[i] {
+									bodies.sleeping[j] = false
+									bodies.sleep_timer[j] = 0.0f32
+								}
+
+								let inc = Vec.with_capacity<physics2d.ManifoldPoint2D>(raw_pts.len())
+								for p_i in 0..raw_pts.len() {
+									let rp = raw_pts[p_i]
+									inc.push(physics2d.ManifoldPoint2D {
+										local_a: unrot2d(rp.world_a.sub(pos_a), rot_a),
+										local_b: unrot2d(rp.world_b.sub(pos_b), rot_b),
+										world_a: rp.world_a,
+										world_b: rp.world_b,
+										depth: rp.depth,
+										normal_impulse: 0.0f32,
+										tangent_impulse: 0.0f32,
+										age: 0u32,
+									})
+								}
+								cache.update_pair(ea, eb, hit_normal, inc.view_of(), pos_a, rot_a, pos_b, rot_b)
+								if seen_set.insert(pkey) {
+									next_keys.push(pkey)
+								}
+							}
+						}
+					}
+				}
+			}
+			j += 1u64
+		}
+		i += 1u64
+	}
+
+	// 2. Refresh unseen manifolds within speculative persistence margin; prune separated manifolds
+	let spec_margin = 0.004f32
+	let thresh_sq = cache.persistence_threshold * cache.persistence_threshold
+	for k in 0..cache.active_keys.len() {
+		let old_k = cache.active_keys[k]
+		if !seen_set.contains(old_k) {
+			let keep = false
+			if cache.manifolds.lookup(old_k) is .Some(prev) {
+				if bodies.row_of(prev.entity_a) is .Some(ia) {
+					if bodies.row_of(prev.entity_b) is .Some(ib) {
+						let cpa = spatial.Vec2.new(bodies.x[ia], bodies.y[ia])
+						let cpb = spatial.Vec2.new(bodies.x[ib], bodies.y[ib])
+						let cra = bodies.angle[ia]
+						let crb = bodies.angle[ib]
+						let kept_pts: Vec<physics2d.ManifoldPoint2D> = []
+						for p in 0..prev.points.len() {
+							let pt = prev.points[p]
+							let wa = cpa.add(rot2d(pt.local_a, cra))
+							let wb = cpb.add(rot2d(pt.local_b, crb))
+							let diff = wb.sub(wa)
+							let sep = diff.dot(prev.normal)
+							let tang = diff.sub(prev.normal.scale(sep))
+							if sep <= spec_margin && tang.len_sq() <= thresh_sq {
+								kept_pts.push(physics2d.ManifoldPoint2D {
+									local_a: pt.local_a,
+									local_b: pt.local_b,
+									world_a: wa,
+									world_b: wb,
+									depth: -sep,
+									normal_impulse: pt.normal_impulse,
+									tangent_impulse: pt.tangent_impulse,
+									age: pt.age + 1u32,
+								})
+							}
+						}
+						if !kept_pts.is_empty() {
+							keep = true
+							cache.manifolds.insert(
+								old_k,
+								physics2d.ContactManifold2D {
+									entity_a: prev.entity_a,
+									entity_b: prev.entity_b,
+									normal: prev.normal,
+									points: move kept_pts,
+								},
+							)
+							if seen_set.insert(old_k) {
+								next_keys.push(old_k)
+							}
+						}
+					}
+				}
+			}
+			if !keep {
+				let _ = cache.manifolds.remove(old_k)
+			}
+		}
+	}
+	cache.active_keys = next_keys
+
+	// 3. Prepare active manifolds, precompute velocity biases, and apply warm-start impulses
+	let active_mfs: Vec<physics2d.ContactManifold2D> = []
+	let active_keys_solve: Vec<physics2d.PairId2D> = []
+	let mf_row_a: Vec<u64> = []
+	let mf_row_b: Vec<u64> = []
+	let mf_biases: Vec<Vec<f32>> = []
+
+	let warm = cache.warm_start_factor
+	let slop = 0.02f32
+	let beta = 0.1f32
+
+	for k in 0..cache.active_keys.len() {
+		let key = cache.active_keys[k]
+		if cache.manifolds.lookup(key) is .Some(mf) {
+			if bodies.row_of(mf.entity_a) is .Some(ia) {
+				if bodies.row_of(mf.entity_b) is .Some(ib) {
+					let a_sleep = bodies.inv_mass[ia] <= 0.0f32 || bodies.sleeping[ia]
+					let b_sleep = bodies.inv_mass[ib] <= 0.0f32 || bodies.sleeping[ib]
+					if !(a_sleep && b_sleep) && !mf.points.is_empty() {
+						let nx = mf.normal.x
+						let ny = mf.normal.y
+						let tx = -ny
+						let ty = nx
+						let e_rest = std.f32.min(bodies.restitution[ia], bodies.restitution[ib])
+						let biases = Vec.with_capacity<f32>(mf.points.len())
+
+						for pt in mut mf.points {
+							let rax = pt.world_a.x - bodies.x[ia]
+							let ray = pt.world_a.y - bodies.y[ia]
+							let rbx = pt.world_b.x - bodies.x[ib]
+							let rby = pt.world_b.y - bodies.y[ib]
+
+							let vax = bodies.vx[ia] - bodies.ang_vel[ia] * ray
+							let vay = bodies.vy[ia] + bodies.ang_vel[ia] * rax
+							let vbx = bodies.vx[ib] - bodies.ang_vel[ib] * rby
+							let vby = bodies.vy[ib] + bodies.ang_vel[ib] * rbx
+							let init_vn = (vbx - vax) * nx + (vby - vay) * ny
+
+							let rest_bias = if init_vn < -1.0f32 { -e_rest * init_vn } else { 0.0f32 }
+							let bias_val = if pt.depth < 0.0f32 && dt > 1e-5f32 {
+								pt.depth / dt
+							} else if pt.depth > slop && dt > 1e-5f32 {
+								std.f32.max(rest_bias, beta * (pt.depth - slop) / dt)
+							} else {
+								rest_bias
+							}
+							biases.push(bias_val)
+
+							let jn = pt.normal_impulse * warm
+							let jt = pt.tangent_impulse * warm
+							pt.normal_impulse = jn
+							pt.tangent_impulse = jt
+
+							let px = nx * jn + tx * jt
+							let py = ny * jn + ty * jt
+							if px != 0.0f32 || py != 0.0f32 {
+								wm2d_apply_impulse(mut bodies, ia, px, py, rax, ray, -1.0f32)
+								wm2d_apply_impulse(mut bodies, ib, px, py, rbx, rby, 1.0f32)
+							}
+						}
+
+						active_mfs.push(move mf)
+						active_keys_solve.push(key)
+						mf_row_a.push(ia)
+						mf_row_b.push(ib)
+						mf_biases.push(move biases)
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Sequential impulse velocity iterations across all manifold points + Joint2D constraints
+	let iters = if iterations == 0u32 { 1u32 } else { iterations }
+	let m_count = active_mfs.len()
+	for _ in 0u32..iters {
+		for m in 0..m_count {
+			let ia = mf_row_a[m]
+			let ib = mf_row_b[m]
+			let im_a = bodies.inv_mass[ia]
+			let im_b = bodies.inv_mass[ib]
+			let ii_a = bodies.inv_inertia[ia]
+			let ii_b = bodies.inv_inertia[ib]
+			let nx = active_mfs[m].normal.x
+			let ny = active_mfs[m].normal.y
+			let tx = -ny
+			let ty = nx
+			let mu = 0.5f32 * (bodies.friction[ia] + bodies.friction[ib])
+			let p_len = active_mfs[m].points.len()
+
+			for p in 0..p_len {
+				let pt = active_mfs[m].points[p]
+				let rax = pt.world_a.x - bodies.x[ia]
+				let ray = pt.world_a.y - bodies.y[ia]
+				let rbx = pt.world_b.x - bodies.x[ib]
+				let rby = pt.world_b.y - bodies.y[ib]
+
+				let vax = bodies.vx[ia] - bodies.ang_vel[ia] * ray
+				let vay = bodies.vy[ia] + bodies.ang_vel[ia] * rax
+				let vbx = bodies.vx[ib] - bodies.ang_vel[ib] * rby
+				let vby = bodies.vy[ib] + bodies.ang_vel[ib] * rbx
+				let vn = (vbx - vax) * nx + (vby - vay) * ny
+
+				let ra_x_n = rax * ny - ray * nx
+				let rb_x_n = rbx * ny - rby * nx
+				let kn = im_a + im_b + ra_x_n * ra_x_n * ii_a + rb_x_n * rb_x_n * ii_b
+				if kn > 1e-6f32 {
+					let bias = mf_biases[m][p]
+					let djn = (-vn + bias) / kn
+					let old_jn = pt.normal_impulse
+					let new_jn = std.f32.max(0.0f32, old_jn + djn)
+					let apply_jn = new_jn - old_jn
+					pt.normal_impulse = new_jn
+					if apply_jn != 0.0f32 {
+						wm2d_apply_impulse(mut bodies, ia, nx * apply_jn, ny * apply_jn, rax, ray, -1.0f32)
+						wm2d_apply_impulse(mut bodies, ib, nx * apply_jn, ny * apply_jn, rbx, rby, 1.0f32)
+					}
+				}
+
+				// Tangential Coulomb friction
+				let vax2 = bodies.vx[ia] - bodies.ang_vel[ia] * ray
+				let vay2 = bodies.vy[ia] + bodies.ang_vel[ia] * rax
+				let vbx2 = bodies.vx[ib] - bodies.ang_vel[ib] * rby
+				let vby2 = bodies.vy[ib] + bodies.ang_vel[ib] * rbx
+				let vt = (vbx2 - vax2) * tx + (vby2 - vay2) * ty
+				let ra_x_t = rax * ty - ray * tx
+				let rb_x_t = rbx * ty - rby * tx
+				let kt = im_a + im_b + ra_x_t * ra_x_t * ii_a + rb_x_t * rb_x_t * ii_b
+				if kt > 1e-6f32 {
+					let djt = -vt / kt
+					let max_jt = pt.normal_impulse * mu
+					let old_jt = pt.tangent_impulse
+					let new_jt = std.f32.clamp(old_jt + djt, -max_jt, max_jt)
+					let apply_jt = new_jt - old_jt
+					pt.tangent_impulse = new_jt
+					if apply_jt != 0.0f32 {
+						wm2d_apply_impulse(mut bodies, ia, tx * apply_jt, ty * apply_jt, rax, ray, -1.0f32)
+						wm2d_apply_impulse(mut bodies, ib, tx * apply_jt, ty * apply_jt, rbx, rby, 1.0f32)
+					}
+				}
+
+				active_mfs[m].points[p] = pt
+			}
+		}
+
+		for ji in 0..joints.len() {
+			solve_joint_2d(mut bodies, joints[ji], dt)
+		}
+	}
+
+	// 5. Write accumulated impulses back into cache + iterative Baumgarte positional projection
+	let pos_slop = 0.001f32
+	let pos_percent = 0.45f32
+	for _ in 0u32..4u32 {
+		for m in 0..m_count {
+			let ia = mf_row_a[m]
+			let ib = mf_row_b[m]
+			let im_a = bodies.inv_mass[ia]
+			let im_b = bodies.inv_mass[ib]
+			let im_sum = im_a + im_b
+			if im_sum > 0.0f32 {
+				let nx = active_mfs[m].normal.x
+				let ny = active_mfs[m].normal.y
+				let pa = spatial.Vec2.new(bodies.x[ia], bodies.y[ia])
+				let pb = spatial.Vec2.new(bodies.x[ib], bodies.y[ib])
+				let ra = bodies.angle[ia]
+				let rb = bodies.angle[ib]
+				let max_pen = 0.0f32
+				for p in 0..active_mfs[m].points.len() {
+					let pt = active_mfs[m].points[p]
+					let wa = pa.add(rot2d(pt.local_a, ra))
+					let wb = pb.add(rot2d(pt.local_b, rb))
+					let pen = -((wb.x - wa.x) * nx + (wb.y - wa.y) * ny)
+					if pen > max_pen { max_pen = pen }
+				}
+				if max_pen > pos_slop {
+					let corr = ((max_pen - pos_slop) * pos_percent) / im_sum
+					bodies.x[ia] = bodies.x[ia] - nx * corr * im_a
+					bodies.y[ia] = bodies.y[ia] - ny * corr * im_a
+					bodies.x[ib] = bodies.x[ib] + nx * corr * im_b
+					bodies.y[ib] = bodies.y[ib] + ny * corr * im_b
+				}
+			}
+		}
+	}
+	for m in 0..m_count {
+		cache.manifolds.insert(active_keys_solve[m], active_mfs[m].clone())
+	}
+
+	bodies.mark_changed(tick)
+	events
+}
+
+// ---------------------------------------------------------------------------
+// 3. 2D Union-Find Island Graph & Simultaneous Sleeping
+// ---------------------------------------------------------------------------
+
+/// Connected component of dynamic `RigidBody2D` rows linked by active contacts or joints.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct physics2d.PhysicsIsland2D {
+	pub root_row: u64
+	pub body_rows: Vec<u64>
+	pub entities: Vec<ecs.Entity>
+	pub is_sleeping: bool
+}
+
+priv fn uf2d_find(mut parent: Vec<u64>, x: u64) -> u64 {
+	let r = x
+	while parent[r] != r {
+		r = parent[r]
+	}
+	let cur = x
+	while parent[cur] != r {
+		let nxt = parent[cur]
+		parent[cur] = r
+		cur = nxt
+	}
+	r
+}
+
+priv fn uf2d_union(mut parent: Vec<u64>, mut rank: Vec<u64>, a: u64, b: u64) {
+	let ra = uf2d_find(mut parent, a)
+	let rb = uf2d_find(mut parent, b)
+	if ra == rb { return () }
+	if rank[ra] < rank[rb] {
+		parent[ra] = rb
+	} else if rank[ra] > rank[rb] {
+		parent[rb] = ra
+	} else {
+		parent[rb] = ra
+		rank[ra] = rank[ra] + 1u64
+	}
+}
+
+/// Builds connected dynamic-body islands via Union-Find across active `ManifoldCache2D` contacts and `Joint2D`s
+/// (static bodies with `inv_mass <= 0` never merge islands), putting entire islands to sleep simultaneously
+/// and waking entire islands immediately on any moving or waking member.
+pub fn physics2d.build_and_sleep_islands_2d(
+	mut bodies: physics2d.RigidBody2D.Columns,
+	cache: physics2d.ManifoldCache2D,
+	joints: [physics2d.Joint2D],
+	sleep_lin_vel: f32,
+	sleep_ang_vel: f32,
+	sleep_time: f32,
+	dt: f32,
+	tick: u64,
+) -> Vec<physics2d.PhysicsIsland2D> {
+	let n = bodies.len()
+	let islands: Vec<physics2d.PhysicsIsland2D> = []
+	if n == 0u64 {
+		return islands
+	}
+
+	let parent = Vec.with_capacity<u64>(n)
+	let rank = Vec.with_capacity<u64>(n)
+	for i in 0..n {
+		parent.push(i)
+		rank.push(0u64)
+	}
+
+	for k in 0..cache.active_keys.len() {
+		let key = cache.active_keys[k]
+		if cache.manifolds.lookup(key) is .Some(mf) {
+			if !mf.points.is_empty() {
+				if bodies.row_of(mf.entity_a) is .Some(ia) {
+					if bodies.row_of(mf.entity_b) is .Some(ib) {
+						if bodies.inv_mass[ia] > 0.0f32 && bodies.inv_mass[ib] > 0.0f32 {
+							uf2d_union(mut parent, mut rank, ia, ib)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for ji in 0..joints.len() {
+		let jt = joints[ji]
+		if bodies.row_of(jt.a) is .Some(ia) {
+			if bodies.row_of(jt.b) is .Some(ib) {
+				if bodies.inv_mass[ia] > 0.0f32 && bodies.inv_mass[ib] > 0.0f32 {
+					uf2d_union(mut parent, mut rank, ia, ib)
+				}
+			}
+		}
+	}
+
+	let root_to_island = Map.new<u64, u64>()
+	for i in 0..n {
+		if bodies.inv_mass[i] > 0.0f32 {
+			let root = uf2d_find(mut parent, i)
+			if root_to_island.lookup(root) is .Some(idx) {
+				islands[idx].body_rows.push(i)
+				islands[idx].entities.push(bodies.entities[i])
+			} else {
+				let idx = islands.len()
+				root_to_island.insert(root, idx)
+				islands.push(physics2d.PhysicsIsland2D {
+					root_row: root,
+					body_rows: [i],
+					entities: [bodies.entities[i]],
+					is_sleeping: false,
+				})
+			}
+		}
+	}
+
+	let lin_sq = sleep_lin_vel * sleep_lin_vel
+	let mutated = false
+
+	for isl_i in 0..islands.len() {
+		let rows = islands[isl_i].body_rows.view_of()
+		let any_moving = false
+		let any_awake = false
+		let any_sleeping = false
+
+		for k in 0..rows.len() {
+			let r = rows[k]
+			let v2 = bodies.vx[r] * bodies.vx[r] + bodies.vy[r] * bodies.vy[r]
+			let av = std.f32.abs(bodies.ang_vel[r])
+			if v2 >= lin_sq || av >= sleep_ang_vel {
+				any_moving = true
+			}
+			if bodies.sleeping[r] {
+				any_sleeping = true
+			} else {
+				any_awake = true
+			}
+		}
+
+		if any_moving {
+			for k in 0..rows.len() {
+				let r = rows[k]
+				bodies.sleeping[r] = false
+				bodies.sleep_timer[r] = 0.0f32
+			}
+			islands[isl_i].is_sleeping = false
+			mutated = true
+		} else if any_sleeping && !any_awake {
+			islands[isl_i].is_sleeping = true
+		} else {
+			if any_sleeping && any_awake {
+				for k in 0..rows.len() {
+					let r = rows[k]
+					if bodies.sleeping[r] {
+						bodies.sleeping[r] = false
+						bodies.sleep_timer[r] = 0.0f32
+					}
+				}
+				mutated = true
+			}
+			let all_ready = true
+			for k in 0..rows.len() {
+				let r = rows[k]
+				bodies.sleep_timer[r] = bodies.sleep_timer[r] + dt
+				if bodies.sleep_timer[r] < sleep_time {
+					all_ready = false
+				}
+			}
+			if all_ready {
+				for k in 0..rows.len() {
+					let r = rows[k]
+					bodies.sleeping[r] = true
+					bodies.vx[r] = 0.0f32
+					bodies.vy[r] = 0.0f32
+					bodies.ang_vel[r] = 0.0f32
+				}
+				islands[isl_i].is_sleeping = true
+			} else {
+				islands[isl_i].is_sleeping = false
+			}
+			mutated = true
+		}
+	}
+
+	if mutated {
+		bodies.mark_changed(tick)
+	}
+	islands
+}
