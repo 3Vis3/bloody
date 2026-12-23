@@ -1,17 +1,47 @@
 namespace studio;
 
 // ---------------------------------------------------------------------------
-// Bloody Studio — Native Desktop IDE built on Blood's `pkg/ui` + `ui.kit`
-// Uses native Blood layout (`v.col`/`v.row`/`v.stack`/`v.scroll`), native
-// `ui.kit` widgets (`button`, `badge`, `tabs`, `kbd`, `divider_oriented`),
-// editable inspector `v.field`, GPU `v.image` viewport, and antialiased
-// `ui.canvas` vector gizmos, module overlays, and profiler charts.
+// Bloody Studio: native desktop editor built on Blood's `pkg/ui`.
+// Layout is a flush workstation grid split by 1pt hairlines: top bar, outliner,
+// viewport, inspector and extensions, console and profiler, status bar.
+// Surfaces are neutral charcoal. One accent marks selection. Semantic color
+// appears only in small status dots, gizmo axes, and the profiler budget alert.
 // ---------------------------------------------------------------------------
 
 pub const studio.VIEW_W: f32 = 1280.0f32
 pub const studio.VIEW_H: f32 = 720.0f32
-pub const studio.VP_IMG_W: f32 = 664.0f32
-pub const studio.VP_IMG_H: f32 = 374.0f32
+pub const studio.VP_IMG_W: f32 = 774.0f32
+pub const studio.VP_IMG_H: f32 = 435.0f32
+
+priv const TOP_BAR_H: f32 = 38.0f32
+priv const STATUS_BAR_H: f32 = 22.0f32
+priv const BOTTOM_DOCK_H: f32 = 175.0f32
+priv const LEFT_DOCK_W: f32 = 200.0f32
+priv const RIGHT_DOCK_W: f32 = 288.0f32
+priv const PANE_HDR_H: f32 = 28.0f32
+priv const PROFILER_W: f32 = 452.0f32
+priv const CHART_W: f32 = 212.0f32
+priv const CHART_H: f32 = 96.0f32
+priv const CHART_MAX_US: f32 = 25000.0f32
+priv const BUDGET_US: f32 = 16667.0f32
+
+// Neutral charcoal palette.
+priv const C_CANVAS: u32 = 0x111113u32
+priv const C_PANE: u32 = 0x17171au32
+priv const C_ROW_ALT: u32 = 0x1a1a1du32
+priv const C_CTRL: u32 = 0x202024u32
+priv const C_CTRL_HOVER: u32 = 0x2a2a2fu32
+priv const C_CTRL_ACTIVE: u32 = 0x323238u32
+priv const C_LINE: u32 = 0x2a2a2fu32
+priv const C_LINE_SOFT: u32 = 0x222226u32
+priv const C_TEXT_HI: u32 = 0xe8e8ecu32
+priv const C_TEXT_MID: u32 = 0xb0b0b6u32
+priv const C_TEXT_DIM: u32 = 0x8e8e93u32
+priv const C_TEXT_FAINT: u32 = 0x5c5c62u32
+priv const C_ACCENT: u32 = 0x6f9cf2u32
+priv const C_OK: u32 = 0x4cc38au32
+priv const C_WARN: u32 = 0xe0a43au32
+priv const C_ERR: u32 = 0xe5534bu32
 
 @derive(std.Eq, std.Show)
 pub enum studio.Msg {
@@ -82,17 +112,19 @@ pub fn studio.State.new(endpoint: str, app_title: str) -> studio.State {
 		gizmo: editor.ViewportGizmo {
 			origin_x: studio.VP_IMG_W * 0.50f32,
 			origin_y: studio.VP_IMG_H * 0.54f32,
-			axis_len: 68.0f32,
+			axis_len: 66.0f32,
 			mode: .Translate,
 			hovered_axis: editor.GIZMO_AXIS_X,
 			active_axis: 0u32,
 			is_3d: true,
 		},
 		viewport_image: ui.ImageId.none(),
-		viewport_label: "VULKAN 1280x720",
+		viewport_label: "Vulkan 1280x720",
 		pending_msgs: [],
 	}
 }
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
 priv fn col_rgba(r: f32, g: f32, b: f32, a: f32) -> ui.Color {
 	let ru = std.f32.clamp(r * 255.0f32, 0.0f32, 255.0f32).to_u8()
@@ -101,29 +133,77 @@ priv fn col_rgba(r: f32, g: f32, b: f32, a: f32) -> ui.Color {
 	ui.Color.srgb(ru, gu, bu, a)
 }
 
-priv fn status_color(status: str) -> ui.Color {
+/// Pulls a saturated module overlay color toward light gray so it reads as an annotation, not a highlight.
+priv fn quiet_ink(r: f32, g: f32, b: f32, a: f32) -> ui.Color {
+	let k = 0.42f32
+	let base = 0.86f32
+	col_rgba(r * (1.0f32 - k) + base * k, g * (1.0f32 - k) + base * k, b * (1.0f32 - k) + base * k, a)
+}
+
+/// Returns the status dot color for an extension metric, or `.None` for a neutral metric.
+priv fn status_dot(status: str) -> Option<ui.Color> {
 	if status == "ok" || status == "green" {
-		ui.Color.from_rgb(0x32d373u32, 1.0)
+		.Some(rgb(C_OK))
 	} else if status == "warn" || status == "amber" {
-		ui.Color.from_rgb(0xf9b02fu32, 1.0)
+		.Some(rgb(C_WARN))
 	} else if status == "error" || status == "red" {
-		ui.Color.from_rgb(0xef4d57u32, 1.0)
+		.Some(rgb(C_ERR))
 	} else {
-		ui.Color.from_rgb(0xf4f8ffu32, 1.0)
+		.None
 	}
 }
 
-priv fn button_kind_for_accent(accent: str) -> ui.kit.ButtonKind {
-	if accent == "red" || accent == "danger" {
-		.Danger
-	} else if accent == "green" || accent == "amber" {
-		.Primary
-	} else {
-		.Secondary
-	}
+priv fn is_acronym(word: str) -> bool {
+	let w = word.replace(":", "").replace("(", "").replace(")", "").replace(",", "").replace("/", "")
+	w == "BVH" || w == "HLOD" || w == "LOD" || w == "GAS" || w == "FX" || w == "AABB" || w == "HUD"
+		|| w == "GPU" || w == "CPU" || w == "ECS" || w == "RPC" || w == "JSON" || w == "PBR" || w == "HDR"
+		|| w == "NPC" || w == "AI" || w == "UI" || w == "XP" || w == "HP" || w == "ID" || w == "XYZ"
 }
 
-/// Formats a flat JSON object (`{"a":1,"b":"foo"}`) into clean `key: val` pairs for the inspector.
+/// Rewrites an all-caps module label in sentence case ("TOGGLE BVH" becomes "Toggle BVH").
+/// Labels with any lowercase letter pass through unchanged. Known acronyms keep their case.
+priv fn quiet_case(label: str) -> str {
+	for i in 0u64..label.len() {
+		let b = label.byte(i)
+		if b >= 97u8 && b <= 122u8 { return label.clone() }
+	}
+	let words = label.split(" ")
+	let out = std.bytes.Bytes.new()
+	let first_word = true
+	for wi in 0..words.len() {
+		if wi > 0u64 { out.push_byte(32u8) }
+		let w = words[wi]
+		let keep = is_acronym(w)
+		let seen_digit = false
+		let seen_letter = false
+		for i in 0u64..w.len() {
+			let b = w.byte(i)
+			let is_up = b >= 65u8 && b <= 90u8
+			if b >= 48u8 && b <= 57u8 { seen_digit = true }
+			if is_up && !keep && !seen_digit && !(first_word && !seen_letter) {
+				out.push_byte(b + 32u8)
+			} else {
+				out.push_byte(b)
+			}
+			if is_up { seen_letter = true }
+		}
+		if !w.is_empty() { first_word = false }
+	}
+	try { out.to_str()? } catch { std.Malformed => label.clone() }
+}
+
+/// Formats microseconds as milliseconds with two decimals ("14.85 ms").
+priv fn fmt_ms(us: u64) -> str {
+	let whole = us / 1000u64
+	let hundredths = (us % 1000u64) / 10u64
+	if hundredths < 10u64 { "${whole}.0${hundredths} ms" } else { "${whole}.${hundredths} ms" }
+}
+
+priv fn pad3(n: u64) -> str {
+	if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+/// Formats a flat JSON object (`{"a":1,"b":"foo"}`) into `key: val` pairs for the inspector.
 priv fn split_json_fields(raw: str, max_rows: u64) -> Vec<(str, str)> {
 	let out: Vec<(str, str)> = []
 	let trimmed = raw.trim()
@@ -157,35 +237,77 @@ priv fn split_json_fields(raw: str, max_rows: u64) -> Vec<(str, str)> {
 	out
 }
 
-/// Paints antialiased vector module overlays (`box`, `ring`, `line`) and the 2D/3D XYZ gizmo
-/// directly onto Blood's native `ui.canvas.Ctx`.
+priv fn fill_rect(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+	ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), ink, 0u32)
+	ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), ink, 0u32)
+}
+
+/// Draws one gizmo axis: a hairline shaft from the center ring to a small arrowhead or scale knob.
+priv fn paint_axis(mut c: ui.canvas.Ctx, ox: f32, oy: f32, ex: f32, ey: f32, ink: ui.Color, hot: bool, scale_mode: bool) {
+	let dx = ex - ox
+	let dy = ey - oy
+	let len = std.f32.max(1.0f32, std.f32.sqrt(dx * dx + dy * dy))
+	let ux = dx / len
+	let uy = dy / len
+	let head = 9.0f32
+	let shaft = ui.canvas.StrokeStyle { width: if hot { 2.4 } else { 1.8 }, ink }
+	let halo = ui.canvas.StrokeStyle { width: if hot { 4.8 } else { 4.0 }, ink: ui.Color.from_rgb(0x000000u32, 0.38) }
+	let sx = ox + ux * 8.0f32
+	let sy = oy + uy * 8.0f32
+	let tx = ex - ux * (if scale_mode { 3.5f32 } else { head - 1.0f32 })
+	let ty = ey - uy * (if scale_mode { 3.5f32 } else { head - 1.0f32 })
+	ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(sx, sy), ui.canvas.Pt.new(ex, ey), halo)
+	ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(sx, sy), ui.canvas.Pt.new(tx, ty), shaft)
+	if scale_mode {
+		let r = if hot { 4.0f32 } else { 3.5f32 }
+		fill_rect(mut c, ex - r, ey - r, ex + r, ey + r, ink)
+	} else {
+		let hw = if hot { 4.0f32 } else { 3.4f32 }
+		let bx = ex - ux * head
+		let by = ey - uy * head
+		let px = -uy * hw
+		let py = ux * hw
+		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ex, ey), ui.canvas.Pt.new(bx + px, by + py), ui.canvas.Pt.new(bx - px, by - py), ink, 0u32)
+	}
+}
+
+/// Paints module overlays (`box`, `ring`, `line`) and the transform gizmo onto `ui.canvas.Ctx`.
 priv fn paint_viewport_canvas(st: studio.State, mut c: ui.canvas.Ctx) {
 	let w = studio.VP_IMG_W
 	let h = studio.VP_IMG_H
 
-	// 1. Dynamic module overlays (`box`, `ring`, `line`) from every registered StudioExtension
 	for ei in 0..st.extensions.len() {
 		let ext = st.extensions[ei]
 		for oi in 0..ext.overlays.len() {
 			let ov = ext.overlays[oi]
-			let ink = col_rgba(ov.r, ov.g, ov.b, ov.a)
 			if ov.kind == "box" {
 				let x0 = ov.x0 * w
 				let y0 = ov.y0 * h
 				let x1 = ov.x1 * w
 				let y1 = ov.y1 * h
-				let st_box = ui.canvas.StrokeStyle { width: 2.0, ink }
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st_box)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st_box)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st_box)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st_box)
+				// Faint full outline plus crisp corner ticks.
+				let edge = ui.canvas.StrokeStyle { width: 1.0, ink: quiet_ink(ov.r, ov.g, ov.b, 0.38f32 * ov.a) }
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), edge)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), edge)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), edge)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), edge)
+				let tick = ui.canvas.StrokeStyle { width: 1.5, ink: quiet_ink(ov.r, ov.g, ov.b, 0.92f32 * ov.a) }
+				let tl = std.f32.min(10.0f32, std.f32.min((x1 - x0) * 0.25f32, (y1 - y0) * 0.25f32))
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x0 + tl, y0), tick)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x0, y0 + tl), tick)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1 - tl, y0), tick)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y0 + tl), tick)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1 - tl, y1), tick)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1, y1 - tl), tick)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0 + tl, y1), tick)
+				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y1 - tl), tick)
 			} else if ov.kind == "ring" {
 				let cx = ov.x0 * w
 				let cy = ov.y0 * h
 				let rx = ov.x1 * w
 				let ry = ov.y1 * h
-				let st_ring = ui.canvas.StrokeStyle { width: 2.2, ink }
-				let segs: u32 = 28u32
+				let st_ring = ui.canvas.StrokeStyle { width: 1.25, ink: quiet_ink(ov.r, ov.g, ov.b, 0.72f32 * ov.a) }
+				let segs: u32 = 56u32
 				let two_pi = 6.2831853f32
 				for si in 0u32..segs {
 					let a0 = (si.to_f32() / segs.to_f32()) * two_pi
@@ -198,7 +320,7 @@ priv fn paint_viewport_canvas(st: studio.State, mut c: ui.canvas.Ctx) {
 					)
 				}
 			} else if ov.kind == "line" {
-				let st_ln = ui.canvas.StrokeStyle { width: 1.5, ink }
+				let st_ln = ui.canvas.StrokeStyle { width: 1.2, ink: quiet_ink(ov.r, ov.g, ov.b, 0.62f32 * ov.a) }
 				ui.canvas.Ctx.line(
 					mut c,
 					ui.canvas.Pt.new(ov.x0 * w, ov.y0 * h),
@@ -209,134 +331,225 @@ priv fn paint_viewport_canvas(st: studio.State, mut c: ui.canvas.Ctx) {
 		}
 	}
 
-	// 2. Interactive 2D/3D Transform Gizmo (X / Y / Z arrows + arrowheads + origin ring)
+	// Transform gizmo. Axis geometry matches `editor.hit_test_viewport_gizmo`.
 	let g = st.gizmo
 	let ox = g.origin_x
 	let oy = g.origin_y
 	let al = g.axis_len
+	let scale_mode = g.mode == editor.GizmoMode.Scale
 
 	let x_hot = g.hovered_axis == editor.GIZMO_AXIS_X || g.active_axis == editor.GIZMO_AXIS_X
 	let y_hot = g.hovered_axis == editor.GIZMO_AXIS_Y || g.active_axis == editor.GIZMO_AXIS_Y
 	let z_hot = g.hovered_axis == editor.GIZMO_AXIS_Z || g.active_axis == editor.GIZMO_AXIS_Z
 
-	let col_x = if x_hot { ui.Color.from_rgb(0xffd040u32, 1.0) } else { ui.Color.from_rgb(0xf24b50u32, 1.0) }
-	let col_y = if y_hot { ui.Color.from_rgb(0x70ff98u32, 1.0) } else { ui.Color.from_rgb(0x2fd868u32, 1.0) }
-	let col_z = if z_hot { ui.Color.from_rgb(0x78c4ffu32, 1.0) } else { ui.Color.from_rgb(0x3a88ffu32, 1.0) }
-
-	// X axis (+right)
-	let x_end = ui.canvas.Pt.new(ox + al, oy)
-	ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(ox, oy), x_end, ui.canvas.StrokeStyle { width: if x_hot { 3.5 } else { 2.8 }, ink: col_x })
-	if g.mode == editor.GizmoMode.Scale {
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox + al - 4.0, oy - 5.0), ui.canvas.Pt.new(ox + al + 6.0, oy - 5.0), ui.canvas.Pt.new(ox + al + 6.0, oy + 5.0), col_x, 0u32)
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox + al - 4.0, oy - 5.0), ui.canvas.Pt.new(ox + al + 6.0, oy + 5.0), ui.canvas.Pt.new(ox + al - 4.0, oy + 5.0), col_x, 0u32)
-	} else {
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox + al + 11.0, oy), ui.canvas.Pt.new(ox + al - 2.0, oy - 6.0), ui.canvas.Pt.new(ox + al - 2.0, oy + 6.0), col_x, 0u32)
+	if g.mode != editor.GizmoMode.Select {
+		let col_x = if x_hot { rgb(0xff8f8au32) } else { rgb(0xe0625du32) }
+		let col_y = if y_hot { rgb(0x9be09eu32) } else { rgb(0x6dbd72u32) }
+		let col_z = if z_hot { rgb(0x92b9ffu32) } else { rgb(0x5f93e6u32) }
+		if g.is_3d {
+			paint_axis(mut c, ox, oy, ox - al * 0.64f32, oy + al * 0.44f32, col_z, z_hot, scale_mode)
+		}
+		paint_axis(mut c, ox, oy, ox, oy - al, col_y, y_hot, scale_mode)
+		paint_axis(mut c, ox, oy, ox + al, oy, col_x, x_hot, scale_mode)
 	}
 
-	// Y axis (+up)
-	let y_end = ui.canvas.Pt.new(ox, oy - al)
-	ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(ox, oy), y_end, ui.canvas.StrokeStyle { width: if y_hot { 3.5 } else { 2.8 }, ink: col_y })
-	if g.mode == editor.GizmoMode.Scale {
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox - 5.0, oy - al - 6.0), ui.canvas.Pt.new(ox + 5.0, oy - al - 6.0), ui.canvas.Pt.new(ox + 5.0, oy - al + 4.0), col_y, 0u32)
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox - 5.0, oy - al - 6.0), ui.canvas.Pt.new(ox + 5.0, oy - al + 4.0), ui.canvas.Pt.new(ox - 5.0, oy - al + 4.0), col_y, 0u32)
-	} else {
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ox, oy - al - 11.0), ui.canvas.Pt.new(ox - 6.0, oy - al + 2.0), ui.canvas.Pt.new(ox + 6.0, oy - al + 2.0), col_y, 0u32)
-	}
-
-	// Z axis (diagonal isometric depth when 3D)
-	if g.is_3d {
-		let zx = ox - al * 0.62f32
-		let zy = oy + al * 0.45f32
-		ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(ox, oy), ui.canvas.Pt.new(zx, zy), ui.canvas.StrokeStyle { width: if z_hot { 3.5 } else { 2.8 }, ink: col_z })
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(zx - 9.0, zy + 6.5), ui.canvas.Pt.new(zx + 4.0, zy + 3.0), ui.canvas.Pt.new(zx - 2.0, zy - 5.0), col_z, 0u32)
-	}
-
-	// Center gizmo handle ring
-	ui.canvas.Ctx.ring(mut c, ui.canvas.Pt.new(ox, oy), 7.5f32, 0.0f32, 6.2831853f32, 1.0f32, ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(0xffffffu32, 0.96) })
+	// Center handle: thin ring with a dark halo so it stays legible on bright art.
+	let center = ui.canvas.Pt.new(ox, oy)
+	ui.canvas.Ctx.ring(mut c, center, 5.5f32, 0.0f32, 6.2831853f32, 1.0f32, ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(0x000000u32, 0.35) })
+	ui.canvas.Ctx.ring(mut c, center, 5.5f32, 0.0f32, 6.2831853f32, 1.0f32, ui.canvas.StrokeStyle { width: 1.25, ink: ui.Color.from_rgb(0xffffffu32, 0.92) })
 }
 
-/// Paints the live frame-time profiler sparkline and 16.6ms (60 FPS) budget line.
+/// Paints the frame-time chart: a baseline, a dashed 16.7 ms budget line, and neutral bars.
+/// Bars over budget switch to the warning color.
 priv fn paint_profiler_canvas(st: studio.State, mut c: ui.canvas.Ctx) {
-	let pw = 256.0f32
-	let ph = 72.0f32
-	// 16.6ms target budget line
-	let budget_y = ph * 0.34f32
+	let pw = CHART_W
+	let ph = CHART_H
+	ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(0.0, ph - 0.5f32), ui.canvas.Pt.new(pw, ph - 0.5f32), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(C_LINE) })
+	let n = st.profiler_us.len()
+	if n > 0u64 {
+		let step = pw / n.to_f32()
+		let bar_w = std.f32.max(2.0f32, step - 3.0f32)
+		for i in 0u64..n {
+			let us = st.profiler_us[i].to_f32()
+			let frac = std.f32.clamp(us / CHART_MAX_US, 0.04f32, 1.0f32)
+			let bh = (ph - 2.0f32) * frac
+			let bx = i.to_f32() * step + (step - bar_w) * 0.5f32
+			let ink = if us > BUDGET_US {
+				rgb(C_WARN)
+			} else if i + 1u64 == n {
+				rgb(C_TEXT_MID)
+			} else {
+				rgb(0x4a4a52u32)
+			}
+			fill_rect(mut c, bx, ph - 2.0f32 - bh, bx + bar_w, ph - 2.0f32, ink)
+		}
+	}
+	let budget_y = ph - 1.0f32 - (ph - 2.0f32) * (BUDGET_US / CHART_MAX_US)
 	ui.canvas.Ctx.line(
 		mut c,
-		ui.canvas.Pt.new(2.0, budget_y),
-		ui.canvas.Pt.new(pw - 2.0, budget_y),
-		ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.from_rgb(0xf9b02fu32, 0.65) },
+		ui.canvas.Pt.new(0.0, budget_y),
+		ui.canvas.Pt.new(pw, budget_y),
+		ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(C_TEXT_DIM, 0.85), dash_period: 5.0, dash_duty: 0.55 },
 	)
-	let n = st.profiler_us.len()
-	if n == 0u64 { return () }
-	let step = (pw - 12.0f32) / n.to_f32()
-	let bar_w = std.f32.max(4.0f32, step - 3.0f32)
-	for i in 0u64..n {
-		let us = st.profiler_us[i].to_f32()
-		let frac = std.f32.clamp(us / 25000.0f32, 0.10f32, 0.96f32)
-		let bh = (ph - 8.0f32) * frac
-		let bx = 6.0f32 + i.to_f32() * step
-		let by0 = ph - 4.0f32 - bh
-		let by1 = ph - 4.0f32
-		let ink = if us <= 16667.0f32 { ui.Color.from_rgb(0x32d373u32, 0.92) } else { ui.Color.from_rgb(0xf9b02fu32, 0.95) }
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(bx, by0), ui.canvas.Pt.new(bx + bar_w, by0), ui.canvas.Pt.new(bx + bar_w, by1), ink, 0u32)
-		ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(bx, by0), ui.canvas.Pt.new(bx + bar_w, by1), ui.canvas.Pt.new(bx, by1), ink, 0u32)
+}
+
+priv fn hline(mut v: ui.View<studio.Msg>, key: str, st: ui.StyleId) {
+	v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+	v.decorative()
+}
+
+priv fn vline(mut v: ui.View<studio.Msg>, key: str, st: ui.StyleId) {
+	v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st })
+	v.decorative()
+}
+
+priv fn dot(mut v: ui.View<studio.Msg>, key: str, ink: ui.Color, size: f32) {
+	let st = v.style(ui.Style { bg: .Some(ink), radius: size * 0.5f32 })
+	v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st })
+	v.decorative()
+}
+
+/// Compact toolbar button. A disabled button renders as dimmed text with no message route.
+priv fn tool_button(mut v: ui.View<studio.Msg>, key: str, label: str, live_st: ui.StyleId, off_st: ui.StyleId, disabled: bool, move msg: studio.Msg) {
+	if disabled {
+		let _ = move msg
+		v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, pad: ui.Insets.xy(10.0, 0.0), align: .Center }, |mut v| {
+			v.describe(ui.DISABLED, "")
+			v.text("label", label, off_st)
+		})
+	} else {
+		v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, live_st, move msg)
 	}
 }
 
-/// Declarative Blood Native UI view tree (`ui.View<studio.Msg>`) for Bloody Studio.
+/// Bordered monochrome button whose label stays centered at any width.
+priv fn solid_button(mut v: ui.View<studio.Msg>, key: str, label: str, w: ui.Sizing, box_st: ui.StyleId, txt_st: ui.StyleId, move msg: studio.Msg) {
+	v.row(key, ui.Box { w, h: .Fixed { pt: 24.0 }, style: box_st, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .Center }, |mut v| {
+		v.text("label", label, txt_st)
+	})
+	v.on_click(move msg)
+}
+
+/// Text of a pane header: sentence-case title, optional muted detail, right-aligned meta text.
+priv struct PaneHead {
+	title: str
+	detail: str
+	meta: str
+}
+
+/// Interned styles shared by every pane header.
+@derive(Copy)
+priv struct HeadStyles {
+	title: ui.StyleId
+	detail: ui.StyleId
+	meta: ui.StyleId
+	bg: ui.StyleId
+}
+
+priv fn pane_header(mut v: ui.View<studio.Msg>, key: str, head: PaneHead, hs: HeadStyles) {
+	v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: PANE_HDR_H }, style: hs.bg, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween }, |mut v| {
+		v.row("title", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+			v.text("t", head.title, hs.title)
+			if !head.detail.is_empty() { v.text("d", head.detail, hs.detail) }
+		})
+		if !head.meta.is_empty() { v.text("m", head.meta, hs.meta) }
+	})
+}
+
+/// Declarative Blood native UI view tree (`ui.View<studio.Msg>`) for Bloody Studio.
 pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
-	let bg_root = ui.Color.from_rgb(0x0b0e16u32, 1.0)
-	let bg_bar = ui.Color.from_rgb(0x10141fu32, 1.0)
-	let bg_panel = ui.Color.from_rgb(0x131824u32, 1.0)
-	let bg_header = ui.Color.from_rgb(0x192030u32, 1.0)
-	let bg_card = ui.Color.from_rgb(0x0f1420u32, 1.0)
-	let bg_row_sel = ui.Color.from_rgb(0x213961u32, 1.0)
-	let bg_row_alt = ui.Color.from_rgb(0x151b29u32, 1.0)
-	let border_col = ui.Color.from_rgb(0x2b364du32, 1.0)
-	let accent_blue = ui.Color.from_rgb(0x4691feu32, 1.0)
-	let accent_green = ui.Color.from_rgb(0x32d373u32, 1.0)
-	let accent_amber = ui.Color.from_rgb(0xf9b02fu32, 1.0)
-	let accent_red = ui.Color.from_rgb(0xef4d57u32, 1.0)
-	let text_hi = ui.Color.from_rgb(0xf4f8ffu32, 1.0)
-	let text_mid = ui.Color.from_rgb(0xadbedau32, 1.0)
-	let text_dim = ui.Color.from_rgb(0x7687a5u32, 1.0)
+	let text_hi = rgb(C_TEXT_HI)
+	let text_mid = rgb(C_TEXT_MID)
+	let text_dim = rgb(C_TEXT_DIM)
+	let text_faint = rgb(C_TEXT_FAINT)
 
-	let root_st = v.style(ui.Style { bg: .Some(bg_root) })
-	let bar_st = v.style(ui.Style { bg: .Some(bg_bar), border: .Some(border_col), border_w: 1.0 })
-	let panel_st = v.style(ui.Style { bg: .Some(bg_panel), border: .Some(border_col), border_w: 1.0, radius: 7.0, clip_children: true })
-	let hdr_st = v.style(ui.Style { bg: .Some(bg_header), pad: ui.Insets.xy(10.0, 6.0) })
-	let card_st = v.style(ui.Style { bg: .Some(bg_card), border: .Some(ui.Color.from_rgb(0x253048u32, 1.0)), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(8.0, 6.0) })
-	let brand_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x201526u32, 1.0)), border: .Some(accent_red), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 4.0) })
-	let dot_red_st = v.style(ui.Style { bg: .Some(accent_red), radius: 5.0 })
+	// Surfaces
+	let root_st = v.style(ui.Style { bg: .Some(rgb(C_CANVAS)) })
+	let pane_st = v.style(ui.Style { bg: .Some(rgb(C_PANE)) })
+	let well_st = v.style(ui.Style { bg: .Some(rgb(C_CANVAS)) })
+	let line_st = v.style(ui.Style { bg: .Some(rgb(C_LINE)) })
+	let soft_line_st = v.style(ui.Style { bg: .Some(rgb(C_LINE_SOFT)) })
 
-	let f_brand = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_BOLD), color: .Some(text_hi) })
-	let f_hdr = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_BOLD), color: .Some(text_hi) })
-	let f_title_amber = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(accent_amber) })
-	let f_mono_dim = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(text_mid) })
-	let f_small_dim = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(text_dim) })
-	let f_row_hi = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(text_hi) })
-	let f_row_mid = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(text_mid) })
-	let f_kv_k = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(text_mid) })
-	let f_kv_v = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(text_hi) })
-	let f_tbl = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(accent_blue) })
-	let f_con_in = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(accent_green) })
-	let f_con_out = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(accent_blue) })
-	let f_con_mid = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(text_mid) })
-	let f_field = v.style(ui.Style {
-		bg: .Some(ui.Color.from_rgb(0x0c101au32, 1.0))
-		border: .Some(border_col)
+	// Typography
+	let f_brand = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(text_hi) })
+	let f_crumb = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(text_dim) })
+	let f_hdr = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(text_hi) })
+	let f_hdr_detail = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(text_dim) })
+	let f_meta = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(text_dim) })
+	let hs = HeadStyles { title: f_hdr, detail: f_hdr_detail, meta: f_meta, bg: pane_st }
+	let f_lbl = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(text_mid) })
+	let f_lbl_dim = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(text_dim) })
+	let f_caption = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MEDIUM), color: .Some(text_faint) })
+	let f_num = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(text_hi) })
+	let f_num_faint = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(text_faint) })
+	let f_row = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(text_mid) })
+	let f_row_sel = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(text_hi) })
+	let f_section = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(text_hi) })
+	let f_con = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(rgb(0xd2d2d7u32)) })
+	let f_con_dim = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(text_dim) })
+	let f_con_out = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(rgb(0x7f9fd6u32)) })
+	let f_con_in = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(rgb(0x74a985u32)) })
+
+	// Controls
+	let btn_ghost = v.style(ui.Style {
+		font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center)
+		color: .Some(text_mid)
+		hover_color: .Some(text_hi)
+		bg: .Some(ui.Color.clear())
+		hover_bg: .Some(rgb(C_CTRL))
+		pressed_bg: .Some(rgb(C_CTRL_HOVER))
+		radius: 4.0
+		pad: ui.Insets.xy(10.0, 0.0)
+	})
+	let btn_off = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(text_faint) })
+	let seg_track = v.style(ui.Style { bg: .Some(rgb(C_CANVAS)), border: .Some(rgb(C_LINE)), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(2.0) })
+	let seg_on = v.style(ui.Style {
+		font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center)
+		color: .Some(text_hi)
+		bg: .Some(rgb(C_CTRL_ACTIVE))
+		hover_bg: .Some(rgb(0x38383eu32))
+		radius: 3.0
+		pad: ui.Insets.xy(11.0, 0.0)
+	})
+	let seg_off = v.style(ui.Style {
+		font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center)
+		color: .Some(text_dim)
+		hover_color: .Some(text_hi)
+		bg: .Some(ui.Color.clear())
+		hover_bg: .Some(rgb(C_CTRL))
+		radius: 3.0
+		pad: ui.Insets.xy(11.0, 0.0)
+	})
+	let btn_solid_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(text_hi) })
+	let btn_solid = v.style(ui.Style {
+		bg: .Some(rgb(C_CTRL))
+		hover_bg: .Some(rgb(C_CTRL_HOVER))
+		pressed_bg: .Some(rgb(C_CTRL_ACTIVE))
+		border: .Some(rgb(C_LINE))
 		border_w: 1.0
 		radius: 4.0
-		pad: ui.Insets.xy(6.0, 4.0)
+	})
+	let f_field = v.style(ui.Style {
+		bg: .Some(rgb(C_CANVAS))
+		border: .Some(rgb(C_LINE))
+		border_w: 1.0
+		radius: 4.0
+		pad: ui.Insets.xy(8.0, 4.0)
 		font: ui.Font.sized(10.5, ui.FACE_MONO)
 		color: .Some(text_hi)
 	})
+	let key_chip = v.style(ui.Style {
+		bg: .Some(rgb(C_CTRL))
+		radius: 3.0
+		pad: ui.Insets.xy(5.0, 1.0)
+		font: ui.Font.sized(10.0, ui.FACE_TABULAR_MONO)
+		color: .Some(text_mid)
+	})
 
 	let no_mods = ui.Mods {}
+	let fps = if st.frame_us > 0u64 { 1_000_000u64 / st.frame_us } else { 60u64 }
 
 	v.col("studio_root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
-		// Global keyboard shortcuts handled natively by Blood's `ui`
 		v.key(.Space, no_mods, studio.Msg.TogglePause)
 		v.key(.Char { ch: 113u32 }, no_mods, studio.Msg.SetGizmoSelect)
 		v.key(.Char { ch: 119u32 }, no_mods, studio.Msg.SetGizmoTranslate)
@@ -344,83 +557,104 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 		v.key(.Char { ch: 122u32 }, no_mods, studio.Msg.Undo)
 		v.key(.Char { ch: 121u32 }, no_mods, studio.Msg.Redo)
 
-		// ==== TOP HEADER BAR ====
-		v.row("top_bar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, style: bar_st, pad: ui.Insets.xy(10.0, 0.0), gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-			v.row("bar_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-				v.row("brand", ui.Box { w: .Hug, h: .Hug, style: brand_st, gap: 6.0, align: .Center }, |mut v| {
-					v.col("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_red_st }, |mut v| { v.decorative() })
-					v.text("brand_txt", "BLOODY STUDIO", f_brand)
-				})
-				let conn_lbl = if st.attached_live { "TCP ${st.endpoint}" } else { "LOCAL SANDBOX" }
-				let conn_tone = if st.attached_live { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Link }
-				ui.kit.badge(mut v, "conn_badge", conn_lbl, conn_tone, .Dark)
+		// ==== Top bar ====
+		v.row("top_bar", ui.Box { w: .Fill, h: .Fixed { pt: TOP_BAR_H }, style: pane_st, pad: ui.Insets.xy(14.0, 0.0), align: .Center }, |mut v| {
+			v.row("bar_left", ui.Box { w: .Fixed { pt: 330.0 }, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+				v.text("brand", "Bloody Studio", f_brand)
+				v.text("sep", "/", f_crumb)
+				v.text("app_title", st.app_title, f_crumb)
 			})
 
-			v.row("bar_tools", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+			v.row("bar_tools", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
 				let play_lbl = if st.paused { "Play" } else { "Pause" }
-				let play_kind = if st.paused { ui.kit.ButtonKind.Secondary } else { ui.kit.ButtonKind.Primary }
-				ui.kit.button(mut v, "btn_play", play_lbl, ui.kit.ButtonStyle { kind: play_kind, size: .Sm }, .Dark, studio.Msg.TogglePause)
-				ui.kit.button(mut v, "btn_step", "Step", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, studio.Msg.StepOne)
-				ui.kit.divider_oriented(mut v, "div_t1", .Vertical, .Dark)
-				ui.kit.button(mut v, "btn_sel", "Select", ui.kit.ButtonStyle { kind: if st.gizmo.mode == editor.GizmoMode.Select { .Primary } else { .Secondary }, size: .Sm }, .Dark, studio.Msg.SetGizmoSelect)
-				ui.kit.button(mut v, "btn_mov", "Move", ui.kit.ButtonStyle { kind: if st.gizmo.mode == editor.GizmoMode.Translate { .Primary } else { .Secondary }, size: .Sm }, .Dark, studio.Msg.SetGizmoTranslate)
-				ui.kit.button(mut v, "btn_scl", "Scale", ui.kit.ButtonStyle { kind: if st.gizmo.mode == editor.GizmoMode.Scale { .Primary } else { .Secondary }, size: .Sm }, .Dark, studio.Msg.SetGizmoScale)
-				ui.kit.divider_oriented(mut v, "div_t2", .Vertical, .Dark)
-				ui.kit.button(mut v, "btn_spw", "+ Spawn", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, studio.Msg.SpawnEntity)
-				ui.kit.button(mut v, "btn_undo", "Undo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: st.undo_depth == 0u64 }, .Dark, studio.Msg.Undo)
-				ui.kit.button(mut v, "btn_redo", "Redo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: st.redo_depth == 0u64 }, .Dark, studio.Msg.Redo)
+				tool_button(mut v, "btn_play", play_lbl, btn_ghost, btn_off, false, studio.Msg.TogglePause)
+				tool_button(mut v, "btn_step", "Step", btn_ghost, btn_off, false, studio.Msg.StepOne)
+				v.spacer("gap_a", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+				v.row("tool_seg", ui.Box { w: .Hug, h: .Hug, style: seg_track, gap: 2.0, align: .Center }, |mut v| {
+					let m = st.gizmo.mode
+					v.button_box("btn_sel", "Select", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Select { seg_on } else { seg_off }, studio.Msg.SetGizmoSelect)
+					v.button_box("btn_mov", "Move", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Translate { seg_on } else { seg_off }, studio.Msg.SetGizmoTranslate)
+					v.button_box("btn_scl", "Scale", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Scale { seg_on } else { seg_off }, studio.Msg.SetGizmoScale)
+				})
+				v.spacer("gap_b", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+				tool_button(mut v, "btn_spw", "Spawn", btn_ghost, btn_off, false, studio.Msg.SpawnEntity)
+				tool_button(mut v, "btn_undo", "Undo", btn_ghost, btn_off, st.undo_depth == 0u64, studio.Msg.Undo)
+				tool_button(mut v, "btn_redo", "Redo", btn_ghost, btn_off, st.redo_depth == 0u64, studio.Msg.Redo)
 			})
 
-			let fps = if st.frame_us > 0u64 { 1_000_000u64 / st.frame_us } else { 60u64 }
-			v.col("bar_right", ui.Box { w: .Hug, h: .Hug, gap: 1.0, align: .End }, |mut v| {
-				v.text("app_title", st.app_title, f_title_amber)
-				v.text("telemetry", "TICK ${st.tick}  |  ${fps} FPS  |  ENT ${st.entities.len()}  |  TX ${st.tx_count}", f_mono_dim)
+			v.row("bar_right", ui.Box { w: .Fixed { pt: 330.0 }, h: .Hug, gap: 14.0, align: .Center, justify: .End }, |mut v| {
+				v.row("t_tick", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+					v.text("k", "Tick", f_lbl_dim)
+					v.text("v", "${st.tick}", f_num)
+				})
+				v.row("t_fps", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+					v.text("k", "FPS", f_lbl_dim)
+					v.text("v", "${fps}", f_num)
+				})
+				v.row("t_ent", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+					v.text("k", "Entities", f_lbl_dim)
+					v.text("v", "${st.entities.len()}", f_num)
+				})
+				v.row("t_tx", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+					v.text("k", "Tx", f_lbl_dim)
+					v.text("v", "${st.tx_count}", f_num)
+				})
 			})
 		})
+		hline(mut v, "top_rule", line_st)
 
-		// ==== MAIN 3-COLUMN WORKSPACE ====
-		v.row("workspace", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0), gap: 8.0 }, |mut v| {
-			// ---- LEFT DOCK: NATIVE SCROLLABLE HIERARCHY ----
-			v.col("left_dock", ui.Box { w: .Fixed { pt: 244.0 }, h: .Fill, style: panel_st }, |mut v| {
-				v.row("hier_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
-					v.text("h_lbl", "HIERARCHY", f_hdr)
-					ui.kit.badge(mut v, "h_cnt", "${st.entities.len()} LIVE", .Link, .Dark)
+		// ==== Workspace: outliner | viewport | inspector + extensions ====
+		v.row("workspace", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+			// ---- Outliner ----
+			v.col("left_dock", ui.Box { w: .Fixed { pt: LEFT_DOCK_W }, h: .Fill, style: pane_st }, |mut v| {
+				pane_header(mut v, "hier_hdr", PaneHead { title: "Outliner", detail: "", meta: "${st.entities.len()}" }, hs)
+				hline(mut v, "hier_rule", soft_line_st)
+				v.row("world_meta", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween }, |mut v| {
+					let parts = st.schema.name.split(".")
+					let short = if parts.is_empty() { st.schema.name.clone() } else { parts[parts.len() - 1u64].clone() }
+					v.text("w_lbl", short, f_lbl_dim)
+					v.text("w_tbl", "${st.schema.tables.len()} tables", f_num_faint)
 				})
-				v.row("world_meta", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 5.0) }, |mut v| {
-					v.text("w_lbl", "${st.schema.name} (${st.schema.tables.len()} tbl)", f_small_dim)
-				})
-				ui.kit.divider_oriented(mut v, "div_h", .Horizontal, .Dark)
-				v.scroll("hier_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 4.0), gap: 2.0 }, |mut v| {
-					let sel_st = v.style(ui.Style { bg: .Some(bg_row_sel), border: .Some(accent_blue), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(8.0, 5.0) })
-					let alt_st = v.style(ui.Style { bg: .Some(bg_row_alt), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0) })
-					let plain_st = v.style(ui.Style { radius: 4.0, pad: ui.Insets.xy(8.0, 5.0) })
+				v.scroll("hier_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+					let sel_st = v.style(ui.Style { bg: .Some(rgb(0x23262eu32)) })
+					let row_st = v.style(ui.Style { hover_bg: .Some(rgb(C_ROW_ALT)) })
+					let bar_on = v.style(ui.Style { bg: .Some(rgb(C_ACCENT)) })
+					let bar_off = v.style(ui.Style {})
+					let glyph_on = v.style(ui.Style { border: .Some(rgb(C_ACCENT)), border_w: 1.25, radius: 2.0 })
+					let glyph_off = v.style(ui.Style { border: .Some(rgb(0x55555bu32)), border_w: 1.0, radius: 2.0 })
 					for i in 0u64..st.entities.len() {
 						let e = st.entities[i]
 						let is_sel = i == st.selected_idx
-						let rst = if is_sel { sel_st } else if (i & 1u64) == 0u64 { alt_st } else { plain_st }
-						v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: rst, align: .Center, justify: .SpaceBetween }, |mut v| {
-							v.text("e_id", "Entity #${e.index}", if is_sel { f_row_hi } else { f_row_mid })
-							v.text("e_gen", "gen ${e.gen}", f_small_dim)
+						v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: if is_sel { sel_st } else { row_st }, align: .Center }, |mut v| {
+							v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: if is_sel { bar_on } else { bar_off } })
+							v.decorative()
+							v.row("body", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0 }, gap: 8.0, align: .Center }, |mut v| {
+								v.rect("glyph", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if is_sel { glyph_on } else { glyph_off } })
+								v.decorative()
+								v.text("e_id", "Entity ${e.index}", if is_sel { f_row_sel } else { f_row })
+								v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+								v.text("e_gen", "g${e.gen}", f_num_faint)
+							})
 						})
 						v.on_click(studio.Msg.SelectEntity { idx: i })
 					}
 				})
 			})
+			vline(mut v, "left_rule", line_st)
 
-			// ---- CENTER DOCK: LIVE VIEWPORT + VECTOR GIZMOS & OVERLAYS ----
-			v.col("center_dock", ui.Box { w: .Fill, h: .Fill, style: panel_st, justify: .SpaceBetween }, |mut v| {
-				let gname = match st.gizmo.mode {
-					editor.GizmoMode.Select => "GIZMO: SELECT",
-					editor.GizmoMode.Translate => "GIZMO: TRANSLATE (XYZ)",
-					editor.GizmoMode.Scale => "GIZMO: SCALE (XYZ)",
+			// ---- Viewport ----
+			v.col("center_dock", ui.Box { w: .Fill, h: .Fill, style: pane_st }, |mut v| {
+				let mode_lbl = match st.gizmo.mode {
+					editor.GizmoMode.Select => "Select",
+					editor.GizmoMode.Translate => "Translate",
+					editor.GizmoMode.Scale => "Scale",
 				}
-				v.row("vp_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
-					v.text("vp_lbl", "LIVE VIEWPORT  |  ${st.viewport_label}", f_hdr)
-					ui.kit.badge(mut v, "g_badge", gname, .Warn, .Dark)
-				})
+				let dim_lbl = if st.gizmo.is_3d { "3D" } else { "2D" }
+				pane_header(mut v, "vp_hdr", PaneHead { title: "Viewport", detail: st.viewport_label.clone(), meta: "${mode_lbl}  ${dim_lbl}" }, hs)
+				hline(mut v, "vp_rule", soft_line_st)
 
-				v.col("vp_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(6.0, 4.0) }, |mut v| {
-					let vp_frame_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x070a10u32, 1.0)), border: .Some(border_col), border_w: 1.0, radius: 5.0, clip_children: true })
+				v.col("vp_stage", ui.Box { w: .Fill, h: .Fill, style: well_st, align: .Center, justify: .Center }, |mut v| {
+					let vp_frame_st = v.style(ui.Style { bg: .Some(rgb(0x0b0b0cu32)), clip_children: true })
 					let vp_sz = ui.Size { w: studio.VP_IMG_W, h: studio.VP_IMG_H }
 					v.stack("vp_stack", ui.Box { w: .Fixed { pt: studio.VP_IMG_W }, h: .Fixed { pt: studio.VP_IMG_H }, style: vp_frame_st }, |mut v| {
 						if !st.viewport_image.is_none() {
@@ -442,198 +676,238 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 							}
 						})
 
-						// Native Blood UI floating badges & box/ring labels from active extensions
+						// Overlay micro-labels: dark translucent chip, colored dot, neutral text.
+						let chip_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0eu32, 0.80)), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0) })
+						let chip_txt = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(rgb(0xdcdce0u32)) })
 						for ei in 0..st.extensions.len() {
 							let ext = st.extensions[ei]
 							for oi in 0..ext.overlays.len() {
 								let ov = ext.overlays[oi]
 								if ov.label.is_empty() { continue }
-								let ov_col = col_rgba(ov.r, ov.g, ov.b, 1.0)
 								let px = if ov.kind == "ring" {
-									std.f32.max(6.0f32, ov.x0 * studio.VP_IMG_W - 42.0f32)
+									std.f32.clamp(ov.x0 * studio.VP_IMG_W - 30.0f32, 6.0f32, studio.VP_IMG_W - 150.0f32)
 								} else {
-									std.f32.clamp(ov.x0 * studio.VP_IMG_W, 6.0f32, studio.VP_IMG_W - 140.0f32)
+									std.f32.clamp(ov.x0 * studio.VP_IMG_W + 2.0f32, 6.0f32, studio.VP_IMG_W - 150.0f32)
 								}
 								let py = if ov.kind == "ring" {
-									std.f32.max(6.0f32, (ov.y0 - ov.y1) * studio.VP_IMG_H - 18.0f32)
+									std.f32.clamp((ov.y0 - ov.y1) * studio.VP_IMG_H - 18.0f32, 6.0f32, studio.VP_IMG_H - 22.0f32)
 								} else {
-									std.f32.clamp(ov.y0 * studio.VP_IMG_H, 6.0f32, studio.VP_IMG_H - 24.0f32)
+									std.f32.clamp(ov.y0 * studio.VP_IMG_H - 18.0f32, 6.0f32, studio.VP_IMG_H - 22.0f32)
 								}
-								let pill_st = v.style(ui.Style {
-									bg: .Some(ui.Color.from_rgb(0x0b0f1au32, 0.88))
-									border: .Some(ov_col)
-									border_w: 1.0
-									radius: 4.0
-									pad: ui.Insets.xy(6.0, 2.0)
-								})
-								let lbl_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_BOLD), color: .Some(ov_col) })
 								v.col("ov_${ei}_${oi}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 } }, |mut v| {
-									v.row("ov_pill", ui.Box { w: .Hug, h: .Hug, style: pill_st, align: .Center }, |mut v| {
-										v.text("ov_txt", ov.label, lbl_st)
+									v.row("ov_chip", ui.Box { w: .Hug, h: .Hug, style: chip_st, gap: 5.0, align: .Center }, |mut v| {
+										dot(mut v, "ov_dot", quiet_ink(ov.r, ov.g, ov.b, 1.0f32), 5.0f32)
+										v.text("ov_txt", quiet_case(ov.label), chip_txt)
 									})
+								})
+							}
+						}
+
+						// Gizmo axis letters.
+						if st.gizmo.mode != editor.GizmoMode.Select {
+							let g = st.gizmo
+							let ax_x = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(rgb(0xe8817du32)) })
+							let ax_y = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(rgb(0x8bcf8fu32)) })
+							let ax_z = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(rgb(0x82aaf0u32)) })
+							v.col("gz_x", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: g.origin_x + g.axis_len + 6.0f32, top: g.origin_y - 6.5f32, right: 0.0, bottom: 0.0 } }, |mut v| {
+								v.text("l", "X", ax_x)
+							})
+							v.col("gz_y", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: g.origin_x - 3.0f32, top: g.origin_y - g.axis_len - 20.0f32, right: 0.0, bottom: 0.0 } }, |mut v| {
+								v.text("l", "Y", ax_y)
+							})
+							if g.is_3d {
+								v.col("gz_z", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: g.origin_x - g.axis_len * 0.64f32 - 14.0f32, top: g.origin_y + g.axis_len * 0.44f32 + 1.0f32, right: 0.0, bottom: 0.0 } }, |mut v| {
+									v.text("l", "Z", ax_z)
 								})
 							}
 						}
 					})
 				})
-
-				v.row("vp_foot", ui.Box { w: .Fill, h: .Hug, style: hdr_st, gap: 8.0, align: .Center }, |mut v| {
-					ui.kit.kbd(mut v, "k_lmb", "LMB", .Dark)
-					v.text("k_lmb_t", "Gizmo", f_small_dim)
-					ui.kit.kbd(mut v, "k_w", "W", .Dark)
-					v.text("k_w_t", "Move", f_small_dim)
-					ui.kit.kbd(mut v, "k_e", "E", .Dark)
-					v.text("k_e_t", "Scale", f_small_dim)
-					ui.kit.kbd(mut v, "k_sp", "Space", .Dark)
-					v.text("k_sp_t", "Pause", f_small_dim)
-					ui.kit.kbd(mut v, "k_z", "Z/Y", .Dark)
-					v.text("k_z_t", "Undo/Redo", f_small_dim)
-				})
 			})
+			vline(mut v, "right_rule", line_st)
 
-			// ---- RIGHT DOCK: INSPECTOR (WITH EDITABLE FIELD) + DYNAMIC EXTENSIONS ----
-			v.col("right_dock", ui.Box { w: .Fixed { pt: 326.0 }, h: .Fill, gap: 8.0 }, |mut v| {
-				// Upper Inspector Panel
-				v.col("insp_panel", ui.Box { w: .Fill, h: .Fill, style: panel_st }, |mut v| {
+			// ---- Inspector + extensions ----
+			v.col("right_dock", ui.Box { w: .Fixed { pt: RIGHT_DOCK_W }, h: .Fill, style: pane_st }, |mut v| {
+				v.col("insp_panel", ui.Box { w: .Fill, h: .Fill }, |mut v| {
 					let sel_lbl = if st.selected_idx < st.entities.len() {
-						"ENTITY #${st.entities[st.selected_idx].index}"
+						"Entity ${st.entities[st.selected_idx].index}"
 					} else {
-						"NO SELECTION"
+						"No selection"
 					}
-					v.row("insp_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
-						v.text("i_lbl", "INSPECTOR", f_hdr)
-						ui.kit.badge(mut v, "i_sel", sel_lbl, .Ok, .Dark)
-					})
-					v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(7.0), gap: 6.0 }, |mut v| {
+					pane_header(mut v, "insp_hdr", PaneHead { title: "Inspector", detail: "", meta: sel_lbl }, hs)
+					hline(mut v, "insp_rule", soft_line_st)
+					v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+						let alt_st = v.style(ui.Style { bg: .Some(rgb(C_ROW_ALT)) })
+						let plain_st = v.style(ui.Style {})
 						for ri in 0..st.inspector_rows.len() {
 							let row = st.inspector_rows[ri]
 							let fields = split_json_fields(row.json_value, 6u64)
-							v.col_ix(ri, ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 3.0 }, |mut v| {
-								v.row("tbl_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-									v.text("t_n", row.table_name, f_tbl)
-									v.text("t_i", "tbl #${row.table_idx}", f_small_dim)
+							v.col_ix(ri, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+								if ri > 0u64 { hline(mut v, "sec_rule", soft_line_st) }
+								v.row("sec_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween }, |mut v| {
+									v.text("t_n", row.table_name, f_section)
+									v.text("t_i", "table ${row.table_idx}", f_num_faint)
 								})
-								ui.kit.divider_oriented(mut v, "t_div", .Horizontal, .Dark)
 								for fi in 0..fields.len() {
 									let (fk, fv) = fields[fi]
-									v.row_ix(fi, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-										v.text("k", fk, f_kv_k)
-										v.text("v", fv, f_kv_v)
+									let rst = if (fi & 1u64) == 0u64 { alt_st } else { plain_st }
+									v.row_ix(fi, ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, style: rst, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween }, |mut v| {
+										v.text("k", fk, f_lbl)
+										v.text("v", fv, f_num)
 									})
 								}
+								v.spacer("sec_pad", .Fill, .Fixed { pt: 6.0 })
 							})
 						}
 					})
-					// Native editable JSON patch bar (`v.field` + Apply button)
 					if !st.inspector_rows.is_empty() {
-						ui.kit.divider_oriented(mut v, "patch_div", .Horizontal, .Dark)
-						v.row("patch_bar", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(7.0, 5.0), gap: 5.0, align: .Center }, |mut v| {
+						hline(mut v, "patch_rule", soft_line_st)
+						v.row("patch_bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, pad: ui.Insets.xy(10.0, 0.0), gap: 6.0, align: .Center }, |mut v| {
 							v.field(
 								"patch_json",
 								"JSON patch",
 								st.edit_json_draft,
-								ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: f_field },
+								ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, style: f_field },
 								|move txt| studio.Msg.EditInspectorJson { value: move txt },
 							)
-							ui.kit.button(mut v, "btn_apply", "Apply", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, studio.Msg.ApplyInspectorPatch)
+							solid_button(mut v, "btn_apply", "Apply", .Hug, btn_solid, btn_solid_txt, studio.Msg.ApplyInspectorPatch)
 						})
 					}
 				})
 
-				// Lower Dynamic Extensions Panel (zero hardcoding in Studio!)
 				if !st.extensions.is_empty() {
-					v.col("ext_panel", ui.Box { w: .Fill, h: .Fixed { pt: 214.0 }, style: panel_st }, |mut v| {
-						let mod_suf = if st.extensions.len() == 1u64 { "MODULE" } else { "MODULES" }
-						v.row("ext_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
-							v.text("e_lbl", "EXTENSIONS", f_hdr)
-							ui.kit.badge(mut v, "e_cnt", "${st.extensions.len()} ${mod_suf}", .Warn, .Dark)
-						})
+					hline(mut v, "ext_top_rule", line_st)
+					v.col("ext_panel", ui.Box { w: .Fill, h: .Fixed { pt: 200.0 } }, |mut v| {
+						pane_header(mut v, "ext_hdr", PaneHead { title: "Extensions", detail: "", meta: "${st.extensions.len()}" }, hs)
 						let active_idx = if st.selected_ext_idx < st.extensions.len() { st.selected_ext_idx } else { 0u64 }
-						let tab_labels: Vec<str> = []
-						for ti in 0..st.extensions.len() {
-							tab_labels.push(st.extensions[ti].name.clone())
-						}
-						v.col("ext_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(8.0, 6.0), gap: 6.0, justify: .SpaceBetween }, |mut v| {
-							ui.kit.tabs(mut v, "ext_tabs", tab_labels.view_of(), active_idx, .Pill, .Dark, |idx| studio.Msg.SelectExtension { idx })
 
-							let ext = st.extensions[active_idx]
-							v.col("ext_metrics", ui.Box { w: .Fill, h: .Fill, style: card_st, gap: 3.0 }, |mut v| {
-								let max_m = if ext.metrics.len() < 4u64 { ext.metrics.len() } else { 4u64 }
-								for mi in 0u64..max_m {
-									let m = ext.metrics[mi]
-									let vst = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(status_color(m.status)) })
-									v.row_ix(mi, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-										v.text("mk", m.label, f_kv_k)
-										v.text("mv", m.value, vst)
-									})
-								}
-							})
-
-							if !ext.commands.is_empty() {
-								v.row("ext_cmds", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-									let cmd_n = if ext.commands.len() < 2u64 { ext.commands.len() } else { 2u64 }
-									for ci in 0u64..cmd_n {
-										let c = ext.commands[ci]
-										ui.kit.button(
-											mut v,
-											"cmd_${ci}",
-											c.label,
-											ui.kit.ButtonStyle { kind: button_kind_for_accent(c.accent), size: .Sm, fill: true },
-											.Dark,
-											studio.Msg.InvokeExtCommand { ext_idx: active_idx, cmd_idx: ci },
-										)
-									}
+						// Underline tabs. The active tab gets bright text and a 2pt rule.
+						let tab_on = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(text_hi), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(6.0, 0.0) })
+						let tab_off = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(text_dim), hover_color: .Some(text_mid), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(6.0, 0.0) })
+						let ind_on = v.style(ui.Style { bg: .Some(text_hi) })
+						let ind_off = v.style(ui.Style {})
+						v.row("ext_tabs", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 }, gap: 6.0 }, |mut v| {
+							for ti in 0..st.extensions.len() {
+								let on = ti == active_idx
+								v.col_ix(ti, ui.Box { w: .Hug, h: .Fill }, |mut v| {
+									v.button_box("tab", st.extensions[ti].name, .Hug, .Fill, if on { tab_on } else { tab_off }, studio.Msg.SelectExtension { idx: ti })
+									v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+									v.rect("ind", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: if on { ind_on } else { ind_off } })
+									v.decorative()
 								})
 							}
 						})
+						hline(mut v, "tab_rule", soft_line_st)
+
+						let ext = st.extensions[active_idx]
+						v.col("ext_metrics", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+							let max_m = if ext.metrics.len() < 4u64 { ext.metrics.len() } else { 4u64 }
+							for mi in 0u64..max_m {
+								let m = ext.metrics[mi]
+								v.row_ix(mi, ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween }, |mut v| {
+									v.text("mk", m.label, f_lbl)
+									v.row("mv_wrap", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+										v.text("mv", quiet_case(m.value), f_num)
+										if status_dot(m.status) is .Some(ink) {
+											dot(mut v, "md", ink, 6.0f32)
+										}
+									})
+								})
+							}
+						})
+
+						if !ext.commands.is_empty() {
+							v.row("ext_cmds", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 10.0 }, gap: 6.0 }, |mut v| {
+								let cmd_n = if ext.commands.len() < 2u64 { ext.commands.len() } else { 2u64 }
+								for ci in 0u64..cmd_n {
+									let c = ext.commands[ci]
+									solid_button(mut v, "cmd_${ci}", quiet_case(c.label), .Fill, btn_solid, btn_solid_txt, studio.Msg.InvokeExtCommand { ext_idx: active_idx, cmd_idx: ci })
+								}
+							})
+						}
 					})
 				}
 			})
 		})
+		hline(mut v, "bottom_rule", line_st)
 
-		// ==== BOTTOM DOCK: NATIVE SCROLLABLE CONSOLE + PROFILER & SCHEMA ====
-		v.row("bottom_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 } }, |mut v| {
-			v.row("bottom_dock", ui.Box { w: .Fill, h: .Fill, style: panel_st }, |mut v| {
-				v.col("console_pane", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-					v.row("con_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
-						v.text("c_lbl", "JSON-RPC CONSOLE & TRANSACTION LOG", f_hdr)
-						ui.kit.badge(mut v, "c_cnt", "${st.console_lines.len()} EVENTS", .Neutral, .Dark)
+		// ==== Bottom dock: console | profiler ====
+		v.row("bottom_dock", ui.Box { w: .Fill, h: .Fixed { pt: BOTTOM_DOCK_H }, style: pane_st }, |mut v| {
+			v.col("console_pane", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+				pane_header(mut v, "con_hdr", PaneHead { title: "Console", detail: "JSON-RPC", meta: "${st.console_lines.len()} events" }, hs)
+				hline(mut v, "con_rule", soft_line_st)
+				v.scroll("con_scroll", ui.Box { w: .Fill, h: .Fill, style: well_st, pad: ui.Insets.xy(12.0, 6.0), gap: 0.0 }, |mut v| {
+					let gutter_st = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(rgb(0x48484eu32)) })
+					let start_i = if st.console_lines.len() > 8u64 { st.console_lines.len() - 8u64 } else { 0u64 }
+					for ci in start_i..st.console_lines.len() {
+						let line = st.console_lines[ci]
+						let is_out = line.starts_with("->")
+						let is_in = line.starts_with("<-")
+						let body = if (is_out || is_in) && line.len() > 2u64 { line[2u64..line.len()].trim() } else { line.clone() }
+						v.row_ix(ci, ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, gap: 10.0, align: .Center }, |mut v| {
+							v.text_box("n", pad3(ci + 1u64), .Fixed { pt: 22.0 }, .Hug, gutter_st)
+							v.text("dir", if is_out { "->" } else if is_in { "<-" } else { "  " }, if is_out { f_con_out } else { f_con_in })
+							v.text("l", body, if is_in { f_con_dim } else { f_con })
+						})
+					}
+				})
+			})
+			vline(mut v, "bot_rule", line_st)
+
+			v.col("prof_pane", ui.Box { w: .Fixed { pt: PROFILER_W }, h: .Fill }, |mut v| {
+				pane_header(mut v, "prof_hdr", PaneHead { title: "Profiler", detail: "", meta: fmt_ms(st.frame_us) }, hs)
+				hline(mut v, "prof_rule", soft_line_st)
+				v.row("prof_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 }, gap: 18.0 }, |mut v| {
+					v.col("chart_col", ui.Box { w: .Fixed { pt: CHART_W }, h: .Fill, gap: 6.0 }, |mut v| {
+						v.row("chart_cap", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+							v.text("c_l", "Frame time", f_caption)
+							v.text("c_r", "budget 16.67 ms", f_caption)
+						})
+						v.canvas_static("prof_chart", ui.Size { w: CHART_W, h: CHART_H }, |mut c| { paint_profiler_canvas(st, mut c) })
 					})
-					v.scroll("con_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 4.0), gap: 1.0 }, |mut v| {
-						let start_i = if st.console_lines.len() > 6u64 { st.console_lines.len() - 6u64 } else { 0u64 }
-						for ci in start_i..st.console_lines.len() {
-							let line = st.console_lines[ci]
-							let lst = if line.starts_with("<-") { f_con_in } else if line.starts_with("->") { f_con_out } else { f_con_mid }
-							v.row_ix(ci, ui.Box { w: .Fill, h: .Hug }, |mut v| {
-								v.text("l", line, lst)
+					v.col("schema_col", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+						v.row("tbl_cap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 }, align: .Center, justify: .SpaceBetween }, |mut v| {
+							v.text("c_l", "Tables", f_caption)
+							v.text("c_r", "Replication", f_caption)
+						})
+						let max_t = if st.schema.tables.len() < 6u64 { st.schema.tables.len() } else { 6u64 }
+						for ti in 0u64..max_t {
+							let tb = st.schema.tables[ti]
+							let pol = tb.policy.replace("replicate=", "")
+							v.row_ix(ti, ui.Box { w: .Fill, h: .Fixed { pt: 17.0 }, align: .Center, justify: .SpaceBetween }, |mut v| {
+								v.text("tn", tb.name, f_lbl)
+								v.text("tp", pol, f_num_faint)
 							})
 						}
 					})
 				})
+			})
+		})
+		hline(mut v, "status_rule", line_st)
 
-				ui.kit.divider_oriented(mut v, "bot_div", .Vertical, .Dark)
-
-				v.col("prof_pane", ui.Box { w: .Fixed { pt: 486.0 }, h: .Fill }, |mut v| {
-					v.row("prof_hdr", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, justify: .SpaceBetween }, |mut v| {
-						v.text("p_lbl", "FRAME PROFILER (us) & SCHEMA TABLES", f_hdr)
-						v.text("p_stat", "FRAME ${st.frame_us} us  |  U:${st.undo_depth} R:${st.redo_depth}", f_mono_dim)
-					})
-					v.row("prof_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 12.0, align: .Center }, |mut v| {
-						let chart_st = v.style(ui.Style { bg: .Some(bg_card), border: .Some(ui.Color.from_rgb(0x232d42u32, 1.0)), border_w: 1.0, radius: 5.0 })
-						v.canvas_static_styled("prof_chart", ui.Size { w: 256.0, h: 72.0 }, chart_st, |mut c| { paint_profiler_canvas(st, mut c) })
-
-						v.col("schema_col", ui.Box { w: .Fill, h: .Fill, gap: 3.0, justify: .Center }, |mut v| {
-							let max_t = if st.schema.tables.len() < 5u64 { st.schema.tables.len() } else { 5u64 }
-							for ti in 0u64..max_t {
-								let tb = st.schema.tables[ti]
-								v.row_ix(ti, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-									v.text("tn", tb.name, f_tbl)
-									v.text("tp", tb.policy, f_small_dim)
-								})
-							}
-						})
-					})
+		// ==== Status bar ====
+		v.row("status_bar", ui.Box { w: .Fill, h: .Fixed { pt: STATUS_BAR_H }, style: pane_st, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween }, |mut v| {
+			v.row("st_left", ui.Box { w: .Hug, h: .Hug, gap: 14.0, align: .Center }, |mut v| {
+				v.row("conn", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+					dot(mut v, "conn_dot", if st.attached_live { rgb(C_OK) } else { text_faint }, 6.0f32)
+					v.text("conn_lbl", if st.attached_live { "Connected" } else { "Local sandbox" }, f_lbl_dim)
+					if st.attached_live { v.text("conn_ep", st.endpoint, f_num_faint) }
 				})
+				v.row("sim", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+					dot(mut v, "sim_dot", if st.paused { rgb(C_WARN) } else { text_faint }, 6.0f32)
+					v.text("sim_lbl", if st.paused { "Paused" } else { "Running" }, f_lbl_dim)
+				})
+				v.text("hist", "Undo ${st.undo_depth}  Redo ${st.redo_depth}", f_num_faint)
+			})
+			v.row("st_keys", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+				let hints: Vec<(str, str)> = [("LMB", "Gizmo"), ("Q", "Select"), ("W", "Move"), ("E", "Scale"), ("Space", "Pause"), ("Z", "Undo"), ("Y", "Redo")]
+				for hi in 0..hints.len() {
+					let (k, d) = hints[hi]
+					v.row_ix(hi, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+						v.text("k", k, key_chip)
+						v.text("d", d, f_lbl_dim)
+					})
+				}
 			})
 		})
 	})
@@ -677,4 +951,14 @@ test "Blood native ui studio layout renders viewport, gizmos, inspector field, a
 	assert(sh.core.fb.strokes.len() > 25u64)
 	assert(sh.core.fb.runs.len() > 15u64)
 	assert(sh.core.fb.quads.len() > 20u64)
+}
+
+test "quiet_case rewrites all-caps module labels in sentence case and keeps acronyms" {
+	assert(quiet_case("TOGGLE BVH") == "Toggle BVH")
+	assert(quiet_case("STEP 3D") == "Step 3D")
+	assert(quiet_case("PHYSICS3D BVH: 9 NODES") == "Physics3D BVH: 9 nodes")
+	assert(quiet_case("GAS ACTIVE: 4 FX / 12 TAGS") == "GAS active: 4 FX / 12 tags")
+	assert(quiet_case("Physics 3D") == "Physics 3D")
+	assert(fmt_ms(14850u64) == "14.85 ms")
+	assert(fmt_ms(16050u64) == "16.05 ms")
 }

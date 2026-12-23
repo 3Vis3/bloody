@@ -234,7 +234,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								if !st.extensions[0].commands.is_empty() {
 									let eid = st.extensions[0].id.clone()
 									let cid = st.extensions[0].commands[0].id.clone()
-									let ok_ext = cli.invoke_extension(eid.clone(), cid.clone(), "{}")
+									let ok_ext = cli.invoke_extension(eid, cid, "{}")
 									st.console_lines.push("-> studio.ext_invoke ${eid}.${cid}  <- ok=${ok_ext}")
 									sync_from_remote(mut cli, mut st)
 								}
@@ -248,7 +248,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									vp_w = td.width.to_u64()
 									vp_h = td.height.to_u64()
 									vp_bytes = move td.rgba
-									st.viewport_label = "ATTACHED LIVE (${st.app_title})"
+									st.viewport_label = "Live frame ${vp_w}x${vp_h}"
 								}
 							}
 
@@ -275,8 +275,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 											})
 										}
 										if !alive { break }
-										let queued = st.pending_msgs.clone()
-										st.pending_msgs.clear()
+										let queued = std.mem.take(mut st.pending_msgs)
 										for qi in 0..queued.len() {
 											handle_remote_msg(mut cli, mut st, queued[qi].clone())
 										}
@@ -349,7 +348,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							"<- ok: updated (RowDelta pushed, undo_depth=1)",
 							"-> gizmo.translate axis=X delta=+0.25",
 						]
-						st.viewport_label = "GGX PBR + PCF SHADOWS + ACES HDR"
+						st.viewport_label = "GGX PBR, PCF shadows, ACES HDR"
 
 						let dev = gpu_native.device_init(false)?
 						defer gpu_native.device_shutdown(dev)
