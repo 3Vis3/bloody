@@ -15,6 +15,8 @@ pub struct nav.NavPlugin {
 	pub goal_handle_x: f32 = 0.5f32
 	pub goal_handle_y: f32 = 0.5f32
 	pub time_horizon: f32 = 1.5f32
+	pub sync_world_table: str = ""
+	pub synced_world_entities: Set<u64> = Set.new<u64>()
 }
 
 pub fn nav.NavPlugin.new(move mesh: nav.NavMesh) -> nav.NavPlugin {
@@ -27,6 +29,8 @@ pub fn nav.NavPlugin.new(move mesh: nav.NavMesh) -> nav.NavPlugin {
 		goal_handle_x: 0.5f32,
 		goal_handle_y: 0.5f32,
 		time_horizon: 1.5f32,
+		sync_world_table: "",
+		synced_world_entities: Set.new<u64>(),
 	}
 }
 
@@ -107,11 +111,51 @@ impl plugin.Plugin for nav.NavPlugin {
 	}
 
 	fn fixed_update(mut p: nav.NavPlugin, mut ctx: plugin.PluginCtx) {
-		if !p.auto_serial_step || ctx.fixed_dt <= 0.0f32 || p.agents.len() == 0u64 {
+		if ctx.fixed_dt <= 0.0f32 {
 			return ()
 		}
-		provide { nav.CrowdAvoidKern.Serial } {
-			p.step_with_kern(ctx.fixed_dt, ctx.tick)
+		let sync_tbl = p.sync_world_table
+		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
+			let rows = ctx.world_table_rows(sync_tbl)
+			let current_ids = Set.new<u64>()
+			for i in 0u64..rows.len() {
+				let (e, _js) = rows[i]
+				let _ = current_ids.insert(e.to_u64())
+			}
+			let stale: Vec<ecs.Entity> = []
+			for i in 0u64..p.agents.len() {
+				let e = p.agents.entities[i]
+				let id = e.to_u64()
+				if p.synced_world_entities.contains(id) && !current_ids.contains(id) {
+					stale.push(e)
+				}
+			}
+			for i in 0u64..stale.len() {
+				let _ = p.agents.remove(stale[i], ctx.tick)
+			}
+			for i in 0u64..rows.len() {
+				let (e, js) = rows[i]
+				let parsed: Option<nav.NavAgent> = try { .Some(std.json.decode<nav.NavAgent>(js)?) } catch { std.json.Bad { .. } => .None }
+				if parsed is .Some(ag) {
+					p.agents.insert(e, ag, ctx.tick)
+				}
+			}
+			p.synced_world_entities = current_ids
+		}
+		if p.auto_serial_step && p.agents.len() > 0u64 {
+			provide { nav.CrowdAvoidKern.Serial } {
+				p.step_with_kern(ctx.fixed_dt, ctx.tick)
+			}
+		}
+		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
+			for i in 0u64..p.agents.len() {
+				let e = p.agents.entities[i]
+				if p.synced_world_entities.contains(e.to_u64()) {
+					if p.agents.get(e) is .Some(ag) {
+						ctx.world_set<nav.NavAgent>(sync_tbl, e, ag)
+					}
+				}
+			}
 		}
 	}
 

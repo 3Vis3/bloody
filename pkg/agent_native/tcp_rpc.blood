@@ -320,9 +320,6 @@ pub fn agent_native.RpcServer.poll_with_app<A: plugin.AppRunner + ecs.Reflect>(
 	}
 	let pending_steps = if tick_counter > before_tick { tick_counter - before_tick } else { 0u64 }
 	lp.ctx.paused = srv.paused
-	if handled > 0u64 {
-		lp.ctx.world.mark_dirty()
-	}
 
 	// Drain Studio/agent plugin events from the single server registry directly into `app`
 	let evs = srv.drain_plugin_events()

@@ -19,6 +19,7 @@ impl ecs.Reflect for scripting.NoWorld {
 	fn table_count(_w: scripting.NoWorld) -> u64 { 0u64 }
 	fn table_info(_w: scripting.NoWorld, _idx: u64) -> Option<ecs.TableInfo> { .None }
 	fn table_epoch(_w: scripting.NoWorld, _idx: u64) -> u64 { 0u64 }
+	fn table_write_seq(_w: scripting.NoWorld, _idx: u64) -> u64 { 0u64 }
 	fn entity_at(_w: scripting.NoWorld, _table_idx: u64, _row: u64) -> Option<ecs.Entity> { .None }
 	fn has_entity(_w: scripting.NoWorld, _table_idx: u64, _e: ecs.Entity) -> bool { false }
 	fn get_json(_w: scripting.NoWorld, _table_idx: u64, _e: ecs.Entity) -> Option<str> { .None }

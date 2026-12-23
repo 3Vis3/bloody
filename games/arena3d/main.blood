@@ -33,6 +33,8 @@ pub struct arena3d.World {
 	pub bodies: arena3d.Body3D.Columns
 	pub orbits: ecs.Sparse<arena3d.Orbit>
 	pub child_of: ecs.Relation<ecs.ChildOf>
+	pub rigid_bodies: physics3d.RigidBody3D.Columns
+	pub nav_agents: nav.NavAgent.Columns
 }
 
 pub const arena3d.DEEP_SPACE_ORIGIN_X: f64 = 100_000_000.0
@@ -44,6 +46,8 @@ pub fn arena3d.new_world() -> arena3d.World {
 		bodies: arena3d.Body3D.Columns.with_capacity(32u64),
 		orbits: ecs.Sparse.new<arena3d.Orbit>(),
 		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		rigid_bodies: physics3d.RigidBody3D.Columns.new(),
+		nav_agents: nav.NavAgent.Columns.new(),
 	}
 
 	// Central station core at 100,000 km from origin
@@ -88,6 +92,27 @@ pub fn arena3d.new_world() -> arena3d.World {
 		w.orbits.insert(sat, arena3d.Orbit { radius: radius, speed: if (i & 1) == 0 { 0.9f32 } else { -0.6f32 }, phase: angle, height: h }, 0u64)
 		let _ = w.child_of.add_acyclic(sat, core, 0u64)
 	}
+
+	// Orbital deck floor + dynamic physics probe + patrol nav agent inside arena3d.World (single allocator!)
+	let deck = w.entities.spawn()
+	w.rigid_bodies.insert(deck, physics3d.RigidBody3D {
+		px: arena3d.DEEP_SPACE_ORIGIN_X, py: -2.2, pz: arena3d.DEEP_SPACE_ORIGIN_Z,
+		half_x: 14.0f32, half_y: 0.25f32, half_z: 14.0f32,
+		inv_mass: 0.0f32, inv_ix: 0.0f32, inv_iy: 0.0f32, inv_iz: 0.0f32,
+		is_static: true, shape: physics3d.SHAPE_BOX,
+	}, 0u64)
+	let probe = w.entities.spawn()
+	w.rigid_bodies.insert(probe, physics3d.RigidBody3D {
+		px: arena3d.DEEP_SPACE_ORIGIN_X + 3.0, py: 3.5, pz: arena3d.DEEP_SPACE_ORIGIN_Z,
+		half_x: 0.45f32, half_y: 0.45f32, half_z: 0.45f32,
+		inv_mass: 1.0f32, shape: physics3d.SHAPE_BOX,
+	}, 0u64)
+	let patrol = w.entities.spawn()
+	w.nav_agents.insert(patrol, nav.NavAgent {
+		px: -4.0f32, pz: -4.0f32, vx: 0.0f32, vz: 0.0f32,
+		pref_vx: 0.0f32, pref_vz: 0.0f32, radius: 0.5f32, max_speed: 3.0f32,
+		goal_x: 4.0f32, goal_z: 4.0f32,
+	}, 0u64)
 	w
 }
 
@@ -156,6 +181,21 @@ pub fn arena3d.extract_3d(w: arena3d.World) -> render.RenderWorld {
 			},
 			render.Color.rgb(w.bodies.cr[i], w.bodies.cg[i], w.bodies.cb[i]),
 		)
+	}
+	for i in 0..w.rigid_bodies.len() {
+		if !w.rigid_bodies.is_static[i] {
+			rw.push_cube_3d(
+				spatial.Transform3D {
+					px: w.rigid_bodies.px[i],
+					py: w.rigid_bodies.py[i],
+					pz: w.rigid_bodies.pz[i],
+					sx: w.rigid_bodies.half_x[i] * 2.0f32,
+					sy: w.rigid_bodies.half_y[i] * 2.0f32,
+					sz: w.rigid_bodies.half_z[i] * 2.0f32,
+				},
+				render.Color.rgb(0.45f32, 0.92f32, 0.48f32),
+			)
+		}
 	}
 	rw
 }
@@ -512,21 +552,10 @@ pub struct arena3d.ArenaApp {
 }
 
 pub fn arena3d.ArenaApp.new() -> arena3d.ArenaApp {
-	// Populate Physics3DPlugin with a real orbital deck floor + dynamic test probe
+	// Physics3DPlugin and NavPlugin sync directly with arena3d.World tables (single Entity allocator!)
 	let phys = physics3d.Physics3DPlugin.new()
-	let p_ents = ecs.Entities.new()
-	let deck = p_ents.spawn()
-	let probe = p_ents.spawn()
-	phys.bodies.insert(deck, physics3d.RigidBody3D {
-		px: 0.0, py: -1.0, pz: 0.0, half_x: 20.0f32, half_y: 1.0f32, half_z: 20.0f32,
-		inv_mass: 0.0f32, inv_ix: 0.0f32, inv_iy: 0.0f32, inv_iz: 0.0f32, is_static: true, shape: physics3d.SHAPE_BOX,
-	}, 0u64)
-	phys.bodies.insert(probe, physics3d.RigidBody3D {
-		px: 0.0, py: 4.0, pz: 0.0, half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
-		inv_mass: 1.0f32, shape: physics3d.SHAPE_BOX,
-	}, 0u64)
+	phys.sync_world_table = "rigid_bodies"
 
-	// Populate NavPlugin with a real 3D triangle deck NavMesh + patrol agent
 	let nverts: Vec<spatial.Vec3> = [
 		spatial.Vec3.new(-8.0f32, 0.0f32, -8.0f32),
 		spatial.Vec3.new(8.0f32, 0.0f32, -8.0f32),
@@ -535,13 +564,7 @@ pub fn arena3d.ArenaApp.new() -> arena3d.ArenaApp {
 	]
 	let nidxs: Vec<u32> = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
 	let nav_p = nav.NavPlugin.new(nav.NavMesh.from_triangles(nverts.view_of(), nidxs.view_of(), 4.0f32, 45.0f32, 0.5f32))
-	let n_ents = ecs.Entities.new()
-	let patrol = n_ents.spawn()
-	nav_p.agents.insert(patrol, nav.NavAgent {
-		px: -4.0f32, pz: -4.0f32, vx: 0.0f32, vz: 0.0f32,
-		pref_vx: 0.0f32, pref_vz: 0.0f32, radius: 0.5f32, max_speed: 3.0f32,
-		goal_x: 4.0f32, goal_z: 4.0f32,
-	}, 0u64)
+	nav_p.sync_world_table = "nav_agents"
 
 	arena3d.ArenaApp {
 		world: arena3d.new_world(),
@@ -615,6 +638,8 @@ test "arena3d preserves 64-bit WorldPos hierarchy and replicates via multi-zone 
 		bodies: arena3d.Body3D.Columns.new(),
 		orbits: ecs.Sparse.new<arena3d.Orbit>(),
 		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		rigid_bodies: physics3d.RigidBody3D.Columns.new(),
+		nav_agents: nav.NavAgent.Columns.new(),
 	}
 	provide { net.Transport.Sim(tbox) } {
 		let sent = server_native.replicate_zone_to_peer(mut srv, 0u64, 1u64)
@@ -799,7 +824,8 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 	// Run two independent ArenaApp instances over identical frames to prove determinism
 	let app_a = arena3d.ArenaApp.new()
 	let app_b = arena3d.ArenaApp.new()
-	assert(app_a.world.entities.live_count == 9u64)
+	// 9 orbital bodies + 2 rigid bodies (deck + probe) + 1 nav agent = 12 live entities in one allocator
+	assert(app_a.world.entities.live_count == 12u64)
 
 	let lp_a = plugin.AppLoop.new(60u32)
 	let lp_b = plugin.AppLoop.new(60u32)
@@ -825,8 +851,8 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 	}
 	assert(init_orbit_idx >= 0i64 && init_telem_idx > init_orbit_idx)
 
-	// Deferred spawn command from OrbitPlugin.init flushed into app_a.world (9 -> 10 bodies)
-	assert(app_a.world.entities.live_count == 10u64)
+	// Deferred spawn command from OrbitPlugin.init flushed into app_a.world (12 -> 13 entities, 9 -> 10 orbital bodies)
+	assert(app_a.world.entities.live_count == 13u64)
 	assert(app_a.world.bodies.len() == 10u64)
 	assert(app_a.orbit.spawned_drones == 1u64)
 	let initial_core_yaw = app_a.world.bodies.yaw[0]
@@ -839,24 +865,33 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 		assert(sa == 1u32 && sb == 1u32)
 	}
 
-	// Verify OrbitPlugin advanced app_a.world AND Physics3DPlugin + NavPlugin ran real simulation work!
+	// Verify OrbitPlugin, Physics3DPlugin, and NavPlugin all advanced arena3d.World tables directly!
 	assert(app_a.world.bodies.yaw[0] > initial_core_yaw)
 	assert(app_a.world.bodies == app_b.world.bodies)
-	assert(app_a.physics.bodies.py[1] < 4.0)
-	assert(app_a.nav_mod.agents.px[0] > -4.0f32 && app_a.nav_mod.agents.pz[0] > -4.0f32)
+	assert(app_a.world.rigid_bodies.py[1] < 3.5)
+	assert(app_a.world.rigid_bodies == app_b.world.rigid_bodies)
+	assert(app_a.world.nav_agents.px[0] > -4.0f32 && app_a.world.nav_agents.pz[0] > -4.0f32)
+	assert(app_a.world.nav_agents == app_b.world.nav_agents)
+	assert(app_a.orbit.fixed_ticks == 3u64 && app_b.orbit.fixed_ticks == 3u64)
+	assert(app_a.orbit.last_pulse == app_b.orbit.last_pulse)
+	assert(app_a.telemetry.pulse_messages_seen == 3u64 && app_b.telemetry.pulse_messages_seen == 3u64)
 
-	// Verify NavPlugin.step_with_kern steers identically under CrowdAvoidKern.Pool (auto_serial_step = false)
+	// Verify step_frame_with runs NavPlugin.step_with_kern under CrowdAvoidKern.Pool once per fixed tick!
 	app_b.nav_mod.auto_serial_step = false
 	let prev_nav_x = app_b.nav_mod.agents.px[0]
 	provide { std.tasks.Tasks.Deterministic } {
 		provide { nav.CrowdAvoidKern.Pool } {
-			app_b.nav_mod.step_with_kern(1.0f32 / 60.0f32, 4u64)
+			let s_pool = lp_b.step_frame_with(mut app_b, 2.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(4u64), input.HidKeys.empty()) { mut a, step_tick, step_dt =>
+				a.nav_mod.step_with_kern(step_dt, step_tick)
+			}
+			assert(s_pool == 2u32)
 		}
 	}
 	assert(app_b.nav_mod.agents.px[0] > prev_nav_x)
-	assert(app_a.orbit.fixed_ticks == 3u64 && app_b.orbit.fixed_ticks == 3u64)
-	assert(app_a.orbit.last_pulse == app_b.orbit.last_pulse)
-	assert(app_a.telemetry.pulse_messages_seen == 3u64 && app_b.telemetry.pulse_messages_seen == 3u64)
+	// extract_3d renders both orbital bodies and synced dynamic rigid_bodies!
+	let rw_world = arena3d.extract_3d(app_a.world)
+	assert(rw_world.draws_3d.len() >= 12u64)
+	assert(app_b.orbit.fixed_ticks == 5u64)
 
 	// Sync StudioContributions from all 6 plugins into ExtensionRegistry
 	lp_a.sync_studio(app_a, agent.StudioQuery { tick: lp_a.ctx.tick })
@@ -902,7 +937,7 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 	assert(app_a.orbit.anchor_x == 0.78f32 && app_a.orbit.anchor_y == 0.34f32)
 	assert(app_a.orbit.speed_scale == 2.5f32)
 	assert(app_a.orbit.spawned_drones == 2u64)
-	assert(app_a.world.entities.live_count == 11u64 && app_a.world.bodies.len() == 11u64)
+	assert(app_a.world.entities.live_count == 14u64 && app_a.world.bodies.len() == 11u64)
 	assert(!app_a.telemetry.hud_visible)
 
 	// Extract render primitives from plugins

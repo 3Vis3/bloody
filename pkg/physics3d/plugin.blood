@@ -18,6 +18,7 @@ pub struct physics3d.Physics3DPlugin {
 	pub show_bvh: bool = false
 	pub last_islands: u64 = 0u64
 	pub sync_world_table: str = ""
+	pub synced_world_entities: Set<u64> = Set.new<u64>()
 }
 
 pub fn physics3d.Physics3DPlugin.new() -> physics3d.Physics3DPlugin {
@@ -33,6 +34,7 @@ pub fn physics3d.Physics3DPlugin.new() -> physics3d.Physics3DPlugin {
 		show_bvh: false,
 		last_islands: 0u64,
 		sync_world_table: "",
+		synced_world_entities: Set.new<u64>(),
 	}
 }
 
@@ -167,10 +169,28 @@ impl plugin.Plugin for physics3d.Physics3DPlugin {
 		if !p.enabled || ctx.fixed_dt <= 0.0f32 {
 			return ()
 		}
-		// Optional WorldView sync: read `RigidBody3D` rows from the game's World table before stepping.
+		// Optional WorldView sync: prune despawned world rows, import live world rows,
+		// and never leak plugin-only bodies into app.world.
 		let sync_tbl = p.sync_world_table
 		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
 			let rows = ctx.world_table_rows(sync_tbl)
+			let current_ids = Set.new<u64>()
+			for i in 0u64..rows.len() {
+				let (e, _js) = rows[i]
+				let _ = current_ids.insert(e.to_u64())
+			}
+			// Prune previously synced world bodies that were removed/despawned from app.world
+			let stale: Vec<ecs.Entity> = []
+			for i in 0u64..p.bodies.len() {
+				let e = p.bodies.entities[i]
+				let id = e.to_u64()
+				if p.synced_world_entities.contains(id) && !current_ids.contains(id) {
+					stale.push(e)
+				}
+			}
+			for i in 0u64..stale.len() {
+				let _ = p.bodies.remove(stale[i], ctx.tick)
+			}
 			for i in 0u64..rows.len() {
 				let (e, js) = rows[i]
 				let parsed: Option<physics3d.RigidBody3D> = try { .Some(std.json.decode<physics3d.RigidBody3D>(js)?) } catch { std.json.Bad { .. } => .None }
@@ -178,6 +198,7 @@ impl plugin.Plugin for physics3d.Physics3DPlugin {
 					p.bodies.insert(e, rb, ctx.tick)
 				}
 			}
+			p.synced_world_entities = current_ids
 		}
 		physics3d.integrate_rigid_bodies_3d(mut p.bodies, 0.0f32, p.gravity_y, 0.0f32, ctx.fixed_dt, ctx.tick)
 		let _ = physics3d.solve_manifolds_warm_3d(
@@ -200,12 +221,14 @@ impl plugin.Plugin for physics3d.Physics3DPlugin {
 			ctx.tick,
 		)
 		p.last_islands = islands.len()
-		// Write simulated RigidBody3D rows back to `app.world` via ctx.world_set.
+		// Write back ONLY live, dynamic, awake bodies that originated from `app.world`.
 		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
 			for i in 0u64..p.bodies.len() {
 				let e = p.bodies.entities[i]
-				if p.bodies.get(e) is .Some(rb) {
-					ctx.world_set<physics3d.RigidBody3D>(sync_tbl, e, rb)
+				if p.synced_world_entities.contains(e.to_u64()) && !p.bodies.is_static[i] && !p.bodies.sleeping[i] {
+					if p.bodies.get(e) is .Some(rb) {
+						ctx.world_set<physics3d.RigidBody3D>(sync_tbl, e, rb)
+					}
 				}
 			}
 		}
@@ -453,4 +476,20 @@ test "Physics3DPlugin sync_world_table reads and updates app.world.rigid_bodies 
 	// app.world.rigid_bodies itself fell under gravity through WorldView sync!
 	assert(app.world.rigid_bodies.py[0] < 7.99)
 	assert(app.world.rigid_bodies.vy[0] < 0.0f32)
+
+	// Plugin-only body added to app.phys3d.bodies must NEVER leak into app.world.rigid_bodies
+	let local_ents = ecs.Entities.new()
+	let local_only = local_ents.spawn()
+	let local_only_2 = local_ents.spawn()
+	let _ = local_only
+	app.phys3d.bodies.insert(local_only_2, physics3d.RigidBody3D { px: 5.0, py: 5.0, pz: 5.0, inv_mass: 1.0f32 }, 4u64)
+	let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(2u64), input.HidKeys.empty())
+	assert(app.world.rigid_bodies.len() == 1u64)
+
+	// Despawning world entity `e` must prune it from Physics3DPlugin and NEVER resurrect it on the next tick!
+	assert(ecs.Reflect.despawn_entity(mut app.world, e, 5u64))
+	let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(3u64), input.HidKeys.empty())
+	assert(app.world.rigid_bodies.len() == 0u64)
+	assert(app.phys3d.bodies.row_of(e).is_none())
+	assert(app.phys3d.bodies.len() == 1u64)
 }

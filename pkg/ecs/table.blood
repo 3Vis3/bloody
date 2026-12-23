@@ -303,11 +303,16 @@ pub fn ecs.resource_epoch<T>(r: ecs.Resource<T>) -> u64 {
 	r.changed_tick
 }
 
+pub fn ecs.resource_write_seq<T>(r: ecs.Resource<T>) -> u64 {
+	r.write_seq
+}
+
 pub fn ecs.resource_set_json<T: std.Json>(mut r: ecs.Resource<T>, json: str, tick: u64) -> bool {
 	if ecs.json_decode_val<ecs.Resource<T>>(json) is .Some(full) {
 		r.value = move full.value
 		r.added_tick = full.added_tick
 		r.changed_tick = if tick >= full.changed_tick { tick } else { full.changed_tick }
+		r.write_seq += 1u64
 		return true
 	}
 	if ecs.json_decode_val<T>(json) is .Some(val) {
@@ -322,6 +327,7 @@ pub fn ecs.resource_unpack<T: bind.Pack>(mut r: ecs.Resource<T>, bytes: [u8], ti
 		r.value = move full.value
 		r.added_tick = full.added_tick
 		r.changed_tick = full.changed_tick
+		r.write_seq += 1u64
 		return true
 	}
 	if ecs.unpack_value<T>(bytes) is .Some(val) {
@@ -336,6 +342,7 @@ pub fn ecs.resource_restore_json<T: std.Json>(mut r: ecs.Resource<T>, json: str,
 		r.value = move full.value
 		r.added_tick = full.added_tick
 		r.changed_tick = full.changed_tick
+		r.write_seq += 1u64
 		return true
 	}
 	if ecs.json_decode_val<T>(json) is .Some(val) {
@@ -351,6 +358,7 @@ pub trait ecs.Table {
 	fn storage_kind(t: Self) -> str;
 	fn row_count(t: Self) -> u64;
 	fn epoch(t: Self) -> u64;
+	fn write_seq(t: Self) -> u64;
 	fn has_entity(t: Self, e: ecs.Entity) -> bool;
 	fn entity_at(t: Self, row: u64) -> Option<ecs.Entity>;
 	fn remove_row(mut t: Self, e: ecs.Entity, tick: u64) -> bool;
@@ -368,6 +376,7 @@ pub trait ecs.Reflect {
 	fn table_count(w: Self) -> u64;
 	fn table_info(w: Self, idx: u64) -> Option<ecs.TableInfo>;
 	fn table_epoch(w: Self, idx: u64) -> u64;
+	fn table_write_seq(w: Self, idx: u64) -> u64;
 	fn entity_at(w: Self, table_idx: u64, row: u64) -> Option<ecs.Entity>;
 	fn has_entity(w: Self, table_idx: u64, e: ecs.Entity) -> bool;
 	fn get_json(w: Self, table_idx: u64, e: ecs.Entity) -> Option<str>;
@@ -439,6 +448,7 @@ pub struct ecs.Dense<T> {
 	pub data: Vec<T> = []
 	pub sparse: Vec<u32> = []
 	pub epoch: u64 = 0
+	pub write_seq: u64 = 0u64
 	pub added_ticks: Vec<u64> = []
 	pub changed_ticks: Vec<u64> = []
 	pub removed: Vec<ecs.RemovedEntry> = []
@@ -504,6 +514,7 @@ pub fn ecs.Dense.mark_changed<T>(mut d: ecs.Dense<T>, tick: u64) {
 	if tick >= d.epoch {
 		d.epoch = tick
 	}
+	d.write_seq += 1u64
 }
 
 pub fn ecs.Dense.mark_row_changed<T>(mut d: ecs.Dense<T>, e: ecs.Entity, tick: u64) -> bool {
@@ -604,6 +615,9 @@ impl<T: std.Json + bind.Pack + std.Clone> ecs.Table for ecs.Dense<T> {
 	fn epoch(t: ecs.Dense<T>) -> u64 {
 		t.epoch
 	}
+	fn write_seq(t: ecs.Dense<T>) -> u64 {
+		t.write_seq
+	}
 	fn has_entity(t: ecs.Dense<T>, e: ecs.Entity) -> bool {
 		ecs.sparse_row_of(t.sparse, t.entities, e).is_some()
 	}
@@ -703,6 +717,7 @@ pub struct ecs.Sparse<T> {
 	pub data: Vec<T> = []
 	pub sparse: Vec<u32> = []
 	pub epoch: u64 = 0
+	pub write_seq: u64 = 0u64
 	pub added_ticks: Vec<u64> = []
 	pub changed_ticks: Vec<u64> = []
 	pub removed: Vec<ecs.RemovedEntry> = []
@@ -768,6 +783,7 @@ pub fn ecs.Sparse.mark_changed<T>(mut s: ecs.Sparse<T>, tick: u64) {
 	if tick >= s.epoch {
 		s.epoch = tick
 	}
+	s.write_seq += 1u64
 }
 
 pub fn ecs.Sparse.mark_row_changed<T>(mut s: ecs.Sparse<T>, e: ecs.Entity, tick: u64) -> bool {
@@ -868,6 +884,9 @@ impl<T: std.Json + bind.Pack + std.Clone> ecs.Table for ecs.Sparse<T> {
 	fn epoch(t: ecs.Sparse<T>) -> u64 {
 		t.epoch
 	}
+	fn write_seq(t: ecs.Sparse<T>) -> u64 {
+		t.write_seq
+	}
 	fn has_entity(t: ecs.Sparse<T>, e: ecs.Entity) -> bool {
 		ecs.sparse_row_of(t.sparse, t.entities, e).is_some()
 	}
@@ -965,6 +984,7 @@ impl<T: std.Json + bind.Pack + std.Clone> ecs.Table for ecs.Sparse<T> {
 pub struct ecs.Relation<R> {
 	pub pairs: Vec<ecs.RelationPair> = []
 	pub epoch: u64 = 0
+	pub write_seq: u64 = 0u64
 	pub by_subject: Map<ecs.Entity, Vec<ecs.Entity>> = Map.new<ecs.Entity, Vec<ecs.Entity>>()
 	pub by_object: Map<ecs.Entity, Vec<ecs.Entity>> = Map.new<ecs.Entity, Vec<ecs.Entity>>()
 	pub pair_slots: Map<ecs.RelationPair, u64> = Map.new<ecs.RelationPair, u64>()
@@ -1096,6 +1116,7 @@ pub fn ecs.Relation.add<R>(mut r: ecs.Relation<R>, subject: ecs.Entity, object: 
 	if tick >= r.epoch {
 		r.epoch = tick
 	}
+	r.write_seq += 1u64
 	true
 }
 
@@ -1119,6 +1140,7 @@ pub fn ecs.Relation.remove<R>(mut r: ecs.Relation<R>, subject: ecs.Entity, objec
 	if tick >= r.epoch {
 		r.epoch = tick
 	}
+	r.write_seq += 1u64
 	true
 }
 
@@ -1279,6 +1301,7 @@ pub fn ecs.Relation.clear<R>(mut r: ecs.Relation<R>, tick: u64) {
 	if tick >= r.epoch {
 		r.epoch = tick
 	}
+	r.write_seq += 1u64
 }
 
 /// Despawns a slice of entities in order, returning the number of entities despawned.
@@ -1358,6 +1381,9 @@ impl<R> ecs.Table for ecs.Relation<R> {
 	}
 	fn epoch(t: ecs.Relation<R>) -> u64 {
 		t.epoch
+	}
+	fn write_seq(t: ecs.Relation<R>) -> u64 {
+		t.write_seq
 	}
 	fn has_entity(t: ecs.Relation<R>, e: ecs.Entity) -> bool {
 		t.has_entity(e)

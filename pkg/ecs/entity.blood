@@ -208,6 +208,7 @@ pub struct ecs.Resource<T> {
 	pub value: T
 	pub added_tick: u64 = 0u64
 	pub changed_tick: u64 = 0u64
+	pub write_seq: u64 = 0u64
 }
 
 impl<T: std.Eq> std.Eq for ecs.Resource<T> {
@@ -223,7 +224,7 @@ impl<T: std.Show> std.Show for ecs.Resource<T> {
 }
 
 pub fn ecs.Resource.new<T>(move value: T, tick: u64) -> ecs.Resource<T> {
-	ecs.Resource { value: move value, added_tick: tick, changed_tick: tick }
+	ecs.Resource { value: move value, added_tick: tick, changed_tick: tick, write_seq: 1u64 }
 }
 
 pub fn ecs.Resource.set<T>(mut r: ecs.Resource<T>, move value: T, tick: u64) {
@@ -231,12 +232,14 @@ pub fn ecs.Resource.set<T>(mut r: ecs.Resource<T>, move value: T, tick: u64) {
 	if tick >= r.changed_tick {
 		r.changed_tick = tick
 	}
+	r.write_seq += 1u64
 }
 
 pub fn ecs.Resource.mark_changed<T>(mut r: ecs.Resource<T>, tick: u64) {
 	if tick >= r.changed_tick {
 		r.changed_tick = tick
 	}
+	r.write_seq += 1u64
 }
 
 pub fn ecs.Resource.is_added_since<T>(r: ecs.Resource<T>, since_tick: u64) -> bool {

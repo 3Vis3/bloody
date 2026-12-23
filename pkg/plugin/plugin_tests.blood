@@ -463,3 +463,40 @@ test "WorldView refreshes on same-tick writes, paused edits, world_spawn/despawn
 	assert(lp.ctx.world_entities().len() == 1u64)
 	assert(lp.ctx.world_get<PluginTestPos>("positions", e0).is_none())
 }
+
+@derive(ecs.World)
+priv struct TwoTableWorld {
+	pub entities: ecs.Entities
+	pub table_a: PluginTestPos.Columns
+	pub table_b: PluginTestPos.Columns
+}
+
+test "WorldView table_write_seq refreshes only modified tables, catches row 70 at same tick, and skips unchanged tables" {
+	let w = TwoTableWorld {
+		entities: ecs.Entities.new(),
+		table_a: PluginTestPos.Columns.new(),
+		table_b: PluginTestPos.Columns.new(),
+	}
+	let ents: Vec<ecs.Entity> = []
+	for i in 0u64..75u64 {
+		let e = w.entities.spawn()
+		ents.push(e)
+		w.table_a.insert(e, PluginTestPos { x: i.to_f32(), y: 0.0f32 }, 1u64)
+		w.table_b.insert(e, PluginTestPos { x: 100.0f32, y: 0.0f32 }, 1u64)
+	}
+	let view = plugin.WorldView.empty()
+	plugin.sync_world_view(w, mut view)
+	assert(view.tables_reencoded == 2u64)
+
+	// Unchanged sync re-encodes ZERO tables!
+	plugin.sync_world_view(w, mut view)
+	assert(view.tables_reencoded == 2u64)
+
+	// Write to row 70 (beyond chunk 0's 64-row boundary!) in table_a at the SAME tick 1:
+	// table_write_seq catches it and re-encodes ONLY table_a (not table_b)!
+	w.table_a.insert(ents[70], PluginTestPos { x: 999.0f32, y: 1.0f32 }, 1u64)
+	plugin.sync_world_view(w, mut view)
+	assert(view.tables_reencoded == 3u64)
+	let js70 = view.tables.lookup("table_a") ?? Map.new<u64, str>()
+	assert(js70.lookup(ents[70].to_u64()) == .Some("{\"x\":999.0,\"y\":1.0}"))
+}

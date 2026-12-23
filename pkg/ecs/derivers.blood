@@ -371,14 +371,16 @@ priv fn build_insert_row_stmts(
 		[std.meta.arm(mut b, sp, update_body), std.meta.arm(mut b, np, push_body)],
 	)
 
-	// Stamp epoch if tick >= c.epoch
+	// Stamp epoch if tick >= c.epoch, and always increment write_seq
 	let c_epoch = std.meta.field_expr(mut b, c_expr, "epoch")
+	let c_wseq = std.meta.field_expr(mut b, c_expr, "write_seq")
 	let ge_cond = std.meta.bin(mut b, std.meta.BinOp.Ge, tick_expr, c_epoch)
 	let set_epoch = assign_expr(mut b, c_epoch, tick_expr)
+	let inc_wseq = assign_expr(mut b, c_wseq, std.meta.bin(mut b, std.meta.BinOp.Add, c_wseq, std.meta.u64_lit(mut b, 1u64)))
 	let unit_e = std.meta.unit(mut b)
 	let epoch_if = std.meta.if_expr(mut b, ge_cond, set_epoch, unit_e)
 
-	let valid_body = std.meta.block_stmts(mut b, [m_expr, epoch_if])
+	let valid_body = std.meta.block_stmts(mut b, [m_expr, epoch_if, inc_wseq])
 	let _ = u64_ty
 	std.meta.if_expr(mut b, is_val, valid_body, unit_e)
 }
@@ -424,10 +426,13 @@ priv fn build_remove_row_expr(
 		))
 	}
 	let c_epoch = std.meta.field_expr(mut b, c_expr, "epoch")
+	let c_wseq = std.meta.field_expr(mut b, c_expr, "write_seq")
 	let ge_cond = std.meta.bin(mut b, std.meta.BinOp.Ge, tick_expr, c_epoch)
 	let set_epoch = assign_expr(mut b, c_epoch, tick_expr)
+	let inc_wseq = assign_expr(mut b, c_wseq, std.meta.bin(mut b, std.meta.BinOp.Add, c_wseq, std.meta.u64_lit(mut b, 1u64)))
 	let unit_e = std.meta.unit(mut b)
 	stmts.push(std.meta.if_expr(mut b, ge_cond, set_epoch, unit_e))
+	stmts.push(inc_wseq)
 	let t_lit = std.meta.bool_lit(mut b, true)
 	let f_lit = std.meta.bool_lit(mut b, false)
 	let some_body = std.meta.block_tail(mut b, stmts, t_lit)
@@ -464,10 +469,13 @@ priv fn build_clear_stmts(
 		stmts.push(fn_call_typed(mut b, u_vec_clear, [f.ty], [std.meta.inout_arg(col_f)]))
 	}
 	let c_epoch = std.meta.field_expr(mut b, c_expr, "epoch")
+	let c_wseq = std.meta.field_expr(mut b, c_expr, "write_seq")
 	let ge_cond = std.meta.bin(mut b, std.meta.BinOp.Ge, tick_expr, c_epoch)
 	let set_epoch = assign_expr(mut b, c_epoch, tick_expr)
+	let inc_wseq = assign_expr(mut b, c_wseq, std.meta.bin(mut b, std.meta.BinOp.Add, c_wseq, std.meta.u64_lit(mut b, 1u64)))
 	let unit_e = std.meta.unit(mut b)
 	stmts.push(std.meta.if_expr(mut b, ge_cond, set_epoch, unit_e))
+	stmts.push(inc_wseq)
 	std.meta.block_stmts(mut b, stmts)
 }
 
@@ -573,6 +581,11 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 			default: .Some(std.meta.u64_lit(mut b, 0u64)),
 		},
 		std.meta.StructField {
+			name: "write_seq",
+			ty: u64_ty,
+			default: .Some(std.meta.u64_lit(mut b, 0u64)),
+		},
+		std.meta.StructField {
 			name: "added_ticks",
 			ty: vec_u64_ty,
 			default: .Some(fn_call_typed(mut b, u_vec_new, [u64_ty], [])),
@@ -609,6 +622,7 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 		std.meta.FieldInit { name: "entities", value: fn_call_typed(mut b, u_vec_new, [ent_ty], []) },
 		std.meta.FieldInit { name: "sparse", value: fn_call_typed(mut b, u_vec_new, [u32_ty], []) },
 		std.meta.FieldInit { name: "epoch", value: std.meta.u64_lit(mut b, 0u64) },
+		std.meta.FieldInit { name: "write_seq", value: std.meta.u64_lit(mut b, 0u64) },
 		std.meta.FieldInit { name: "added_ticks", value: fn_call_typed(mut b, u_vec_new, [u64_ty], []) },
 		std.meta.FieldInit { name: "changed_ticks", value: fn_call_typed(mut b, u_vec_new, [u64_ty], []) },
 		std.meta.FieldInit { name: "removed", value: fn_call_typed(mut b, u_vec_new, [rm_entry_ty], []) },
@@ -639,6 +653,7 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 		std.meta.FieldInit { name: "entities", value: fn_call_typed(mut b, u_vec_cap, [ent_ty], [std.meta.read_arg(cap_p)]) },
 		std.meta.FieldInit { name: "sparse", value: fn_call_typed(mut b, u_vec_new, [u32_ty], []) },
 		std.meta.FieldInit { name: "epoch", value: std.meta.u64_lit(mut b, 0u64) },
+		std.meta.FieldInit { name: "write_seq", value: std.meta.u64_lit(mut b, 0u64) },
 		std.meta.FieldInit { name: "added_ticks", value: fn_call_typed(mut b, u_vec_cap, [u64_ty], [std.meta.read_arg(cap_p)]) },
 		std.meta.FieldInit { name: "changed_ticks", value: fn_call_typed(mut b, u_vec_cap, [u64_ty], [std.meta.read_arg(cap_p)]) },
 		std.meta.FieldInit { name: "removed", value: fn_call_typed(mut b, u_vec_new, [rm_entry_ty], []) },
@@ -770,8 +785,11 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 	}
 
 	// Item 9: fn {T}.Columns.mark_changed(mut c: {T}.Columns, tick: u64)
+	let p0_wseq = std.meta.field_expr(mut b, p0, "write_seq")
 	let mc_cond = std.meta.bin(mut b, std.meta.BinOp.Ge, p1, p0_epoch)
-	let mc_body = std.meta.if_expr(mut b, mc_cond, assign_expr(mut b, p0_epoch, p1), std.meta.unit(mut b))
+	let mc_ep = std.meta.if_expr(mut b, mc_cond, assign_expr(mut b, p0_epoch, p1), std.meta.unit(mut b))
+	let mc_inc = assign_expr(mut b, p0_wseq, std.meta.bin(mut b, std.meta.BinOp.Add, p0_wseq, std.meta.u64_lit(mut b, 1u64)))
+	let mc_body = std.meta.block_stmts(mut b, [mc_ep, mc_inc])
 	let fn_mark = std.meta.Item.Fn {
 		name: "${col_name}.mark_changed",
 		params: [
@@ -801,10 +819,11 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 	)
 	let mrc_ge = std.meta.bin(mut b, std.meta.BinOp.Ge, p2, p0_epoch)
 	let mrc_upd_ep = std.meta.if_expr(mut b, mrc_ge, assign_expr(mut b, p0_epoch, p2), std.meta.unit(mut b))
+	let mrc_inc = assign_expr(mut b, p0_wseq, std.meta.bin(mut b, std.meta.BinOp.Add, p0_wseq, std.meta.u64_lit(mut b, 1u64)))
 	let mrc_body = std.meta.if_expr(
 		mut b,
 		mrc_call,
-		std.meta.block_tail(mut b, [mrc_upd_ep], std.meta.bool_lit(mut b, true)),
+		std.meta.block_tail(mut b, [mrc_upd_ep, mrc_inc], std.meta.bool_lit(mut b, true)),
 		std.meta.bool_lit(mut b, false),
 	)
 	let fn_mark_row = std.meta.Item.Fn {
@@ -1199,6 +1218,7 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 			std.meta.ImplFn { name: "storage_kind", overflow: std.meta.OverflowMode.Default, body: kind_body },
 			std.meta.ImplFn { name: "row_count", overflow: std.meta.OverflowMode.Default, body: rc_body },
 			std.meta.ImplFn { name: "epoch", overflow: std.meta.OverflowMode.Default, body: ep_body },
+			std.meta.ImplFn { name: "write_seq", overflow: std.meta.OverflowMode.Default, body: p0_wseq },
 			std.meta.ImplFn { name: "has_entity", overflow: std.meta.OverflowMode.Default, body: has_body },
 			std.meta.ImplFn { name: "entity_at", overflow: std.meta.OverflowMode.Default, body: ent_at_body },
 			std.meta.ImplFn { name: "remove_row", overflow: std.meta.OverflowMode.Default, body: rm_row_body },
@@ -1293,6 +1313,7 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 		ecs.resource_set_json,        // 36
 		ecs.resource_unpack,          // 37
 		ecs.resource_restore_json,    // 38
+		ecs.resource_write_seq,       // 39
 	],
 )
 pub trait ecs.World {}
@@ -1359,6 +1380,7 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	let u_res_set_json = s.uses[36]
 	let u_res_unpack = s.uses[37]
 	let u_res_restore = s.uses[38]
+	let u_res_wseq = s.uses[39]
 
 	let _ = u_ents
 	let _ = u_wsnap
@@ -1608,6 +1630,25 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	}
 	ep_arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), std.meta.u64_lit(mut b, 0u64)))
 	let r_table_epoch = std.meta.match_expr(mut b, p1, ep_arms)
+
+	// table_write_seq(w, idx) -> u64
+	let ws_arms: Vec<std.meta.MatchArm> = []
+	for i in 0..tables.len() {
+		let ws = if tables[i].is_resource {
+			if tables[i].is_resource_wrapped {
+				let tf = std.meta.field_expr(mut b, p0, tables[i].name)
+				fn_call_typed(mut b, u_res_wseq, [tables[i].resource_inner_ty], [std.meta.read_arg(tf)])
+			} else {
+				std.meta.u64_lit(mut b, 0u64)
+			}
+		} else {
+			let tf = std.meta.field_expr(mut b, p0, tables[i].name)
+			std.meta.trait_call(mut b, u_table, "write_seq", [std.meta.read_arg(tf)])
+		}
+		ws_arms.push(std.meta.arm(mut b, std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: i }), ws))
+	}
+	ws_arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), std.meta.u64_lit(mut b, 0u64)))
+	let r_table_write_seq = std.meta.match_expr(mut b, p1, ws_arms)
 
 	// entity_at(w, table_idx, row) -> Option<Entity>
 	let ea_arms: Vec<std.meta.MatchArm> = []
@@ -1940,6 +1981,7 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 			std.meta.ImplFn { name: "table_count", overflow: std.meta.OverflowMode.Default, body: r_table_count },
 			std.meta.ImplFn { name: "table_info", overflow: std.meta.OverflowMode.Default, body: r_table_info },
 			std.meta.ImplFn { name: "table_epoch", overflow: std.meta.OverflowMode.Default, body: r_table_epoch },
+			std.meta.ImplFn { name: "table_write_seq", overflow: std.meta.OverflowMode.Default, body: r_table_write_seq },
 			std.meta.ImplFn { name: "entity_at", overflow: std.meta.OverflowMode.Default, body: r_entity_at },
 			std.meta.ImplFn { name: "has_entity", overflow: std.meta.OverflowMode.Default, body: r_has_entity },
 			std.meta.ImplFn { name: "get_json", overflow: std.meta.OverflowMode.Default, body: r_get_json },

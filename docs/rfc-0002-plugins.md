@@ -74,6 +74,12 @@ Plugins remain `caps: []` with zero `pkg/ui` or GPU dependencies. They participa
 
 Legacy `agent.StudioExtension` descriptors convert directly into `DockPanel` `StudioContribution` values for backwards compatibility.
 
+### WorldView refresh, `step_frame_with`, and `sim.step` RPC batching
+
+- **Monotonic `table_write_seq` WorldView sync.** Every `ecs.Table` and `ecs.Resource<T>` tracks a strictly monotonic `write_seq: u64` incremented on every mutation. `plugin.sync_world_view` compares `ecs.Reflect.table_write_seq` per table, re-encoding only modified tables regardless of tick, row index, or pause state, and doing zero JSON work on read-only RPCs.
+- **Per-fixed-step callback (`AppLoop.step_frame_with`).** Games needing hardware services (`Audio`, `Transport`, `FileWatcher`) or `Pool` kernels (`CrowdAvoidKern.Pool`, `VfxKern.Pool`) once per fixed tick pass an `on_fixed_step` callback to `lp.step_frame_with` so those bridges execute in lockstep with `FixedClock`.
+- **`sim.step` batch ordering in `RpcServer.poll_with_app`.** `sim.step` replies immediately with `scheduled_ticks`, and `poll_with_app` executes those fixed ticks through `lp.step_fixed_n` after draining the current TCP poll batch and dispatching queued plugin events. Clients that want post-step state send `world.get` after receiving the `sim.step` response.
+
 ## 4. Runtime scripting and native dynamic SDK plugins
 
 - **Scripted runtime plugins.** `scripting.ScriptingPlugin` implements `plugin.Plugin`, letting hot-reloadable Blood scripts run in `fixed_update`, `update`, and `on_studio_event` with fuel-budgeted sandboxing across Linux, macOS, Windows, and WebAssembly.

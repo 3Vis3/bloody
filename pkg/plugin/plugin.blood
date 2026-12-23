@@ -40,106 +40,81 @@ pub struct plugin.PluginMessage {
 	pub tick: u64 = 0u64
 }
 
-/// Reflection snapshot of the game's `World`, kept fresh across stages by checking
-/// `(table_epoch, row_count, chunk_hash)` plus explicit `dirty` invalidation so edits
-/// within the same tick or while paused are never missed.
+/// Reflection snapshot of the game's `World`, kept fresh per table using each table's
+/// monotonic `ecs.Reflect.table_write_seq` counter. Only tables whose `write_seq` advanced
+/// are re-encoded, with zero per-stage hashing and zero false invalidation on read-only RPCs.
 pub struct plugin.WorldView {
 	pub bound: bool
-	pub dirty: bool
 	pub schema: ecs.WorldSchema
 	pub entities: Vec<ecs.Entity>
-	pub table_epochs: Vec<u64>
-	pub table_row_counts: Vec<u64>
-	pub table_hashes: Vec<[u8; 32]>
+	pub table_write_seqs: Vec<u64>
 	pub tables: Map<str, Map<u64, str>>
 	pub table_entities: Map<str, Vec<ecs.Entity>>
 	pub synced_count: u64
+	pub tables_reencoded: u64
 }
 
 pub fn plugin.WorldView.empty() -> plugin.WorldView {
 	plugin.WorldView {
 		bound: false,
-		dirty: true,
 		schema: ecs.WorldSchema { name: "", tables: [] },
 		entities: [],
-		table_epochs: [],
-		table_row_counts: [],
-		table_hashes: [],
+		table_write_seqs: [],
 		tables: Map.new<str, Map<u64, str>>(),
 		table_entities: Map.new<str, Vec<ecs.Entity>>(),
 		synced_count: 0u64,
+		tables_reencoded: 0u64,
 	}
 }
 
-/// Marks the cached `WorldView` dirty so the next sync refreshes all tables unconditionally.
+/// Invalidates every cached table write_seq so the next sync refreshes all tables.
 pub fn plugin.WorldView.mark_dirty(mut view: plugin.WorldView) {
-	view.dirty = true
-}
-
-priv fn hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
-	for i in 0u64..32u64 {
-		if a[i] != b[i] {
-			return false
-		}
+	for wseq in mut view.table_write_seqs {
+		wseq = 0xFFFF_FFFF_FFFF_FFFFu64
 	}
-	true
 }
 
-/// Refreshes `view` from `w: W`, detecting changes by `(table_epoch, row_count, chunk_hash_0)`
-/// or `view.dirty` so multiple writes in the same tick and edits while paused always refresh.
+/// Refreshes `view` from `w: W` in O(tables) when unchanged, re-encoding ONLY tables whose
+/// monotonic `table_write_seq` changed (covering any row index, same-tick writes, and paused edits).
 pub fn plugin.sync_world_view<W: ecs.Reflect>(w: W, mut view: plugin.WorldView) {
 	view.bound = true
 	let tc = ecs.Reflect.table_count(w)
-	let needs_init = view.table_epochs.len() != tc
+	let needs_init = view.table_write_seqs.len() != tc
 	if needs_init {
-		view.table_epochs = Vec.with_capacity<u64>(tc)
-		view.table_row_counts = Vec.with_capacity<u64>(tc)
-		view.table_hashes = Vec.with_capacity<[u8; 32]>(tc)
+		view.table_write_seqs = Vec.with_capacity<u64>(tc)
 		for _ in 0u64..tc {
-			view.table_epochs.push(0xFFFF_FFFF_FFFF_FFFFu64)
-			view.table_row_counts.push(0xFFFF_FFFF_FFFF_FFFFu64)
-			view.table_hashes.push(ecs.zero_hash32())
+			view.table_write_seqs.push(0xFFFF_FFFF_FFFF_FFFFu64)
 		}
 		view.tables = Map.new<str, Map<u64, str>>()
 		view.table_entities = Map.new<str, Vec<ecs.Entity>>()
 	}
-	let force_all = needs_init || view.dirty
-	let any_changed = force_all
+	let any_changed = needs_init
 	if !any_changed {
 		for ti in 0u64..tc {
-			let ep = ecs.Reflect.table_epoch(w, ti)
-			let rc = match ecs.Reflect.table_info(w, ti) {
-				.Some(info) => info.row_count,
-				.None => 0u64,
-			}
-			let h0 = ecs.Reflect.table_chunk_hash(w, ti, 0u64)
-			if view.table_epochs[ti] != ep || view.table_row_counts[ti] != rc || !hash32_eq(view.table_hashes[ti], h0) {
+			if view.table_write_seqs[ti] != ecs.Reflect.table_write_seq(w, ti) {
 				any_changed = true
 				break
 			}
 		}
 	}
 	if !any_changed {
+		let live = ecs.Reflect.live_entities(w)
+		if live.len() != view.entities.len() {
+			view.entities = live
+		}
 		return ()
 	}
 
 	view.schema = ecs.Reflect.world_schema(w)
 	view.entities = ecs.Reflect.live_entities(w)
 	for ti in 0u64..tc {
-		let ep = ecs.Reflect.table_epoch(w, ti)
-		let info_opt = ecs.Reflect.table_info(w, ti)
-		let rc = match info_opt {
-			.Some(info) => info.row_count,
-			.None => 0u64,
-		}
-		let h0 = ecs.Reflect.table_chunk_hash(w, ti, 0u64)
-		if !force_all && view.table_epochs[ti] == ep && view.table_row_counts[ti] == rc && hash32_eq(view.table_hashes[ti], h0) {
+		let wseq = ecs.Reflect.table_write_seq(w, ti)
+		if !needs_init && view.table_write_seqs[ti] == wseq {
 			continue
 		}
-		view.table_epochs[ti] = ep
-		view.table_row_counts[ti] = rc
-		view.table_hashes[ti] = h0
-		let tname = match info_opt {
+		view.table_write_seqs[ti] = wseq
+		view.tables_reencoded += 1u64
+		let tname = match ecs.Reflect.table_info(w, ti) {
 			.Some(info) => info.name,
 			.None => "table_${ti}",
 		}
@@ -155,7 +130,6 @@ pub fn plugin.sync_world_view<W: ecs.Reflect>(w: W, mut view: plugin.WorldView) 
 		let _ = view.tables.insert(tname.clone(), move row_map)
 		let _ = view.table_entities.insert(tname, move row_ents)
 	}
-	view.dirty = false
 	view.synced_count += 1u64
 }
 
@@ -526,12 +500,11 @@ pub fn plugin.stage_enabled_cached(ctx: plugin.PluginCtx, plugin_idx: u64, stage
 	}
 }
 
-/// Helper invoked by `@derive(plugin.App)` to flush deferred `ctx.commands` into the app's `World`
-/// and force-mark `ctx.world` dirty so subsequent stages observe all same-tick or paused writes.
+/// Helper invoked by `@derive(plugin.App)` to flush deferred `ctx.commands` into the app's `World`.
+/// Per-table monotonic `table_write_seq` counters advance automatically on every modified table.
 pub fn plugin.flush_world_commands<W: ecs.Reflect>(mut w: W, mut ctx: plugin.PluginCtx) {
 	if !ctx.commands.is_empty() {
 		let _ = ecs.apply_commands(mut w, mut ctx.commands, ctx.tick)
-		ctx.world.mark_dirty()
 	}
 }
 
@@ -625,20 +598,22 @@ pub fn plugin.AppLoop.step_fixed_n<A: plugin.AppRunner>(mut lp: plugin.AppLoop, 
 	lp.ctx.alpha = lp.clock.alpha()
 }
 
-/// Advances one variable-timestep frame: drains pending in-process events, runs fixed steps via
-/// `FixedClock` when unpaused, always runs `update` and `post_update`, and returns fixed step count.
-pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
+/// Advances one variable-timestep frame with a per-fixed-step callback `on_fixed_step` invoked
+/// right after each `step_fixed_all` tick (allowing `Pool` kernels and hardware service bridges
+/// such as `NavPlugin.step_with_kern`, `AudioPlugin.flush_audio`, or `NetPlugin.flush_transport`
+/// to execute once per fixed tick in lockstep with `FixedClock`).
+pub fn plugin.AppLoop.step_frame_with<A: plugin.AppRunner>(
 	mut lp: plugin.AppLoop,
 	mut app: A,
 	frame_dt: f32,
 	frame_input: input.InputFrame,
 	hid: input.HidKeys,
+	on_fixed_step: (mut A, u64, f32) -> (),
 ) -> u32 {
 	lp.ctx.dt = frame_dt
 	lp.ctx.input = frame_input.clone()
 	lp.ctx.hid = hid
 
-	// Deliver any queued in-process events before stepping
 	let pending = lp.extensions.drain_plugin_events()
 	if !pending.is_empty() {
 		let _ = plugin.AppRunner.dispatch_events_all(mut app, pending.view_of(), mut lp.ctx)
@@ -650,28 +625,41 @@ pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
 		let steps = lp.clock.advance(frame_dt.to_f64(), 8u64)
 		fixed_steps = steps.to_u32()
 		for s in 0u64..steps {
-			lp.ctx.tick = prev_tick + s + 1u64
-			lp.ctx.elapsed_s += lp.ctx.fixed_dt.to_f64()
+			let step_tick = prev_tick + s + 1u64
+			let step_dt = lp.ctx.fixed_dt
+			lp.ctx.tick = step_tick
+			lp.ctx.elapsed_s += step_dt.to_f64()
 			plugin.AppRunner.step_fixed_all(mut app, mut lp.ctx)
+			on_fixed_step(mut app, step_tick, step_dt)
 			lp.ctx.swap_messages()
 		}
 		lp.ctx.tick = lp.clock.tick
 	}
 	lp.ctx.alpha = lp.clock.alpha()
 
-	// Always run variable-timestep update & post_update so cameras, UI, and diagnostics stay live when paused.
 	plugin.AppRunner.step_update_all(mut app, mut lp.ctx)
 	lp.ctx.swap_messages()
 	plugin.AppRunner.step_post_update_all(mut app, mut lp.ctx)
 	lp.ctx.swap_messages()
 
-	// Merge any newly registered plugin media entries into the catalog
 	let new_media = std.mem.take(mut lp.ctx.media_entries)
 	for i in 0u64..new_media.len() {
 		lp.media_catalog.upsert(new_media[i].clone())
 	}
 
 	fixed_steps
+}
+
+/// Advances one variable-timestep frame: drains pending in-process events, runs fixed steps via
+/// `FixedClock` when unpaused, always runs `update` and `post_update`, and returns fixed step count.
+pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
+	mut lp: plugin.AppLoop,
+	mut app: A,
+	frame_dt: f32,
+	frame_input: input.InputFrame,
+	hid: input.HidKeys,
+) -> u32 {
+	lp.step_frame_with(mut app, frame_dt, frame_input, hid) { mut _app, _tick, _fdt => {} }
 }
 
 /// Extracts render data from all active plugins into `rw`.
