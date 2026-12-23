@@ -63,3 +63,170 @@ test "GpuCache, TransientPool alias slots, render_3d_to_surface, and 3-pass PBR 
 	assert(draws >= 10u64)
 	assert(submits >= 3u64)
 }
+
+test "persistent GpuCache caches TransientPool, meshes, textures across frames and rebuilds only on resize" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let scene = render.build_pbr_showcase_scene()
+		// Add 20 dynamic lights (point + spot) to verify 32-light storage buffer path
+		for i in 0u32..14u32 {
+			scene.add_light(render.PointLight {
+				pos: spatial.Vec3.new(i.to_f32() - 7.0f32, 2.0f32, 0.0f32),
+				color: render.Color.rgb(0.4f32, 0.8f32, 1.0f32),
+				intensity: 8.0f32,
+				radius: 10.0f32,
+			})
+		}
+		scene.add_spot_light(render.SpotLight {
+			pos: spatial.Vec3.new(0.0f32, 5.0f32, 2.0f32),
+			dir: spatial.Vec3.new(0.0f32, -1.0f32, -0.2f32),
+			color: render.Color.rgb(1.0f32, 0.9f32, 0.7f32),
+		})
+		// Add extended PBR material with normal/MR/AO/emissive maps, alpha mask, and double-sided
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			material: render.PbrMaterial.with_maps(
+				render.Color.rgba(0.9f32, 0.8f32, 0.7f32, 0.9f32),
+				0.5f32,
+				0.3f32,
+				render.TEX_CHECKER,
+				render.TEX_BRICK,
+				render.TEX_WHITE,
+				render.TEX_RADIAL_GLOW,
+				render.TEX_NEON_GRID,
+				.Mask(0.5f32),
+				true,
+			),
+			model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		})
+		// Add alpha-blended material
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_SPHERE,
+			material: render.PbrMaterial {
+				albedo: render.Color.rgba(0.2f32, 0.8f32, 1.0f32, 0.4f32),
+				alpha_mode: .Blend,
+			},
+			model: spatial.Mat4.translation(spatial.Vec3.new(1.5f32, 1.0f32, 1.0f32)),
+		})
+		// Add skinned skeletal draw
+		let sk_verts: Vec<render.SkinnedVertex3D> = [
+			render.SkinnedVertex3D { px: -0.5f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.0f32, v: 0.0f32, j0: 0u32, j1: 1u32, w0: 0.5f32, w1: 0.5f32 },
+			render.SkinnedVertex3D { px: 0.5f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 1.0f32, v: 0.0f32, j0: 0u32, j1: 1u32, w0: 0.5f32, w1: 0.5f32 },
+			render.SkinnedVertex3D { px: 0.0f32, py: 1.0f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.5f32, v: 1.0f32, j0: 1u32, w0: 1.0f32 },
+		]
+		let (svb, sib) = render.pack_skinned_mesh(render.SkinnedMeshData { vertices: sk_verts.clone(), indices: [0u32, 1u32, 2u32] })
+		assert(svb.len() == 3u64 * 64u64 && sib.len() == 12u64)
+		let jb = render.pack_joint_matrices([spatial.Mat4.identity(), spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32))])
+		assert(jb.len() == 128u64)
+		scene.add_skinned_draw(render.SkinnedDraw3D {
+			mesh: render.SkinnedMeshData { vertices: sk_verts, indices: [0u32, 1u32, 2u32] },
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.4f32, 0.2f32) },
+			joint_matrices: [spatial.Mat4.identity(), spatial.Mat4.identity()],
+		})
+
+		let csm = render.compute_csm_cascades(scene)
+		assert(csm.split_dist == 12.0f32)
+		assert(csm.near_vp != csm.far_vp)
+
+		// Frame 1 at 64x36 -> builds TransientPool once and caches meshes/textures
+		scene.tonemap = render.TONEMAP_ACES
+		let px1 = render.render_pbr_offscreen_cached(mut cache, scene, 64u32, 36u32)?
+		assert(px1.len() == 64u64 * 36u64 * 4u64)
+		assert(cache.pbr_pool_rebuilds == 1u64)
+		let meshes_after_1 = cache.cached_mesh_count()
+		let texs_after_1 = cache.cached_texture_count()
+		assert(meshes_after_1 >= 4u64 && texs_after_1 >= 3u64)
+
+		// Frame 2 & 3 at same resolution with AgX + FXAA and Reinhard -> zero pool rebuilds, zero new mesh/tex caches
+		scene.tonemap = render.TONEMAP_AGX
+		scene.fxaa = true
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 64u32, 36u32)?
+		scene.tonemap = render.TONEMAP_REINHARD
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 64u32, 36u32)?
+		assert(cache.pbr_pool_rebuilds == 1u64)
+		assert(cache.cached_mesh_count() == meshes_after_1)
+		assert(cache.cached_texture_count() == texs_after_1)
+
+		// Resize to 80x40 -> triggers exactly 1 pool rebuild
+		scene.tonemap = render.TONEMAP_NONE
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 80u32, 40u32)?
+		assert(cache.pbr_pool_rebuilds == 2u64)
+
+		// Cached 3D surface presenter reuses surface depth texture across frames
+		let rw = render.RenderWorld.new()
+		rw.push_cube_3d(spatial.Transform3D { px: 0.0, py: 0.0, pz: 0.0 }, render.Color.rgb(0.4f32, 0.8f32, 0.5f32))
+		render.render_3d_to_surface_cached(mut cache, rw)?
+		render.render_3d_to_surface_cached(mut cache, rw)?
+		render.render_pbr_to_surface_cached(mut cache, scene)?
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "frustum culling, render layers, 2D z-order sorting, scissor batching, and 9-slice sprite helper" {
+	// 1. Frustum culling & RenderLayers
+	let cam = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 10.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 1.0f32,
+		z_near: 0.5f32,
+		z_far: 50.0f32,
+	}
+	let vp = cam.view_proj(1.5f32)
+	let draws: Vec<render.MeshDraw3D> = [
+		// Inside frustum, layer 1
+		render.MeshDraw3D { transform: spatial.Transform3D { px: 0.0, py: 0.0, pz: 0.0 }, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), layer_mask: 1u32 },
+		// Behind camera (z = 25), layer 1 -> culled
+		render.MeshDraw3D { transform: spatial.Transform3D { px: 0.0, py: 0.0, pz: 25.0 }, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), layer_mask: 1u32 },
+		// Far off to the right (x = 100), layer 1 -> culled
+		render.MeshDraw3D { transform: spatial.Transform3D { px: 100.0, py: 0.0, pz: 0.0 }, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), layer_mask: 1u32 },
+		// Inside frustum, layer 2 -> filtered out when mask=1, kept when mask=3
+		render.MeshDraw3D { transform: spatial.Transform3D { px: 1.0, py: 0.0, pz: -2.0 }, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), layer_mask: 2u32 },
+	]
+	let vis_l1 = render.cull_draws_frustum(draws.clone(), cam.origin, vp, 1u32)
+	assert(vis_l1.len() == 1u64)
+	let vis_all = render.cull_draws_frustum(draws, cam.origin, vp, 3u32)
+	assert(vis_all.len() == 2u64)
+
+	// 2. Stable z_order sorting
+	let rw = render.RenderWorld.new()
+	rw.push_quad(render.Quad2D { cx: 0.1f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgb(1.0f32, 0.0f32, 0.0f32), z_order: 10.0f32 })
+	rw.push_quad(render.Quad2D { cx: 0.2f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgb(0.0f32, 1.0f32, 0.0f32), z_order: 2.0f32 })
+	rw.push_quad(render.Quad2D { cx: 0.3f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgb(0.0f32, 0.0f32, 1.0f32), z_order: 2.0f32 })
+	rw.push_quad(render.Quad2D { cx: 0.4f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: render.Color.rgb(1.0f32, 1.0f32, 0.0f32), z_order: -5.0f32 })
+	rw.sort_2d_by_z()
+	assert(rw.quads_2d[0].cx == 0.4f32)
+	assert(rw.quads_2d[1].cx == 0.2f32)
+	assert(rw.quads_2d[2].cx == 0.3f32)
+	assert(rw.quads_2d[3].cx == 0.1f32)
+
+	// 3. 9-slice sprite helper produces 9 quads with split UVs
+	let rw9 = render.RenderWorld.new()
+	rw9.push_nine_slice_px(10.0f32, 20.0f32, 200.0f32, 100.0f32, 16.0f32, 16.0f32, 16.0f32, 16.0f32, 64.0f32, 64.0f32, render.TEX_CHECKER, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), 640.0f32, 480.0f32)
+	assert(rw9.quads_2d.len() == 9u64)
+	assert(rw9.quads_2d[0].u0 == 0.0f32 && rw9.quads_2d[0].u1 == 0.25f32)
+	assert(rw9.quads_2d[4].u0 == 0.25f32 && rw9.quads_2d[4].u1 == 0.75f32)
+	assert(rw9.quads_2d[8].u0 == 0.75f32 && rw9.quads_2d[8].u1 == 1.0f32)
+
+	// 4. Scissor rect changes split Batch2DCache runs
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let b2d = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move b2d)
+		let scratch = render.FrameScratch2D.new()
+		let rw_sc = render.RenderWorld.new()
+		rw_sc.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.5f32, half_h: 0.5f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), scissor_x: 0u32, scissor_y: 0u32, scissor_w: 100u32, scissor_h: 100u32 })
+		rw_sc.push_quad(render.Quad2D { cx: 0.2f32, cy: 0.0f32, half_w: 0.5f32, half_h: 0.5f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), scissor_x: 100u32, scissor_y: 0u32, scissor_w: 100u32, scissor_h: 100u32 })
+		rw_sc.push_quad(render.Quad2D { cx: 0.4f32, cy: 0.0f32, half_w: 0.5f32, half_h: 0.5f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) })
+		let runs = render.render_2d_swapchain_cached(mut b2d, rw_sc, mut scratch)?
+		assert(runs == 3u32)
+	}
+}

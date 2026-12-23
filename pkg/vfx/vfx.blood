@@ -11,13 +11,27 @@ pub struct vfx.ColorKey {
 }
 
 /// Zero-allocation fixed 4-stop color-over-lifetime gradient.
-@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct vfx.ColorCurve4 {
 	pub k0: vfx.ColorKey
 	pub k1: vfx.ColorKey
 	pub k2: vfx.ColorKey
 	pub k3: vfx.ColorKey
 	pub count: u32 = 2u32
+}
+
+pub fn vfx.ColorCurve4.from_endpoints(
+	r0: f32, g0: f32, b0: f32, a0: f32,
+	r1: f32, g1: f32, b1: f32, a1: f32,
+) -> vfx.ColorCurve4 {
+	let end_k = vfx.ColorKey { t: 1.0f32, r: r1, g: g1, b: b1, a: a1 }
+	vfx.ColorCurve4 {
+		k0: vfx.ColorKey { t: 0.0f32, r: r0, g: g0, b: b0, a: a0 },
+		k1: end_k,
+		k2: end_k,
+		k3: end_k,
+		count: 2u32,
+	}
 }
 
 priv fn lerp_key(a: vfx.ColorKey, b: vfx.ColorKey, t: f32) -> render.Color {
@@ -84,6 +98,8 @@ pub struct vfx.ParticleEmitter {
 	pub a1: f32 = 0.0f32
 	pub additive: bool = true
 	pub active: bool = true
+	pub drag: f32 = 0.0f32
+	pub curve_id: u32 = 0u32
 }
 
 /// Columnar particle simulation component in camera-relative `f32` space.
@@ -109,6 +125,8 @@ pub struct vfx.Particle {
 	pub a1: f32 = 0.0f32
 	pub gravity_y: f32 = -9.81f32
 	pub additive: bool = true
+	pub drag: f32 = 0.0f32
+	pub curve_id: u32 = 0u32
 }
 
 /// Deterministic xorshift64 step (nonzero state guarantee).
@@ -249,6 +267,8 @@ pub fn vfx.spawn_from_emitters(
 				let b1 = emitters.b1[i]
 				let a1 = emitters.a1[i]
 				let add = emitters.additive[i]
+				let drag = emitters.drag[i]
+				let curve_id = emitters.curve_id[i]
 
 				for _ in 0..count {
 					let u_spd = rand_unit_f32(mut seed)
@@ -289,6 +309,8 @@ pub fn vfx.spawn_from_emitters(
 							a1: a1,
 							gravity_y: grav,
 							additive: add,
+							drag: drag,
+							curve_id: curve_id,
 						},
 						tick,
 					)
@@ -333,6 +355,39 @@ pub fn vfx.extract_particles_2d(
 	view_w: f32,
 	view_h: f32,
 ) -> u64 {
+	let empty_curves: Vec<vfx.ColorCurve4> = []
+	vfx.extract_particles_2d_with_curves(particles, empty_curves, mut rw, view_w, view_h)
+}
+
+priv fn eval_particle_color(
+	particles: vfx.Particle.Columns,
+	idx: u64,
+	curves: Vec<vfx.ColorCurve4>,
+	t: f32,
+) -> render.Color {
+	let cid = particles.curve_id[idx]
+	if cid > 0u32 {
+		let cidx = (cid - 1u32).to_u64()
+		if cidx < curves.len() {
+			return curves[cidx].eval(t)
+		}
+	}
+	render.Color {
+		r: std.f32.lerp(particles.r0[idx], particles.r1[idx], t),
+		g: std.f32.lerp(particles.g0[idx], particles.g1[idx], t),
+		b: std.f32.lerp(particles.b0[idx], particles.b1[idx], t),
+		a: std.f32.lerp(particles.a0[idx], particles.a1[idx], t),
+	}
+}
+
+/// Extracts live 2D particles evaluating `ColorCurve4` palettes when `curve_id > 0`.
+pub fn vfx.extract_particles_2d_with_curves(
+	particles: vfx.Particle.Columns,
+	curves: Vec<vfx.ColorCurve4>,
+	mut rw: render.RenderWorld,
+	view_w: f32,
+	view_h: f32,
+) -> u64 {
 	let half_vw = if view_w > 0.0001f32 { view_w * 0.5f32 } else { 1.0f32 }
 	let half_vh = if view_h > 0.0001f32 { view_h * 0.5f32 } else { 1.0f32 }
 	let emitted: u64 = 0u64
@@ -343,12 +398,7 @@ pub fn vfx.extract_particles_2d(
 		if max_a > 0.000001f32 && age < max_a {
 			let t = std.f32.clamp(age / max_a, 0.0f32, 1.0f32)
 			let sz = std.f32.lerp(particles.size_start[i], particles.size_end[i], t)
-			let col = render.Color {
-				r: std.f32.lerp(particles.r0[i], particles.r1[i], t),
-				g: std.f32.lerp(particles.g0[i], particles.g1[i], t),
-				b: std.f32.lerp(particles.b0[i], particles.b1[i], t),
-				a: std.f32.lerp(particles.a0[i], particles.a1[i], t),
-			}
+			let col = eval_particle_color(particles, i, curves, t)
 			let cx = particles.x[i] / half_vw
 			let cy = particles.y[i] / half_vh
 			let hw = sz / half_vw
@@ -363,6 +413,331 @@ pub fn vfx.extract_particles_2d(
 				texture_id: render.TEX_RADIAL_GLOW,
 				additive: particles.additive[i],
 			})
+			emitted += 1u64
+		}
+	}
+	emitted
+}
+
+// ---------------------------------------------------------------------------
+// Force Fields (Drag, Vortex Swirl, Point Attractor)
+// ---------------------------------------------------------------------------
+
+pub const vfx.FORCE_DRAG: u32 = 0u32
+pub const vfx.FORCE_VORTEX: u32 = 1u32
+pub const vfx.FORCE_ATTRACT: u32 = 2u32
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct vfx.ForceField {
+	pub kind: u32 = 0u32
+	pub cx: f32 = 0.0f32
+	pub cy: f32 = 0.0f32
+	pub cz: f32 = 0.0f32
+	pub axis_x: f32 = 0.0f32
+	pub axis_y: f32 = 1.0f32
+	pub axis_z: f32 = 0.0f32
+	pub strength: f32 = 1.0f32
+	pub radius: f32 = 10.0f32
+	pub inward_pull: f32 = 0.0f32
+}
+
+/// Applies per-particle linear drag and external drag/vortex/attractor force fields to particle velocities.
+pub fn vfx.apply_force_fields(
+	mut particles: vfx.Particle.Columns,
+	fields: Vec<vfx.ForceField>,
+	dt: f32,
+	tick: u64,
+) {
+	if dt <= 0.0f32 || particles.len() == 0u64 {
+		return ()
+	}
+	let n = particles.len()
+	for i in 0..n {
+		let vx = particles.vx[i]
+		let vy = particles.vy[i]
+		let vz = particles.vz[i]
+		let pdrag = particles.drag[i]
+		if pdrag > 0.0f32 {
+			let damp = std.f32.exp(-pdrag * dt)
+			vx = vx * damp
+			vy = vy * damp
+			vz = vz * damp
+		}
+		let px = particles.x[i]
+		let py = particles.y[i]
+		let pz = particles.z[i]
+		for fi in 0..fields.len() {
+			let f = fields[fi]
+			let dx = px - f.cx
+			let dy = py - f.cy
+			let dz = pz - f.cz
+			let dist_sq = dx * dx + dy * dy + dz * dz
+			let rad = if f.radius > 0.001f32 { f.radius } else { 10000.0f32 }
+			if dist_sq <= rad * rad {
+				let dist = std.f32.sqrt(dist_sq)
+				let falloff = std.f32.clamp(1.0f32 - dist / rad, 0.0f32, 1.0f32)
+				if f.kind == vfx.FORCE_DRAG {
+					let damp = std.f32.exp(-f.strength * falloff * dt)
+					vx = vx * damp
+					vy = vy * damp
+					vz = vz * damp
+				} else if f.kind == vfx.FORCE_VORTEX {
+					let axis = spatial.Vec3.new(f.axis_x, f.axis_y, f.axis_z).normalize()
+					let offset = spatial.Vec3.new(dx, dy, dz)
+					let tang = axis.cross(offset)
+					let tlen = tang.len()
+					if tlen > 0.0001f32 {
+						let tdir = tang.scale(1.0f32 / tlen)
+						let swirl = f.strength * falloff * dt
+						vx = vx + tdir.x * swirl
+						vy = vy + tdir.y * swirl
+						vz = vz + tdir.z * swirl
+					}
+					if f.inward_pull != 0.0f32 && dist > 0.0001f32 {
+						let pull = f.inward_pull * falloff * dt / dist
+						vx = vx - dx * pull
+						vy = vy - dy * pull
+						vz = vz - dz * pull
+					}
+				} else if f.kind == vfx.FORCE_ATTRACT {
+					if dist > 0.0001f32 {
+						let accel = f.strength * falloff * dt / dist
+						vx = vx - dx * accel
+						vy = vy - dy * accel
+						vz = vz - dz * accel
+					}
+				}
+			}
+		}
+		particles.vx[i] = vx
+		particles.vy[i] = vy
+		particles.vz[i] = vz
+	}
+	particles.mark_changed(tick)
+}
+
+// ---------------------------------------------------------------------------
+// 3D Camera-Facing Billboard Extraction & Trail / Ribbon Geometry
+// ---------------------------------------------------------------------------
+
+/// Projects live 3D particles as perspective-scaled camera-facing billboards into `RenderWorld`
+/// (back-to-front depth-ordered via `Quad2D.z_order`, evaluating `ColorCurve4` when `curve_id > 0`).
+pub fn vfx.extract_particles_3d(
+	particles: vfx.Particle.Columns,
+	cam: render.Camera3D,
+	aspect: f32,
+	curves: Vec<vfx.ColorCurve4>,
+	mut rw: render.RenderWorld,
+) -> u64 {
+	let a = if aspect > 0.0001f32 { aspect } else { 1.0f32 }
+	let vp = cam.view_proj(a)
+	let half_fov = cam.fov_y_rad * 0.5f32
+	let tan_half = std.f32.sin(half_fov) / std.f32.max(std.f32.cos(half_fov), 0.0001f32)
+	let focal_y = 1.0f32 / std.f32.max(tan_half, 0.0001f32)
+	let emitted: u64 = 0u64
+	let n = particles.len()
+	for i in 0..n {
+		let max_a = particles.max_age[i]
+		let age = particles.age[i]
+		if max_a > 0.000001f32 && age < max_a {
+			let clip = vp.mul_vec4(spatial.Vec4 { x: particles.x[i], y: particles.y[i], z: particles.z[i], w: 1.0f32 })
+			if clip.w > 0.05f32 {
+				let ndc_x = clip.x / clip.w
+				let ndc_y = clip.y / clip.w
+				let ndc_z = clip.z / clip.w
+				if ndc_z >= 0.0f32 && ndc_z <= 1.0f32 && ndc_x >= -1.5f32 && ndc_x <= 1.5f32 && ndc_y >= -1.5f32 && ndc_y <= 1.5f32 {
+					let t = std.f32.clamp(age / max_a, 0.0f32, 1.0f32)
+					let sz = std.f32.lerp(particles.size_start[i], particles.size_end[i], t)
+					let hh = (sz * focal_y) / clip.w
+					let hw = hh / a
+					let col = eval_particle_color(particles, i, curves, t)
+					rw.push_quad(render.Quad2D {
+						cx: ndc_x,
+						cy: ndc_y,
+						half_w: hw,
+						half_h: hh,
+						color: col,
+						shape: render.SHAPE_TEXTURED,
+						texture_id: render.TEX_RADIAL_GLOW,
+						additive: particles.additive[i],
+						z_order: -ndc_z,
+					})
+					emitted += 1u64
+				}
+			}
+		}
+	}
+	emitted
+}
+
+/// Builds a 3D camera-facing quad `assets.MeshData` containing all live particles oriented toward `cam`.
+pub fn vfx.build_billboards_mesh_3d(
+	particles: vfx.Particle.Columns,
+	cam: render.Camera3D,
+) -> assets.MeshData {
+	let fwd = cam.target.sub(cam.eye).normalize()
+	let right = fwd.cross(cam.up).normalize()
+	let up = right.cross(fwd).normalize()
+	let norm = fwd.scale(-1.0f32)
+
+	let verts: Vec<assets.Vertex3D> = []
+	let indices: Vec<u32> = []
+	let n = particles.len()
+	for i in 0..n {
+		let max_a = particles.max_age[i]
+		let age = particles.age[i]
+		if max_a > 0.000001f32 && age < max_a {
+			let t = std.f32.clamp(age / max_a, 0.0f32, 1.0f32)
+			let half = std.f32.lerp(particles.size_start[i], particles.size_end[i], t) * 0.5f32
+			let c = spatial.Vec3.new(particles.x[i], particles.y[i], particles.z[i])
+			let rx = right.scale(half)
+			let uy = up.scale(half)
+			let p0 = c.sub(rx).sub(uy)
+			let p1 = c.add(rx).sub(uy)
+			let p2 = c.add(rx).add(uy)
+			let p3 = c.sub(rx).add(uy)
+			let base = verts.len().to_u32()
+			verts.push(assets.Vertex3D { px: p0.x, py: p0.y, pz: p0.z, nx: norm.x, ny: norm.y, nz: norm.z, u: 0.0f32, v: 1.0f32 })
+			verts.push(assets.Vertex3D { px: p1.x, py: p1.y, pz: p1.z, nx: norm.x, ny: norm.y, nz: norm.z, u: 1.0f32, v: 1.0f32 })
+			verts.push(assets.Vertex3D { px: p2.x, py: p2.y, pz: p2.z, nx: norm.x, ny: norm.y, nz: norm.z, u: 1.0f32, v: 0.0f32 })
+			verts.push(assets.Vertex3D { px: p3.x, py: p3.y, pz: p3.z, nx: norm.x, ny: norm.y, nz: norm.z, u: 0.0f32, v: 0.0f32 })
+			indices.push(base); indices.push(base + 1u32); indices.push(base + 2u32)
+			indices.push(base); indices.push(base + 2u32); indices.push(base + 3u32)
+		}
+	}
+	assets.MeshData { vertices: verts, indices: indices }
+}
+
+/// Control point along a 3D ribbon trail.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct vfx.TrailPoint {
+	pub pos: spatial.Vec3
+	pub age: f32 = 0.0f32
+	pub width: f32 = 0.2f32
+	pub color: render.Color
+}
+
+/// Dynamic camera-facing 3D trail / weapon-swing ribbon generator.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct vfx.TrailRibbon {
+	pub points: Vec<vfx.TrailPoint>
+	pub max_age: f32 = 0.5f32
+	pub min_dist: f32 = 0.05f32
+	pub additive: bool = true
+}
+
+pub fn vfx.TrailRibbon.new(max_age: f32, min_dist: f32) -> vfx.TrailRibbon {
+	vfx.TrailRibbon {
+		points: [],
+		max_age: if max_age > 0.001f32 { max_age } else { 0.5f32 },
+		min_dist: if min_dist >= 0.0f32 { min_dist } else { 0.05f32 },
+		additive: true,
+	}
+}
+
+pub fn vfx.TrailRibbon.push_point(mut trail: vfx.TrailRibbon, pos: spatial.Vec3, width: f32, color: render.Color) {
+	if !trail.points.is_empty() {
+		let last = trail.points[trail.points.len() - 1u64]
+		if pos.sub(last.pos).len() < trail.min_dist {
+			return ()
+		}
+	}
+	trail.points.push(vfx.TrailPoint { pos: pos, age: 0.0f32, width: width, color: color })
+}
+
+pub fn vfx.TrailRibbon.step(mut trail: vfx.TrailRibbon, dt: f32) {
+	if dt <= 0.0f32 {
+		return ()
+	}
+	let kept: Vec<vfx.TrailPoint> = Vec.with_capacity<vfx.TrailPoint>(trail.points.len())
+	for i in 0..trail.points.len() {
+		let pt = trail.points[i]
+		let next_age = pt.age + dt
+		if next_age < trail.max_age {
+			kept.push(vfx.TrailPoint { pos: pt.pos, age: next_age, width: pt.width, color: pt.color })
+		}
+	}
+	trail.points = kept
+}
+
+/// Generates a 3D camera-facing triangle-strip ribbon `assets.MeshData` with tapering width and `[0..1]` UVs.
+pub fn vfx.TrailRibbon.build_mesh_3d(trail: vfx.TrailRibbon, cam_eye: spatial.Vec3) -> assets.MeshData {
+	let verts: Vec<assets.Vertex3D> = []
+	let indices: Vec<u32> = []
+	let n = trail.points.len()
+	if n < 2u64 {
+		return assets.MeshData { vertices: verts, indices: indices }
+	}
+	let denom = (n - 1u64).to_f32()
+	for i in 0..n {
+		let pt = trail.points[i]
+		let tang = if i == 0u64 {
+			trail.points[1].pos.sub(pt.pos).normalize()
+		} else if i + 1u64 == n {
+			pt.pos.sub(trail.points[i - 1u64].pos).normalize()
+		} else {
+			trail.points[i + 1u64].pos.sub(trail.points[i - 1u64].pos).normalize()
+		}
+		let to_cam = cam_eye.sub(pt.pos).normalize()
+		let side_raw = tang.cross(to_cam)
+		let side = if side_raw.len_sq() > 0.00001f32 {
+			side_raw.normalize()
+		} else {
+			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		}
+		let life_t = 1.0f32 - std.f32.clamp(pt.age / trail.max_age, 0.0f32, 1.0f32)
+		let half_w = pt.width * 0.5f32 * life_t
+		let p_l = pt.pos.sub(side.scale(half_w))
+		let p_r = pt.pos.add(side.scale(half_w))
+		let u = i.to_f32() / denom
+		verts.push(assets.Vertex3D { px: p_l.x, py: p_l.y, pz: p_l.z, nx: to_cam.x, ny: to_cam.y, nz: to_cam.z, u: u, v: 0.0f32 })
+		verts.push(assets.Vertex3D { px: p_r.x, py: p_r.y, pz: p_r.z, nx: to_cam.x, ny: to_cam.y, nz: to_cam.z, u: u, v: 1.0f32 })
+	}
+	for i in 0..(n - 1u64) {
+		let b = (i * 2u64).to_u32()
+		indices.push(b); indices.push(b + 1u32); indices.push(b + 2u32)
+		indices.push(b + 1u32); indices.push(b + 3u32); indices.push(b + 2u32)
+	}
+	assets.MeshData { vertices: verts, indices: indices }
+}
+
+/// Projects ribbon segments into `RenderWorld` as 4-corner textured/colored polygons.
+pub fn vfx.TrailRibbon.extract_2d(
+	trail: vfx.TrailRibbon,
+	cam: render.Camera3D,
+	aspect: f32,
+	mut rw: render.RenderWorld,
+) -> u64 {
+	let n = trail.points.len()
+	if n < 2u64 {
+		return 0u64
+	}
+	let mesh = trail.build_mesh_3d(cam.eye)
+	let vp = cam.view_proj(if aspect > 0.0001f32 { aspect } else { 1.0f32 })
+	let emitted: u64 = 0u64
+	for i in 0..(n - 1u64) {
+		let v0 = mesh.vertices[i * 2u64]
+		let v1 = mesh.vertices[i * 2u64 + 1u64]
+		let v2 = mesh.vertices[(i + 1u64) * 2u64 + 1u64]
+		let v3 = mesh.vertices[(i + 1u64) * 2u64]
+		let c0 = vp.mul_vec4(spatial.Vec4 { x: v0.px, y: v0.py, z: v0.pz, w: 1.0f32 })
+		let c1 = vp.mul_vec4(spatial.Vec4 { x: v1.px, y: v1.py, z: v1.pz, w: 1.0f32 })
+		let c2 = vp.mul_vec4(spatial.Vec4 { x: v2.px, y: v2.py, z: v2.pz, w: 1.0f32 })
+		let c3 = vp.mul_vec4(spatial.Vec4 { x: v3.px, y: v3.py, z: v3.pz, w: 1.0f32 })
+		if c0.w > 0.05f32 && c1.w > 0.05f32 && c2.w > 0.05f32 && c3.w > 0.05f32 {
+			let pt = trail.points[i]
+			let life_t = 1.0f32 - std.f32.clamp(pt.age / trail.max_age, 0.0f32, 1.0f32)
+			let col = render.Color.rgba(pt.color.r, pt.color.g, pt.color.b, pt.color.a * life_t)
+			rw.push_poly_2d(
+				c0.x / c0.w, c0.y / c0.w,
+				c1.x / c1.w, c1.y / c1.w,
+				c2.x / c2.w, c2.y / c2.w,
+				c3.x / c3.w, c3.y / c3.w,
+				render.TEX_WHITE,
+				v0.u, 0.0f32, v2.u, 1.0f32,
+				col,
+				trail.additive,
+			)
 			emitted += 1u64
 		}
 	}
@@ -386,6 +761,156 @@ pub fn vfx.gpu_params_buffer_desc() -> gpu_api.BufferDesc {
 		size: 16u64,
 		usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
 	}
+}
+
+priv fn vfx_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Runnable GPU compute particle simulator wired to `VFX_COMPUTE_WGSL` via `service Gpu`.
+pub linear struct vfx.GpuVfxCache {
+	pub capacity: u64
+	pub shader: gpu_api.Shader
+	pub pipeline: gpu_api.ComputePipeline
+	pub params_buf: gpu_api.Buffer
+	pub particle_buf: gpu_api.Buffer
+	pub readback_buf: gpu_api.Buffer
+	pub bind_group: gpu_api.BindGroup
+}
+
+pub fn vfx.GpuVfxCache.init(capacity: u64) -> vfx.GpuVfxCache needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let cap = if capacity > 0u64 { capacity } else { 64u64 }
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, vfx.VFX_COMPUTE_WGSL)?
+	errdefer gpu_api.Gpu.destroy_shader(move sh)
+
+	let pipe = gpu_api.Gpu.create_compute_pipeline(sh, vfx.VFX_COMPUTE_ENTRY)?
+	errdefer gpu_api.Gpu.destroy_compute_pipeline(move pipe)
+
+	let params_buf = gpu_api.Gpu.create_buffer(vfx.gpu_params_buffer_desc())?
+	errdefer gpu_api.Gpu.destroy_buffer(move params_buf)
+
+	let particle_buf = gpu_api.Gpu.create_buffer(vfx.gpu_particle_buffer_desc(cap))?
+	errdefer gpu_api.Gpu.destroy_buffer(move particle_buf)
+
+	let readback_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: cap * 48u64,
+		usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	errdefer gpu_api.Gpu.destroy_buffer(move readback_buf)
+
+	let bgb = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, params_buf, 0u64, 16u64)
+	gpu_api.Gpu.bind_buffer(mut bgb, 1u32, particle_buf, 0u64, cap * 48u64)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)
+
+	vfx.GpuVfxCache {
+		capacity: cap,
+		shader: move sh,
+		pipeline: move pipe,
+		params_buf: move params_buf,
+		particle_buf: move particle_buf,
+		readback_buf: move readback_buf,
+		bind_group: move bg,
+	}
+}
+
+/// Packs up to `cache.capacity` SoA particles into the GPU storage buffer (48 bytes per particle).
+pub fn vfx.GpuVfxCache.upload(
+	mut cache: vfx.GpuVfxCache,
+	particles: vfx.Particle.Columns,
+) -> u32 needs { gpu_api.Gpu } {
+	let count = if particles.len() > cache.capacity { cache.capacity } else { particles.len() }
+	if count == 0u64 {
+		return 0u32
+	}
+	let bytes = std.bytes.Bytes.with_capacity(count * 48u64)
+	for i in 0..count {
+		vfx_push_f32_le(mut bytes, particles.x[i])
+		vfx_push_f32_le(mut bytes, particles.y[i])
+		vfx_push_f32_le(mut bytes, particles.z[i])
+		vfx_push_f32_le(mut bytes, particles.age[i])
+		vfx_push_f32_le(mut bytes, particles.vx[i])
+		vfx_push_f32_le(mut bytes, particles.vy[i])
+		vfx_push_f32_le(mut bytes, particles.vz[i])
+		vfx_push_f32_le(mut bytes, particles.max_age[i])
+		vfx_push_f32_le(mut bytes, particles.gravity_y[i])
+		vfx_push_f32_le(mut bytes, particles.size_start[i])
+		vfx_push_f32_le(mut bytes, particles.size_end[i])
+		vfx_push_f32_le(mut bytes, 0.0f32)
+	}
+	gpu_api.Gpu.write_buffer(mut cache.particle_buf, 0u64, bytes.view_of())
+	count.to_u32()
+}
+
+/// Dispatches `VFX_COMPUTE_WGSL` (`step_particles`, workgroup_size 64) for `count` particles by `dt`.
+pub fn vfx.GpuVfxCache.step_gpu(
+	mut cache: vfx.GpuVfxCache,
+	count: u32,
+	dt: f32,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let clamped = if count.to_u64() > cache.capacity { cache.capacity.to_u32() } else { count }
+	if clamped == 0u32 {
+		return ()
+	}
+	let params = std.bytes.Bytes.with_capacity(16u64)
+	vfx_push_f32_le(mut params, dt)
+	params.push_u32_le(clamped)
+	params.push_u32_le(0u32)
+	params.push_u32_le(0u32)
+	gpu_api.Gpu.write_buffer(mut cache.params_buf, 0u64, params.view_of())
+
+	let groups = (clamped + 63u32) / 64u32
+	let enc = gpu_api.Gpu.begin_encoder()
+	let cpass = gpu_api.Gpu.begin_compute(move enc)
+	gpu_api.Gpu.set_compute_pipeline(mut cpass, cache.pipeline)
+	gpu_api.Gpu.set_compute_bind_group(mut cpass, 0u32, cache.bind_group)
+	gpu_api.Gpu.dispatch(mut cpass, groups, 1u32, 1u32)
+	let enc2 = gpu_api.Gpu.end_compute(move cpass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+/// Copies `count` GPU particles into `readback_buf` and returns raw 48B-per-particle bytes.
+pub fn vfx.GpuVfxCache.readback(
+	mut cache: vfx.GpuVfxCache,
+	count: u32,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let clamped = if count.to_u64() > cache.capacity { cache.capacity } else { count.to_u64() }
+	let byte_len = clamped * 48u64
+	if byte_len == 0u64 {
+		return []
+	}
+	let enc = gpu_api.Gpu.begin_encoder()
+	gpu_api.Gpu.copy_buffer(mut enc, cache.particle_buf, 0u64, cache.readback_buf, 0u64, byte_len)
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	let ticket = gpu_api.Gpu.request_readback(cache.readback_buf, 0u64, byte_len)?
+	let out: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+	for _ in 0..byte_len { out.push(0u8) }
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut out.items.slice_mut(0u64, byte_len))
+	let _ = gpu_api.readback_finish(move poll)
+	out
+}
+
+pub fn vfx.GpuVfxCache.destroy(move cache: vfx.GpuVfxCache) needs { gpu_api.Gpu } {
+	let vfx.GpuVfxCache {
+		shader,
+		pipeline,
+		params_buf,
+		particle_buf,
+		readback_buf,
+		bind_group,
+		..
+	} = cache
+	gpu_api.Gpu.destroy_bind_group(move bind_group)
+	gpu_api.Gpu.destroy_buffer(move readback_buf)
+	gpu_api.Gpu.destroy_buffer(move particle_buf)
+	gpu_api.Gpu.destroy_buffer(move params_buf)
+	gpu_api.Gpu.destroy_compute_pipeline(move pipeline)
+	gpu_api.Gpu.destroy_shader(move shader)
 }
 
 /// WebGPU compute shader matching `gpu_api.ComputePipeline` for GPU particle stepping.

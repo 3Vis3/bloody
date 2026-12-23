@@ -194,3 +194,81 @@ test "camera brain produces valid precision-preserving Camera3D at 100000 km" {
 		assert(std.f32.is_finite(vp.m[i]))
 	}
 }
+
+test "orthographic projection, multi-camera extraction, ViewportRect, and 3D picking rays" {
+	let es = ecs.Entities.new()
+	let e_main = es.spawn()
+	let e_pip = es.spawn()
+	let e_off = es.spawn()
+
+	let vcams = camera.VirtualCamera.Columns.new()
+	vcams.insert(
+		e_pip,
+		camera.VirtualCamera {
+			priority: 20i32,
+			active: true,
+			px: 0.0, py: 0.0, pz: 10.0,
+			target_x: 0.0, target_y: 0.0, target_z: 0.0,
+			offset_x: 0.0f32, offset_y: 0.0f32, offset_z: 0.0f32,
+			proj_mode: camera.PROJ_ORTHOGRAPHIC,
+			ortho_scale: 8.0f32,
+			vp_x: 0.5f32, vp_y: 0.0f32, vp_w: 0.5f32, vp_h: 0.5f32,
+			render_layers: 2u32,
+			hdr: false,
+			tonemap: 2u8,
+		},
+		1u64,
+	)
+	vcams.insert(
+		e_main,
+		camera.VirtualCamera {
+			priority: 5i32,
+			active: true,
+			px: 0.0, py: 0.0, pz: 10.0,
+			target_x: 0.0, target_y: 0.0, target_z: 0.0,
+			offset_x: 0.0f32, offset_y: 0.0f32, offset_z: 0.0f32,
+			fov_y: 1.5707963f32,
+			proj_mode: camera.PROJ_PERSPECTIVE,
+			vp_x: 0.0f32, vp_y: 0.0f32, vp_w: 1.0f32, vp_h: 1.0f32,
+			render_layers: 1u32,
+			hdr: true,
+			tonemap: 1u8,
+		},
+		1u64,
+	)
+	vcams.insert(
+		e_off,
+		camera.VirtualCamera { priority: 99i32, active: false },
+		1u64,
+	)
+
+	let active = camera.extract_active_cameras(vcams)
+	assert(active.len() == 2u64)
+	// Sorted ascending by priority: main (5) first, pip (20) second
+	assert(active[0].entity == e_main && active[0].hdr && active[0].tonemap == 1u8 && active[0].render_layers == 1u32)
+	assert(active[1].entity == e_pip && !active[1].hdr && active[1].tonemap == 2u8 && active[1].render_layers == 2u32)
+	assert(active[1].proj_mode == camera.PROJ_ORTHOGRAPHIC)
+
+	let (px, py, pw, ph) = active[1].viewport.to_pixels(1280u32, 720u32)
+	assert(approx_f32(px, 640.0f32, 0.01f32) && approx_f32(py, 0.0f32, 0.01f32))
+	assert(approx_f32(pw, 640.0f32, 0.01f32) && approx_f32(ph, 360.0f32, 0.01f32))
+
+	// Perspective ray at viewport center looks straight along -Z from eye (0, 0, 10)
+	let (ro_c, rd_c) = camera.viewport_to_world_ray(active[0].camera_3d, 1.0f32, 0.5f32, 0.5f32)
+	assert(approx_f32(ro_c.z, 10.0f32, 0.001f32))
+	assert(approx_f32(rd_c.x, 0.0f32, 0.001f32) && approx_f32(rd_c.y, 0.0f32, 0.001f32) && approx_f32(rd_c.z, -1.0f32, 0.001f32))
+
+	// Perspective ray at right edge (nx=1, ny=0.5) with 90 deg fov and aspect 1 points (+0.707, 0, -0.707)
+	let (_, rd_r) = camera.viewport_to_world_ray(active[0].camera_3d, 1.0f32, 1.0f32, 0.5f32)
+	assert(approx_f32(rd_r.x, 0.7071f32, 0.01f32) && approx_f32(rd_r.z, -0.7071f32, 0.01f32))
+
+	// Orthographic ray inside PiP sub-viewport [0.5..1.0, 0..0.5]: parallel -Z ray shifted laterally from eye
+	let (oro, ord) = active[1].viewport_to_world_ray(1.0f32, 1.0f32, 0.25f32)
+	assert(approx_f32(ord.x, 0.0f32, 0.001f32) && approx_f32(ord.z, -1.0f32, 0.001f32))
+	assert(approx_f32(oro.x, 4.0f32, 0.01f32) && approx_f32(oro.y, 0.0f32, 0.01f32))
+
+	let ortho_vp = active[1].view_proj(16.0f32 / 9.0f32)
+	for i in 0..16u64 {
+		assert(std.f32.is_finite(ortho_vp.m[i]))
+	}
+}

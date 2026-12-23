@@ -26,6 +26,10 @@ pub const render.SHAPE_TEXTURED: u32 = 4u32
 pub const render.SHAPE_DASHED_RING: u32 = 5u32
 pub const render.SHAPE_PIE: u32 = 6u32
 
+// Render layer bitmask constants
+pub const render.LAYER_DEFAULT: u32 = 1u32
+pub const render.LAYER_ALL: u32 = 0xFFFF_FFFFu32
+
 // ---------------------------------------------------------------------------
 // 1. Data-only RenderGraph planner (zero dyn Trait, zero stored closures)
 // ---------------------------------------------------------------------------
@@ -246,6 +250,11 @@ pub struct render.Quad2D {
 	pub py3: f32 = 0.0f32
 	pub additive: bool = false
 	pub shape_param: f32 = 0.0f32
+	pub scissor_x: u32 = 0u32
+	pub scissor_y: u32 = 0u32
+	pub scissor_w: u32 = 0u32
+	pub scissor_h: u32 = 0u32
+	pub z_order: f32 = 0.0f32
 }
 
 /// Deferred 3D mesh draw item: stores 64-bit `Transform3D` and resolves camera-relative
@@ -258,6 +267,127 @@ pub struct render.MeshDraw3D {
 	pub color: render.Color
 	pub specular: f32 = 0.35f32
 	pub shininess: f32 = 24.0f32
+	pub layer_mask: u32 = 1u32
+	pub bounding_radius: f32 = 1.7320508f32
+}
+
+/// Normalized frustum half-space plane `nx*x + ny*y + nz*z + d >= 0` inside frustum.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.FrustumPlane {
+	pub nx: f32
+	pub ny: f32
+	pub nz: f32
+	pub d: f32
+}
+
+/// 6-plane view frustum (Left, Right, Bottom, Top, Near, Far) extracted from a WebGPU `[0, 1]` VP matrix.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct render.Frustum {
+	pub planes: Vec<render.FrustumPlane>
+}
+
+priv fn make_norm_plane(a: f32, b: f32, c: f32, d: f32) -> render.FrustumPlane {
+	let len = std.f32.sqrt(a * a + b * b + c * c)
+	if len <= 0.000001f32 {
+		render.FrustumPlane { nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, d: 0.0f32 }
+	} else {
+		let inv = 1.0f32 / len
+		render.FrustumPlane { nx: a * inv, ny: b * inv, nz: c * inv, d: d * inv }
+	}
+}
+
+/// Extracts 6 inward-facing frustum planes from a column-major WebGPU `[0, 1]` view-projection matrix.
+pub fn render.extract_frustum_planes(vp: spatial.Mat4) -> render.Frustum {
+	// Rows of column-major matrix vp.m[col*4 + row]:
+	let r0x = vp.m[0];  let r0y = vp.m[4];  let r0z = vp.m[8];  let r0w = vp.m[12]
+	let r1x = vp.m[1];  let r1y = vp.m[5];  let r1z = vp.m[9];  let r1w = vp.m[13]
+	let r2x = vp.m[2];  let r2y = vp.m[6];  let r2z = vp.m[10]; let r2w = vp.m[14]
+	let r3x = vp.m[3];  let r3y = vp.m[7];  let r3z = vp.m[11]; let r3w = vp.m[15]
+
+	let planes: Vec<render.FrustumPlane> = [
+		// Left:   row3 + row0 >= 0
+		make_norm_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w),
+		// Right:  row3 - row0 >= 0
+		make_norm_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w),
+		// Bottom: row3 + row1 >= 0
+		make_norm_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w),
+		// Top:    row3 - row1 >= 0
+		make_norm_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w),
+		// Near (WebGPU z >= 0): row2 >= 0
+		make_norm_plane(r2x, r2y, r2z, r2w),
+		// Far (WebGPU z <= w):  row3 - row2 >= 0
+		make_norm_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w),
+	]
+	render.Frustum { planes: planes }
+}
+
+pub fn render.Frustum.intersects_sphere(f: render.Frustum, cx: f32, cy: f32, cz: f32, radius: f32) -> bool {
+	for i in 0..f.planes.len() {
+		let p = f.planes[i]
+		if p.nx * cx + p.ny * cy + p.nz * cz + p.d < -radius {
+			return false
+		}
+	}
+	true
+}
+
+pub fn render.Frustum.intersects_aabb(
+	f: render.Frustum,
+	min_x: f32, min_y: f32, min_z: f32,
+	max_x: f32, max_y: f32, max_z: f32,
+) -> bool {
+	for i in 0..f.planes.len() {
+		let p = f.planes[i]
+		let px = if p.nx >= 0.0f32 { max_x } else { min_x }
+		let py = if p.ny >= 0.0f32 { max_y } else { min_y }
+		let pz = if p.nz >= 0.0f32 { max_z } else { min_z }
+		if p.nx * px + p.ny * py + p.nz * pz + p.d < 0.0f32 {
+			return false
+		}
+	}
+	true
+}
+
+/// Filters `draws` by `layer_mask` bitmask and frustum sphere intersection against `vp`.
+pub fn render.cull_draws_frustum(
+	draws: Vec<render.MeshDraw3D>,
+	origin: spatial.WorldPos,
+	vp: spatial.Mat4,
+	layer_mask: u32,
+) -> Vec<render.MeshDraw3D> {
+	let frustum = render.extract_frustum_planes(vp)
+	let out: Vec<render.MeshDraw3D> = Vec.with_capacity<render.MeshDraw3D>(draws.len())
+	for i in 0..draws.len() {
+		let d = draws[i]
+		if (d.layer_mask & layer_mask) != 0u32 {
+			let rel = d.transform.world_pos().to_camera_relative(origin)
+			let ax = std.f32.abs(d.transform.sx)
+			let ay = std.f32.abs(d.transform.sy)
+			let az = std.f32.abs(d.transform.sz)
+			let max_s = std.f32.max(ax, std.f32.max(ay, az))
+			let rad = max_s * (if d.bounding_radius > 0.0f32 { d.bounding_radius } else { 1.7320508f32 })
+			if frustum.intersects_sphere(rel.x, rel.y, rel.z, rad) {
+				out.push(d)
+			}
+		}
+	}
+	out
+}
+
+/// Stable ascending sort of 2D quads by `z_order` (preserves painter's order for equal `z_order`).
+pub fn render.sort_quads_by_z(mut quads: Vec<render.Quad2D>) {
+	let n = quads.len()
+	let i: u64 = 1u64
+	while i < n {
+		let key = quads[i]
+		let j = i
+		while j > 0u64 && quads[j - 1u64].z_order > key.z_order {
+			quads[j] = quads[j - 1u64]
+			j -= 1u64
+		}
+		quads[j] = key
+		i += 1u64
+	}
 }
 
 @derive(Copy, ecs.CanonicalEq, std.Show)
@@ -396,6 +526,66 @@ pub fn render.RenderWorld.register_texture(mut rw: render.RenderWorld, move tex:
 
 pub fn render.RenderWorld.push_quad(mut rw: render.RenderWorld, q: render.Quad2D) {
 	rw.quads_2d.push(q)
+}
+
+pub fn render.RenderWorld.sort_2d_by_z(mut rw: render.RenderWorld) {
+	render.sort_quads_by_z(mut rw.quads_2d)
+}
+
+/// Pushes a 9-slice UI sprite in top-left pixel coordinates `(x, y, w, h)` for a `(view_w, view_h)` viewport.
+pub fn render.RenderWorld.push_nine_slice_px(
+	mut rw: render.RenderWorld,
+	x: f32,
+	y: f32,
+	w: f32,
+	h: f32,
+	border_l: f32,
+	border_r: f32,
+	border_t: f32,
+	border_b: f32,
+	tex_w: f32,
+	tex_h: f32,
+	texture_id: u32,
+	tint: render.Color,
+	view_w: f32,
+	view_h: f32,
+) {
+	if w <= 0.0f32 || h <= 0.0f32 || view_w <= 0.0f32 || view_h <= 0.0f32 {
+		return ()
+	}
+	let tw = if tex_w > 0.0f32 { tex_w } else { 1.0f32 }
+	let th = if tex_h > 0.0f32 { tex_h } else { 1.0f32 }
+	let bl = std.f32.clamp(border_l, 0.0f32, w * 0.5f32)
+	let br = std.f32.clamp(border_r, 0.0f32, w - bl)
+	let bt = std.f32.clamp(border_t, 0.0f32, h * 0.5f32)
+	let bb = std.f32.clamp(border_b, 0.0f32, h - bt)
+
+	let xs: [f32; 4] = [x, x + bl, x + w - br, x + w]
+	let ys: [f32; 4] = [y, y + bt, y + h - bb, y + h]
+	let us: [f32; 4] = [0.0f32, std.f32.clamp(border_l / tw, 0.0f32, 1.0f32), std.f32.clamp(1.0f32 - border_r / tw, 0.0f32, 1.0f32), 1.0f32]
+	let vs: [f32; 4] = [0.0f32, std.f32.clamp(border_t / th, 0.0f32, 1.0f32), std.f32.clamp(1.0f32 - border_b / th, 0.0f32, 1.0f32), 1.0f32]
+
+	for row in 0..3u64 {
+		let py0 = ys[row]
+		let py1 = ys[row + 1u64]
+		if py1 > py0 {
+			let ny_top = 1.0f32 - (py0 / view_h) * 2.0f32
+			let ny_bot = 1.0f32 - (py1 / view_h) * 2.0f32
+			let cy = (ny_top + ny_bot) * 0.5f32
+			let hh = (ny_top - ny_bot) * 0.5f32
+			for col in 0..3u64 {
+				let px0 = xs[col]
+				let px1 = xs[col + 1u64]
+				if px1 > px0 {
+					let nx_l = (px0 / view_w) * 2.0f32 - 1.0f32
+					let nx_r = (px1 / view_w) * 2.0f32 - 1.0f32
+					let cx = (nx_l + nx_r) * 0.5f32
+					let hw = (nx_r - nx_l) * 0.5f32
+					rw.push_sprite_uv_2d(cx, cy, hw, hh, texture_id, us[col], vs[row], us[col + 1u64], vs[row + 1u64], tint)
+				}
+			}
+		}
+	}
 }
 
 pub fn render.RenderWorld.push_circle_2d(mut rw: render.RenderWorld, cx: f32, cy: f32, rx: f32, ry: f32, color: render.Color) {
@@ -957,9 +1147,13 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 		defer cached_bg.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 		defer cached_tex.drain_with { move gt => gpu_api.Gpu.destroy_texture(move gt) }
 
-		// 2. Group contiguous runs of identical (texture_id, additive) while preserving exact painter's order
+		// 2. Group contiguous runs of identical (texture_id, additive, scissor) while preserving exact painter's order
 		let run_tex_slot: Vec<u64> = []
 		let run_additive: Vec<bool> = []
+		let run_sx: Vec<u32> = []
+		let run_sy: Vec<u32> = []
+		let run_sw: Vec<u32> = []
+		let run_sh: Vec<u32> = []
 		let run_first_v: Vec<u32> = []
 		let run_vcount: Vec<u32> = []
 
@@ -992,11 +1186,20 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 				}
 			}
 			let n_runs = run_tex_slot.len()
-			if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
+			let same_sc = n_runs > 0u64
+				&& run_sx[n_runs - 1u64] == q.scissor_x
+				&& run_sy[n_runs - 1u64] == q.scissor_y
+				&& run_sw[n_runs - 1u64] == q.scissor_w
+				&& run_sh[n_runs - 1u64] == q.scissor_h
+			if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive && same_sc {
 				run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
 			} else {
 				run_tex_slot.push(slot)
 				run_additive.push(q.additive)
+				run_sx.push(q.scissor_x)
+				run_sy.push(q.scissor_y)
+				run_sw.push(q.scissor_w)
+				run_sh.push(q.scissor_h)
 				run_first_v.push((i * 6u64).to_u32())
 				run_vcount.push(6u32)
 			}
@@ -1016,11 +1219,35 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 			gpu_api.RenderPassDesc { color: tex.target(), depth: .None, load: .Clear, store: .Store, clear: rw.clear_color },
 		)
 		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, vbytes.len())
+		let cur_sc_on = false
+		let cur_sx: u32 = 0u32
+		let cur_sy: u32 = 0u32
+		let cur_sw: u32 = 0u32
+		let cur_sh: u32 = 0u32
 		for r_i in 0..run_tex_slot.len() {
 			if run_additive[r_i] {
 				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
 			} else {
 				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+			}
+			let sw = run_sw[r_i]
+			let sh = run_sh[r_i]
+			let sx = run_sx[r_i]
+			let sy = run_sy[r_i]
+			if sw > 0u32 && sh > 0u32 {
+				if !cur_sc_on || sx != cur_sx || sy != cur_sy || sw != cur_sw || sh != cur_sh {
+					let cx = if sx < width { sx } else { width }
+					let cy = if sy < height { sy } else { height }
+					let cw = if cx + sw <= width { sw } else { width - cx }
+					let ch = if cy + sh <= height { sh } else { height - cy }
+					gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: cx, y: cy, width: cw, height: ch })
+					cur_sc_on = true
+					cur_sx = sx; cur_sy = sy; cur_sw = sw; cur_sh = sh
+				}
+			} else if cur_sc_on {
+				gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: 0u32, y: 0u32, width: width, height: height })
+				cur_sc_on = false
+				cur_sx = 0u32; cur_sy = 0u32; cur_sw = 0u32; cur_sh = 0u32
 			}
 			let bg_ref = cached_bg[run_tex_slot[r_i]]
 			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg_ref)
@@ -1087,6 +1314,10 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 
 	let run_tex_slot: Vec<u64> = []
 	let run_additive: Vec<bool> = []
+	let run_sx: Vec<u32> = []
+	let run_sy: Vec<u32> = []
+	let run_sw: Vec<u32> = []
+	let run_sh: Vec<u32> = []
 	let run_first_v: Vec<u32> = []
 	let run_vcount: Vec<u32> = []
 
@@ -1119,11 +1350,20 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 			}
 		}
 		let n_runs = run_tex_slot.len()
-		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
+		let same_sc = n_runs > 0u64
+			&& run_sx[n_runs - 1u64] == q.scissor_x
+			&& run_sy[n_runs - 1u64] == q.scissor_y
+			&& run_sw[n_runs - 1u64] == q.scissor_w
+			&& run_sh[n_runs - 1u64] == q.scissor_h
+		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive && same_sc {
 			run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
 		} else {
 			run_tex_slot.push(slot)
 			run_additive.push(q.additive)
+			run_sx.push(q.scissor_x)
+			run_sy.push(q.scissor_y)
+			run_sw.push(q.scissor_w)
+			run_sh.push(q.scissor_h)
 			run_first_v.push((i * 6u64).to_u32())
 			run_vcount.push(6u32)
 		}
@@ -1142,11 +1382,37 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 		gpu_api.RenderPassDesc { color: sc.target(), depth: .None, load: .Clear, store: .Store, clear: rw.clear_color },
 	)
 	gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, vbytes.len())
+	let sc_w = if caps.swapchain_width > 0u32 { caps.swapchain_width } else { 1280u32 }
+	let sc_h = if caps.swapchain_height > 0u32 { caps.swapchain_height } else { 720u32 }
+	let cur_sc_on = false
+	let cur_sx: u32 = 0u32
+	let cur_sy: u32 = 0u32
+	let cur_sw: u32 = 0u32
+	let cur_sh: u32 = 0u32
 	for r_i in 0..run_tex_slot.len() {
 		if run_additive[r_i] {
 			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
 		} else {
 			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+		}
+		let sx = run_sx[r_i]
+		let sy = run_sy[r_i]
+		let sw = run_sw[r_i]
+		let sh = run_sh[r_i]
+		if sw > 0u32 && sh > 0u32 {
+			if !cur_sc_on || sx != cur_sx || sy != cur_sy || sw != cur_sw || sh != cur_sh {
+				let cx = if sx < sc_w { sx } else { sc_w }
+				let cy = if sy < sc_h { sy } else { sc_h }
+				let cw = if cx + sw <= sc_w { sw } else { sc_w - cx }
+				let ch = if cy + sh <= sc_h { sh } else { sc_h - cy }
+				gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: cx, y: cy, width: cw, height: ch })
+				cur_sc_on = true
+				cur_sx = sx; cur_sy = sy; cur_sw = sw; cur_sh = sh
+			}
+		} else if cur_sc_on {
+			gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: 0u32, y: 0u32, width: sc_w, height: sc_h })
+			cur_sc_on = false
+			cur_sx = 0u32; cur_sy = 0u32; cur_sw = 0u32; cur_sh = 0u32
 		}
 		let bg_ref = cached_bg[run_tex_slot[r_i]]
 		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg_ref)

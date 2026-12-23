@@ -354,6 +354,8 @@ priv fn render_2d_to_target_impl(
 	rw: render.RenderWorld,
 	mut scratch: render.FrameScratch2D,
 	use_offscreen_pipe: bool,
+	target_w: u32,
+	target_h: u32,
 ) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let vcount = render.build_2d_vertex_bytes_into(rw.quads_2d, mut scratch.verts)
 	let needed = if scratch.verts.len() > 0u64 { scratch.verts.len() } else { 40u64 }
@@ -385,17 +387,35 @@ priv fn render_2d_to_target_impl(
 	if vcount > 0u32 {
 		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, cache.vbuf_holder[0], 0u64, scratch.verts.len())
 
+		let cur_sc_on = false
+		let cur_sx: u32 = 0u32
+		let cur_sy: u32 = 0u32
+		let cur_sw: u32 = 0u32
+		let cur_sh: u32 = 0u32
+
 		let n = rw.quads_2d.len()
 		let i: u64 = 0u64
 		while i < n {
 			let q = rw.quads_2d[i]
 			let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
 			let add = q.additive
+			let sx = q.scissor_x
+			let sy = q.scissor_y
+			let sw = q.scissor_w
+			let sh = q.scissor_h
 			let start_q = i
 			while i < n {
 				let qn = rw.quads_2d[i]
 				let qn_tid = if qn.shape == render.SHAPE_TEXTURED { qn.texture_id } else { render.TEX_WHITE }
-				if qn_tid != tid || qn.additive != add { break }
+				if qn_tid != tid
+					|| qn.additive != add
+					|| qn.scissor_x != sx
+					|| qn.scissor_y != sy
+					|| qn.scissor_w != sw
+					|| qn.scissor_h != sh
+				{
+					break
+				}
 				i += 1u64
 			}
 			let first_vert = (start_q * 6u64).to_u32()
@@ -413,6 +433,22 @@ priv fn render_2d_to_target_impl(
 				} else {
 					gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_alpha)
 				}
+			}
+
+			if sw > 0u32 && sh > 0u32 {
+				if !cur_sc_on || sx != cur_sx || sy != cur_sy || sw != cur_sw || sh != cur_sh {
+					let cx = if target_w > 0u32 && sx > target_w { target_w } else { sx }
+					let cy = if target_h > 0u32 && sy > target_h { target_h } else { sy }
+					let cw = if target_w > 0u32 && cx + sw > target_w { target_w - cx } else { sw }
+					let ch = if target_h > 0u32 && cy + sh > target_h { target_h - cy } else { sh }
+					gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: cx, y: cy, width: cw, height: ch })
+					cur_sc_on = true
+					cur_sx = sx; cur_sy = sy; cur_sw = sw; cur_sh = sh
+				}
+			} else if cur_sc_on && target_w > 0u32 && target_h > 0u32 {
+				gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: 0u32, y: 0u32, width: target_w, height: target_h })
+				cur_sc_on = false
+				cur_sx = 0u32; cur_sy = 0u32; cur_sw = 0u32; cur_sh = 0u32
 			}
 
 			if find_u32_slot(cache.tex_ids, tid) is .Some(bg_idx) {
@@ -442,7 +478,8 @@ pub fn render.render_2d_to_target(
 	rw: render.RenderWorld,
 	mut scratch: render.FrameScratch2D,
 ) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	render_2d_to_target_impl(mut cache, target, rw, mut scratch, false)?
+	let caps = gpu_api.Gpu.capabilities()
+	render_2d_to_target_impl(mut cache, target, rw, mut scratch, false, caps.swapchain_width, caps.swapchain_height)?
 }
 
 /// Encodes and submits a batched 2D render pass to an `.Rgba8Unorm` offscreen `TargetRef`
@@ -453,7 +490,20 @@ pub fn render.render_2d_to_target_offscreen(
 	rw: render.RenderWorld,
 	mut scratch: render.FrameScratch2D,
 ) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	render_2d_to_target_impl(mut cache, target, rw, mut scratch, true)?
+	render_2d_to_target_impl(mut cache, target, rw, mut scratch, true, 0u32, 0u32)?
+}
+
+/// Encodes and submits a batched 2D render pass to an `.Rgba8Unorm` offscreen `TargetRef`
+/// with explicit `(width, height)` for scissor rect clamping and reset.
+pub fn render.render_2d_to_target_offscreen_sized(
+	mut cache: render.Batch2DCache,
+	target: gpu_api.TargetRef,
+	rw: render.RenderWorld,
+	mut scratch: render.FrameScratch2D,
+	width: u32,
+	height: u32,
+) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	render_2d_to_target_impl(mut cache, target, rw, mut scratch, true, width, height)?
 }
 
 /// Renders `rw.quads_2d` directly to the swapchain using a persistent `Batch2DCache`.
@@ -488,7 +538,7 @@ pub fn render.render_2d_offscreen_cached(
 	width: u32,
 	height: u32,
 ) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let _ = render.render_2d_to_offscreen_rt(mut cache, target_tex, rw, mut scratch)?
+	let _ = render.render_2d_to_target_offscreen_sized(mut cache, target_tex.target(), rw, mut scratch, width, height)?
 	let bpr = batch_align_bpr(width)
 	let buf_size = bpr.to_u64() * height.to_u64()
 	let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {

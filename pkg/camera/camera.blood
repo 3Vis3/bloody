@@ -1,5 +1,27 @@
 namespace camera;
 
+pub const camera.PROJ_PERSPECTIVE: u8 = 0u8
+pub const camera.PROJ_ORTHOGRAPHIC: u8 = 1u8
+
+/// Normalized `[0, 1]` split-screen or picture-in-picture viewport rectangle.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct camera.ViewportRect {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub w: f32 = 1.0f32
+	pub h: f32 = 1.0f32
+}
+
+pub fn camera.ViewportRect.full() -> camera.ViewportRect {
+	camera.ViewportRect { x: 0.0f32, y: 0.0f32, w: 1.0f32, h: 1.0f32 }
+}
+
+pub fn camera.ViewportRect.to_pixels(vp: camera.ViewportRect, target_w: u32, target_h: u32) -> (f32, f32, f32, f32) {
+	let tw = target_w.to_f32()
+	let th = target_h.to_f32()
+	(vp.x * tw, vp.y * th, vp.w * tw, vp.h * th)
+}
+
 /// Cinemachine-style virtual camera rig component stored in SoA columns.
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
 pub struct camera.VirtualCamera {
@@ -20,6 +42,29 @@ pub struct camera.VirtualCamera {
 	pub far_z: f32 = 500.0f32
 	pub shake_amp: f32 = 0.0f32
 	pub shake_freq: f32 = 18.0f32
+	pub proj_mode: u8 = 0u8
+	pub ortho_scale: f32 = 10.0f32
+	pub vp_x: f32 = 0.0f32
+	pub vp_y: f32 = 0.0f32
+	pub vp_w: f32 = 1.0f32
+	pub vp_h: f32 = 1.0f32
+	pub render_layers: u32 = 0xFFFF_FFFFu32
+	pub hdr: bool = true
+	pub tonemap: u8 = 0u8
+}
+
+/// Extracted active camera ready for multi-camera / split-screen rendering and ray picking.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct camera.ActiveCamera {
+	pub entity: ecs.Entity
+	pub priority: i32
+	pub camera_3d: render.Camera3D
+	pub proj_mode: u8
+	pub ortho_scale: f32
+	pub viewport: camera.ViewportRect
+	pub render_layers: u32
+	pub hdr: bool
+	pub tonemap: u8
 }
 
 /// Decaying directional camera shake impulse.
@@ -260,4 +305,158 @@ pub fn camera.step_brain(
 		z_near: if final_near > 0.0001f32 { final_near } else { 0.1f32 },
 		z_far: if final_far > final_near + 0.1f32 { final_far } else { final_near + 100.0f32 },
 	}
+}
+
+/// Right-handed orthographic projection matrix for WebGPU `[0, 1]` depth range.
+pub fn camera.ortho_rh_zo(half_w: f32, half_h: f32, z_near: f32, z_far: f32) -> spatial.Mat4 {
+	let hw = if half_w > 0.0001f32 { half_w } else { 1.0f32 }
+	let hh = if half_h > 0.0001f32 { half_h } else { 1.0f32 }
+	let inv_nf = 1.0f32 / (z_near - z_far)
+	spatial.Mat4 {
+		m: [
+			1.0f32 / hw, 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, 1.0f32 / hh, 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, inv_nf, 0.0f32,
+			0.0f32, 0.0f32, z_near * inv_nf, 1.0f32,
+		],
+	}
+}
+
+/// Computes the view-projection matrix for `cam` (perspective or orthographic) using its sub-viewport aspect.
+pub fn camera.ActiveCamera.view_proj(cam: camera.ActiveCamera, target_aspect: f32) -> spatial.Mat4 {
+	let vp_w = if cam.viewport.w > 0.0001f32 { cam.viewport.w } else { 1.0f32 }
+	let vp_h = if cam.viewport.h > 0.0001f32 { cam.viewport.h } else { 1.0f32 }
+	let aspect = target_aspect * (vp_w / vp_h)
+	let view = spatial.Mat4.look_at_rh(cam.camera_3d.eye, cam.camera_3d.target, cam.camera_3d.up)
+	let proj = if cam.proj_mode == camera.PROJ_ORTHOGRAPHIC {
+		let half_h = (if cam.ortho_scale > 0.001f32 { cam.ortho_scale } else { 10.0f32 }) * 0.5f32
+		camera.ortho_rh_zo(half_h * aspect, half_h, cam.camera_3d.z_near, cam.camera_3d.z_far)
+	} else {
+		spatial.Mat4.perspective_rh_zo(cam.camera_3d.fov_y_rad, aspect, cam.camera_3d.z_near, cam.camera_3d.z_far)
+	}
+	proj.mul(view)
+}
+
+/// Unprojects normalized viewport coordinates `(nx, ny)` in `[0, 1]` (top-left origin) into a
+/// camera-relative 3D picking ray `(origin, direction)` for a perspective `render.Camera3D`.
+pub fn camera.viewport_to_world_ray(
+	cam: render.Camera3D,
+	aspect: f32,
+	nx: f32,
+	ny: f32,
+) -> (spatial.Vec3, spatial.Vec3) {
+	let a = if aspect > 0.0001f32 { aspect } else { 1.0f32 }
+	let fwd = cam.target.sub(cam.eye).normalize()
+	let right = fwd.cross(cam.up).normalize()
+	let cam_up = right.cross(fwd).normalize()
+	let ndc_x = nx * 2.0f32 - 1.0f32
+	let ndc_y = 1.0f32 - ny * 2.0f32
+	let half_fov = cam.fov_y_rad * 0.5f32
+	let tan_half = std.f32.sin(half_fov) / std.f32.max(std.f32.cos(half_fov), 0.0001f32)
+	let dir = fwd
+		.add(right.scale(ndc_x * tan_half * a))
+		.add(cam_up.scale(ndc_y * tan_half))
+		.normalize()
+	(cam.eye, dir)
+}
+
+/// Unprojects normalized target coordinates `(nx, ny)` in `[0, 1]` through `cam`'s sub-viewport
+/// and projection mode (perspective or orthographic) into a 3D picking ray `(origin, direction)`.
+pub fn camera.ActiveCamera.viewport_to_world_ray(
+	cam: camera.ActiveCamera,
+	target_aspect: f32,
+	nx: f32,
+	ny: f32,
+) -> (spatial.Vec3, spatial.Vec3) {
+	let vp_w = if cam.viewport.w > 0.0001f32 { cam.viewport.w } else { 1.0f32 }
+	let vp_h = if cam.viewport.h > 0.0001f32 { cam.viewport.h } else { 1.0f32 }
+	let local_nx = (nx - cam.viewport.x) / vp_w
+	let local_ny = (ny - cam.viewport.y) / vp_h
+	let aspect = target_aspect * (vp_w / vp_h)
+	if cam.proj_mode == camera.PROJ_ORTHOGRAPHIC {
+		let fwd = cam.camera_3d.target.sub(cam.camera_3d.eye).normalize()
+		let right = fwd.cross(cam.camera_3d.up).normalize()
+		let cam_up = right.cross(fwd).normalize()
+		let ndc_x = local_nx * 2.0f32 - 1.0f32
+		let ndc_y = 1.0f32 - local_ny * 2.0f32
+		let half_h = (if cam.ortho_scale > 0.001f32 { cam.ortho_scale } else { 10.0f32 }) * 0.5f32
+		let half_w = half_h * aspect
+		let orig = cam.camera_3d.eye
+			.add(right.scale(ndc_x * half_w))
+			.add(cam_up.scale(ndc_y * half_h))
+		(orig, fwd)
+	} else {
+		camera.viewport_to_world_ray(cam.camera_3d, aspect, local_nx, local_ny)
+	}
+}
+
+/// Extracts all active virtual cameras sorted ascending by priority for multi-camera and split-screen rendering.
+pub fn camera.extract_active_cameras(vcams: camera.VirtualCamera.Columns) -> Vec<camera.ActiveCamera> {
+	let out: Vec<camera.ActiveCamera> = []
+	let n = vcams.len()
+	for row in 0..n {
+		if vcams.active[row] {
+			let pos = spatial.WorldPos.new(
+				vcams.px[row] + vcams.offset_x[row].to_f64(),
+				vcams.py[row] + vcams.offset_y[row].to_f64(),
+				vcams.pz[row] + vcams.offset_z[row].to_f64(),
+			)
+			let target = spatial.WorldPos.new(
+				vcams.target_x[row],
+				vcams.target_y[row],
+				vcams.target_z[row],
+			)
+			let rel_eye = pos.to_camera_relative(target)
+			let rel_target = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+			if rel_target.sub(rel_eye).len_sq() <= 0.000001f32 {
+				rel_eye = spatial.Vec3.new(rel_eye.x, rel_eye.y, rel_eye.z + 0.1f32)
+			}
+			let fwd = rel_target.sub(rel_eye).normalize()
+			let up = if std.f32.abs(fwd.y) > 0.995f32 {
+				spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+			} else {
+				spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+			}
+			let fov = vcams.fov_y[row]
+			let nz = vcams.near_z[row]
+			let fz = vcams.far_z[row]
+			out.push(camera.ActiveCamera {
+				entity: vcams.entities[row],
+				priority: vcams.priority[row],
+				camera_3d: render.Camera3D {
+					origin: target,
+					eye: rel_eye,
+					target: rel_target,
+					up: up,
+					fov_y_rad: if fov > 0.05f32 { fov } else { 0.9f32 },
+					z_near: if nz > 0.0001f32 { nz } else { 0.1f32 },
+					z_far: if fz > nz + 0.1f32 { fz } else { nz + 100.0f32 },
+				},
+				proj_mode: vcams.proj_mode[row],
+				ortho_scale: vcams.ortho_scale[row],
+				viewport: camera.ViewportRect {
+					x: vcams.vp_x[row],
+					y: vcams.vp_y[row],
+					w: vcams.vp_w[row],
+					h: vcams.vp_h[row],
+				},
+				render_layers: vcams.render_layers[row],
+				hdr: vcams.hdr[row],
+				tonemap: vcams.tonemap[row],
+			})
+		}
+	}
+	// Stable insertion sort ascending by priority (lower priority renders first, overlays render on top).
+	let i: u64 = 1u64
+	while i < out.len() {
+		let key = out[i]
+		let j = i
+		while j > 0u64 && out[j - 1u64].priority > key.priority {
+			out[j] = out[j - 1u64]
+			j -= 1u64
+		}
+		out[j] = key
+		i += 1u64
+	}
+	out
 }

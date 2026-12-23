@@ -95,3 +95,64 @@ test "tilemap Camera2D frustum culling extracts only visible chunks and tiles" {
 	assert(rw.quads_2d[0].u0 == 0.0f32 && rw.quads_2d[0].u1 == 0.25f32)
 	assert(rw.quads_2d[1].u0 == 0.25f32 && rw.quads_2d[1].u1 == 0.5f32)
 }
+
+test "tilemap ChunkMeshCache rebuilds only dirty chunks, applies tile transform flags, animations, and z-ordered layers" {
+	let tset = make_autotile_set()
+	let layer_bg = tilemap.Layer.new()
+	let layer_fg = tilemap.Layer.new()
+
+	// Place flipped & rotated tiles in chunk (0, 0) and a plain tile in chunk (1, 0)
+	let flipped_x = tilemap.pack_tile(1u32, tilemap.TILE_FLIP_X)
+	let rotated_90 = tilemap.pack_tile(2u32, tilemap.TILE_ROT_90 | tilemap.TILE_FLIP_Y)
+	assert(tilemap.unpack_tile_id(flipped_x) == 1u32)
+	assert(tilemap.unpack_tile_flags(flipped_x) == tilemap.TILE_FLIP_X)
+	assert(tset.is_solid(flipped_x))
+
+	layer_bg.set_tile(0i32, 0i32, flipped_x, 1u64)
+	layer_bg.set_tile(1i32, 0i32, rotated_90, 1u64)
+	layer_bg.set_tile(16i32, 0i32, 3u32, 1u64)
+	layer_fg.set_tile(0i32, 0i32, 4u32, 1u64)
+
+	let cam = tilemap.Camera2D.new(256.0f32, 16.0f32, 1.0f32, 0.0f32, 800.0f32, 240.0f32)
+	let anims: Vec<tilemap.TileAnim> = [
+		tilemap.TileAnim { base_tile_id: 3u32, frames: [3u32, 4u32, 5u32], fps: 2.0f32 },
+	]
+	assert(anims[0].sample(0.0f32) == 3u32)
+	assert(anims[0].sample(0.6f32) == 4u32)
+	assert(anims[0].sample(1.1f32) == 5u32)
+
+	let cache = tilemap.ChunkMeshCache.new()
+	let rw = render.RenderWorld.new()
+	tilemap.extract_visible_tiles_cached(layer_bg, tset, cam, mut cache, anims, 0.6f32, 1.0f32, mut rw)
+	assert(cache.rebuild_count == 2u64)
+	assert(rw.quads_2d.len() == 3u64)
+	// First tile had TILE_FLIP_X -> u0 > u1
+	assert(rw.quads_2d[0].u0 == 0.25f32 && rw.quads_2d[0].u1 == 0.0f32)
+	// Second tile had TILE_FLIP_Y -> v0 > v1
+	assert(rw.quads_2d[1].v0 == 0.25f32 && rw.quads_2d[1].v1 == 0.0f32)
+	// Third tile (base 3) animated at t=0.6s -> frame tile 4 (slot 3 -> u=[0.75, 1.0])
+	assert(rw.quads_2d[2].u0 == 0.75f32 && rw.quads_2d[2].u1 == 1.0f32)
+
+	// Re-extract without edits -> ZERO chunk rebuilds!
+	rw.clear()
+	tilemap.extract_visible_tiles_cached(layer_bg, tset, cam, mut cache, anims, 1.1f32, 1.0f32, mut rw)
+	assert(cache.rebuild_count == 2u64)
+
+	// Edit ONLY chunk (0, 0) with epoch 2 -> rebuilds ONLY 1 dirty chunk!
+	layer_bg.set_tile(2i32, 0i32, 5u32, 2u64)
+	rw.clear()
+	tilemap.extract_visible_tiles_cached(layer_bg, tset, cam, mut cache, anims, 0.0f32, 1.0f32, mut rw)
+	assert(cache.rebuild_count == 3u64)
+	assert(rw.quads_2d.len() == 4u64)
+
+	// Multi-layer Z-ordered extraction (fg z=5 passed before bg z=-2 -> sorted ascending)
+	let rw_multi = render.RenderWorld.new()
+	let layers: Vec<tilemap.TileLayerEntry> = [
+		tilemap.TileLayerEntry { layer: layer_fg, tileset: tset.clone(), z_order: 5.0f32, visible: true },
+		tilemap.TileLayerEntry { layer: layer_bg, tileset: tset, z_order: -2.0f32, visible: true },
+	]
+	tilemap.extract_layers_z_ordered(layers, cam, anims, 0.0f32, mut rw_multi)
+	assert(rw_multi.quads_2d.len() == 5u64)
+	assert(rw_multi.quads_2d[0].z_order == -2.0f32)
+	assert(rw_multi.quads_2d[4].z_order == 5.0f32)
+}

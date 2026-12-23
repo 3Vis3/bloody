@@ -6,6 +6,8 @@ Package {
 	test_deps: [
 		Dep { name: "render" }
 		Dep { name: "spatial" }
+		Dep { name: "vfx" }
+		Dep { name: "ecs" }
 	]
 	ffi: Ffi {
 		symbols: ["bgn_*"]

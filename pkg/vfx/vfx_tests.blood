@@ -175,3 +175,88 @@ test "dead particle compaction and 2D billboard extraction into RenderWorld" {
 	let ubuf = vfx.gpu_params_buffer_desc()
 	assert(ubuf.size == 16u64)
 }
+
+test "vfx ColorCurve4 emitter wiring, 3D billboards, force fields, TrailRibbon, and GpuVfxCache on Gpu.Sim" {
+	let curve = vfx.ColorCurve4 {
+		k0: vfx.ColorKey { t: 0.0f32, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+		k1: vfx.ColorKey { t: 0.5f32, r: 0.0f32, g: 0.5f32, b: 1.0f32, a: 0.8f32 },
+		k2: vfx.ColorKey { t: 1.0f32, r: 0.0f32, g: 0.0f32, b: 0.2f32, a: 0.0f32 },
+		k3: vfx.ColorKey { t: 1.0f32, r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
+		count: 3u32,
+	}
+	let curves: Vec<vfx.ColorCurve4> = [curve]
+
+	let es = ecs.Entities.new()
+	let emitters = vfx.ParticleEmitter.Columns.new()
+	let ps = vfx.Particle.Columns.new()
+	emitters.insert(
+		es.spawn(),
+		vfx.ParticleEmitter {
+			px: 0.0, py: 0.0, pz: 0.0,
+			burst: 4u32, rate: 0.0f32,
+			speed_min: 2.0f32, speed_max: 2.0f32,
+			life_min: 1.0f32, life_max: 1.0f32,
+			size_start: 0.5f32, size_end: 0.5f32,
+			drag: 2.0f32,
+			curve_id: 1u32,
+		},
+		1u64,
+	)
+	let n = vfx.spawn_from_emitters(mut es, mut emitters, mut ps, spatial.WorldPos.new(0.0, 0.0, 0.0), 0.016f32, 2u64)
+	assert(n == 4u64 && ps.curve_id[0] == 1u32 && approx_f32(ps.drag[0], 2.0f32, 0.001f32))
+
+	// Apply drag + vortex force fields
+	ps.x[0] = 2.0f32; ps.y[0] = 0.0f32; ps.z[0] = 0.0f32
+	ps.vx[0] = 4.0f32; ps.vy[0] = 0.0f32; ps.vz[0] = 0.0f32
+	let fields: Vec<vfx.ForceField> = [
+		vfx.ForceField { kind: vfx.FORCE_VORTEX, cx: 0.0f32, cy: 0.0f32, cz: 0.0f32, axis_y: 1.0f32, strength: 10.0f32, radius: 10.0f32, inward_pull: 2.0f32 },
+	]
+	vfx.apply_force_fields(mut ps, fields, 0.1f32, 3u64)
+	// Per-particle drag reduced vx, and Y-axis vortex around +X produces -Z tangential swirl!
+	assert(ps.vx[0] < 4.0f32)
+	assert(ps.vz[0] < -0.5f32)
+
+	// Curve-evaluated 2D & 3D billboard extraction
+	ps.age[0] = 0.5f32
+	let rw2 = render.RenderWorld.new()
+	let e2 = vfx.extract_particles_2d_with_curves(ps, curves, mut rw2, 8.0f32, 8.0f32)
+	assert(e2 == 4u64)
+	assert(approx_f32(rw2.quads_2d[0].color.g, 0.5f32, 0.01f32))
+	assert(approx_f32(rw2.quads_2d[0].color.b, 1.0f32, 0.01f32))
+
+	let cam = render.Camera3D.default()
+	let rw3 = render.RenderWorld.new()
+	let e3 = vfx.extract_particles_3d(ps, cam, 16.0f32 / 9.0f32, curves, mut rw3)
+	assert(e3 == 4u64 && rw3.quads_2d.len() == 4u64)
+	let bb_mesh = vfx.build_billboards_mesh_3d(ps, cam)
+	assert(bb_mesh.vertices.len() == 16u64 && bb_mesh.indices.len() == 24u64)
+
+	// TrailRibbon geometry & projection
+	let trail = vfx.TrailRibbon.new(1.0f32, 0.1f32)
+	trail.push_point(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.4f32, render.Color.rgb(1.0f32, 0.5f32, 0.0f32))
+	trail.push_point(spatial.Vec3.new(0.02f32, 0.0f32, 0.0f32), 0.4f32, render.Color.rgb(1.0f32, 0.5f32, 0.0f32)) // skipped (< min_dist)
+	trail.push_point(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.4f32, render.Color.rgb(1.0f32, 0.5f32, 0.0f32))
+	trail.push_point(spatial.Vec3.new(2.0f32, 0.5f32, 0.0f32), 0.4f32, render.Color.rgb(1.0f32, 0.5f32, 0.0f32))
+	assert(trail.points.len() == 3u64)
+	let rmesh = trail.build_mesh_3d(cam.eye)
+	assert(rmesh.vertices.len() == 6u64 && rmesh.indices.len() == 12u64)
+	let rw_tr = render.RenderWorld.new()
+	let tr_n = trail.extract_2d(cam, 16.0f32 / 9.0f32, mut rw_tr)
+	assert(tr_n == 2u64 && rw_tr.quads_2d.len() == 2u64)
+	trail.step(1.2f32)
+	assert(trail.points.is_empty())
+
+	// GpuVfxCache compute dispatch pipeline on Gpu.Sim
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let gcache = vfx.GpuVfxCache.init(64u64)?
+		defer vfx.GpuVfxCache.destroy(move gcache)
+		let cnt = gcache.upload(ps)
+		assert(cnt == 4u32)
+		gcache.step_gpu(cnt, 0.016f32)?
+		let bytes = gcache.readback(cnt)?
+		assert(bytes.len() == 4u64 * 48u64)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
