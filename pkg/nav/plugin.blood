@@ -1,0 +1,278 @@
+namespace nav;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` for `pkg/nav` (`caps: []`, Wasm-clean Serial)
+// Steps deterministic ORCA crowd avoidance under `CrowdAvoidKern.Serial`,
+// exposes NavMesh corridor overlays, and provides a draggable `nav_goal` handle.
+// ---------------------------------------------------------------------------
+
+pub struct nav.NavPlugin {
+	pub mesh: nav.NavMesh
+	pub agents: nav.NavAgent.Columns
+	pub obstacles: Vec<nav.DynamicObstacle> = []
+	pub show_corridors: bool = true
+	pub goal_handle_x: f32 = 0.5f32
+	pub goal_handle_y: f32 = 0.5f32
+	pub time_horizon: f32 = 1.5f32
+}
+
+pub fn nav.NavPlugin.new(move mesh: nav.NavMesh) -> nav.NavPlugin {
+	nav.NavPlugin {
+		mesh: move mesh,
+		agents: nav.NavAgent.Columns.new(),
+		obstacles: [],
+		show_corridors: true,
+		goal_handle_x: 0.5f32,
+		goal_handle_y: 0.5f32,
+		time_horizon: 1.5f32,
+	}
+}
+
+priv fn parse_bool_nav(raw: str) -> Option<bool> {
+	try { .Some(std.json.decode<bool>(raw.trim())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn nav_handle_to_world(mesh: nav.NavMesh, nx: f32, ny: f32) -> (f32, f32) {
+	if mesh.polys.is_empty() {
+		return ((nx - 0.5f32) * 20.0f32, (ny - 0.5f32) * 20.0f32)
+	}
+	let has_pt = false
+	let min_x = 0.0f32
+	let max_x = 0.0f32
+	let min_z = 0.0f32
+	let max_z = 0.0f32
+	for pi in 0u64..mesh.polys.len() {
+		let verts = mesh.polys[pi].verts
+		for vi in 0u64..verts.len() {
+			let vx = verts[vi].x
+			let vz = verts[vi].y
+			if !has_pt {
+				min_x = vx
+				max_x = vx
+				min_z = vz
+				max_z = vz
+				has_pt = true
+			} else {
+				if vx < min_x { min_x = vx }
+				if vx > max_x { max_x = vx }
+				if vz < min_z { min_z = vz }
+				if vz > max_z { max_z = vz }
+			}
+		}
+	}
+	let span = std.f32.max(max_x - min_x, max_z - min_z)
+	let cx = (min_x + max_x) * 0.5f32
+	let cz = (min_z + max_z) * 0.5f32
+	let scale = if span > 0.001f32 { span / 0.72f32 } else { 20.0f32 }
+	(cx + (nx - 0.50f32) * scale, cz + (ny - 0.50f32) * scale)
+}
+
+priv fn sync_agent_goals_nav(mut p: nav.NavPlugin, tick: u64) {
+	let (gx, gz) = nav_handle_to_world(p.mesh, p.goal_handle_x, p.goal_handle_y)
+	let n = p.agents.len()
+	for i in 0u64..n {
+		p.agents.goal_x[i] = gx
+		p.agents.goal_z[i] = gz
+	}
+	if n > 0u64 {
+		p.agents.mark_changed(tick)
+	}
+}
+
+impl plugin.Plugin for nav.NavPlugin {
+	fn meta(_p: nav.NavPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.nav",
+			name: "Navigation",
+			version: "0.1",
+			stage_mask: plugin.STAGE_FIXED,
+		}
+	}
+
+	fn init(mut p: nav.NavPlugin, mut ctx: plugin.PluginCtx) {
+		p.mesh.apply_dynamic_obstacles(p.obstacles.view_of())
+		ctx.log("nav:init:${p.mesh.polys.len()}")
+	}
+
+	fn fixed_update(mut p: nav.NavPlugin, mut ctx: plugin.PluginCtx) {
+		if ctx.fixed_dt <= 0.0f32 || p.agents.len() == 0u64 {
+			return ()
+		}
+		nav.update_preferred_velocities(mut p.agents, ctx.fixed_dt, ctx.tick)
+		provide { nav.CrowdAvoidKern.Serial } {
+			nav.step_crowd(mut p.agents, p.time_horizon, ctx.fixed_dt, ctx.tick)
+		}
+	}
+
+	fn update(mut _p: nav.NavPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut _p: nav.NavPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(_p: nav.NavPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: nav.NavPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let poly_n = p.mesh.polys.len()
+		let agent_n = p.agents.len()
+		let obs_n = p.obstacles.len()
+		let overlays = if p.show_corridors {
+			nav.studio_extension(p.mesh, agent_n, obs_n, true).overlays
+		} else {
+			[]
+		}
+		.Some(agent.StudioContribution {
+			id: "bloody.nav",
+			name: "Navigation",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: [
+				agent.StudioWidget.SectionHeader { title: "Navigation & Crowd", meta: "${poly_n} POLYS" },
+				agent.StudioWidget.Toggle { id: "show_corridors", label: "Show Corridors", value: p.show_corridors },
+				agent.StudioWidget.Metric {
+					label: "polys",
+					value: "${poly_n}",
+					status: if poly_n > 0u64 { "ok" } else { "warn" },
+				},
+				agent.StudioWidget.Metric { label: "agents", value: "${agent_n}", status: "info" },
+				agent.StudioWidget.Metric {
+					label: "obstacles",
+					value: "${obs_n}",
+					status: if obs_n > 0u64 { "warn" } else { "ok" },
+				},
+				agent.StudioWidget.Button { id: "clear_obstacles", label: "CLEAR OBSTACLES", accent: "red" },
+				agent.StudioWidget.Button { id: "recompute_paths", label: "RECOMPUTE PATHS", accent: "blue" },
+			],
+			overlays: overlays,
+			handles: [
+				agent.ExtHandle {
+					id: "nav_goal",
+					x: p.goal_handle_x,
+					y: p.goal_handle_y,
+					label: "Nav Goal",
+				},
+			],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: nav.NavPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.HandleDragged { handle_id, nx, ny, .. } => {
+				if handle_id == "nav_goal" {
+					p.goal_handle_x = std.f32.clamp(nx, 0.0f32, 1.0f32)
+					p.goal_handle_y = std.f32.clamp(ny, 0.0f32, 1.0f32)
+					sync_agent_goals_nav(mut p, ctx.tick)
+					ctx.log("nav:goal_dragged")
+					true
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "show_corridors" {
+					if parse_bool_nav(value_json) is .Some(v) {
+						p.show_corridors = v
+						true
+					} else {
+						false
+					}
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "clear_obstacles" {
+					p.obstacles.clear()
+					p.mesh.apply_dynamic_obstacles(p.obstacles.view_of())
+					ctx.log("nav:clear_obstacles")
+					true
+				} else if command_id == "recompute_paths" {
+					p.mesh.apply_dynamic_obstacles(p.obstacles.view_of())
+					sync_agent_goals_nav(mut p, ctx.tick)
+					nav.update_preferred_velocities(mut p.agents, ctx.fixed_dt, ctx.tick)
+					ctx.log("nav:recompute_paths")
+					true
+				} else if command_id == "toggle_corridors" {
+					p.show_corridors = !p.show_corridors
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut p: nav.NavPlugin, mut ctx: plugin.PluginCtx) {
+		p.obstacles.clear()
+		ctx.log("nav:shutdown")
+	}
+}
+
+@derive(plugin.App)
+priv struct NavTestApp {
+	@plugin.App(order: "10")
+	pub nav_mod: nav.NavPlugin
+}
+
+test "NavPlugin lifecycle, Serial ORCA step, nav_goal handle drag, obstacles, and Studio UI" {
+	let blocked: Vec<bool> = [false, false, false, false]
+	let mesh = nav.NavMesh.from_grid(2u64, 2u64, 4.0f32, blocked.view_of())
+	let p = nav.NavPlugin.new(move mesh)
+	let es = ecs.Entities.new()
+	let a0 = es.spawn()
+	p.agents.insert(a0, nav.NavAgent {
+		px: 1.0f32,
+		pz: 1.0f32,
+		max_speed: 4.0f32,
+		goal_x: 7.0f32,
+		goal_z: 7.0f32,
+	}, 0u64)
+	p.obstacles.push(nav.DynamicObstacle { shape: .Circle, x: 4.0f32, z: 4.0f32, radius: 1.0f32, active: true })
+
+	assert(plugin.Plugin.meta(p).id == "bloody.nav")
+	let ctx = plugin.PluginCtx.new(0.1f32)
+	plugin.Plugin.init(mut p, mut ctx)
+	ctx.tick = 1u64
+	plugin.Plugin.fixed_update(mut p, mut ctx)
+	assert(p.agents.px[0] > 1.0f32 && p.agents.pz[0] > 1.0f32)
+
+	// Drag nav_goal handle and verify handle coords and agent goal update
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.HandleDragged { handle_id: "nav_goal", nx: 0.80f32, ny: 0.25f32, dx: 0.3f32, dy: -0.25f32 },
+		mut ctx,
+	))
+	assert(p.goal_handle_x == 0.80f32 && p.goal_handle_y == 0.25f32)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else { assert(false); return () }
+	assert(contrib.id == "bloody.nav")
+	assert(contrib.handles.len() == 1u64 && contrib.handles[0].id == "nav_goal" && contrib.handles[0].x == 0.80f32)
+	assert(!contrib.overlays.is_empty())
+
+	// Clear obstacles command and toggle corridors
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "clear_obstacles", params_json: "{}" }, mut ctx))
+	assert(p.obstacles.is_empty())
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "recompute_paths", params_json: "{}" }, mut ctx))
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "show_corridors", value_json: "false" }, mut ctx))
+	let .Some(contrib_off) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 2u64 }) else { assert(false); return () }
+	assert(contrib_off.overlays.is_empty())
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}
+
+test "NavPlugin integrates with @derive(plugin.App) and AppLoop" {
+	let blocked: Vec<bool> = [false, false, false, false]
+	let mesh = nav.NavMesh.from_grid(2u64, 2u64, 4.0f32, blocked.view_of())
+	let app = NavTestApp { nav_mod: nav.NavPlugin.new(move mesh) }
+	let es = ecs.Entities.new()
+	app.nav_mod.agents.insert(es.spawn(), nav.NavAgent { px: 0.5f32, pz: 0.5f32, goal_x: 6.0f32, goal_z: 6.0f32 }, 0u64)
+
+	let lp = plugin.AppLoop.new(60u32)
+	let rep = lp.startup(mut app)
+	assert(rep.ok)
+	let _ = lp.step_frame(mut app, 2.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	assert(app.nav_mod.agents.px[0] > 0.5f32)
+	lp.sync_studio(app, agent.StudioQuery { tick: lp.ctx.tick })
+	assert(lp.extensions.contributions.len() == 1u64 && lp.extensions.contributions[0].id == "bloody.nav")
+	lp.shutdown(mut app)
+}

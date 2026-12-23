@@ -1,0 +1,398 @@
+namespace physics3d;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` for `pkg/physics3d` (`caps: []`)
+// Drives 3D rigid-body integration, warm-started multi-contact manifolds,
+// island sleeping, and BVH rebuilding with declarative Bloody Studio UI.
+// ---------------------------------------------------------------------------
+
+pub struct physics3d.Physics3DPlugin {
+	pub bodies: physics3d.RigidBody3D.Columns
+	pub manifolds: physics3d.ManifoldCache3D
+	pub hulls: Map<u64, physics3d.ConvexHull3D> = Map.new<u64, physics3d.ConvexHull3D>()
+	pub joints: Vec<physics3d.Joint3D> = []
+	pub bvh: physics3d.BvhTree3D = physics3d.BvhTree3D.new()
+	pub gravity_y: f32 = -9.81f32
+	pub iterations: u32 = 8u32
+	pub enabled: bool = true
+	pub show_bvh: bool = false
+	pub last_islands: u64 = 0u64
+}
+
+pub fn physics3d.Physics3DPlugin.new() -> physics3d.Physics3DPlugin {
+	physics3d.Physics3DPlugin {
+		bodies: physics3d.RigidBody3D.Columns.new(),
+		manifolds: physics3d.ManifoldCache3D.new(),
+		hulls: Map.new<u64, physics3d.ConvexHull3D>(),
+		joints: [],
+		bvh: physics3d.BvhTree3D.new(),
+		gravity_y: -9.81f32,
+		iterations: 8u32,
+		enabled: true,
+		show_bvh: false,
+		last_islands: 0u64,
+	}
+}
+
+priv fn parse_bool_3d(raw: str) -> Option<bool> {
+	try { .Some(std.json.decode<bool>(raw.trim())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn parse_f32_3d(raw: str) -> Option<f32> {
+	try { .Some(std.json.decode<f32>(raw.trim())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn plugin3d_body_aabb(bodies: physics3d.RigidBody3D.Columns, row: u64) -> spatial.Aabb3D {
+	let c = spatial.WorldPos.new(bodies.px[row], bodies.py[row], bodies.pz[row])
+	let sh = bodies.shape[row]
+	if sh == physics3d.SHAPE_SPHERE {
+		let r = bodies.radius[row].to_f64()
+		spatial.Aabb3D.from_center(c, r, r, r)
+	} else if sh == physics3d.SHAPE_CAPSULE {
+		let r = bodies.radius[row].to_f64()
+		let hy = bodies.half_y[row].to_f64() + r
+		spatial.Aabb3D.from_center(c, r, hy, r)
+	} else {
+		spatial.Aabb3D.from_center(
+			c,
+			bodies.half_x[row].to_f64(),
+			bodies.half_y[row].to_f64(),
+			bodies.half_z[row].to_f64(),
+		)
+	}
+}
+
+priv fn rebuild_bvh_3d(mut p: physics3d.Physics3DPlugin) {
+	let n = p.bodies.len()
+	let entries = Vec.with_capacity<spatial.BvhEntry3D>(n)
+	for i in 0u64..n {
+		entries.push(spatial.BvhEntry3D {
+			entity: p.bodies.entities[i],
+			bounds: plugin3d_body_aabb(p.bodies, i),
+		})
+	}
+	p.bvh = physics3d.BvhTree3D.build(entries.view_of())
+}
+
+priv fn wake_all_3d(mut p: physics3d.Physics3DPlugin, tick: u64) {
+	let n = p.bodies.len()
+	for i in 0u64..n {
+		p.bodies.sleeping[i] = false
+		p.bodies.sleep_timer[i] = 0.0f32
+	}
+	if n > 0u64 {
+		p.bodies.mark_changed(tick)
+	}
+}
+
+priv fn build_bvh_overlays_3d(p: physics3d.Physics3DPlugin) -> Vec<agent.ExtOverlay> {
+	let overlays: Vec<agent.ExtOverlay> = []
+	let node_n = p.bvh.node_count()
+	if !p.bvh.empty && node_n > 0u64 {
+		let root_b = p.bvh.nodes[p.bvh.root].bounds
+		let span_x = (root_b.max_x - root_b.min_x).to_f32()
+		let span_z = (root_b.max_z - root_b.min_z).to_f32()
+		let span = std.f32.max(span_x, span_z)
+		let inv = if span > 0.001f32 { 0.72f32 / span } else { 0.0f32 }
+		let cx = ((root_b.min_x + root_b.max_x) * 0.5).to_f32()
+		let cz = ((root_b.min_z + root_b.max_z) * 0.5).to_f32()
+		let cap = if node_n < 24u64 { node_n } else { 24u64 }
+		for i in 0u64..cap {
+			let nd = p.bvh.nodes[i]
+			let b = nd.bounds
+			let nx0 = std.f32.clamp(0.50f32 + (b.min_x.to_f32() - cx) * inv, 0.12f32, 0.88f32)
+			let nx1 = std.f32.clamp(0.50f32 + (b.max_x.to_f32() - cx) * inv, 0.12f32, 0.88f32)
+			let ny0 = std.f32.clamp(0.50f32 + (b.min_z.to_f32() - cz) * inv, 0.12f32, 0.88f32)
+			let ny1 = std.f32.clamp(0.50f32 + (b.max_z.to_f32() - cz) * inv, 0.12f32, 0.88f32)
+			overlays.push(agent.ExtOverlay {
+				kind: "box",
+				x0: nx0,
+				y0: ny0,
+				x1: nx1,
+				y1: ny1,
+				label: if i == p.bvh.root { "BVH ROOT" } else if nd.is_leaf { "LEAF ${i}" } else { "NODE ${i}" },
+				r: if nd.is_leaf { 0.98f32 } else { 0.22f32 },
+				g: if nd.is_leaf { 0.72f32 } else { 0.90f32 },
+				b: if nd.is_leaf { 0.20f32 } else { 0.56f32 },
+				a: 0.85f32,
+			})
+		}
+	} else {
+		overlays.push(agent.ExtOverlay {
+			kind: "box",
+			x0: 0.14f32,
+			y0: 0.22f32,
+			x1: 0.84f32,
+			y1: 0.86f32,
+			label: "BVH ROOT",
+			r: 0.22f32,
+			g: 0.90f32,
+			b: 0.56f32,
+			a: 0.85f32,
+		})
+	}
+	overlays.push(agent.ExtOverlay {
+		kind: "badge",
+		x0: 0.03f32,
+		y0: 0.05f32,
+		x1: 0.03f32,
+		y1: 0.05f32,
+		label: "PHYSICS3D BVH: ${node_n} NODES / ${p.last_islands} ISLANDS",
+		r: 0.22f32,
+		g: 0.90f32,
+		b: 0.56f32,
+		a: 0.95f32,
+	})
+	overlays
+}
+
+impl plugin.Plugin for physics3d.Physics3DPlugin {
+	fn meta(_p: physics3d.Physics3DPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.physics3d",
+			name: "Physics 3D",
+			version: "0.1",
+			stage_mask: plugin.STAGE_FIXED,
+		}
+	}
+
+	fn init(mut p: physics3d.Physics3DPlugin, mut ctx: plugin.PluginCtx) {
+		rebuild_bvh_3d(mut p)
+		ctx.log("physics3d:init")
+	}
+
+	fn fixed_update(mut p: physics3d.Physics3DPlugin, mut ctx: plugin.PluginCtx) {
+		if !p.enabled || ctx.fixed_dt <= 0.0f32 {
+			return ()
+		}
+		physics3d.integrate_rigid_bodies_3d(mut p.bodies, 0.0f32, p.gravity_y, 0.0f32, ctx.fixed_dt, ctx.tick)
+		let _ = physics3d.solve_manifolds_warm_3d(
+			mut p.bodies,
+			mut p.manifolds,
+			p.hulls,
+			p.joints.view_of(),
+			ctx.fixed_dt,
+			p.iterations,
+			ctx.tick,
+		)
+		let islands = physics3d.build_and_sleep_islands_3d(
+			mut p.bodies,
+			p.manifolds,
+			p.joints.view_of(),
+			0.05f32,
+			0.05f32,
+			0.5f32,
+			ctx.fixed_dt,
+			ctx.tick,
+		)
+		p.last_islands = islands.len()
+	}
+
+	fn update(mut _p: physics3d.Physics3DPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut _p: physics3d.Physics3DPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(_p: physics3d.Physics3DPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: physics3d.Physics3DPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let overlays = if p.show_bvh {
+			build_bvh_overlays_3d(p)
+		} else {
+			[]
+		}
+		.Some(agent.StudioContribution {
+			id: "bloody.physics3d",
+			name: "Physics 3D",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: [
+				agent.StudioWidget.SectionHeader {
+					title: "Physics 3D Solver",
+					meta: if p.enabled { "RUNNING" } else { "PAUSED" },
+				},
+				agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+				agent.StudioWidget.Toggle { id: "show_bvh", label: "Show BVH", value: p.show_bvh },
+				agent.StudioWidget.Slider {
+					id: "gravity_y",
+					label: "Gravity Y",
+					value: p.gravity_y,
+					min: -50.0f32,
+					max: 50.0f32,
+					step: 0.5f32,
+				},
+				agent.StudioWidget.Slider {
+					id: "iterations",
+					label: "Iterations",
+					value: p.iterations.to_f32(),
+					min: 1.0f32,
+					max: 32.0f32,
+					step: 1.0f32,
+				},
+				agent.StudioWidget.Metric { label: "bodies", value: "${p.bodies.len()}", status: "info" },
+				agent.StudioWidget.Metric {
+					label: "manifolds",
+					value: "${p.manifolds.len()}",
+					status: if p.manifolds.len() > 0u64 { "ok" } else { "info" },
+				},
+				agent.StudioWidget.Metric { label: "islands", value: "${p.last_islands}", status: "info" },
+				agent.StudioWidget.Button { id: "wake_all", label: "WAKE ALL", accent: "amber" },
+				agent.StudioWidget.Button { id: "rebuild_bvh", label: "REBUILD BVH", accent: "blue" },
+			],
+			overlays: overlays,
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: physics3d.Physics3DPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					if parse_bool_3d(value_json) is .Some(v) {
+						p.enabled = v
+						ctx.log("physics3d:enabled=${v}")
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "show_bvh" {
+					if parse_bool_3d(value_json) is .Some(v) {
+						p.show_bvh = v
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "gravity_y" {
+					if parse_f32_3d(value_json) is .Some(v) {
+						p.gravity_y = std.f32.clamp(v, -50.0f32, 50.0f32)
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "iterations" {
+					if parse_f32_3d(value_json) is .Some(v) {
+						let clamped = std.f32.clamp(v, 1.0f32, 32.0f32)
+						p.iterations = clamped.to_u32()
+						true
+					} else {
+						false
+					}
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "wake_all" {
+					wake_all_3d(mut p, ctx.tick)
+					ctx.log("physics3d:wake_all")
+					true
+				} else if command_id == "rebuild_bvh" {
+					rebuild_bvh_3d(mut p)
+					ctx.log("physics3d:rebuild_bvh:${p.bvh.node_count()}")
+					true
+				} else if command_id == "toggle_bvh" {
+					p.show_bvh = !p.show_bvh
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut p: physics3d.Physics3DPlugin, mut ctx: plugin.PluginCtx) {
+		p.manifolds = physics3d.ManifoldCache3D.new()
+		p.bvh = physics3d.BvhTree3D.new()
+		p.last_islands = 0u64
+		ctx.log("physics3d:shutdown")
+	}
+}
+
+@derive(plugin.App)
+priv struct Physics3DTestApp {
+	@plugin.App(order: "10")
+	pub phys3d: physics3d.Physics3DPlugin
+}
+
+test "Physics3DPlugin lifecycle, manifolds, islands, BVH rebuild, Studio widgets, and events" {
+	let p = physics3d.Physics3DPlugin.new()
+	let es = ecs.Entities.new()
+	let ground = es.spawn()
+	let cube = es.spawn()
+
+	p.bodies.insert(ground, physics3d.RigidBody3D {
+		px: 0.0,
+		py: -0.5,
+		pz: 0.0,
+		half_x: 10.0f32,
+		half_y: 0.5f32,
+		half_z: 10.0f32,
+		inv_mass: 0.0f32,
+		inv_ix: 0.0f32,
+		inv_iy: 0.0f32,
+		inv_iz: 0.0f32,
+		is_static: true,
+		shape: physics3d.SHAPE_BOX,
+	}, 0u64)
+	let (bix, biy, biz) = physics3d.RigidBody3D.box_inv_inertia(1.0f32, 0.5f32, 0.5f32, 0.5f32)
+	p.bodies.insert(cube, physics3d.RigidBody3D {
+		px: 0.25,
+		py: 0.45,
+		pz: 0.0,
+		half_x: 0.5f32,
+		half_y: 0.5f32,
+		half_z: 0.5f32,
+		inv_mass: 1.0f32,
+		inv_ix: bix,
+		inv_iy: biy,
+		inv_iz: biz,
+		is_static: false,
+		shape: physics3d.SHAPE_OBB,
+	}, 0u64)
+
+	assert(plugin.Plugin.meta(p).id == "bloody.physics3d")
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+	assert(!p.bvh.empty)
+
+	ctx.tick = 1u64
+	plugin.Plugin.fixed_update(mut p, mut ctx)
+	assert(p.manifolds.len() >= 1u64)
+	assert(p.last_islands == 1u64)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "show_bvh", value_json: "true" }, mut ctx))
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "gravity_y", value_json: "-20.0" }, mut ctx))
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "iterations", value_json: "16" }, mut ctx))
+	assert(p.show_bvh && p.gravity_y == -20.0f32 && p.iterations == 16u32)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "rebuild_bvh", params_json: "{}" }, mut ctx))
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else { assert(false); return () }
+	assert(contrib.id == "bloody.physics3d")
+	assert(contrib.slot == agent.StudioSlot.DockPanel { dock: "right" })
+	assert(!contrib.overlays.is_empty())
+
+	p.bodies.sleeping[1] = true
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "wake_all", params_json: "{}" }, mut ctx))
+	assert(!p.bodies.sleeping[1])
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+	assert(p.bvh.empty && p.last_islands == 0u64)
+}
+
+test "Physics3DPlugin integrates with @derive(plugin.App) and AppLoop" {
+	let app = Physics3DTestApp { phys3d: physics3d.Physics3DPlugin.new() }
+	let es = ecs.Entities.new()
+	let b = es.spawn()
+	app.phys3d.bodies.insert(b, physics3d.RigidBody3D { px: 0.0, py: 5.0, pz: 0.0, inv_mass: 1.0f32 }, 0u64)
+
+	let lp = plugin.AppLoop.new(60u32)
+	let rep = lp.startup(mut app)
+	assert(rep.ok)
+	let steps = lp.step_frame(mut app, 2.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	assert(steps == 2u32)
+	assert(app.phys3d.bodies.py[0] < 5.0)
+	lp.sync_studio(app, agent.StudioQuery { tick: lp.ctx.tick })
+	assert(lp.extensions.contributions.len() == 1u64 && lp.extensions.contributions[0].id == "bloody.physics3d")
+	lp.shutdown(mut app)
+}

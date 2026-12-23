@@ -1,0 +1,379 @@
+namespace physics2d;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` for `pkg/physics2d` (`caps: []`)
+// Drives 2D rigid-body integration, persistent warm-started manifolds, and
+// island sleeping while exposing declarative Bloody Studio controls & overlays.
+// ---------------------------------------------------------------------------
+
+pub struct physics2d.Physics2DPlugin {
+	pub bodies: physics2d.RigidBody2D.Columns
+	pub manifolds: physics2d.ManifoldCache2D
+	pub polys: Map<u64, physics2d.ConvexPoly2D> = Map.new<u64, physics2d.ConvexPoly2D>()
+	pub joints: Vec<physics2d.Joint2D> = []
+	pub gravity_y: f32 = -9.81f32
+	pub iterations: u32 = 8u32
+	pub enabled: bool = true
+	pub show_bounds: bool = false
+	pub last_contacts: u64 = 0u64
+}
+
+pub fn physics2d.Physics2DPlugin.new() -> physics2d.Physics2DPlugin {
+	physics2d.Physics2DPlugin {
+		bodies: physics2d.RigidBody2D.Columns.new(),
+		manifolds: physics2d.ManifoldCache2D.new(),
+		polys: Map.new<u64, physics2d.ConvexPoly2D>(),
+		joints: [],
+		gravity_y: -9.81f32,
+		iterations: 8u32,
+		enabled: true,
+		show_bounds: false,
+		last_contacts: 0u64,
+	}
+}
+
+priv fn parse_bool_2d(raw: str) -> Option<bool> {
+	try { .Some(std.json.decode<bool>(raw.trim())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn parse_f32_2d(raw: str) -> Option<f32> {
+	try { .Some(std.json.decode<f32>(raw.trim())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn step_physics_2d(mut p: physics2d.Physics2DPlugin, dt: f32, tick: u64) {
+	if dt <= 0.0f32 {
+		return ()
+	}
+	physics2d.integrate_rigid_2d(mut p.bodies, 0.0f32, p.gravity_y, dt, tick)
+	let contacts = physics2d.solve_manifolds_warm_2d(
+		mut p.bodies,
+		mut p.manifolds,
+		p.polys,
+		p.joints.view_of(),
+		dt,
+		p.iterations,
+		tick,
+	)
+	p.last_contacts = contacts.len()
+	let _ = physics2d.build_and_sleep_islands_2d(
+		mut p.bodies,
+		p.manifolds,
+		p.joints.view_of(),
+		0.05f32,
+		0.05f32,
+		0.5f32,
+		dt,
+		tick,
+	)
+}
+
+priv fn wake_all_2d(mut p: physics2d.Physics2DPlugin, tick: u64) {
+	let n = p.bodies.len()
+	for i in 0u64..n {
+		p.bodies.sleeping[i] = false
+		p.bodies.sleep_timer[i] = 0.0f32
+	}
+	if n > 0u64 {
+		p.bodies.mark_changed(tick)
+	}
+}
+
+priv fn build_bounds_overlays_2d(p: physics2d.Physics2DPlugin) -> Vec<agent.ExtOverlay> {
+	let overlays: Vec<agent.ExtOverlay> = []
+	let n = p.bodies.len()
+	if n > 0u64 {
+		let min_x = p.bodies.x[0] - p.bodies.half_w[0]
+		let max_x = p.bodies.x[0] + p.bodies.half_w[0]
+		let min_y = p.bodies.y[0] - p.bodies.half_h[0]
+		let max_y = p.bodies.y[0] + p.bodies.half_h[0]
+		for i in 1u64..n {
+			let hw = std.f32.max(p.bodies.half_w[i], p.bodies.radius[i])
+			let hh = std.f32.max(p.bodies.half_h[i], p.bodies.radius[i])
+			let x0 = p.bodies.x[i] - hw
+			let x1 = p.bodies.x[i] + hw
+			let y0 = p.bodies.y[i] - hh
+			let y1 = p.bodies.y[i] + hh
+			if x0 < min_x { min_x = x0 }
+			if x1 > max_x { max_x = x1 }
+			if y0 < min_y { min_y = y0 }
+			if y1 > max_y { max_y = y1 }
+		}
+		let span = std.f32.max(max_x - min_x, max_y - min_y)
+		let inv_scale = if span > 0.001f32 { 0.70f32 / span } else { 0.0f32 }
+		let cx = (min_x + max_x) * 0.5f32
+		let cy = (min_y + max_y) * 0.5f32
+		let cap = if n < 32u64 { n } else { 32u64 }
+		for i in 0u64..cap {
+			let hw = std.f32.max(p.bodies.half_w[i], p.bodies.radius[i])
+			let hh = std.f32.max(p.bodies.half_h[i], p.bodies.radius[i])
+			let nx0 = std.f32.clamp(0.50f32 + ((p.bodies.x[i] - hw) - cx) * inv_scale, 0.12f32, 0.88f32)
+			let nx1 = std.f32.clamp(0.50f32 + ((p.bodies.x[i] + hw) - cx) * inv_scale, 0.12f32, 0.88f32)
+			let ny0 = std.f32.clamp(0.50f32 - ((p.bodies.y[i] + hh) - cy) * inv_scale, 0.12f32, 0.88f32)
+			let ny1 = std.f32.clamp(0.50f32 - ((p.bodies.y[i] - hh) - cy) * inv_scale, 0.12f32, 0.88f32)
+			let is_sleep = p.bodies.sleeping[i]
+			let is_static = p.bodies.inv_mass[i] <= 0.0f32
+			overlays.push(agent.ExtOverlay {
+				kind: "box",
+				x0: nx0,
+				y0: ny0,
+				x1: nx1,
+				y1: ny1,
+				label: if is_static { "STATIC ${i}" } else if is_sleep { "SLEEP ${i}" } else { "BODY ${i}" },
+				r: if is_static { 0.45f32 } else if is_sleep { 0.96f32 } else { 0.24f32 },
+				g: if is_static { 0.68f32 } else if is_sleep { 0.72f32 } else { 0.90f32 },
+				b: if is_static { 0.96f32 } else if is_sleep { 0.22f32 } else { 0.54f32 },
+				a: 0.86f32,
+			})
+		}
+	} else {
+		overlays.push(agent.ExtOverlay {
+			kind: "box",
+			x0: 0.18f32,
+			y0: 0.20f32,
+			x1: 0.82f32,
+			y1: 0.84f32,
+			label: "PHYSICS2D BOUNDS",
+			r: 0.24f32,
+			g: 0.90f32,
+			b: 0.54f32,
+			a: 0.80f32,
+		})
+	}
+	overlays.push(agent.ExtOverlay {
+		kind: "badge",
+		x0: 0.03f32,
+		y0: 0.05f32,
+		x1: 0.03f32,
+		y1: 0.05f32,
+		label: "PHYSICS2D: ${n} BODIES / ${p.last_contacts} CONTACTS",
+		r: 0.24f32,
+		g: 0.90f32,
+		b: 0.54f32,
+		a: 0.95f32,
+	})
+	overlays
+}
+
+impl plugin.Plugin for physics2d.Physics2DPlugin {
+	fn meta(_p: physics2d.Physics2DPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.physics2d",
+			name: "Physics 2D",
+			version: "0.1",
+			stage_mask: plugin.STAGE_FIXED,
+		}
+	}
+
+	fn init(mut _p: physics2d.Physics2DPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("physics2d:init")
+	}
+
+	fn fixed_update(mut p: physics2d.Physics2DPlugin, mut ctx: plugin.PluginCtx) {
+		if p.enabled {
+			step_physics_2d(mut p, ctx.fixed_dt, ctx.tick)
+		}
+	}
+
+	fn update(mut _p: physics2d.Physics2DPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut _p: physics2d.Physics2DPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(_p: physics2d.Physics2DPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: physics2d.Physics2DPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let overlays = if p.show_bounds {
+			build_bounds_overlays_2d(p)
+		} else {
+			[]
+		}
+		.Some(agent.StudioContribution {
+			id: "bloody.physics2d",
+			name: "Physics 2D",
+			version: "0.1",
+			slot: agent.StudioSlot.InspectorSection { component_table: "bodies" },
+			widgets: [
+				agent.StudioWidget.SectionHeader {
+					title: "Physics 2D Solver",
+					meta: if p.enabled { "RUNNING" } else { "PAUSED" },
+				},
+				agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+				agent.StudioWidget.Toggle { id: "show_bounds", label: "Show Bounds", value: p.show_bounds },
+				agent.StudioWidget.Slider {
+					id: "gravity_y",
+					label: "Gravity Y",
+					value: p.gravity_y,
+					min: -50.0f32,
+					max: 50.0f32,
+					step: 0.5f32,
+				},
+				agent.StudioWidget.Slider {
+					id: "iterations",
+					label: "Iterations",
+					value: p.iterations.to_f32(),
+					min: 1.0f32,
+					max: 32.0f32,
+					step: 1.0f32,
+				},
+				agent.StudioWidget.Metric { label: "bodies", value: "${p.bodies.len()}", status: "info" },
+				agent.StudioWidget.Metric {
+					label: "contacts",
+					value: "${p.last_contacts}",
+					status: if p.last_contacts > 0u64 { "ok" } else { "info" },
+				},
+				agent.StudioWidget.Button { id: "wake_all", label: "WAKE ALL", accent: "amber" },
+				agent.StudioWidget.Button { id: "step_once", label: "STEP ONCE", accent: "blue" },
+			],
+			overlays: overlays,
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: physics2d.Physics2DPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					if parse_bool_2d(value_json) is .Some(v) {
+						p.enabled = v
+						ctx.log("physics2d:enabled=${v}")
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "show_bounds" {
+					if parse_bool_2d(value_json) is .Some(v) {
+						p.show_bounds = v
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "gravity_y" {
+					if parse_f32_2d(value_json) is .Some(v) {
+						p.gravity_y = std.f32.clamp(v, -50.0f32, 50.0f32)
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "iterations" {
+					if parse_f32_2d(value_json) is .Some(v) {
+						let clamped = std.f32.clamp(v, 1.0f32, 32.0f32)
+						p.iterations = clamped.to_u32()
+						true
+					} else {
+						false
+					}
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "wake_all" {
+					wake_all_2d(mut p, ctx.tick)
+					ctx.log("physics2d:wake_all")
+					true
+				} else if command_id == "step_once" {
+					step_physics_2d(mut p, ctx.fixed_dt, ctx.tick)
+					ctx.log("physics2d:step_once")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut p: physics2d.Physics2DPlugin, mut ctx: plugin.PluginCtx) {
+		p.manifolds = physics2d.ManifoldCache2D.new()
+		p.last_contacts = 0u64
+		ctx.log("physics2d:shutdown")
+	}
+}
+
+@derive(plugin.App)
+priv struct Physics2DTestApp {
+	@plugin.App(order: "10")
+	pub phys: physics2d.Physics2DPlugin
+}
+
+test "Physics2DPlugin lifecycle, warm manifold step, Studio widgets, overlays, and events" {
+	let p = physics2d.Physics2DPlugin.new()
+	let es = ecs.Entities.new()
+	let floor_e = es.spawn()
+	let box_e = es.spawn()
+
+	// Static floor at y = 0 (top at y = 0.5)
+	p.bodies.insert(floor_e, physics2d.RigidBody2D {
+		x: 0.0f32,
+		y: 0.0f32,
+		half_w: 10.0f32,
+		half_h: 0.5f32,
+		inv_mass: 0.0f32,
+		inv_inertia: 0.0f32,
+		shape_kind: physics2d.SHAPE2D_AABB,
+	}, 0u64)
+	// Dynamic box overlapping floor slightly so manifold contact occurs
+	p.bodies.insert(box_e, physics2d.RigidBody2D {
+		x: 0.0f32,
+		y: 0.95f32,
+		half_w: 0.5f32,
+		half_h: 0.5f32,
+		inv_mass: 1.0f32,
+		inv_inertia: physics2d.RigidBody2D.box_inv_inertia(1.0f32, 0.5f32, 0.5f32),
+		shape_kind: physics2d.SHAPE2D_AABB,
+	}, 0u64)
+
+	let meta = plugin.Plugin.meta(p)
+	assert(meta.id == "bloody.physics2d")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+	assert(!ctx.logs.is_empty() && ctx.logs[0] == "physics2d:init")
+
+	ctx.tick = 1u64
+	plugin.Plugin.fixed_update(mut p, mut ctx)
+	assert(p.last_contacts >= 1u64)
+
+	// Toggle show_bounds, adjust gravity_y and iterations, and test commands
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "show_bounds", value_json: "true" }, mut ctx))
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "gravity_y", value_json: "-15.0" }, mut ctx))
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "iterations", value_json: "12" }, mut ctx))
+	assert(p.show_bounds && p.gravity_y == -15.0f32 && p.iterations == 12u32)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else { assert(false); return () }
+	assert(contrib.id == "bloody.physics2d")
+	assert(contrib.slot == agent.StudioSlot.InspectorSection { component_table: "bodies" })
+	assert(contrib.overlays.len() == 3u64)
+
+	// Put body to sleep then wake via command
+	p.bodies.sleeping[1] = true
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "wake_all", params_json: "{}" }, mut ctx))
+	assert(!p.bodies.sleeping[1])
+
+	// Disable automatic stepping and invoke step_once command
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "enabled", value_json: "false" }, mut ctx))
+	assert(!p.enabled)
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "step_once", params_json: "{}" }, mut ctx))
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+	assert(p.manifolds.len() == 0u64 && p.last_contacts == 0u64)
+}
+
+test "Physics2DPlugin integrates with @derive(plugin.App) and AppLoop" {
+	let app = Physics2DTestApp { phys: physics2d.Physics2DPlugin.new() }
+	let es = ecs.Entities.new()
+	let b = es.spawn()
+	app.phys.bodies.insert(b, physics2d.RigidBody2D { x: 0.0f32, y: 10.0f32, inv_mass: 1.0f32 }, 0u64)
+
+	let lp = plugin.AppLoop.new(60u32)
+	let rep = lp.startup(mut app)
+	assert(rep.ok)
+
+	let steps = lp.step_frame(mut app, 2.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	assert(steps == 2u32)
+	assert(app.phys.bodies.y[0] < 10.0f32)
+
+	lp.sync_studio(app, agent.StudioQuery { tick: lp.ctx.tick })
+	assert(lp.extensions.contributions.len() == 1u64 && lp.extensions.contributions[0].id == "bloody.physics2d")
+	lp.shutdown(mut app)
+}

@@ -1,0 +1,421 @@
+namespace world_stream;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` for `pkg/world_stream` (`caps: []`)
+// Manages spatial World Partition cell streaming, budgets, cell grid overlays,
+// and an interactive draggable `stream_focus` Studio handle.
+// ---------------------------------------------------------------------------
+
+pub struct world_stream.WorldStreamPlugin {
+	pub partition: world_stream.WorldPartition
+	pub focus_x: f64 = 0.0
+	pub focus_z: f64 = 0.0
+	pub show_grid: bool = true
+	pub auto_stream: bool = true
+	pub handle_x: f32 = 0.5f32
+	pub handle_y: f32 = 0.5f32
+	pub last_synced_tick: u64 = 0u64
+}
+
+pub fn world_stream.WorldStreamPlugin.new(
+	cell_size: f64,
+	load_radius: i32,
+	hlod_radius: i32,
+) -> world_stream.WorldStreamPlugin {
+	world_stream.WorldStreamPlugin {
+		partition: world_stream.WorldPartition.new(cell_size, load_radius, hlod_radius, 1u64),
+		focus_x: 0.0,
+		focus_z: 0.0,
+		show_grid: true,
+		auto_stream: true,
+		handle_x: 0.5f32,
+		handle_y: 0.5f32,
+		last_synced_tick: 0u64,
+	}
+}
+
+priv fn parse_bool_ws(raw: str) -> Option<bool> {
+	try { .Some(std.json.decode<bool>(raw.trim())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn parse_f32_ws(raw: str) -> Option<f32> {
+	try { .Some(std.json.decode<f32>(raw.trim())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn count_partition_records(part: world_stream.WorldPartition) -> u64 {
+	let keys = part.records.keys_view()
+	let total: u64 = 0u64
+	for i in 0u64..keys.len() {
+		if part.records.get_view(keys[i]) is .Some(recs) {
+			total += recs.len()
+		}
+	}
+	total
+}
+
+priv fn sync_partition_state(mut p: world_stream.WorldStreamPlugin, respect_budgets: bool, tick: u64) {
+	let sources: Vec<spatial.WorldPos> = [spatial.WorldPos.new(p.focus_x, 0.0, p.focus_z)]
+	let candidate_set = Set.new<world_stream.CellCoord>()
+	let rkeys = p.partition.records.keys_view()
+	for i in 0u64..rkeys.len() {
+		let _ = candidate_set.insert(world_stream.base_cell(rkeys[i]))
+	}
+	let lkeys = p.partition.loaded_cells.items_view()
+	for i in 0u64..lkeys.len() {
+		let _ = candidate_set.insert(world_stream.base_cell(lkeys[i]))
+	}
+	let hkeys = p.partition.hlod_cells.items_view()
+	for i in 0u64..hkeys.len() {
+		let _ = candidate_set.insert(world_stream.base_cell(hkeys[i]))
+	}
+
+	p.partition.pending_spawns.clear()
+	p.partition.pending_despawns.clear()
+
+	let candidates = candidate_set.items_view()
+	let spawned_cells: u64 = 0u64
+	let despawned_cells: u64 = 0u64
+	for i in 0u64..candidates.len() {
+		let base = candidates[i]
+		let want = world_stream.desired_cell_state(
+			base,
+			p.partition.cell_size,
+			p.partition.load_radius,
+			p.partition.hlod_radius,
+			p.partition.active_layers,
+			sources.view_of(),
+		)
+		let cur = p.partition.cell_state(base)
+		if cur == want {
+			continue
+		}
+		if respect_budgets && p.partition.max_despawns_per_tick > 0u64 && want == world_stream.CellState.Unloaded {
+			if despawned_cells >= p.partition.max_despawns_per_tick {
+				p.partition.pending_despawns.push(base)
+				continue
+			}
+		}
+		if respect_budgets && p.partition.max_spawns_per_tick > 0u64 && want == world_stream.CellState.Loaded {
+			if spawned_cells >= p.partition.max_spawns_per_tick {
+				p.partition.pending_spawns.push(base)
+				continue
+			}
+		}
+
+		let _ = p.partition.loaded_cells.remove(base)
+		let _ = p.partition.hlod_cells.remove(base)
+		let _ = p.partition.cell_hlod_level.remove(base)
+		match want {
+			world_stream.CellState.Loaded => {
+				let _ = p.partition.loaded_cells.insert(base)
+				spawned_cells += 1u64
+			}
+			world_stream.CellState.Hlod => {
+				let _ = p.partition.hlod_cells.insert(base)
+				p.partition.cell_hlod_level.insert(base, 1u8)
+			}
+			world_stream.CellState.Unloaded => {
+				despawned_cells += 1u64
+			}
+		}
+	}
+	p.last_synced_tick = tick
+}
+
+impl plugin.Plugin for world_stream.WorldStreamPlugin {
+	fn meta(_p: world_stream.WorldStreamPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.world_stream",
+			name: "World Partition",
+			version: "0.1",
+			stage_mask: plugin.STAGE_FIXED,
+		}
+	}
+
+	fn init(mut p: world_stream.WorldStreamPlugin, mut ctx: plugin.PluginCtx) {
+		if p.auto_stream {
+			sync_partition_state(mut p, true, ctx.tick)
+		}
+		ctx.log("world_stream:init")
+	}
+
+	fn fixed_update(mut p: world_stream.WorldStreamPlugin, mut ctx: plugin.PluginCtx) {
+		if p.auto_stream {
+			sync_partition_state(mut p, true, ctx.tick)
+		}
+	}
+
+	fn update(mut _p: world_stream.WorldStreamPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut _p: world_stream.WorldStreamPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(_p: world_stream.WorldStreamPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: world_stream.WorldStreamPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let loaded_n = p.partition.loaded_cells.len()
+		let hlod_n = p.partition.hlod_cells.len()
+		let rec_n = count_partition_records(p.partition)
+		let overlays = if p.show_grid {
+			world_stream.studio_extension(p.partition, true).overlays
+		} else {
+			[]
+		}
+		.Some(agent.StudioContribution {
+			id: "bloody.world_stream",
+			name: "World Partition",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: [
+				agent.StudioWidget.SectionHeader {
+					title: "World Partition",
+					meta: if p.auto_stream { "AUTO STREAM" } else { "MANUAL" },
+				},
+				agent.StudioWidget.Toggle { id: "auto_stream", label: "Auto Stream", value: p.auto_stream },
+				agent.StudioWidget.Toggle { id: "show_grid", label: "Show Grid", value: p.show_grid },
+				agent.StudioWidget.Slider {
+					id: "load_radius",
+					label: "Load Radius",
+					value: p.partition.load_radius.to_f32(),
+					min: 0.0f32,
+					max: 16.0f32,
+					step: 1.0f32,
+				},
+				agent.StudioWidget.Metric { label: "loaded_cells", value: "${loaded_n}", status: "ok" },
+				agent.StudioWidget.Metric { label: "hlod_cells", value: "${hlod_n}", status: "info" },
+				agent.StudioWidget.Metric { label: "records", value: "${rec_n}", status: "info" },
+				agent.StudioWidget.Button { id: "flush_budgets", label: "FLUSH BUDGETS", accent: "green" },
+			],
+			overlays: overlays,
+			handles: [
+				agent.ExtHandle {
+					id: "stream_focus",
+					x: p.handle_x,
+					y: p.handle_y,
+					label: "Stream Focus",
+				},
+			],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: world_stream.WorldStreamPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.HandleDragged { handle_id, nx, ny, .. } => {
+				if handle_id == "stream_focus" {
+					let cx = std.f32.clamp(nx, 0.0f32, 1.0f32)
+					let cy = std.f32.clamp(ny, 0.0f32, 1.0f32)
+					p.handle_x = cx
+					p.handle_y = cy
+					let radius_cells = if p.partition.hlod_radius > 0i32 { p.partition.hlod_radius.to_f64() + 1.0 } else { 2.0 }
+					let span = p.partition.cell_size * radius_cells * 2.0
+					p.focus_x = (cx.to_f64() - 0.5) * span
+					p.focus_z = (cy.to_f64() - 0.5) * span
+					ctx.log("world_stream:focus_dragged")
+					true
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "auto_stream" {
+					if parse_bool_ws(value_json) is .Some(v) {
+						p.auto_stream = v
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "show_grid" {
+					if parse_bool_ws(value_json) is .Some(v) {
+						p.show_grid = v
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "load_radius" {
+					if parse_f32_ws(value_json) is .Some(v) {
+						let r = std.f32.clamp(v, 0.0f32, 16.0f32).to_i32()
+						p.partition.load_radius = r
+						if p.partition.hlod_radius < r {
+							p.partition.hlod_radius = r
+						}
+						true
+					} else {
+						false
+					}
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "flush_budgets" {
+					sync_partition_state(mut p, false, ctx.tick)
+					ctx.log("world_stream:flush_budgets")
+					true
+				} else if command_id == "toggle_cells" {
+					p.show_grid = !p.show_grid
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut p: world_stream.WorldStreamPlugin, mut ctx: plugin.PluginCtx) {
+		p.partition.pending_spawns.clear()
+		p.partition.pending_despawns.clear()
+		ctx.log("world_stream:shutdown")
+	}
+}
+
+test "WorldStreamPlugin lifecycle, focus handle drag, load_radius slider, budget flush, and overlays" {
+	let p = world_stream.WorldStreamPlugin.new(128.0, 1i32, 2i32)
+	p.partition.set_budgets(1u64, 1u64)
+	p.partition.register_record(world_stream.EntityRecord {
+		guid: "cell-0-0",
+		cell: world_stream.CellCoord { cx: 0i32, cy: 0i32, cz: 0i32 },
+		rows: [],
+	})
+	p.partition.register_record(world_stream.EntityRecord {
+		guid: "cell-1-0",
+		cell: world_stream.CellCoord { cx: 1i32, cy: 0i32, cz: 0i32 },
+		rows: [],
+	})
+	p.partition.register_record(world_stream.EntityRecord {
+		guid: "cell-2-0",
+		cell: world_stream.CellCoord { cx: 2i32, cy: 0i32, cz: 0i32 },
+		rows: [],
+	})
+
+	assert(plugin.Plugin.meta(p).id == "bloody.world_stream")
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+	assert(p.partition.loaded_cells.len() == 1u64)
+	assert(p.partition.pending_spawns.len() == 1u64)
+
+	// Flush budgets loads all in-radius cells immediately
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "flush_budgets", params_json: "{}" }, mut ctx))
+	assert(p.partition.loaded_cells.len() == 2u64)
+	assert(p.partition.hlod_cells.len() == 1u64)
+	assert(p.partition.pending_spawns.is_empty())
+
+	// Drag stream_focus handle and change load_radius / toggles
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.HandleDragged { handle_id: "stream_focus", nx: 0.75f32, ny: 0.25f32, dx: 0.25f32, dy: -0.25f32 },
+		mut ctx,
+	))
+	assert(p.handle_x == 0.75f32 && p.handle_y == 0.25f32)
+	assert(p.focus_x > 0.0 && p.focus_z < 0.0)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "load_radius", value_json: "3" }, mut ctx))
+	assert(p.partition.load_radius == 3i32 && p.partition.hlod_radius == 3i32)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else { assert(false); return () }
+	assert(contrib.id == "bloody.world_stream")
+	assert(contrib.slot == agent.StudioSlot.DockPanel { dock: "right" })
+	assert(contrib.handles.len() == 1u64 && contrib.handles[0].id == "stream_focus")
+	assert(contrib.overlays.len() == 4u64)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "show_grid", value_json: "false" }, mut ctx))
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "auto_stream", value_json: "false" }, mut ctx))
+	let .Some(contrib_off) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 2u64 }) else { assert(false); return () }
+	assert(contrib_off.overlays.is_empty())
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}
+
+@derive(plugin.App)
+priv struct SimDomainCombinedApp {
+	@plugin.App(order: "10")
+	pub phys2d: physics2d.Physics2DPlugin
+
+	@plugin.App(order: "20")
+	pub phys3d: physics3d.Physics3DPlugin
+
+	@plugin.App(order: "30")
+	pub nav_mod: nav.NavPlugin
+
+	@plugin.App(order: "40")
+	pub gas_mod: gas.GasPlugin
+
+	@plugin.App(order: "50")
+	pub stream: world_stream.WorldStreamPlugin
+}
+
+test "Combined @derive(plugin.App) runs all 5 simulation and world plugins with Studio RPC dispatch" {
+	let blocked: Vec<bool> = [false, false, false, false]
+	let mesh = nav.NavMesh.from_grid(2u64, 2u64, 4.0f32, blocked.view_of())
+	let app = SimDomainCombinedApp {
+		phys2d: physics2d.Physics2DPlugin.new(),
+		phys3d: physics3d.Physics3DPlugin.new(),
+		nav_mod: nav.NavPlugin.new(move mesh),
+		gas_mod: gas.GasPlugin.new(),
+		stream: world_stream.WorldStreamPlugin.new(128.0, 1i32, 2i32),
+	}
+
+	let es = ecs.Entities.new()
+	let e2d = es.spawn()
+	let e3d = es.spawn()
+	let enav = es.spawn()
+	let egas = es.spawn()
+	app.phys2d.bodies.insert(e2d, physics2d.RigidBody2D { x: 0.0f32, y: 10.0f32, inv_mass: 1.0f32 }, 0u64)
+	app.phys3d.bodies.insert(e3d, physics3d.RigidBody3D { px: 0.0, py: 10.0, pz: 0.0, inv_mass: 1.0f32 }, 0u64)
+	app.nav_mod.agents.insert(enav, nav.NavAgent { px: 1.0f32, pz: 1.0f32, goal_x: 6.0f32, goal_z: 6.0f32 }, 0u64)
+	app.gas_mod.attributes.set(egas, gas.Attribute { attr_id: 1u32, base: 100.0f32, current: 100.0f32, min_val: 0.0f32, max_val: 500.0f32 })
+	let _ = gas.apply_effect(mut app.gas_mod.effects, gas.ActiveEffect {
+		target: egas,
+		attr_id: 1u32,
+		op: gas.OP_ADD,
+		magnitude: 15.0f32,
+		remaining_s: 2.0f32,
+	})
+	app.stream.partition.register_record(world_stream.EntityRecord {
+		guid: "origin-cell",
+		cell: world_stream.CellCoord { cx: 0i32, cy: 0i32, cz: 0i32 },
+		rows: [],
+	})
+
+	let lp = plugin.AppLoop.new(60u32)
+	let rep = lp.startup(mut app)
+	assert(rep.ok)
+	assert(rep.resolved_order.len() == 5u64)
+	assert(rep.resolved_order[0] == "bloody.physics2d")
+	assert(rep.resolved_order[1] == "bloody.physics3d")
+	assert(rep.resolved_order[2] == "bloody.nav")
+	assert(rep.resolved_order[3] == "bloody.gas")
+	assert(rep.resolved_order[4] == "bloody.world_stream")
+
+	let steps = lp.step_frame(mut app, 2.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	assert(steps == 2u32)
+	assert(app.phys2d.bodies.y[0] < 10.0f32)
+	assert(app.phys3d.bodies.py[0] < 10.0)
+	assert(app.nav_mod.agents.px[0] > 1.0f32)
+	assert(app.gas_mod.attributes.get_current(egas, 1u32) == .Some(115.0f32))
+	assert(app.stream.partition.loaded_cells.len() == 1u64)
+
+	// Sync all 5 declarative Studio contributions and route typed events over ExtensionRegistry JSON-RPC
+	lp.sync_studio(app, agent.StudioQuery { tick: lp.ctx.tick })
+	assert(lp.extensions.contributions.len() == 5u64)
+
+	let nav_ev = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "bloody.nav",
+		event: agent.StudioEvent.HandleDragged { handle_id: "nav_goal", nx: 0.70f32, ny: 0.30f32, dx: 0.2f32, dy: -0.2f32 },
+	})
+	let .Some(r1) = lp.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.plugin_event", params_json: nav_ev }, 2u64) else { assert(false); return () }
+	assert(r1.ok)
+
+	let ws_ev = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "bloody.world_stream",
+		event: agent.StudioEvent.HandleDragged { handle_id: "stream_focus", nx: 0.65f32, ny: 0.35f32, dx: 0.15f32, dy: -0.15f32 },
+	})
+	let .Some(r2) = lp.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.plugin_event", params_json: ws_ev }, 2u64) else { assert(false); return () }
+	assert(r2.ok)
+
+	let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(2u64), input.HidKeys.empty())
+	assert(app.nav_mod.goal_handle_x == 0.70f32)
+	assert(app.stream.handle_x == 0.65f32)
+
+	lp.shutdown(mut app)
+}

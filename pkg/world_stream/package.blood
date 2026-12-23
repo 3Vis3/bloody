@@ -7,8 +7,15 @@ Package {
 		Dep { name: "spatial" }
 		Dep { name: "assets" }
 		Dep { name: "agent" }
+		Dep { name: "render" }
+		Dep { name: "plugin" }
 	]
 	test_deps: [
 		Dep { name: "verify", source: .Blood }
+		Dep { name: "input" }
+		Dep { name: "physics2d" }
+		Dep { name: "physics3d" }
+		Dep { name: "nav" }
+		Dep { name: "gas" }
 	]
 }
