@@ -7,7 +7,7 @@ priv fn run_rally(ticks: u64) -> pong_sim.World {
 	provide { ecs.IntegrateKern.Serial, audio_api.Audio.Sim(abox) } {
 		for t in 1..=ticks {
 			// Both sides play an exciting rally for visual snapshots
-			let f = pong_sim.ai_input_for(w, t, true, true)
+			let f = pong_sim.ai_input_for(w, t, pong_sim.AiControl.Both)
 			pong_sim.step_tick(mut w, f, 1.0f32 / 60.0f32, t)
 		}
 	}

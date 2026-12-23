@@ -10,14 +10,14 @@ Bloody is a zero-unsafe, agent-first game engine written in [Blood](https://bloo
 
 - **Compile-time SoA ECS.** `@derive(ecs.Columns)` and `@derive(ecs.World)` generate typed contiguous columns, generational entity IDs, 256-bit component masks, O(1) indexed relations, singleton resources (`@ecs.World(kind: "resource")`), and `ecs.Reflect` JSON and binary codecs without `unsafe` or runtime `Any`.
 - **Whole-world value semantics and determinism.** Every `World` clones, compares with NaN-normalizing `ecs.CanonicalEq`, snapshots to JSON or `bind.Pack`, and runs the same code under `Serial`, `Tasks.Deterministic`, and `PoolTasks`.
-- **Linear GPU typestates and swappable layers.** `service Gpu` enforces leak-free resource lifetimes across 14 `linear` handle types, with `Gpu.Sim` for headless tests, `Gpu.Native` over `wgpu-native` v29 (Vulkan and Metal), and a zero-import `Gpu.Wasm` pull ABI for `wasm32-unknown-unknown`.
+- **Linear GPU typestates and swappable layers.** `service Gpu` enforces leak-free resource lifetimes across 14 `linear` handle types, with `Gpu.Sim` for headless tests, `Gpu.Native` over `wgpu-native` v29 (Vulkan, Metal, and D3D12), and a zero-import `Gpu.Wasm` pull ABI supporting both 2D batching and unified 3D, PBR, shadow, and compute WebGPU commands for `wasm32-unknown-unknown`.
 - **64-bit large-world coordinates.** `spatial.WorldPos` stores `f64` coordinates and projects camera-relative `f32` matrices during render extraction.
 - **Unified agent, editor, and module extension protocol.** Coding agents over JSON-RPC 2.0 (`pkg/agent`), the in-process editor (`pkg/editor`), and Bloody Studio (`pkg/studio`) share one transaction log with row-level undo and redo. Any `caps: []` engine module can emit `agent.StudioExtension` descriptors (telemetry metrics, clickable commands, and normalized viewport debug overlays) discovered over `studio.extensions` and executed over `studio.ext_invoke` with zero UI or GPU dependencies in the module.
 - **Formal checks in `blood test`.** Core invariants in `pkg/ecs`, `pkg/assets`, `pkg/net`, and `pkg/world_stream` run `verify.spec` finite model checks alongside unit tests and `@budget(max_heap_allocs: 0)` checks.
 
 ## Package layout
 
-All 32 packages live under `pkg/` and follow a strict split between the lean core, optional `caps: []` domain modules, and thin platform backends.
+All 34 packages live under `pkg/` and follow a strict split between the lean core, optional `caps: []` domain modules, and thin platform backends.
 
 ### Lean core (`caps: []`)
 
@@ -27,9 +27,9 @@ All 32 packages live under `pkg/` and follow a strict split between the lean cor
 | `pkg/spatial` | 64-bit `WorldPos`, `Vec2`/`Vec3`/`Mat4`/`Quat`, `Transform3D`, `SpatialGrid2D`, `Bvh3D`, `FixedClock`, hierarchy propagation. |
 | `pkg/input` | `InputFrame`, `ActionMap`, `InputLog`, 256-key `HidKeys`, `GamepadState`, `ActionScheme` with JSON rebinding. |
 | `pkg/assets` | Blake3 `AssetId`, `Handle<T>`, `AssetStore<T>`, `AssetGraph` DAG (`verify.spec` proved), pure-Blood glTF 2.0/GLB and WAV/PCM codecs, `DataAssetStore<T>`, procedural meshes and textures. |
-| `pkg/gpu_api` | Linear-handle `service Gpu` (`Rgba8Unorm`, `Bgra8Unorm`, `Rgba16Float`, sRGB, `Depth32Float`, `depth_write`, `depth_only`), `Gpu.Sim`, `Gpu.Wasm`. |
+| `pkg/gpu_api` | Linear-handle `service Gpu` (`Rgba8Unorm`, `Bgra8Unorm`, `Rgba16Float`, sRGB, `Depth32Float`, `depth_write`, `depth_only`), `Gpu.Sim`, and `Gpu.Wasm` (legacy 2D and unified 3D/PBR/shadow/compute pull ABI). |
 | `pkg/audio_api` | `service Audio` (`play`, `set_bus_gain`, `set_track`, `upload_clip`, `play_clip`, `set_bus_effect`), `Audio.Sim`, `Audio.Wasm`, 3D spatial attenuation. |
-| `pkg/render` | Data-only `RenderGraph.plan`, persistent `linear struct GpuCache`, `Batch2DCache`, and `TransientPool`, 2D SDF/sprite/TrueType text (`text.blood`), 3D instanced Blinn-Phong, 3-pass GGX PBR + 3x3 PCF shadows + 8 point lights + ACES HDR bloom (`pbr_cache.blood`), DEFLATE PNG encoder, and 2D/3D TUI renderer. |
+| `pkg/render` | Data-only `RenderGraph.plan`, persistent `linear struct GpuCache`, unified `Batch2DCache` (real textures, bind groups, and offscreen render targets across Native, Wasm, and Sim), `TransientPool`, 2D SDF/sprite/TrueType text (`text.blood`), 3D instanced Blinn-Phong, 3-pass GGX PBR + 3x3 PCF shadows + 8 point lights + ACES HDR bloom (`pbr_cache.blood`), DEFLATE PNG encoder, and 2D/3D TUI renderer. |
 
 ### Pluggable domain modules (`caps: []`)
 
@@ -52,8 +52,8 @@ All 32 packages live under `pkg/` and follow a strict split between the lean cor
 
 ### Platform backends and tooling
 
-- **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 Vulkan/Metal, swapchains, compute, readback), `pkg/platform_native` (X11 windows, Linux `evdev` 4-controller hot-plug and `FF_RUMBLE` haptics, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice ALSA synth and sampled PCM/DSP mixer), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer` over OS sockets).
-- **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge, WebGPU host executor, browser `navigator.getGamepads()` and dual-rumble bridge), `pkg/wasm_smoke`.
+- **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 with Wayland, X11, Metal, and Win32 surface attachment, swapchains, compute, readback), `pkg/platform_native` (Linux Wayland and X11, macOS Cocoa and `CAMetalLayer`, Windows Win32, cross-platform gamepads and Linux `evdev` `FF_RUMBLE` haptics, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice synth, PCM clip mixer, per-bus DSP, and `set_track` music playback over PipeWire/PulseAudio, ALSA, CoreAudio, and Windows audio), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer`, and MTU-fragmented `Transport.UdpPeer` plus `UdpReliableChannel` over `std.sys.Net`), `pkg/hot_reload_native` (native `FileWatcher.Native` over Linux `inotify`, macOS `kqueue`, and polling fallback).
+- **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge, unified 2D/3D/PBR/compute WebGPU executor in `bloody_webgpu.js`, browser `navigator.getGamepads()` and dual-rumble bridge), `pkg/wasm_smoke`.
 - **Agent and editor tooling**: `pkg/agent` (JSON-RPC 2.0 protocol, row-level undo/redo, and declarative `StudioExtension` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server and client with extension routing), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D/3D viewport transform gizmos), `pkg/studio` (standalone game-agnostic desktop Studio built on Blood's native `ui` and `ui.kit` packages, with scrollable docks, editable inspector fields, GPU `v.image` viewport, vector `ui.canvas` gizmos and overlays, and live TCP module extension discovery), `pkg/test_runner`.
 
 ## Example games
@@ -84,11 +84,14 @@ blood build pong_native.main -o /tmp/pong_native
 /tmp/pong_native tui
 ```
 
-3. Build and verify the zero-import WebAssembly Pong module in Node.js:
+3. Build and verify the zero-import WebAssembly Pong module and unified 3D/PBR/compute WebGPU ABI in Node.js:
 
 ```sh
 blood build pong_wasm --release --target wasm32-unknown-unknown --emit cdylib -o /tmp/pong.wasm
-node games/pong_wasm/host.mjs /tmp/pong.wasm
+node games/pong_wasm/web/host.mjs /tmp/pong.wasm
+
+blood build wasm_smoke --release --target wasm32-unknown-unknown --emit cdylib -o /tmp/wasm_smoke.wasm
+node pkg/platform_wasm/web/verify_webgpu_abi.mjs /tmp/wasm_smoke.wasm
 ```
 
 4. Launch Bloody Studio standalone or attach it over live TCP JSON-RPC:

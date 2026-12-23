@@ -16,6 +16,8 @@ Package {
 		Dep { name: "editor" }
 		Dep { name: "ui_layout" }
 		Dep { name: "diagnostics" }
+		// Pinned to devteapot/blood until upstream anomalyco/blood#229 ships in Blood v0.0.20
+		// (Linux pkg/ui/linux/ui_linux.h fails under -fno-gnu-inline-asm on v0.0.19).
 		Dep {
 			name: "ui"
 			source: .Git { url: "https://github.com/devteapot/blood.git", rev: "56d5ae6b6283af1b3e40eca8e44d0d6d8c0dd35d", path: "pkg/ui" }

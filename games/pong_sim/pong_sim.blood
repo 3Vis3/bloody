@@ -121,12 +121,22 @@ pub fn pong_sim.new_world() -> pong_sim.World {
 	w
 }
 
+/// Selects which paddles are driven by the built-in Pong AI helper.
+@derive(Copy, std.Eq, std.Show)
+pub enum pong_sim.AiControl {
+	LeftOnly
+	RightOnly
+	Both
+}
+
 /// Computes an AI-assisted input frame tracking the ball (for demos & automated stress tests).
-pub fn pong_sim.ai_input_for(w: pong_sim.World, tick: u64, control_left: bool, control_right: bool) -> input.InputFrame {
+pub fn pong_sim.ai_input_for(w: pong_sim.World, tick: u64, control: pong_sim.AiControl) -> input.InputFrame {
 	let f = input.InputFrame.empty(tick)
 	if w.balls.is_empty() {
 		return f
 	}
+	let control_left = control == pong_sim.AiControl.LeftOnly || control == pong_sim.AiControl.Both
+	let control_right = control == pong_sim.AiControl.RightOnly || control == pong_sim.AiControl.Both
 	let by = w.balls.y[0]
 	for i in 0..w.paddles.len() {
 		let p = w.paddles.data[i]
@@ -456,14 +466,14 @@ test "agent drives headless pong match from spawn to game over and Serial matche
 	provide { ecs.IntegrateKern.Serial, audio_api.Audio.Sim(ab1) } {
 		let t: u64 = 1u64
 		while t <= 2000u64 && !w_serial.match_state.data[0].game_over {
-			let f = pong_sim.ai_input_for(w_serial, t, true, false)
+			let f = pong_sim.ai_input_for(w_serial, t, pong_sim.AiControl.LeftOnly)
 			// Inject via agent JSON-RPC for first 5 ticks to prove full RPC path
 			if t <= 5u64 {
 				let req = std.json.encode(agent.RpcRequest { id: t, method: "sim.input", params_json: std.json.encode(f) })
 				let out = agent.dispatch_rpc(mut session, mut w_serial, req, t)
 				assert(out.control.is_some())
 			}
-			input_log.record(f.clone())
+			input_log.record(f)
 			pong_sim.step_tick(mut w_serial, f, 1.0f32 / 60.0f32, t)
 			ticks_run = t
 			t += 1u64

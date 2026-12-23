@@ -48,7 +48,7 @@ pub fn pong_wasm.step_frame() -> u32 {
 			app.tick += 1u64
 			let tick = app.tick
 			let f = if app.queued_actions == 0u64 {
-				pong_sim.ai_input_for(app.world, tick, true, true)
+				pong_sim.ai_input_for(app.world, tick, pong_sim.AiControl.Both)
 			} else {
 				let fr = input.InputFrame.empty(tick)
 				fr.action_bits = app.queued_actions
