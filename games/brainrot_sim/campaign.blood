@@ -1,32 +1,182 @@
 namespace brainrot_sim;
 
-// Clean-slate skeleton for campaign.blood (owned by Wave 2 Flash Impl C).
+// ---------------------------------------------------------------------------
+// Brainrot Inferno — Campaign shell: multi-screen state machine, Bar hub,
+// story dialogue flow, run crediting & profile persistence (Wave 2 Worker C).
+// caps: [] / zero unsafe. Public API (frozen): shell_new, shell_start_run,
+// shell_dispatch_action, shell_step, shell_desired_cursor,
+// shell_desired_music_track, shell_serialize_profile, shell_deserialize_profile.
+// ---------------------------------------------------------------------------
 
+// ---- Deterministic hash for ember initialization (no Math.random) ----
+@overflow(wrap)
+priv fn ember_hash01(i: u32, salt: u32) -> f32 {
+	let h = (i * 2654435761u32) ^ (salt * 40503u32) ^ 0x9E37_79B9u32
+	let h2 = (h ^ (h >> 16u32)) * 2246822519u32
+	let h3 = (h2 ^ (h2 >> 13u32)) * 3266489917u32
+	let h4 = h3 ^ (h3 >> 16u32)
+	(h4 & 0xFFFFu32).to_f32() / 65535.0f32
+}
+
+priv fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+	std.f32.clamp(v, lo, hi)
+}
+
+// ---- UI audio cues (gated on profile.sound_on) ----
+priv fn ui_click_sfx(sound_on: bool) needs { audio_api.Audio } {
+	if !sound_on { return () }
+	let _ = audio_api.Audio.play(audio_api.PlayDesc {
+		sound: audio_api.SoundId { id: brainrot_sim.SFX_UI_CLICK },
+		freq_hz: 880.0f32,
+		gain: 0.18f32,
+		pan: 0.0f32,
+		duration_sec: 0.05f32,
+		looping: false,
+		bus: audio_api.BUS_SFX,
+	})
+}
+
+priv fn ui_confirm_sfx(sound_on: bool) needs { audio_api.Audio } {
+	if !sound_on { return () }
+	let _ = audio_api.Audio.play(audio_api.PlayDesc {
+		sound: audio_api.SoundId { id: brainrot_sim.SFX_UI_CLICK },
+		freq_hz: 1320.0f32,
+		gain: 0.22f32,
+		pan: 0.0f32,
+		duration_sec: 0.08f32,
+		looping: false,
+		bus: audio_api.BUS_SFX,
+	})
+}
+
+priv fn ui_buy_sfx(sound_on: bool) needs { audio_api.Audio } {
+	if !sound_on { return () }
+	let _ = audio_api.Audio.play(audio_api.PlayDesc {
+		sound: audio_api.SoundId { id: brainrot_sim.SFX_UI_BUY },
+		freq_hz: 990.0f32,
+		gain: 0.30f32,
+		pan: 0.0f32,
+		duration_sec: 0.12f32,
+		looping: false,
+		bus: audio_api.BUS_SFX,
+	})
+}
+
+priv fn ui_fanfare_sfx(sound_on: bool, won: bool) needs { audio_api.Audio } {
+	if !sound_on { return () }
+	let _ = audio_api.Audio.play(audio_api.PlayDesc {
+		sound: audio_api.SoundId { id: if won { brainrot_sim.SFX_VICTORY } else { brainrot_sim.SFX_DEFEAT } },
+		freq_hz: if won { 523.25f32 } else { 196.0f32 },
+		gain: 0.5f32,
+		pan: 0.0f32,
+		duration_sec: if won { 0.6f32 } else { 0.5f32 },
+		looping: false,
+		bus: audio_api.BUS_SFX,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// shell_new — Title screen, default profile, 24 deterministic embers.
+// ---------------------------------------------------------------------------
 pub fn brainrot_sim.shell_new() -> brainrot_sim.GameShell {
-	brainrot_sim.GameShell {
-		screen: brainrot_sim.SCREEN_TITLE,
-		return_screen: brainrot_sim.SCREEN_TITLE,
-		profile: brainrot_sim.PlayerProfile {},
+	let shell = brainrot_sim.GameShell {
 		world: brainrot_sim.new_world(),
 		hit_rects: Vec.with_capacity<brainrot_sim.UiHitRect>(64u64),
 		embers: Vec.with_capacity<brainrot_sim.Ember>(32u64),
 	}
+	shell.screen = brainrot_sim.SCREEN_TITLE
+	shell.return_screen = brainrot_sim.SCREEN_TITLE
+	shell.profile = brainrot_sim.PlayerProfile {}
+	shell.scene_return = brainrot_sim.SCREEN_BAR
+
+	// 24 deterministic embers across [0,1) x [0,1) matching src/embers.ts ranges:
+	// speed in [0.038, 0.144], radius in [0.35, 2.05], phase in [0, 40]
+	for i in 0u32..24u32 {
+		let ex = ember_hash01(i, 1u32)
+		let ey = ember_hash01(i, 2u32)
+		let espd = 0.038f32 + ember_hash01(i, 3u32) * 0.106f32
+		let erad = 0.35f32 + ember_hash01(i, 4u32) * 1.70f32
+		let eph = ember_hash01(i, 5u32) * 40.0f32
+		let warm = (i % 2u32) == 0u32
+		shell.embers.push(brainrot_sim.Ember {
+			x: ex, y: ey, speed: espd, radius: erad, phase: eph, warm_alt: warm,
+		})
+	}
+	shell
 }
 
-pub fn brainrot_sim.shell_start_run(mut shell: brainrot_sim.GameShell, stage: u32, coop_ally: bool, tick: u64) needs { audio_api.Audio } {
-	shell.run_coop_ally = coop_ally
-	shell.run_active = true
-	shell.run_credited = false
+// ---------------------------------------------------------------------------
+// shell_start_run — fresh world, hero(es) from the profile loadout, favor
+// bonuses, stage entry, and arena screen transition.
+// ---------------------------------------------------------------------------
+pub fn brainrot_sim.shell_start_run(
+	mut shell: brainrot_sim.GameShell,
+	stage: u32,
+	coop_ally: bool,
+	tick: u64,
+) needs { audio_api.Audio } {
+	let st = if stage < 1u32 { 1u32 } else if stage > 18u32 { 18u32 } else { stage }
+	let p = shell.profile
+
 	shell.world = brainrot_sim.new_world()
-	let _ = brainrot_sim.spawn_hero(mut shell.world, 0u32, shell.profile.weapon, shell.profile.pact, shell.profile.breakfast, shell.profile.upg_hp, shell.profile.upg_dmg, shell.profile.upg_cd, tick)
-	brainrot_sim.enter_stage(mut shell.world, stage, tick)
+
+	let _ = brainrot_sim.spawn_hero(
+		mut shell.world, 0u32, p.weapon, p.pact, p.breakfast,
+		p.upg_hp, p.upg_dmg, p.upg_cd, tick,
+	)
+
+	if coop_ally {
+		let ally_pact = (p.pact + 1u32) % 3u32
+		let _ = brainrot_sim.spawn_hero(
+			mut shell.world, 1u32, p.weapon, ally_pact, p.breakfast,
+			p.upg_hp, p.upg_dmg, p.upg_cd, tick,
+		)
+	}
+
+	// Favor bonuses: 1 = +1 redraw, 2 = +12 max HP
+	if p.favor == 1u32 {
+		for hi in 0..shell.world.heroes.len() {
+			shell.world.heroes.redraws[hi] = shell.world.heroes.redraws[hi] + 1u32
+		}
+	} else if p.favor == 2u32 {
+		for hi in 0..shell.world.heroes.len() {
+			shell.world.heroes.max_hp[hi] = shell.world.heroes.max_hp[hi] + 12.0f32
+			shell.world.heroes.hp[hi] = shell.world.heroes.hp[hi] + 12.0f32
+		}
+	}
+
+	brainrot_sim.enter_stage(mut shell.world, st, tick)
+	if shell.world.run.len() > 0u64 {
+		shell.world.run.spicy[0] = p.spicy
+	}
+
 	shell.screen = brainrot_sim.SCREEN_ARENA
+	shell.run_active = true
+	shell.run_coop_ally = coop_ally
+	shell.run_credited = false
+	shell.run_damage_dealt = 0u32
+	shell.run_coins_earned = 0u32
+	shell.run_xp_earned = 0u32
+	shell.run_new_relics = 0u32
+	shell.run_new_orders = 0u32
+
+	// Resume / visited / best-stage tracking
+	shell.profile.has_resume = true
+	shell.profile.resume_stage = st
+	let stage_bit = 1u32 << (st - 1u32)
+	shell.profile.visited_mask = shell.profile.visited_mask | stage_bit
+	if st > shell.profile.best_stage {
+		shell.profile.best_stage = st
+	}
+	shell.profile_dirty = true
+	ui_confirm_sfx(shell.profile.sound_on)
 }
 
-pub fn brainrot_sim.shell_dispatch_action(mut shell: brainrot_sim.GameShell, action: u32, param: u32, tick: u64) needs { audio_api.Audio } {
-	let _ = shell; let _ = action; let _ = param; let _ = tick
-}
-
+// ---------------------------------------------------------------------------
+// shell_step — advances the whole multi-screen shell by one frame.
+// Button bits: 0=attack(J/F/Z) 1=dash(Space/Shift) 2=espresso(K/E/X)
+// 3/4/5=digits 1/2/3, 6=R, 7=Escape/P, 8=Enter.
+// ---------------------------------------------------------------------------
 pub fn brainrot_sim.shell_step(
 	mut shell: brainrot_sim.GameShell,
 	axis_x: f32,
@@ -38,38 +188,821 @@ pub fn brainrot_sim.shell_step(
 	dt: f32,
 	tick: u64,
 ) needs { audio_api.Audio } {
-	let _ = axis_x; let _ = axis_y; let _ = buttons; let _ = ptr_nx; let _ = ptr_ny; let _ = ptr_buttons; let _ = tick
+	// 1. UI clock
 	shell.ui_clock += dt
+
+	// 2. Embers (unless reduce_motion)
+	if !shell.profile.reduce_motion {
+		for i in 0..shell.embers.len() {
+			let spd = shell.embers[i].speed
+			let nx = shell.embers[i].x + dt * spd * 0.42f32
+			let ny = shell.embers[i].y - dt * spd
+			shell.embers[i].x = nx - std.f32.floor(nx)
+			shell.embers[i].y = ny - std.f32.floor(ny)
+			shell.embers[i].phase = shell.embers[i].phase + dt * 2.6f32
+			if shell.embers[i].phase > 40.0f32 {
+				shell.embers[i].phase = shell.embers[i].phase - 40.0f32
+			}
+		}
+	}
+
+	// 3. Caption timer decay
+	if shell.caption_t > 0.0f32 {
+		shell.caption_t = std.f32.max(0.0f32, shell.caption_t - dt)
+	}
+
+	// 4. Logical pointer in 1280x720 space
+	let clamped_nx = clampf(ptr_nx, 0.0f32, 1.0f32)
+	let clamped_ny = clampf(ptr_ny, 0.0f32, 1.0f32)
+	shell.ptr_x = clamped_nx * brainrot_sim.UI_VIEW_W
+	shell.ptr_y = clamped_ny * brainrot_sim.UI_VIEW_H
+
+	// 5. Hit-test retained hit_rects back-to-front (topmost wins)
+	shell.hover_action = brainrot_sim.UI_ACT_NONE
+	shell.hover_param = 0u32
+	let ri = shell.hit_rects.len()
+	while ri > 0u64 {
+		ri -= 1u64
+		let r = shell.hit_rects[ri]
+		if shell.ptr_x >= r.x && shell.ptr_x <= r.x + r.w && shell.ptr_y >= r.y && shell.ptr_y <= r.y + r.h {
+			shell.hover_action = r.action
+			shell.hover_param = r.param
+			break
+		}
+	}
+
+	// 6. Edge detection for pointer and keyboard
+	let lmb_down = (ptr_buttons & 1u32) != 0u32
+	let prev_lmb_down = (shell.prev_ptr_buttons & 1u32) != 0u32
+	let ptr_just_pressed = lmb_down && !prev_lmb_down
+
+	let prev = shell.prev_action_mask
+	let edge_attack = (buttons & 1u32) != 0u32 && (prev & 1u32) == 0u32
+	let edge_dash = (buttons & 2u32) != 0u32 && (prev & 2u32) == 0u32
+	let edge_espresso = (buttons & 4u32) != 0u32 && (prev & 4u32) == 0u32
+	let edge_digit1 = (buttons & 8u32) != 0u32 && (prev & 8u32) == 0u32
+	let edge_digit2 = (buttons & 16u32) != 0u32 && (prev & 16u32) == 0u32
+	let edge_digit3 = (buttons & 32u32) != 0u32 && (prev & 32u32) == 0u32
+	let edge_keyr = (buttons & 64u32) != 0u32 && (prev & 64u32) == 0u32
+	let edge_escape = (buttons & 128u32) != 0u32 && (prev & 128u32) == 0u32
+	let edge_enter = (buttons & 256u32) != 0u32 && (prev & 256u32) == 0u32
+	let held_attack = (buttons & 1u32) != 0u32
+
+	// 7. Slider dragging
+	if shell.drag_slider >= 0i32 {
+		if lmb_down {
+			let slider_param = shell.drag_slider.to_u32()
+			for i in 0..shell.hit_rects.len() {
+				let r = shell.hit_rects[i]
+				if r.action == brainrot_sim.UI_ACT_SLIDER && r.param == slider_param && r.w > 0.001f32 {
+					let t = clampf((shell.ptr_x - r.x) / r.w, 0.0f32, 1.0f32)
+					let val = (t * 100.0f32).to_u32()
+					if slider_param == 0u32 { shell.profile.vol_master = val }
+					else if slider_param == 1u32 { shell.profile.vol_speech = val }
+					else if slider_param == 2u32 { shell.profile.vol_music = val }
+					else if slider_param == 3u32 { shell.profile.vol_sfx = val }
+					shell.profile_dirty = true
+					shell.audio_dirty = true
+					break
+				}
+			}
+		} else {
+			shell.drag_slider = -1i32
+		}
+	}
+
+	// 8. Left click dispatch on hover action
+	if ptr_just_pressed && shell.hover_action != brainrot_sim.UI_ACT_NONE {
+		let action = shell.hover_action
+		let param = shell.hover_param
+		if action == brainrot_sim.UI_ACT_SLIDER {
+			shell.drag_slider = param.to_i32()
+			for i in 0..shell.hit_rects.len() {
+				let r = shell.hit_rects[i]
+				if r.action == brainrot_sim.UI_ACT_SLIDER && r.param == param && r.w > 0.001f32 {
+					let t = clampf((shell.ptr_x - r.x) / r.w, 0.0f32, 1.0f32)
+					let val = (t * 100.0f32).to_u32()
+					if param == 0u32 { shell.profile.vol_master = val }
+					else if param == 1u32 { shell.profile.vol_speech = val }
+					else if param == 2u32 { shell.profile.vol_music = val }
+					else if param == 3u32 { shell.profile.vol_sfx = val }
+					shell.profile_dirty = true
+					shell.audio_dirty = true
+					break
+				}
+			}
+		}
+		brainrot_sim.shell_dispatch_action(mut shell, action, param, tick)
+	}
+
+	// 9. Per-screen keyboard / stick behavior
+	if shell.screen == brainrot_sim.SCREEN_TITLE {
+		if edge_enter {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SOLO, 0u32, tick)
+		}
+	} else if shell.screen == brainrot_sim.SCREEN_BAR {
+		shell_step_bar(mut shell, axis_x, axis_y, dt, edge_espresso, edge_enter, edge_escape, tick)
+	} else if shell.screen == brainrot_sim.SCREEN_PACT {
+		if edge_digit1 {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_PACT, 0u32, tick)
+		} else if edge_digit2 {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_PACT, 1u32, tick)
+		} else if edge_digit3 {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_SELECT_PACT, 2u32, tick)
+		} else if edge_escape {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BACK, 0u32, tick)
+		}
+	} else if shell.screen == brainrot_sim.SCREEN_JOURNEY {
+		if edge_escape {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BACK, 0u32, tick)
+		}
+	} else if shell.screen == brainrot_sim.SCREEN_DIALOGUE {
+		if edge_enter || edge_dash || edge_attack {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_DIALOGUE_NEXT, 0u32, tick)
+		} else if edge_escape {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_DIALOGUE_SKIP, 0u32, tick)
+		}
+	} else if shell.screen == brainrot_sim.SCREEN_UTENSILS
+		|| shell.screen == brainrot_sim.SCREEN_SHOP
+		|| shell.screen == brainrot_sim.SCREEN_BREAKFAST
+		|| shell.screen == brainrot_sim.SCREEN_PANTHEON
+		|| shell.screen == brainrot_sim.SCREEN_RECORD
+		|| shell.screen == brainrot_sim.SCREEN_HELP
+		|| shell.screen == brainrot_sim.SCREEN_SETTINGS {
+		if edge_escape {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_BACK, 0u32, tick)
+		}
+	} else if shell.screen == brainrot_sim.SCREEN_PAUSE {
+		if edge_escape {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_PAUSE_RESUME, 0u32, tick)
+		}
+	} else if shell.screen == brainrot_sim.SCREEN_VICTORY || shell.screen == brainrot_sim.SCREEN_DEFEAT {
+		if edge_enter {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_ABANDON_TO_BAR, 0u32, tick)
+		} else if edge_keyr {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_RESTART_RUN, 0u32, tick)
+		}
+	} else if shell.screen == brainrot_sim.SCREEN_ARENA {
+		shell_step_arena(
+			mut shell, axis_x, axis_y, buttons, ptr_buttons,
+			held_attack, edge_dash, edge_espresso, edge_digit1, edge_digit2,
+			edge_digit3, edge_keyr, edge_escape, dt, tick,
+		)
+	}
+
+	// 10. Store prev state for next-frame edge detection
+	shell.prev_ptr_buttons = ptr_buttons
+	shell.prev_action_mask = buttons
+	shell.ptr_buttons = ptr_buttons
 }
 
+// ---------------------------------------------------------------------------
+// Bar hub: WASD / click-to-walk movement, station proximity, E interact.
+// Stations: 0=Utensils, 1=Shop, 2=Journey/Diario, 3=Nonna Ada, 4=Depart/Pact.
+// ---------------------------------------------------------------------------
+priv fn shell_step_bar(
+	mut shell: brainrot_sim.GameShell,
+	axis_x: f32,
+	axis_y: f32,
+	dt: f32,
+	edge_espresso: bool,
+	edge_enter: bool,
+	edge_escape: bool,
+	tick: u64,
+) needs { audio_api.Audio } {
+	let speed = 42.0f32
+	let moving = false
+
+	if axis_x * axis_x + axis_y * axis_y > 0.01f32 {
+		shell.bar_target_x = shell.bar_hero_x
+		shell.bar_target_y = shell.bar_hero_y
+		let nx = shell.bar_hero_x + axis_x * speed * dt
+		let ny = shell.bar_hero_y + axis_y * speed * dt
+		shell.bar_hero_x = clampf(nx, 23.0f32, 77.0f32)
+		shell.bar_hero_y = clampf(ny, 55.0f32, 76.0f32)
+		if axis_x < -0.01f32 { shell.bar_hero_facing_left = true }
+		else if axis_x > 0.01f32 { shell.bar_hero_facing_left = false }
+		moving = true
+	} else if (shell.bar_target_x - shell.bar_hero_x) * (shell.bar_target_x - shell.bar_hero_x)
+		+ (shell.bar_target_y - shell.bar_hero_y) * (shell.bar_target_y - shell.bar_hero_y) > 0.04f32 {
+		let dx = shell.bar_target_x - shell.bar_hero_x
+		let dy = shell.bar_target_y - shell.bar_hero_y
+		let dist = std.f32.sqrt(dx * dx + dy * dy)
+		let step = speed * dt
+		if dist <= step {
+			shell.bar_hero_x = shell.bar_target_x
+			shell.bar_hero_y = shell.bar_target_y
+		} else {
+			shell.bar_hero_x = shell.bar_hero_x + (dx / dist) * step
+			shell.bar_hero_y = shell.bar_hero_y + (dy / dist) * step
+		}
+		shell.bar_hero_x = clampf(shell.bar_hero_x, 23.0f32, 77.0f32)
+		shell.bar_hero_y = clampf(shell.bar_hero_y, 55.0f32, 76.0f32)
+		if dx < -0.01f32 { shell.bar_hero_facing_left = true }
+		else if dx > 0.01f32 { shell.bar_hero_facing_left = false }
+		moving = true
+	}
+
+	if moving {
+		shell.bar_walk_t = shell.bar_walk_t + dt
+	} else {
+		shell.bar_walk_t = 0.0f32
+	}
+
+	// Nearest station detection (radius 9, nearest wins)
+	let stations_x: Vec<f32> = [23.0f32, 23.0f32, 77.0f32, 77.0f32, 50.0f32]
+	let stations_y: Vec<f32> = [65.0f32, 76.0f32, 65.0f32, 76.0f32, 55.0f32]
+	let nearest: i32 = -1i32
+	let best_d = 9.0f32
+	for si in 0u32..5u32 {
+		let dx = stations_x[si.to_u64()] - shell.bar_hero_x
+		let dy = stations_y[si.to_u64()] - shell.bar_hero_y
+		let d = std.f32.sqrt(dx * dx + dy * dy)
+		if d < best_d {
+			best_d = d
+			nearest = si.to_i32()
+		}
+	}
+	shell.bar_nearby_station = nearest
+
+	// E interacts with the nearby station
+	if edge_espresso && nearest >= 0i32 {
+		if nearest == 0i32 {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_UTENSILS, tick)
+		} else if nearest == 1i32 {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_SHOP, tick)
+		} else if nearest == 2i32 {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_JOURNEY, tick)
+		} else if nearest == 3i32 {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_OPEN_SCREEN, brainrot_sim.SCREEN_BREAKFAST, tick)
+		} else {
+			brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_DEPART, 0u32, tick)
+		}
+	}
+
+	// Enter departs to Pact
+	if edge_enter {
+		brainrot_sim.shell_dispatch_action(mut shell, brainrot_sim.UI_ACT_DEPART, 0u32, tick)
+	}
+
+	// Escape returns to Title
+	if edge_escape {
+		shell.screen = brainrot_sim.SCREEN_TITLE
+		shell.return_screen = brainrot_sim.SCREEN_TITLE
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Arena per-frame: pointer aim via inverse iso projection, edge-latched sim
+// buttons, sim step, run progress tracking, victory/defeat crediting.
+// ---------------------------------------------------------------------------
+priv fn shell_step_arena(
+	mut shell: brainrot_sim.GameShell,
+	axis_x: f32,
+	axis_y: f32,
+	buttons: u32,
+	ptr_buttons: u32,
+	held_attack: bool,
+	edge_dash: bool,
+	edge_espresso: bool,
+	edge_digit1: bool,
+	edge_digit2: bool,
+	edge_digit3: bool,
+	edge_keyr: bool,
+	edge_escape: bool,
+	dt: f32,
+	tick: u64,
+) needs { audio_api.Audio } {
+	if shell.world.run.len() == 0u64 { return () }
+
+	// Escape/P pauses the run
+	if edge_escape {
+		shell.world.run.paused[0] = true
+		shell.screen = brainrot_sim.SCREEN_PAUSE
+		shell.return_screen = brainrot_sim.SCREEN_PAUSE
+		return ()
+	}
+
+	let phase = shell.world.run.phase[0]
+
+	// Pointer aim: inverse iso projection of the pointer offset from screen
+	// center (camera follows the hero, zoom 1) into a world ground direction.
+	let sx = shell.ptr_x - brainrot_sim.UI_VIEW_W * 0.5f32
+	let sy = shell.ptr_y - brainrot_sim.UI_VIEW_H * 0.53f32
+	let ia = sx / brainrot_sim.ISO_ROT
+	let ib = sy / (brainrot_sim.ISO_ROT * brainrot_sim.ISO_SQUASH)
+	let gx = (ia + ib) * 0.5f32
+	let gy = (ib - ia) * 0.5f32
+	let gmag = std.f32.sqrt(gx * gx + gy * gy)
+	let aim_x = if gmag > 0.001f32 { gx / gmag } else { 0.0f32 }
+	let aim_y = if gmag > 0.001f32 { gy / gmag } else { 0.0f32 }
+
+	// Attack: held key, auto_attack profile, or LMB when not hovering UI in battle
+	let lmb_attack = (ptr_buttons & 1u32) != 0u32
+		&& shell.hover_action == brainrot_sim.UI_ACT_NONE
+		&& phase == brainrot_sim.PHASE_BATTLE
+	let attack_on = held_attack || shell.profile.auto_attack || lmb_attack
+
+	// Sim buttons: bit 0 level (attack), bits 1..6 edge-latched
+	let sim_buttons: u32 = (if attack_on { 1u32 } else { 0u32 })
+		| (if edge_dash { 2u32 } else { 0u32 })
+		| (if edge_espresso { 4u32 } else { 0u32 })
+		| (if edge_digit1 { 8u32 } else { 0u32 })
+		| (if edge_digit2 { 16u32 } else { 0u32 })
+		| (if edge_digit3 { 32u32 } else { 0u32 })
+		| (if edge_keyr { 64u32 } else { 0u32 })
+
+	brainrot_sim.step_arena(mut shell.world, axis_x, axis_y, sim_buttons, aim_x, aim_y, dt, tick)
+
+	if shell.world.run.len() == 0u64 { return () }
+
+	// Track run progress: visited stages, resume state, found gods, coins
+	let cur_stage = shell.world.run.stage[0]
+	if cur_stage >= 1u32 && cur_stage <= 18u32 {
+		let stage_bit = 1u32 << (cur_stage - 1u32)
+		if (shell.profile.visited_mask & stage_bit) == 0u32 {
+			shell.profile.visited_mask = shell.profile.visited_mask | stage_bit
+			shell.profile_dirty = true
+		}
+	}
+	if cur_stage != shell.profile.resume_stage || !shell.profile.has_resume {
+		shell.profile.resume_stage = cur_stage
+		shell.profile.has_resume = true
+		if cur_stage > shell.profile.best_stage {
+			shell.profile.best_stage = cur_stage
+		}
+		shell.profile_dirty = true
+	}
+
+	for hi in 0..shell.world.heroes.len() {
+		let h = match shell.world.heroes.get(shell.world.heroes.entities[hi]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+		for boon in 0u32..12u32 {
+			if brainrot_sim.hero_boon_rank(h, boon) > 0u32 {
+				let bit = 1u32 << boon
+				if (shell.profile.found_gods_mask & bit) == 0u32 {
+					shell.profile.found_gods_mask = shell.profile.found_gods_mask | bit
+					shell.profile_dirty = true
+				}
+			}
+		}
+		if hi == 0u64 {
+			shell.run_coins_earned = shell.world.heroes.coins[hi]
+		}
+	}
+
+	// Track completed Ada orders and relics earned during the run
+	if shell.world.run.order_done[0] {
+		let okind = shell.world.run.order_kind[0]
+		if okind < 3u32 {
+			let obit = 1u32 << okind
+			if (shell.run_new_orders & obit) == 0u32 {
+				shell.run_new_orders = shell.run_new_orders | obit
+			}
+		}
+	}
+	shell.run_new_relics = shell.world.run.relics[0]
+
+	// Detect phase transition to VICTORY or DEFEAT: credit once, switch screen
+	let new_phase = shell.world.run.phase[0]
+	if new_phase == brainrot_sim.PHASE_VICTORY || new_phase == brainrot_sim.PHASE_DEFEAT {
+		if !shell.run_credited {
+			shell.run_credited = true
+			shell_credit_run(mut shell, new_phase == brainrot_sim.PHASE_VICTORY)
+			ui_fanfare_sfx(shell.profile.sound_on, new_phase == brainrot_sim.PHASE_VICTORY)
+		}
+		if new_phase == brainrot_sim.PHASE_VICTORY {
+			shell.screen = brainrot_sim.SCREEN_VICTORY
+		} else {
+			shell.screen = brainrot_sim.SCREEN_DEFEAT
+		}
+		shell.run_active = false
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Credits a finished run into the persistent profile exactly once.
+// ---------------------------------------------------------------------------
+priv fn shell_credit_run(mut shell: brainrot_sim.GameShell, won: bool) {
+	let stage = if shell.world.run.len() > 0u64 { shell.world.run.stage[0] } else { 1u32 }
+	let kills = if shell.world.run.len() > 0u64 { shell.world.run.party_kills[0] } else { 0u32 }
+	let elapsed = if shell.world.run.len() > 0u64 { shell.world.run.elapsed[0] } else { 0.0f32 }
+	let spicy = shell.profile.spicy
+
+	// Bank coins from all heroes
+	let mut_coins: u32 = 0u32
+	for hi in 0..shell.world.heroes.len() {
+		mut_coins = mut_coins + shell.world.heroes.coins[hi]
+	}
+	shell.profile.gold = shell.profile.gold + mut_coins
+
+	// XP: kills*2 + cleared*10 + (won ? 60 : 0)
+	let cleared = if won { stage } else if stage > 1u32 { stage - 1u32 } else { 0u32 }
+	let xp_gain = kills * 2u32 + cleared * 10u32 + (if won { 60u32 } else { 0u32 })
+	shell.profile.xp = shell.profile.xp + xp_gain
+	shell.run_xp_earned = xp_gain
+
+	shell.profile.attempts = shell.profile.attempts + 1u32
+	shell.profile.total_kills = shell.profile.total_kills + kills
+	if won {
+		shell.profile.wins = shell.profile.wins + 1u32
+		if spicy {
+			shell.profile.spicy_wins = shell.profile.spicy_wins + 1u32
+		}
+		let secs = elapsed.to_u32()
+		if shell.profile.fastest_sec == 0u32 || secs < shell.profile.fastest_sec {
+			shell.profile.fastest_sec = secs
+		}
+	}
+
+	if stage > shell.profile.best_stage {
+		shell.profile.best_stage = stage
+	}
+
+	// Relic unlocks by realm guardian clears + any earned mid-run
+	if stage >= 6u32 { shell.profile.relics_mask = shell.profile.relics_mask | 1u32 }
+	if stage >= 12u32 { shell.profile.relics_mask = shell.profile.relics_mask | 2u32 }
+	if stage >= 18u32 { shell.profile.relics_mask = shell.profile.relics_mask | 4u32 }
+	shell.profile.relics_mask = shell.profile.relics_mask | shell.run_new_relics
+
+	// Breakfast orders completed during the run
+	shell.profile.orders_mask = shell.profile.orders_mask | shell.run_new_orders
+
+	// Clear resume state since the run finished
+	shell.profile.has_resume = false
+	shell.profile.resume_stage = 1u32
+
+	// Pending epilogue when all 3 relics collected and no ending picked yet
+	if shell.profile.relics_mask == 7u32 && shell.profile.endings_mask == 0u32 && won {
+		shell.profile.pending_epilogue = true
+	}
+
+	shell.profile_dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// shell_dispatch_action — handles all UI_ACT_* constants.
+// ---------------------------------------------------------------------------
+pub fn brainrot_sim.shell_dispatch_action(
+	mut shell: brainrot_sim.GameShell,
+	action: u32,
+	param: u32,
+	tick: u64,
+) needs { audio_api.Audio } {
+	let sound_on = shell.profile.sound_on
+
+	if action == brainrot_sim.UI_ACT_NONE {
+		return ()
+	} else if action == brainrot_sim.UI_ACT_SOLO {
+		ui_confirm_sfx(sound_on)
+		if (shell.profile.scenes_mask & 1u32) == 0u32 {
+			// First time: play the Prologue (scene 0), then return to the Bar
+			shell.scene_id = 0u32
+			shell.scene_line = 0u32
+			shell.scene_return = brainrot_sim.SCREEN_BAR
+			shell.screen = brainrot_sim.SCREEN_DIALOGUE
+		} else {
+			shell.return_screen = brainrot_sim.SCREEN_BAR
+			shell.screen = brainrot_sim.SCREEN_BAR
+		}
+	} else if action == brainrot_sim.UI_ACT_COOP_QUICK {
+		ui_confirm_sfx(sound_on)
+		shell.run_coop_ally = true
+		shell.return_screen = shell.screen
+		shell.screen = brainrot_sim.SCREEN_PACT
+	} else if action == brainrot_sim.UI_ACT_OPEN_SCREEN {
+		ui_click_sfx(sound_on)
+		shell.return_screen = shell.screen
+		shell.screen = param
+	} else if action == brainrot_sim.UI_ACT_BACK {
+		ui_click_sfx(sound_on)
+		if shell.return_screen == brainrot_sim.SCREEN_SETTINGS
+			|| shell.return_screen == brainrot_sim.SCREEN_UTENSILS
+			|| shell.return_screen == brainrot_sim.SCREEN_SHOP
+			|| shell.return_screen == brainrot_sim.SCREEN_BREAKFAST
+			|| shell.return_screen == brainrot_sim.SCREEN_PANTHEON
+			|| shell.return_screen == brainrot_sim.SCREEN_RECORD
+			|| shell.return_screen == brainrot_sim.SCREEN_HELP
+			|| shell.return_screen == brainrot_sim.SCREEN_JOURNEY
+			|| shell.return_screen == brainrot_sim.SCREEN_PACT
+			|| shell.return_screen == brainrot_sim.SCREEN_DIALOGUE {
+			shell.screen = brainrot_sim.SCREEN_BAR
+		} else {
+			shell.screen = shell.return_screen
+		}
+		if shell.screen > 15u32 {
+			shell.screen = brainrot_sim.SCREEN_BAR
+		}
+	} else if action == brainrot_sim.UI_ACT_TOGGLE_MUTE {
+		shell.profile.sound_on = !shell.profile.sound_on
+		shell.profile_dirty = true
+		shell.audio_dirty = true
+		if shell.profile.sound_on { ui_click_sfx(true) }
+	} else if action == brainrot_sim.UI_ACT_SELECT_UTENSIL {
+		if param < 6u32 && brainrot_sim.utensil_unlocked(shell.profile, param) {
+			shell.profile.weapon = param
+			shell.profile_dirty = true
+			ui_confirm_sfx(sound_on)
+		}
+	} else if action == brainrot_sim.UI_ACT_BUY_UPGRADE {
+		// param 0=HP, 1=Dmg, 2=CD; max rank 5; cost from content.blood
+		if param > 2u32 { return () }
+		let cur_rank = if param == 0u32 { shell.profile.upg_hp } else if param == 1u32 { shell.profile.upg_dmg } else { shell.profile.upg_cd }
+		if cur_rank >= 5u32 { return () }
+		let cost = brainrot_sim.shop_upgrade_cost(cur_rank)
+		if shell.profile.gold >= cost {
+			shell.profile.gold = shell.profile.gold - cost
+			if param == 0u32 { shell.profile.upg_hp = shell.profile.upg_hp + 1u32 }
+			else if param == 1u32 { shell.profile.upg_dmg = shell.profile.upg_dmg + 1u32 }
+			else { shell.profile.upg_cd = shell.profile.upg_cd + 1u32 }
+			shell.profile_dirty = true
+			ui_buy_sfx(sound_on)
+		}
+	} else if action == brainrot_sim.UI_ACT_TOGGLE_SPICY {
+		shell.profile.spicy = !shell.profile.spicy
+		shell.profile_dirty = true
+		ui_click_sfx(sound_on)
+	} else if action == brainrot_sim.UI_ACT_SELECT_BREAKFAST {
+		if param < 4u32 && brainrot_sim.breakfast_unlocked(shell.profile, param) {
+			shell.profile.breakfast = param
+			shell.profile_dirty = true
+			ui_confirm_sfx(sound_on)
+		}
+	} else if action == brainrot_sim.UI_ACT_DEPART {
+		ui_confirm_sfx(sound_on)
+		shell.return_screen = brainrot_sim.SCREEN_BAR
+		shell.screen = brainrot_sim.SCREEN_PACT
+	} else if action == brainrot_sim.UI_ACT_SELECT_PACT {
+		shell.profile.pact = param % 3u32
+		shell.profile_dirty = true
+		brainrot_sim.shell_start_run(mut shell, 1u32, shell.run_coop_ally, tick)
+	} else if action == brainrot_sim.UI_ACT_JOURNEY_REALM {
+		ui_click_sfx(sound_on)
+		let realm = param % 3u32
+		shell.journey_realm = realm
+		// Select the first stage of that realm
+		shell.journey_stage = realm * 6u32 + 1u32
+	} else if action == brainrot_sim.UI_ACT_JOURNEY_STAGE {
+		ui_click_sfx(sound_on)
+		let st = if param < 1u32 { 1u32 } else if param > 18u32 { 18u32 } else { param }
+		shell.journey_stage = st
+		shell.journey_realm = (st - 1u32) / 6u32
+	} else if action == brainrot_sim.UI_ACT_JOURNEY_PLAY {
+		// Direct stage access so testers can explore any stage 1..18
+		ui_confirm_sfx(sound_on)
+		let st = if shell.journey_stage < 1u32 { 1u32 } else if shell.journey_stage > 18u32 { 18u32 } else { shell.journey_stage }
+		brainrot_sim.shell_start_run(mut shell, st, false, tick)
+	} else if action == brainrot_sim.UI_ACT_DIALOGUE_NEXT {
+		ui_click_sfx(sound_on)
+		let slen = brainrot_sim.scene_line_count(shell.scene_id)
+		if shell.scene_line + 1u32 < slen {
+			shell.scene_line = shell.scene_line + 1u32
+		} else {
+			// Scene finished: mark as seen and return
+			let sid = shell.scene_id
+			shell.profile.scenes_mask = shell.profile.scenes_mask | (1u32 << sid)
+			shell.profile_dirty = true
+			shell.screen = shell.scene_return
+			if shell.screen > 15u32 { shell.screen = brainrot_sim.SCREEN_BAR }
+		}
+	} else if action == brainrot_sim.UI_ACT_DIALOGUE_SKIP {
+		ui_click_sfx(sound_on)
+		let sid = shell.scene_id
+		shell.profile.scenes_mask = shell.profile.scenes_mask | (1u32 << sid)
+		shell.profile_dirty = true
+		shell.screen = shell.scene_return
+		if shell.screen > 15u32 { shell.screen = brainrot_sim.SCREEN_BAR }
+	} else if action == brainrot_sim.UI_ACT_START_SCENE {
+		if param < brainrot_sim.scene_count() {
+			shell.scene_id = param
+			shell.scene_line = 0u32
+			shell.scene_return = shell.screen
+			shell.screen = brainrot_sim.SCREEN_DIALOGUE
+			ui_confirm_sfx(sound_on)
+		}
+	} else if action == brainrot_sim.UI_ACT_PICK_ENDING {
+		// param 1 = "Apro io" (Moka al banco), param 2 = "Apre la brigata"
+		if param >= 1u32 && param <= 2u32 {
+			shell.profile.endings_mask = shell.profile.endings_mask | (1u32 << (param - 1u32))
+			shell.profile.favor = param
+			shell.profile.pending_epilogue = false
+			shell.profile_dirty = true
+			ui_confirm_sfx(sound_on)
+		}
+	} else if action == brainrot_sim.UI_ACT_SLIDER {
+		// Drag handled in shell_step; click just starts the drag there.
+		ui_click_sfx(sound_on)
+	} else if action == brainrot_sim.UI_ACT_TOGGLE_OPT {
+		// 0=sound, 1=captions, 2=auto_attack, 3=reduce_motion, 4=spicy
+		if param == 0u32 {
+			shell.profile.sound_on = !shell.profile.sound_on
+		} else if param == 1u32 {
+			shell.profile.captions = !shell.profile.captions
+		} else if param == 2u32 {
+			shell.profile.auto_attack = !shell.profile.auto_attack
+		} else if param == 3u32 {
+			shell.profile.reduce_motion = !shell.profile.reduce_motion
+		} else if param == 4u32 {
+			shell.profile.spicy = !shell.profile.spicy
+		}
+		shell.profile_dirty = true
+		shell.audio_dirty = true
+		ui_click_sfx(shell.profile.sound_on)
+	} else if action == brainrot_sim.UI_ACT_CHOOSE_GIFT {
+		if shell.world.run.len() > 0u64 && shell.world.run.phase[0] == brainrot_sim.PHASE_GIFT {
+			brainrot_sim.choose_gift(mut shell.world, param, tick)
+		}
+	} else if action == brainrot_sim.UI_ACT_REDRAW_GIFT {
+		if shell.world.run.len() > 0u64 && shell.world.run.phase[0] == brainrot_sim.PHASE_GIFT {
+			brainrot_sim.redraw_gifts(mut shell.world, tick)
+		}
+	} else if action == brainrot_sim.UI_ACT_CHOOSE_ROUTE {
+		if shell.world.run.len() > 0u64 && shell.world.run.phase[0] == brainrot_sim.PHASE_ROUTE {
+			brainrot_sim.choose_route(mut shell.world, param, tick)
+		}
+	} else if action == brainrot_sim.UI_ACT_PAUSE_RESUME {
+		ui_click_sfx(sound_on)
+		if shell.world.run.len() > 0u64 {
+			shell.world.run.paused[0] = false
+		}
+		shell.screen = brainrot_sim.SCREEN_ARENA
+	} else if action == brainrot_sim.UI_ACT_ARENA_PAUSE {
+		ui_click_sfx(sound_on)
+		if shell.world.run.len() > 0u64 {
+			shell.world.run.paused[0] = true
+		}
+		shell.return_screen = brainrot_sim.SCREEN_PAUSE
+		shell.screen = brainrot_sim.SCREEN_PAUSE
+	} else if action == brainrot_sim.UI_ACT_OPEN_PAUSE_SETTINGS {
+		ui_click_sfx(sound_on)
+		shell.return_screen = brainrot_sim.SCREEN_PAUSE
+		shell.screen = brainrot_sim.SCREEN_SETTINGS
+	} else if action == brainrot_sim.UI_ACT_RESTART_RUN {
+		ui_confirm_sfx(sound_on)
+		let cur_stage = if shell.world.run.len() > 0u64 { shell.world.run.stage[0] } else { 1u32 }
+		brainrot_sim.shell_start_run(mut shell, cur_stage, shell.run_coop_ally, tick)
+	} else if action == brainrot_sim.UI_ACT_ABANDON_TO_BAR {
+		ui_click_sfx(sound_on)
+		if shell.world.run.len() > 0u64 {
+			shell.world.run.paused[0] = false
+		}
+		shell.run_active = false
+		shell.profile.has_resume = false
+		shell.profile_dirty = true
+		shell.return_screen = brainrot_sim.SCREEN_BAR
+		shell.screen = brainrot_sim.SCREEN_BAR
+	} else if action == brainrot_sim.UI_ACT_SELECT_GOD {
+		shell.selected_god = param % 12u32
+		ui_click_sfx(sound_on)
+	} else if action == brainrot_sim.UI_ACT_BAR_WALK_TO {
+		// Convert logical pointer (1280x720) to bar percentage coords, clamped
+		let bx = clampf(shell.ptr_x / brainrot_sim.UI_VIEW_W * 100.0f32, 23.0f32, 77.0f32)
+		let by = clampf(shell.ptr_y / brainrot_sim.UI_VIEW_H * 100.0f32, 55.0f32, 76.0f32)
+		shell.bar_target_x = bx
+		shell.bar_target_y = by
+	} else if action == brainrot_sim.UI_ACT_RESET_PROFILE {
+		shell.profile = brainrot_sim.PlayerProfile {}
+		shell.profile_dirty = true
+		shell.audio_dirty = true
+		ui_confirm_sfx(sound_on)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Cursor & music track hints for the host platform layer.
+// ---------------------------------------------------------------------------
 pub fn brainrot_sim.shell_desired_cursor(shell: brainrot_sim.GameShell) -> u32 {
-	if shell.screen == brainrot_sim.SCREEN_ARENA {
-		brainrot_sim.CURSOR_CROSSHAIR
-	} else if shell.hover_action != brainrot_sim.UI_ACT_NONE {
+	if shell.hover_action != brainrot_sim.UI_ACT_NONE {
 		brainrot_sim.CURSOR_POINTER
+	} else if shell.screen == brainrot_sim.SCREEN_ARENA {
+		brainrot_sim.CURSOR_CROSSHAIR
 	} else {
 		brainrot_sim.CURSOR_DEFAULT
 	}
 }
 
 pub fn brainrot_sim.shell_desired_music_track(shell: brainrot_sim.GameShell) -> u32 {
-	if shell.screen == brainrot_sim.SCREEN_TITLE { brainrot_sim.TRACK_TITLE }
-	else if shell.screen == brainrot_sim.SCREEN_BAR { brainrot_sim.TRACK_BAR }
-	else { brainrot_sim.TRACK_ROMA }
+	if shell.screen == brainrot_sim.SCREEN_TITLE {
+		brainrot_sim.TRACK_TITLE
+	} else if shell.screen == brainrot_sim.SCREEN_ARENA || shell.screen == brainrot_sim.SCREEN_PAUSE {
+		if shell.world.run.len() > 0u64 {
+			let step = shell.world.run.step[0]
+			if step == 5u32 { return brainrot_sim.TRACK_DOGANA }
+			if step == 6u32 { return brainrot_sim.TRACK_BOSS }
+			let realm = shell.world.run.realm[0]
+			if realm == 0u32 { return brainrot_sim.TRACK_ROMA }
+			if realm == 1u32 { return brainrot_sim.TRACK_VENEZIA }
+			return brainrot_sim.TRACK_VESUVIO
+		}
+		brainrot_sim.TRACK_ROMA
+	} else {
+		brainrot_sim.TRACK_BAR
+	}
 }
 
+// ---------------------------------------------------------------------------
+// Profile serialization: 32 x u32 words, magic at word 0, XOR checksum at 31.
+// ---------------------------------------------------------------------------
 pub fn brainrot_sim.shell_serialize_profile(p: brainrot_sim.PlayerProfile) -> Vec<u32> {
 	let out: Vec<u32> = Vec.with_capacity<u32>(32u64)
-	for _ in 0u32..32u32 { out.push(0u32) }
-	out[0] = brainrot_sim.PROFILE_MAGIC
-	out[1] = p.gold
+	out.push(brainrot_sim.PROFILE_MAGIC)                                       // word 0
+	out.push(p.gold)                                                           // word 1
+	out.push(p.xp)                                                             // word 2
+	out.push(p.wins)                                                           // word 3
+	out.push(p.spicy_wins)                                                     // word 4
+	out.push(p.attempts)                                                       // word 5
+	out.push(p.best_stage)                                                     // word 6
+	out.push(p.total_kills)                                                    // word 7
+	out.push(p.fastest_sec)                                                    // word 8
+	// word 9: weapon(8) | pact(8) | breakfast(8) | reserved(8)
+	out.push((p.weapon & 0xFFu32) | ((p.pact & 0xFFu32) << 8u32) | ((p.breakfast & 0xFFu32) << 16u32))
+	// word 10: orders_mask(8) | relics_mask(8) | endings_mask(8) | favor(8)
+	out.push((p.orders_mask & 0xFFu32) | ((p.relics_mask & 0xFFu32) << 8u32) | ((p.endings_mask & 0xFFu32) << 16u32) | ((p.favor & 0xFFu32) << 24u32))
+	out.push(p.scenes_mask)                                                    // word 11
+	out.push(p.pairs_mask)                                                     // word 12
+	out.push(p.visited_mask)                                                   // word 13
+	// word 14: upg_hp(8) | upg_dmg(8) | upg_cd(8) | reserved(8)
+	out.push((p.upg_hp & 0xFFu32) | ((p.upg_dmg & 0xFFu32) << 8u32) | ((p.upg_cd & 0xFFu32) << 16u32))
+	out.push(p.found_gods_mask)                                                // word 15
+	// word 16: vol_master(8) | vol_speech(8) | vol_music(8) | vol_sfx(8)
+	out.push((p.vol_master & 0xFFu32) | ((p.vol_speech & 0xFFu32) << 8u32) | ((p.vol_music & 0xFFu32) << 16u32) | ((p.vol_sfx & 0xFFu32) << 24u32))
+	// word 17: boolean flags
+	let flags: u32 = (if p.sound_on { 1u32 } else { 0u32 })
+		| (if p.captions { 2u32 } else { 0u32 })
+		| (if p.auto_attack { 4u32 } else { 0u32 })
+		| (if p.reduce_motion { 8u32 } else { 0u32 })
+		| (if p.spicy { 16u32 } else { 0u32 })
+		| (if p.pending_epilogue { 32u32 } else { 0u32 })
+		| (if p.has_resume { 64u32 } else { 0u32 })
+	out.push(flags)                                                            // word 17
+	out.push(p.resume_stage)                                                   // word 18
+	// words 19..30: reserved for future use
+	for _ in 19u32..31u32 {
+		out.push(0u32)
+	}
+	// word 31: XOR checksum of words 0..30
+	let checksum: u32 = 0u32
+	for i in 0u64..31u64 {
+		checksum = checksum ^ out[i]
+	}
+	out.push(checksum)
 	out
 }
 
 pub fn brainrot_sim.shell_deserialize_profile(words: [u32]) -> brainrot_sim.PlayerProfile {
 	let p = brainrot_sim.PlayerProfile {}
-	if words.len() >= 32u64 && words[0] == brainrot_sim.PROFILE_MAGIC {
-		p.gold = words[1]
+	if words.len() != 32u64 { return p }
+	if words[0] != brainrot_sim.PROFILE_MAGIC { return p }
+	let expected: u32 = 0u32
+	for i in 0u64..31u64 {
+		expected = expected ^ words[i]
 	}
+	if words[31] != expected { return p }
+
+	p.gold = words[1]
+	p.xp = words[2]
+	p.wins = words[3]
+	p.spicy_wins = words[4]
+	p.attempts = words[5]
+	p.best_stage = if words[6] < 1u32 { 1u32 } else if words[6] > 18u32 { 18u32 } else { words[6] }
+	p.total_kills = words[7]
+	p.fastest_sec = words[8]
+	p.weapon = words[9] & 0xFFu32
+	if p.weapon > 5u32 { p.weapon = 0u32 }
+	p.pact = (words[9] >> 8u32) & 0xFFu32
+	if p.pact > 2u32 { p.pact = 0u32 }
+	p.breakfast = (words[9] >> 16u32) & 0xFFu32
+	if p.breakfast > 3u32 { p.breakfast = 0u32 }
+	p.orders_mask = words[10] & 0xFFu32
+	p.relics_mask = (words[10] >> 8u32) & 0xFFu32
+	p.endings_mask = (words[10] >> 16u32) & 0xFFu32
+	p.favor = (words[10] >> 24u32) & 0xFFu32
+	if p.favor > 2u32 { p.favor = 0u32 }
+	p.scenes_mask = words[11]
+	p.pairs_mask = words[12]
+	p.visited_mask = words[13]
+	p.upg_hp = words[14] & 0xFFu32
+	if p.upg_hp > 5u32 { p.upg_hp = 5u32 }
+	p.upg_dmg = (words[14] >> 8u32) & 0xFFu32
+	if p.upg_dmg > 5u32 { p.upg_dmg = 5u32 }
+	p.upg_cd = (words[14] >> 16u32) & 0xFFu32
+	if p.upg_cd > 5u32 { p.upg_cd = 5u32 }
+	p.found_gods_mask = words[15]
+	p.vol_master = words[16] & 0xFFu32
+	if p.vol_master > 100u32 { p.vol_master = 100u32 }
+	p.vol_speech = (words[16] >> 8u32) & 0xFFu32
+	if p.vol_speech > 100u32 { p.vol_speech = 100u32 }
+	p.vol_music = (words[16] >> 16u32) & 0xFFu32
+	if p.vol_music > 100u32 { p.vol_music = 100u32 }
+	p.vol_sfx = (words[16] >> 24u32) & 0xFFu32
+	if p.vol_sfx > 100u32 { p.vol_sfx = 100u32 }
+	let flags = words[17]
+	p.sound_on = (flags & 1u32) != 0u32
+	p.captions = (flags & 2u32) != 0u32
+	p.auto_attack = (flags & 4u32) != 0u32
+	p.reduce_motion = (flags & 8u32) != 0u32
+	p.spicy = (flags & 16u32) != 0u32
+	p.pending_epilogue = (flags & 32u32) != 0u32
+	p.has_resume = (flags & 64u32) != 0u32
+	p.resume_stage = if words[18] < 1u32 { 1u32 } else if words[18] > 18u32 { 18u32 } else { words[18] }
 	p
 }
