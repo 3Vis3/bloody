@@ -6,6 +6,11 @@ pub extern service NativeShim {
 	fn init(force_fallback: u32) -> u64 = "bgn_init"
 	fn shutdown(dev: u64) = "bgn_shutdown"
 	fn attach_surface(dev: u64, kind: u32, handle_a: u64, handle_b: u64, width: u32, height: u32) -> u32 = "bgn_attach_surface"
+	fn attach_surface_ex(dev: u64, surface_id: u32, kind: u32, p0: u64, p1: u64) -> u32 = "bgn_attach_surface_ex"
+	fn detach_surface(dev: u64, surface_id: u32) -> u32 = "bgn_detach_surface"
+	fn set_active_surface(dev: u64, surface_id: u32) -> u32 = "bgn_set_active_surface"
+	fn active_surface(dev: u64) -> u32 = "bgn_active_surface"
+	fn has_feature(dev: u64, feat_id: u32) -> u32 = "bgn_has_feature"
 	fn configure_surface(dev: u64, width: u32, height: u32, fmt: u32, vsync: u32) -> u32 = "bgn_configure_surface"
 	fn surface_format(dev: u64) -> u32 = "bgn_surface_format"
 	fn surface_width(dev: u64) -> u32 = "bgn_surface_width"
@@ -21,6 +26,7 @@ pub extern service NativeShim {
 	fn create_texture_array(dev: u64, width: u32, height: u32, array_layers: u32, dimension: u32, fmt: u32, usage: u64, mip_levels: u32, sample_count: u32) -> u64 = "bgn_create_texture_array"
 	fn destroy_texture(tex: u64) = "bgn_destroy_texture"
 	fn write_texture_rgba8(dev: u64, tex: u64, width: u32, height: u32, rgba: [u8]) = "bgn_write_texture_rgba8"
+	fn write_texture_mip(dev: u64, tex: u64, mip_level: u32, array_layer: u32, width: u32, height: u32, bytes_per_row: u32, data: [u8]) = "bgn_write_texture_mip"
 	fn compile_shader(dev: u64, wgsl: [u8]) -> u64 = "bgn_compile_shader"
 	fn destroy_shader(sh: u64) = "bgn_destroy_shader"
 	fn create_render_pipeline(
@@ -53,6 +59,22 @@ pub extern service NativeShim {
 		vertex_stride: u32,
 		attrs: [u8],
 	) -> u64 = "bgn_create_render_pipeline_ex"
+	fn create_render_pipeline_mrt(
+		dev: u64,
+		sh: u64,
+		vs_entry: [u8],
+		fs_entry: [u8],
+		color_fmts: [u8],
+		has_depth: u32,
+		depth_fmt: u32,
+		blend_mode: u32,
+		topology: u32,
+		cull_mode: u32,
+		sample_count: u32,
+		depth_write: u32,
+		vertex_stride: u32,
+		attrs: [u8],
+	) -> u64 = "bgn_create_render_pipeline_mrt"
 	fn destroy_render_pipeline(pipe: u64) = "bgn_destroy_render_pipeline"
 	fn create_compute_pipeline(dev: u64, sh: u64, entry: [u8]) -> u64 = "bgn_create_compute_pipeline"
 	fn destroy_compute_pipeline(pipe: u64) = "bgn_destroy_compute_pipeline"
@@ -98,6 +120,18 @@ pub extern service NativeShim {
 		depth_store_op: u32,
 		depth_clear: f32,
 	) -> u64 = "bgn_begin_render_msaa"
+	fn begin_render_mrt(
+		enc: u64,
+		color_targets: [u8],
+		clears: [u8],
+		load_op: u32,
+		store_op: u32,
+		has_depth: u32,
+		depth_tex: u64,
+		depth_load_op: u32,
+		depth_store_op: u32,
+		depth_clear: f32,
+	) -> u64 = "bgn_begin_render_mrt"
 	fn set_render_pipeline(pass: u64, pipe: u64) = "bgn_set_render_pipeline"
 	fn set_render_bind_group(dev: u64, pass: u64, index: u32, bg: u64) = "bgn_set_render_bind_group"
 	fn set_vertex_buffer(pass: u64, slot: u32, buf: u64, offset: u64, size: u64) = "bgn_set_vertex_buffer"
@@ -122,6 +156,10 @@ pub extern service NativeShim {
 	fn request_readback(dev: u64, buf: u64, offset: u64, size: u64) -> u64 = "bgn_request_readback"
 	fn poll_readback(rb: u64, mut dst: [u8]) -> u64 = "bgn_poll_readback"
 	fn discard_readback(rb: u64) = "bgn_discard_readback"
+	fn create_timestamp_query_set(dev: u64, count: u32) -> u64 = "bgn_create_timestamp_query_set"
+	fn destroy_timestamp_query_set(qs: u64) = "bgn_destroy_timestamp_query_set"
+	fn write_timestamp(enc: u64, qs: u64, query_index: u32) = "bgn_write_timestamp"
+	fn resolve_timestamps(enc: u64, qs: u64, first_query: u32, query_count: u32, dst_buf: u64, dst_offset: u64) = "bgn_resolve_timestamps"
 }
 
 priv fn fmt_code(f: gpu_api.TextureFormat) -> u32 {
@@ -137,6 +175,13 @@ priv fn fmt_code(f: gpu_api.TextureFormat) -> u32 {
 		.R32Float => 8u32,
 		.Rgba32Float => 9u32,
 		.Depth24PlusStencil8 => 10u32,
+		.Bc1RgbaUnorm => 11u32,
+		.Bc3RgbaUnorm => 12u32,
+		.Bc4RUnorm => 13u32,
+		.Bc5RgUnorm => 14u32,
+		.Bc7RgbaUnorm => 15u32,
+		.Etc2Rgb8Unorm => 16u32,
+		.Astc4x4Unorm => 17u32,
 	}
 }
 
@@ -152,6 +197,13 @@ priv fn code_to_fmt(code: u32) -> gpu_api.TextureFormat {
 		8u32 => .R32Float,
 		9u32 => .Rgba32Float,
 		10u32 => .Depth24PlusStencil8,
+		11u32 => .Bc1RgbaUnorm,
+		12u32 => .Bc3RgbaUnorm,
+		13u32 => .Bc4RUnorm,
+		14u32 => .Bc5RgUnorm,
+		15u32 => .Bc7RgbaUnorm,
+		16u32 => .Etc2Rgb8Unorm,
+		17u32 => .Astc4x4Unorm,
 		_ => .Rgba8Unorm,
 	}
 }
@@ -277,6 +329,31 @@ pub fn gpu_native.attach_surface_metal(dev: u64, metal_layer: u64, width: u32, h
 	gpu_native.attach_metal_surface(dev, metal_layer, width, height)
 }
 
+/// Attaches a native window surface to a numbered swapchain slot (`0..7`).
+pub fn gpu_native.bgn_attach_surface_ex(dev: u64, surface_id: u32, kind: u32, p0: u64, p1: u64) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.attach_surface_ex(dev, surface_id, kind, p0, p1) != 0u32
+}
+
+/// Detaches and releases a numbered swapchain slot (`0..7`).
+pub fn gpu_native.bgn_detach_surface(dev: u64, surface_id: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.detach_surface(dev, surface_id) != 0u32
+}
+
+/// Selects the active swapchain slot (`0..7`) used by `configure_swapchain`, `acquire_swapchain_texture`, and `present_swapchain_texture`.
+pub fn gpu_native.bgn_set_active_surface(dev: u64, surface_id: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.set_active_surface(dev, surface_id) != 0u32
+}
+
+/// Returns the currently active swapchain slot index.
+pub fn gpu_native.active_surface(dev: u64) -> u32 needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.active_surface(dev)
+}
+
+/// Queries optional device feature availability (1=BC, 2=ETC2, 3=ASTC, 4=TimestampInsideEncoders).
+pub fn gpu_native.device_has_feature(dev: u64, feat_id: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.has_feature(dev, feat_id) != 0u32
+}
+
 pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
 	fn device_gen() -> u64 { 1u64 }
 	fn capabilities() -> gpu_api.Capabilities {
@@ -356,6 +433,10 @@ pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
 	fn write_texture_rgba8(mut t: gpu_api.Texture, width: u32, height: u32, rgba: [u8]) {
 		let p = gpu_api.texture_parts(t)
 		gpu_native.NativeShim.write_texture_rgba8(dev, p.raw, width, height, rgba)
+	}
+	fn write_texture_mip(mut t: gpu_api.Texture, mip_level: u32, array_layer: u32, width: u32, height: u32, bytes_per_row: u32, data: [u8]) {
+		let p = gpu_api.texture_parts(t)
+		gpu_native.NativeShim.write_texture_mip(dev, p.raw, mip_level, array_layer, width, height, bytes_per_row, data)
 	}
 
 	fn compile_shader(_format: gpu_api.ShaderFormat, bytes: [u8]) -> gpu_api.Shader fails { gpu_api.Error } {
@@ -452,6 +533,55 @@ pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
 			attr_buf.view_of(),
 		)
 		if h == 0u64 { fail gpu_api.Error.DeviceError("create_render_pipeline_ex failed") }
+		gpu_api.make_pipeline(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn create_render_pipeline_mrt(
+		shader: gpu_api.Shader,
+		vs_entry: str,
+		fs_entry: str,
+		desc: gpu_api.MrtPipelineDesc,
+	) -> gpu_api.Pipeline fails { gpu_api.Error } {
+		if desc.color_formats.is_empty() || desc.color_formats.len() > 4u64 || desc.sample_count == 0u32 {
+			fail gpu_api.Error.BadState
+		}
+		let sp = gpu_api.shader_parts(shader)
+		let cf_buf = std.bytes.Bytes.with_capacity(desc.color_formats.len() * 4u64)
+		for i in 0..desc.color_formats.len() {
+			cf_buf.push_u32_le(fmt_code(desc.color_formats[i]))
+		}
+		let has_depth = if desc.depth_format.is_some() { 1u32 } else { 0u32 }
+		let depth_fmt = match desc.depth_format {
+			.Some(df) => fmt_code(df),
+			.None => 2u32,
+		}
+		let stride: u32 = 0u32
+		let attr_buf = std.bytes.Bytes.new()
+		if desc.vertex_layout is .Some(vl) {
+			stride = vl.stride
+			for i in 0..vl.attrs.len() {
+				let a = vl.attrs[i]
+				attr_buf.push_u32_le(a.location)
+				attr_buf.push_u32_le(a.offset)
+				attr_buf.push_u32_le(vfmt_code(a.format))
+			}
+		}
+		let h = gpu_native.NativeShim.create_render_pipeline_mrt(
+			dev,
+			sp.raw,
+			vs_entry,
+			fs_entry,
+			cf_buf.view_of(),
+			has_depth,
+			depth_fmt,
+			blend_code(desc.blend_mode),
+			topo_code(desc.topology),
+			cull_code(desc.cull_mode),
+			desc.sample_count,
+			if desc.depth_write { 1u32 } else { 0u32 },
+			stride,
+			attr_buf.view_of(),
+		)
+		if h == 0u64 { fail gpu_api.Error.DeviceError("create_render_pipeline_mrt failed") }
 		gpu_api.make_pipeline(h, gpu_native.ISSUER_NATIVE, 1u64)
 	}
 	fn destroy_render_pipeline(move p: gpu_api.Pipeline) {
@@ -598,6 +728,51 @@ pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
 		)
 		gpu_api.make_render_pass(ph, gpu_native.ISSUER_NATIVE, 1u64)
 	}
+	fn begin_render_mrt(move e: gpu_api.Encoder, desc: gpu_api.MrtPassDesc) -> gpu_api.RenderPass {
+		let ep = gpu_api.take_encoder(move e)
+		let count = if desc.color_targets.len() > 4u64 { 4u64 } else { desc.color_targets.len() }
+		let t_buf = std.bytes.Bytes.with_capacity(count * 8u64)
+		let c_buf = std.bytes.Bytes.with_capacity(count * 16u64)
+		for i in 0..count {
+			t_buf.push_u64_le(gpu_api.target_ref_parts(desc.color_targets[i]).raw)
+			let clr = if i < desc.clears.len() {
+				desc.clears[i]
+			} else {
+				gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+			}
+			c_buf.push_u32_le(std.f32.to_bits(clr.r))
+			c_buf.push_u32_le(std.f32.to_bits(clr.g))
+			c_buf.push_u32_le(std.f32.to_bits(clr.b))
+			c_buf.push_u32_le(std.f32.to_bits(clr.a))
+		}
+		let load_u = match desc.load { .Clear => 0u32, .Load => 1u32 }
+		let store_u = match desc.store { .Store => 0u32, .Discard => 1u32 }
+		let has_depth: u32 = 0u32
+		let depth_raw: u64 = 0u64
+		let depth_load_u: u32 = 0u32
+		let depth_store_u: u32 = 0u32
+		let depth_clr: f32 = 1.0f32
+		if desc.depth is .Some(da) {
+			has_depth = 1u32
+			depth_raw = gpu_api.target_ref_parts(da.target).raw
+			depth_load_u = match da.load { .Clear => 0u32, .Load => 1u32 }
+			depth_store_u = match da.store { .Store => 0u32, .Discard => 1u32 }
+			depth_clr = da.clear
+		}
+		let ph = gpu_native.NativeShim.begin_render_mrt(
+			ep.raw,
+			t_buf.view_of(),
+			c_buf.view_of(),
+			load_u,
+			store_u,
+			has_depth,
+			depth_raw,
+			depth_load_u,
+			depth_store_u,
+			depth_clr,
+		)
+		gpu_api.make_render_pass(ph, gpu_native.ISSUER_NATIVE, 1u64)
+	}
 	fn set_render_pipeline(mut p: gpu_api.RenderPass, pipe: gpu_api.Pipeline) {
 		let pp = gpu_api.render_pass_parts(p)
 		let pl = gpu_api.pipeline_parts(pipe)
@@ -723,6 +898,32 @@ pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
 	fn discard_readback(move ticket: gpu_api.ReadbackTicket) {
 		let tp = gpu_api.take_readback_ticket(move ticket)
 		gpu_native.NativeShim.discard_readback(tp.raw)
+	}
+
+	fn create_timestamp_query_set(count: u32) -> gpu_api.TimestampQuerySet fails { gpu_api.Error } {
+		if count == 0u32 {
+			fail gpu_api.Error.BadState
+		}
+		let h = gpu_native.NativeShim.create_timestamp_query_set(dev, count)
+		if h == 0u64 {
+			fail gpu_api.Error.DeviceError("create_timestamp_query_set failed")
+		}
+		gpu_api.make_timestamp_query_set(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn destroy_timestamp_query_set(move q: gpu_api.TimestampQuerySet) {
+		let qp = gpu_api.take_timestamp_query_set(move q)
+		gpu_native.NativeShim.destroy_timestamp_query_set(qp.raw)
+	}
+	fn write_timestamp(mut e: gpu_api.Encoder, q: gpu_api.TimestampQuerySet, query_index: u32) {
+		let ep = gpu_api.encoder_parts(e)
+		let qp = gpu_api.timestamp_query_set_parts(q)
+		gpu_native.NativeShim.write_timestamp(ep.raw, qp.raw, query_index)
+	}
+	fn resolve_timestamps(mut e: gpu_api.Encoder, q: gpu_api.TimestampQuerySet, first_query: u32, query_count: u32, dst: gpu_api.Buffer, dst_offset: u64) {
+		let ep = gpu_api.encoder_parts(e)
+		let qp = gpu_api.timestamp_query_set_parts(q)
+		let dp = gpu_api.buffer_parts(dst)
+		gpu_native.NativeShim.resolve_timestamps(ep.raw, qp.raw, first_query, query_count, dp.raw, dst_offset)
 	}
 }
 

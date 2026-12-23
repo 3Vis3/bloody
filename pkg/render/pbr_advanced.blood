@@ -1,0 +1,2182 @@
+namespace render;
+
+// ---------------------------------------------------------------------------
+// High-End 3D Rendering:
+// 1. Cubemap IBL & Reflection Probes (L2 9-Band Spherical Harmonics + Split-Sum)
+// 2. Clustered Forward+ Light Binning (16x9x24 = 3456 froxels, up to 256 lights)
+// 3. Point & Spot Shadow Atlas (Perspective Spot + Dual-Paraboloid Omni Point)
+// 4. Screen-Space Post-FX (3-Target MRT G-Buffer, 16-Sample SSAO + Bilateral Blur, SSR)
+// 5. GPU Morph Targets (up to 8 blendshape delta targets in WGSL vertex shader)
+// ---------------------------------------------------------------------------
+
+priv const ADV_PI: f32 = 3.14159265359f32
+priv const ADV_TWO_PI: f32 = 6.28318530718f32
+
+priv fn adv_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn adv_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+	if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn adv_align_bpr(width: u32) -> u32 {
+	let raw = width * 4u32
+	((raw + 255u32) / 256u32) * 256u32
+}
+
+priv fn adv_strip_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
+	let row_bytes = width.to_u64() * 4u64
+	let out: Vec<u8> = Vec.with_capacity<u8>(row_bytes * height.to_u64())
+	for y in 0..height.to_u64() {
+		let base = y * bpr.to_u64()
+		for x in 0..row_bytes {
+			out.push(padded[base + x])
+		}
+	}
+	out
+}
+
+priv fn adv_mesh_vertex_layout() -> gpu_api.VertexLayoutDesc {
+	gpu_api.VertexLayoutDesc {
+		stride: 32u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x3 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 12u32, format: .Float32x3 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 24u32, format: .Float32x2 },
+		],
+	}
+}
+
+priv fn adv_pack_mesh(mesh: assets.MeshData) -> (Vec<u8>, Vec<u8>) {
+	let vb = std.bytes.Bytes.with_capacity(mesh.vertices.len() * 32u64)
+	for i in 0..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		adv_push_f32_le(mut vb, v.px); adv_push_f32_le(mut vb, v.py); adv_push_f32_le(mut vb, v.pz)
+		adv_push_f32_le(mut vb, v.nx); adv_push_f32_le(mut vb, v.ny); adv_push_f32_le(mut vb, v.nz)
+		adv_push_f32_le(mut vb, v.u); adv_push_f32_le(mut vb, v.v)
+	}
+	let ib = std.bytes.Bytes.with_capacity(mesh.indices.len() * 4u64)
+	for i in 0..mesh.indices.len() {
+		ib.push_u32_le(mesh.indices[i])
+	}
+	(std.bytes.Bytes.into_vec(move vb), std.bytes.Bytes.into_vec(move ib))
+}
+
+priv fn adv_resolve_mesh(custom_meshes: Vec<assets.MeshData>, mesh_id: u32) -> assets.MeshData {
+	if mesh_id >= 100u32 {
+		let idx = (mesh_id - 100u32).to_u64()
+		if idx < custom_meshes.len() {
+			return custom_meshes[idx].clone()
+		}
+	}
+	match mesh_id {
+		0u32 => assets.gen_cube_mesh(),
+		1u32 => assets.gen_uv_sphere_mesh(24u32, 32u32),
+		2u32 => assets.gen_cylinder_mesh(24u32),
+		3u32 => assets.gen_cone_mesh(8u32),
+		4u32 => assets.gen_torus_mesh(32u32, 16u32, 0.72f32, 0.18f32),
+		5u32 => assets.gen_terrain_mesh(24u32, 24u32, 16.0f32, 16.0f32, 0.7f32),
+		_ => assets.gen_cube_mesh(),
+	}
+}
+
+priv fn adv_readback_rgba8_tex(tex: gpu_api.Texture, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bpr = adv_align_bpr(width)
+	let buf_size = bpr.to_u64() * height.to_u64()
+	let rbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: buf_size,
+		usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move rbuf)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	gpu_api.Gpu.copy_tex_to_buf(mut enc, tex, rbuf, gpu_api.RowLayout {
+		offset: 0u64,
+		bytes_per_row: bpr,
+		rows_per_image: height,
+	})
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	let ticket = gpu_api.Gpu.request_readback(rbuf, 0u64, buf_size)?
+	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
+	for _ in 0..buf_size {
+		padded.push(0u8)
+	}
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
+	let _ = gpu_api.readback_finish(move poll)
+	adv_strip_padding(padded, width, height, bpr)
+}
+
+priv fn adv_mat4_mul_vec4(mat: spatial.Mat4, x: f32, y: f32, z: f32, w: f32) -> spatial.Vec4 {
+	spatial.Vec4 {
+		x: mat.m[0] * x + mat.m[4] * y + mat.m[8] * z + mat.m[12] * w,
+		y: mat.m[1] * x + mat.m[5] * y + mat.m[9] * z + mat.m[13] * w,
+		z: mat.m[2] * x + mat.m[6] * y + mat.m[10] * z + mat.m[14] * w,
+		w: mat.m[3] * x + mat.m[7] * y + mat.m[11] * z + mat.m[15] * w,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 1. Cubemap IBL & Reflection Probes (L2 9-Band Spherical Harmonics + Split-Sum)
+// ---------------------------------------------------------------------------
+
+/// 9-band L2 Spherical Harmonics RGB irradiance coefficients (pre-convolved with cosine lobe / PI).
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.ShIrradiance9 {
+	pub coeffs: [spatial.Vec3; 9]
+}
+
+pub fn render.ShIrradiance9.zero() -> render.ShIrradiance9 {
+	let z = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	render.ShIrradiance9 { coeffs: [z, z, z, z, z, z, z, z, z] }
+}
+
+/// Reflection probe storing world-space bounds, L2 SH diffuse irradiance, and prefiltered environment ID.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.ReflectionProbe {
+	pub position: spatial.WorldPos
+	pub radius: f32 = 25.0f32
+	pub sh: render.ShIrradiance9
+	pub env_intensity: f32 = 1.0f32
+	pub prefilter_tex_id: u32 = 0u32
+}
+
+priv fn sh_basis_9(n: spatial.Vec3) -> [f32; 9] {
+	let x = n.x
+	let y = n.y
+	let z = n.z
+	[
+		0.28209479f32,
+		0.48860251f32 * y,
+		0.48860251f32 * z,
+		0.48860251f32 * x,
+		1.09254843f32 * x * y,
+		1.09254843f32 * y * z,
+		0.31539157f32 * (3.0f32 * z * z - 1.0f32),
+		1.09254843f32 * x * z,
+		0.54627422f32 * (x * x - y * y),
+	]
+}
+
+/// Projects an equirectangular HDR RGBA float image (`w * h * 4` floats) into L2 SH irradiance bands.
+pub fn render.project_equirect_or_hdr(hdr_rgba: [f32], w: u32, h: u32) -> render.ShIrradiance9 {
+	if w == 0u32 || h == 0u32 {
+		return render.ShIrradiance9.zero()
+	}
+	let expected = w.to_u64() * h.to_u64() * 4u64
+	if hdr_rgba.len() < expected {
+		return render.ShIrradiance9.zero()
+	}
+
+	let z = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let acc: [spatial.Vec3; 9] = [z, z, z, z, z, z, z, z, z]
+	let d_phi = ADV_TWO_PI / w.to_f32()
+	let d_theta = ADV_PI / h.to_f32()
+	let weight_sum: f32 = 0.0f32
+
+	for py in 0u32..h {
+		let v = (py.to_f32() + 0.5f32) / h.to_f32()
+		let theta = v * ADV_PI
+		let sin_t = std.f32.sin(theta)
+		let cos_t = std.f32.cos(theta)
+		let d_omega = sin_t * d_theta * d_phi
+		for px in 0u32..w {
+			let u = (px.to_f32() + 0.5f32) / w.to_f32()
+			let phi = u * ADV_TWO_PI
+			let dir = spatial.Vec3.new(
+				sin_t * std.f32.cos(phi),
+				cos_t,
+				sin_t * std.f32.sin(phi),
+			)
+			let base = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+			let r = hdr_rgba[base]
+			let g = hdr_rgba[base + 1u64]
+			let b = hdr_rgba[base + 2u64]
+			let basis = sh_basis_9(dir)
+			for k in 0..9u64 {
+				let bw = basis[k] * d_omega
+				let prev = acc[k]
+				acc[k] = spatial.Vec3.new(prev.x + r * bw, prev.y + g * bw, prev.z + b * bw)
+			}
+			weight_sum = weight_sum + d_omega
+		}
+	}
+
+	if weight_sum <= 0.000001f32 {
+		return render.ShIrradiance9.zero()
+	}
+
+	// Normalize solid angle integral to exact 4*PI and apply Lambertian cosine-lobe transfer (A_l / PI).
+	let norm = (4.0f32 * ADV_PI) / weight_sum
+	let a0 = 1.0f32 * norm
+	let a1 = (2.0f32 / 3.0f32) * norm
+	let a2 = 0.25f32 * norm
+
+	render.ShIrradiance9 {
+		coeffs: [
+			acc[0].scale(a0),
+			acc[1].scale(a1),
+			acc[2].scale(a1),
+			acc[3].scale(a1),
+			acc[4].scale(a2),
+			acc[5].scale(a2),
+			acc[6].scale(a2),
+			acc[7].scale(a2),
+			acc[8].scale(a2),
+		],
+	}
+}
+
+/// Evaluates 9-band L2 SH diffuse irradiance along a surface normal (clamped non-negative per channel).
+pub fn render.eval_sh_irradiance(sh: render.ShIrradiance9, normal: spatial.Vec3) -> spatial.Vec3 {
+	let n = normal.normalize()
+	let b = sh_basis_9(n)
+	let r: f32 = 0.0f32
+	let g: f32 = 0.0f32
+	let bl: f32 = 0.0f32
+	for k in 0..9u64 {
+		let c = sh.coeffs[k]
+		let bk = b[k]
+		r = r + c.x * bk
+		g = g + c.y * bk
+		bl = bl + c.z * bk
+	}
+	spatial.Vec3.new(
+		if r > 0.0f32 { r } else { 0.0f32 },
+		if g > 0.0f32 { g } else { 0.0f32 },
+		if bl > 0.0f32 { bl } else { 0.0f32 },
+	)
+}
+
+/// Packs 9 SH bands (9 x vec4) + `ibl_params` (vec4: intensity, enabled, has_prefilter, 0) = 160 bytes.
+pub fn render.sh_pack_uniform_bytes(sh: render.ShIrradiance9, env_intensity: f32, enabled: bool) -> Vec<u8> {
+	let out = std.bytes.Bytes.with_capacity(160u64)
+	for k in 0..9u64 {
+		let c = sh.coeffs[k]
+		adv_push_f32_le(mut out, c.x)
+		adv_push_f32_le(mut out, c.y)
+		adv_push_f32_le(mut out, c.z)
+		adv_push_f32_le(mut out, 0.0f32)
+	}
+	adv_push_f32_le(mut out, env_intensity)
+	adv_push_f32_le(mut out, if enabled { 1.0f32 } else { 0.0f32 })
+	adv_push_f32_le(mut out, 0.0f32)
+	adv_push_f32_le(mut out, 0.0f32)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+/// Selects the nearest reflection probe containing `world_pos` within its influence radius.
+pub fn render.select_reflection_probe(
+	probes: Vec<render.ReflectionProbe>,
+	world_pos: spatial.WorldPos,
+) -> Option<render.ReflectionProbe> {
+	let best_idx: Option<u64> = .None
+	let best_dist_sq: f64 = 1.0e30
+	for i in 0..probes.len() {
+		let p = probes[i]
+		let dx = p.position.x - world_pos.x
+		let dy = p.position.y - world_pos.y
+		let dz = p.position.z - world_pos.z
+		let d2 = dx * dx + dy * dy + dz * dz
+		let r = p.radius.to_f64()
+		if d2 <= r * r && d2 < best_dist_sq {
+			best_dist_sq = d2
+			best_idx = .Some(i)
+		}
+	}
+	match best_idx {
+		.Some(idx) => .Some(probes[idx]),
+		.None => .None,
+	}
+}
+
+/// Generates a 2D split-sum GGX environment BRDF lookup texture (`size x size` RGBA8: R=scale, G=bias).
+pub fn render.generate_split_sum_brdf_lut(size: u32) -> Vec<u8> {
+	let dim = if size == 0u32 { 1u32 } else { size }
+	let out: Vec<u8> = Vec.with_capacity<u8>(dim.to_u64() * dim.to_u64() * 4u64)
+	for y in 0u32..dim {
+		let roughness = (y.to_f32() + 0.5f32) / dim.to_f32()
+		let r2 = roughness * roughness
+		for x in 0u32..dim {
+			let ndv = adv_clamp_f32((x.to_f32() + 0.5f32) / dim.to_f32(), 0.001f32, 1.0f32)
+			// Analytical Karis / Lazarov split-sum BRDF fit (accurate within 1% of Monte Carlo GGX).
+			let c0_x = -1.0f32 * roughness + 1.0f32
+			let c0_y = -0.0275f32 * roughness + 0.0425f32
+			let c0_z = -0.572f32 * roughness + 1.04f32
+			let c0_w = 0.022f32 * roughness - 0.04f32
+			let a004 = std.f32.min(c0_x * c0_x, std.f32.pow(2.0f32, -9.28f32 * ndv)) * c0_x + c0_y
+			let scale = adv_clamp_f32(-1.04f32 * a004 + c0_z + r2 * 0.02f32, 0.0f32, 1.0f32)
+			let bias = adv_clamp_f32(1.04f32 * a004 + c0_w, 0.0f32, 1.0f32)
+			out.push((scale * 255.0f32 + 0.5f32).to_u8())
+			out.push((bias * 255.0f32 + 0.5f32).to_u8())
+			out.push(0u8)
+			out.push(255u8)
+		}
+	}
+	out
+}
+
+/// Prefilters an equirectangular HDR environment map into a roughness mip level (RGBA8 tone-clamped).
+pub fn render.prefilter_env_mip_rgba8(
+	hdr_rgba: [f32],
+	src_w: u32,
+	src_h: u32,
+	dst_w: u32,
+	dst_h: u32,
+	roughness: f32,
+) -> Vec<u8> {
+	let dw = if dst_w == 0u32 { 1u32 } else { dst_w }
+	let dh = if dst_h == 0u32 { 1u32 } else { dst_h }
+	let out: Vec<u8> = Vec.with_capacity<u8>(dw.to_u64() * dh.to_u64() * 4u64)
+	let expected = src_w.to_u64() * src_h.to_u64() * 4u64
+	if src_w == 0u32 || src_h == 0u32 || hdr_rgba.len() < expected {
+		for _ in 0..(dw.to_u64() * dh.to_u64()) {
+			out.push(0u8); out.push(0u8); out.push(0u8); out.push(255u8)
+		}
+		return out
+	}
+
+	let r_clamped = adv_clamp_f32(roughness, 0.0f32, 1.0f32)
+	let kernel_radius: i32 = if r_clamped < 0.25f32 { 0i32 } else if r_clamped < 0.65f32 { 1i32 } else { 2i32 }
+	for y in 0u32..dh {
+		let v = (y.to_f32() + 0.5f32) / dh.to_f32()
+		let sy_center = (v * src_h.to_f32()).to_i32()
+		for x in 0u32..dw {
+			let u = (x.to_f32() + 0.5f32) / dw.to_f32()
+			let sx_center = (u * src_w.to_f32()).to_i32()
+			let sum_r: f32 = 0.0f32
+			let sum_g: f32 = 0.0f32
+			let sum_b: f32 = 0.0f32
+			let wsum: f32 = 0.0f32
+			let dy = -kernel_radius
+			while dy <= kernel_radius {
+				let sy = if sy_center + dy < 0i32 {
+					0u32
+				} else if sy_center + dy >= src_h.to_i32() {
+					src_h - 1u32
+				} else {
+					(sy_center + dy).to_u32()
+				}
+				let dx = -kernel_radius
+				while dx <= kernel_radius {
+					let raw_x = sx_center + dx
+					let sw_i = src_w.to_i32()
+					let wrapped = ((raw_x % sw_i) + sw_i) % sw_i
+					let sx = wrapped.to_u32()
+					let base = (sy.to_u64() * src_w.to_u64() + sx.to_u64()) * 4u64
+					sum_r = sum_r + hdr_rgba[base]
+					sum_g = sum_g + hdr_rgba[base + 1u64]
+					sum_b = sum_b + hdr_rgba[base + 2u64]
+					wsum = wsum + 1.0f32
+					dx += 1i32
+				}
+				dy += 1i32
+			}
+			let inv_w = 1.0f32 / (if wsum > 0.0f32 { wsum } else { 1.0f32 })
+			let r8 = (adv_clamp_f32(sum_r * inv_w, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+			let g8 = (adv_clamp_f32(sum_g * inv_w, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+			let b8 = (adv_clamp_f32(sum_b * inv_w, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+			out.push(r8); out.push(g8); out.push(b8); out.push(255u8)
+		}
+	}
+	out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Clustered Forward+ Light Binning (16x9x24 = 3456 froxels, up to 256 lights)
+// ---------------------------------------------------------------------------
+
+pub const render.CLUSTER_GRID_X: u32 = 16u32
+pub const render.CLUSTER_GRID_Y: u32 = 9u32
+pub const render.CLUSTER_GRID_Z: u32 = 24u32
+pub const render.CLUSTER_TOTAL_FROXELS: u32 = 3456u32
+pub const render.CLUSTER_MAX_LIGHTS: u32 = 256u32
+pub const render.CLUSTER_MAX_LIGHTS_PER_FROXEL: u32 = 64u32
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.ClusterAabb {
+	pub min: spatial.Vec3
+	pub max: spatial.Vec3
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct render.ClusterEntry {
+	pub offset: u32
+	pub count: u32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.ClusteredLight {
+	pub pos: spatial.Vec3
+	pub radius: f32
+	pub color: render.Color
+	pub intensity: f32
+	pub dir: spatial.Vec3
+	pub is_spot: bool = false
+	pub inner_cone_cos: f32 = 0.94f32
+	pub outer_cone_cos: f32 = 0.82f32
+}
+
+pub struct render.ClusteredLightGrid {
+	pub clusters_x: u32 = 16u32
+	pub clusters_y: u32 = 9u32
+	pub clusters_z: u32 = 24u32
+	pub z_near: f32 = 0.1f32
+	pub z_far: f32 = 250.0f32
+	pub aabbs: Vec<render.ClusterAabb>
+	pub entries: Vec<render.ClusterEntry>
+	pub light_indices: Vec<u32>
+	pub lights: Vec<render.ClusteredLight>
+}
+
+pub fn render.ClusteredLightGrid.new(z_near: f32, z_far: f32) -> render.ClusteredLightGrid {
+	let zn = if z_near > 0.001f32 { z_near } else { 0.1f32 }
+	let zf = if z_far > zn + 0.1f32 { z_far } else { zn + 250.0f32 }
+	render.ClusteredLightGrid {
+		clusters_x: render.CLUSTER_GRID_X,
+		clusters_y: render.CLUSTER_GRID_Y,
+		clusters_z: render.CLUSTER_GRID_Z,
+		z_near: zn,
+		z_far: zf,
+		aabbs: [],
+		entries: [],
+		light_indices: [],
+		lights: [],
+	}
+}
+
+priv fn unproject_ndc_to_view_ray(inv_proj: spatial.Mat4, ndc_x: f32, ndc_y: f32) -> spatial.Vec3 {
+	let p = adv_mat4_mul_vec4(inv_proj, ndc_x, ndc_y, 1.0f32, 1.0f32)
+	let inv_w = if std.f32.abs(p.w) > 0.000001f32 { 1.0f32 / p.w } else { 1.0f32 }
+	spatial.Vec3.new(p.x * inv_w, p.y * inv_w, p.z * inv_w)
+}
+
+priv fn intersect_ray_z_plane(ray: spatial.Vec3, z_plane: f32) -> spatial.Vec3 {
+	let t = if std.f32.abs(ray.z) > 0.000001f32 { z_plane / ray.z } else { 1.0f32 }
+	spatial.Vec3.new(ray.x * t, ray.y * t, z_plane)
+}
+
+/// Computes right-handed view-space AABBs for every froxel in the 16x9x24 clustered grid.
+pub fn render.build_cluster_aabbs(mut grid: render.ClusteredLightGrid, inv_proj: spatial.Mat4) {
+	let total = grid.clusters_x.to_u64() * grid.clusters_y.to_u64() * grid.clusters_z.to_u64()
+	let aabbs: Vec<render.ClusterAabb> = Vec.with_capacity<render.ClusterAabb>(total)
+	let z_ratio = grid.z_far / grid.z_near
+	let cz_f = grid.clusters_z.to_f32()
+	let cx_f = grid.clusters_x.to_f32()
+	let cy_f = grid.clusters_y.to_f32()
+
+	for z in 0u32..grid.clusters_z {
+		let z_n = -grid.z_near * std.f32.pow(z_ratio, z.to_f32() / cz_f)
+		let z_f = -grid.z_near * std.f32.pow(z_ratio, (z + 1u32).to_f32() / cz_f)
+		for y in 0u32..grid.clusters_y {
+			// Screen-top y=0 corresponds to NDC +1.0; y=clusters_y corresponds to NDC -1.0
+			let ndc_y_max = 1.0f32 - (y.to_f32() / cy_f) * 2.0f32
+			let ndc_y_min = 1.0f32 - ((y + 1u32).to_f32() / cy_f) * 2.0f32
+			for x in 0u32..grid.clusters_x {
+				let ndc_x_min = -1.0f32 + (x.to_f32() / cx_f) * 2.0f32
+				let ndc_x_max = -1.0f32 + ((x + 1u32).to_f32() / cx_f) * 2.0f32
+
+				let r00 = unproject_ndc_to_view_ray(inv_proj, ndc_x_min, ndc_y_min)
+				let r10 = unproject_ndc_to_view_ray(inv_proj, ndc_x_max, ndc_y_min)
+				let r01 = unproject_ndc_to_view_ray(inv_proj, ndc_x_min, ndc_y_max)
+				let r11 = unproject_ndc_to_view_ray(inv_proj, ndc_x_max, ndc_y_max)
+
+				let p0 = intersect_ray_z_plane(r00, z_n)
+				let p1 = intersect_ray_z_plane(r10, z_n)
+				let p2 = intersect_ray_z_plane(r01, z_n)
+				let p3 = intersect_ray_z_plane(r11, z_n)
+				let p4 = intersect_ray_z_plane(r00, z_f)
+				let p5 = intersect_ray_z_plane(r10, z_f)
+				let p6 = intersect_ray_z_plane(r01, z_f)
+				let p7 = intersect_ray_z_plane(r11, z_f)
+
+				let min_x = std.f32.min(std.f32.min(std.f32.min(p0.x, p1.x), std.f32.min(p2.x, p3.x)), std.f32.min(std.f32.min(p4.x, p5.x), std.f32.min(p6.x, p7.x)))
+				let max_x = std.f32.max(std.f32.max(std.f32.max(p0.x, p1.x), std.f32.max(p2.x, p3.x)), std.f32.max(std.f32.max(p4.x, p5.x), std.f32.max(p6.x, p7.x)))
+				let min_y = std.f32.min(std.f32.min(std.f32.min(p0.y, p1.y), std.f32.min(p2.y, p3.y)), std.f32.min(std.f32.min(p4.y, p5.y), std.f32.min(p6.y, p7.y)))
+				let max_y = std.f32.max(std.f32.max(std.f32.max(p0.y, p1.y), std.f32.max(p2.y, p3.y)), std.f32.max(std.f32.max(p4.y, p5.y), std.f32.max(p6.y, p7.y)))
+				let min_z = std.f32.min(z_n, z_f)
+				let max_z = std.f32.max(z_n, z_f)
+
+				aabbs.push(render.ClusterAabb {
+					min: spatial.Vec3.new(min_x, min_y, min_z),
+					max: spatial.Vec3.new(max_x, max_y, max_z),
+				})
+			}
+		}
+	}
+	grid.aabbs = aabbs
+}
+
+priv fn sphere_intersects_aabb(center: spatial.Vec3, radius: f32, box_aabb: render.ClusterAabb) -> bool {
+	let cx = adv_clamp_f32(center.x, box_aabb.min.x, box_aabb.max.x)
+	let cy = adv_clamp_f32(center.y, box_aabb.min.y, box_aabb.max.y)
+	let cz = adv_clamp_f32(center.z, box_aabb.min.z, box_aabb.max.z)
+	let dx = center.x - cx
+	let dy = center.y - cy
+	let dz = center.z - cz
+	dx * dx + dy * dy + dz * dz <= radius * radius
+}
+
+/// Assigns up to 256 dynamic point & spot lights into the froxel grid's `(offset, count)` table and flat index buffer.
+pub fn render.assign_lights_to_clusters(
+	mut grid: render.ClusteredLightGrid,
+	view_mat: spatial.Mat4,
+	point_lights: Vec<render.PointLight>,
+	spot_lights: Vec<render.SpotLight>,
+) {
+	let collected: Vec<render.ClusteredLight> = []
+	for i in 0..point_lights.len() {
+		if collected.len() >= render.CLUSTER_MAX_LIGHTS.to_u64() { break }
+		let pl = point_lights[i]
+		collected.push(render.ClusteredLight {
+			pos: pl.pos,
+			radius: pl.radius,
+			color: pl.color,
+			intensity: pl.intensity,
+			dir: spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+			is_spot: false,
+		})
+	}
+	for i in 0..spot_lights.len() {
+		if collected.len() >= render.CLUSTER_MAX_LIGHTS.to_u64() { break }
+		let sl = spot_lights[i]
+		collected.push(render.ClusteredLight {
+			pos: sl.pos,
+			radius: sl.radius,
+			color: sl.color,
+			intensity: sl.intensity,
+			dir: sl.dir.normalize(),
+			is_spot: true,
+			inner_cone_cos: sl.inner_cone_cos,
+			outer_cone_cos: sl.outer_cone_cos,
+		})
+	}
+
+	// Pre-transform light positions to view space once.
+	let view_positions: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(collected.len())
+	let radii: Vec<f32> = Vec.with_capacity<f32>(collected.len())
+	for i in 0..collected.len() {
+		let l = collected[i]
+		let vp = adv_mat4_mul_vec4(view_mat, l.pos.x, l.pos.y, l.pos.z, 1.0f32)
+		view_positions.push(spatial.Vec3.new(vp.x, vp.y, vp.z))
+		radii.push(if l.radius > 0.01f32 { l.radius } else { 0.01f32 })
+	}
+
+	let total = grid.aabbs.len()
+	let entries: Vec<render.ClusterEntry> = Vec.with_capacity<render.ClusterEntry>(total)
+	let indices: Vec<u32> = []
+
+	for fi in 0..total {
+		let aabb = grid.aabbs[fi]
+		let start_off = indices.len().to_u32()
+		let cnt: u32 = 0u32
+		for li in 0..collected.len() {
+			if cnt >= render.CLUSTER_MAX_LIGHTS_PER_FROXEL { break }
+			let vp = view_positions[li]
+			let rad = radii[li]
+			// Fast Z-slab reject before full 3D sphere-AABB test.
+			if vp.z + rad >= aabb.min.z && vp.z - rad <= aabb.max.z {
+				if sphere_intersects_aabb(vp, rad, aabb) {
+					indices.push(li.to_u32())
+					cnt += 1u32
+				}
+			}
+		}
+		entries.push(render.ClusterEntry { offset: start_off, count: cnt })
+	}
+
+	grid.lights = collected
+	grid.entries = entries
+	grid.light_indices = indices
+}
+
+/// Packs `(entries_bytes, light_indices_bytes, lights_bytes)` for GPU storage buffer upload.
+pub fn render.pack_cluster_buffers(grid: render.ClusteredLightGrid) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+	let entry_count = if grid.entries.is_empty() { 1u64 } else { grid.entries.len() }
+	let e_bytes = std.bytes.Bytes.with_capacity(entry_count * 8u64)
+	if grid.entries.is_empty() {
+		e_bytes.push_u32_le(0u32)
+		e_bytes.push_u32_le(0u32)
+	} else {
+		for i in 0..grid.entries.len() {
+			let e = grid.entries[i]
+			e_bytes.push_u32_le(e.offset)
+			e_bytes.push_u32_le(e.count)
+		}
+	}
+
+	let idx_count = if grid.light_indices.is_empty() { 1u64 } else { grid.light_indices.len() }
+	let i_bytes = std.bytes.Bytes.with_capacity(idx_count * 4u64)
+	if grid.light_indices.is_empty() {
+		i_bytes.push_u32_le(0u32)
+	} else {
+		for i in 0..grid.light_indices.len() {
+			i_bytes.push_u32_le(grid.light_indices[i])
+		}
+	}
+
+	let l_count = if grid.lights.is_empty() { 1u64 } else { grid.lights.len() }
+	let l_bytes = std.bytes.Bytes.with_capacity(l_count * 64u64)
+	if grid.lights.is_empty() {
+		for _ in 0..16 {
+			adv_push_f32_le(mut l_bytes, 0.0f32)
+		}
+	} else {
+		for i in 0..grid.lights.len() {
+			let l = grid.lights[i]
+			adv_push_f32_le(mut l_bytes, l.pos.x)
+			adv_push_f32_le(mut l_bytes, l.pos.y)
+			adv_push_f32_le(mut l_bytes, l.pos.z)
+			adv_push_f32_le(mut l_bytes, l.radius)
+			adv_push_f32_le(mut l_bytes, l.color.r)
+			adv_push_f32_le(mut l_bytes, l.color.g)
+			adv_push_f32_le(mut l_bytes, l.color.b)
+			adv_push_f32_le(mut l_bytes, l.intensity)
+			adv_push_f32_le(mut l_bytes, l.dir.x)
+			adv_push_f32_le(mut l_bytes, l.dir.y)
+			adv_push_f32_le(mut l_bytes, l.dir.z)
+			adv_push_f32_le(mut l_bytes, l.inner_cone_cos)
+			adv_push_f32_le(mut l_bytes, if l.is_spot { 1.0f32 } else { 0.0f32 })
+			adv_push_f32_le(mut l_bytes, l.outer_cone_cos)
+			adv_push_f32_le(mut l_bytes, 0.0f32)
+			adv_push_f32_le(mut l_bytes, 0.0f32)
+		}
+	}
+
+	(
+		std.bytes.Bytes.into_vec(move e_bytes),
+		std.bytes.Bytes.into_vec(move i_bytes),
+		std.bytes.Bytes.into_vec(move l_bytes),
+	)
+}
+
+pub const render.CLUSTER_LOOKUP_WGSL: str = r#"
+struct ClusterEntry {
+	offset: u32,
+	count: u32,
+}
+
+fn compute_cluster_index(
+	frag_xy: vec2<f32>,
+	linear_view_z: f32,
+	screen_size: vec2<f32>,
+	grid_dims: vec3<u32>,
+	z_near: f32,
+	z_far: f32,
+) -> u32 {
+	let uv = clamp(frag_xy / max(screen_size, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(0.9999));
+	let cx = min(u32(uv.x * f32(grid_dims.x)), grid_dims.x - 1u);
+	let cy = min(u32(uv.y * f32(grid_dims.y)), grid_dims.y - 1u);
+	let z_clamped = clamp(linear_view_z, z_near, z_far);
+	let log_ratio = log(z_far / max(z_near, 0.0001));
+	let z_norm = log(z_clamped / max(z_near, 0.0001)) / max(log_ratio, 0.0001);
+	let cz = min(u32(clamp(z_norm, 0.0, 0.9999) * f32(grid_dims.z)), grid_dims.z - 1u);
+	return (cz * grid_dims.y + cy) * grid_dims.x + cx;
+}
+"#
+
+pub const render.SHADER_PBR_CLUSTERED_WGSL: str = r#"
+const PI: f32 = 3.14159265359;
+
+struct ClusteredFrameUniforms {
+	view_proj: mat4x4<f32>,
+	view_mat: mat4x4<f32>,
+	cam_eye_exposure: vec4<f32>,
+	sun_dir_intensity: vec4<f32>,
+	sun_color_pad: vec4<f32>,
+	ambient_pad: vec4<f32>,
+	screen_z_params: vec4<f32>, // x=width, y=height, z=z_near, w=z_far
+	grid_dims: vec4<u32>,       // x=16, y=9, z=24, w=total_lights
+	sh_0: vec4<f32>,
+	sh_1: vec4<f32>,
+	sh_2: vec4<f32>,
+	sh_3: vec4<f32>,
+	sh_4: vec4<f32>,
+	sh_5: vec4<f32>,
+	sh_6: vec4<f32>,
+	sh_7: vec4<f32>,
+	sh_8: vec4<f32>,
+	ibl_params: vec4<f32>,      // x=env_intensity, y=has_sh, z=has_prefilter, w=0
+}
+
+struct ClusteredInstance {
+	model: mat4x4<f32>,
+	albedo: vec4<f32>,
+	emissive: vec4<f32>,
+	mat_params: vec4<f32>, // x=metallic, y=roughness, z=0, w=0
+}
+
+struct GpuLight {
+	pos_radius: vec4<f32>,
+	col_intensity: vec4<f32>,
+	dir_inner_cos: vec4<f32>,
+	spot_params: vec4<f32>,
+}
+
+struct ClusterEntry {
+	offset: u32,
+	count: u32,
+}
+
+@group(0) @binding(0) var<uniform> frame: ClusteredFrameUniforms;
+@group(0) @binding(1) var<storage, read> instances: array<ClusteredInstance>;
+@group(0) @binding(2) var<storage, read> lights: array<GpuLight>;
+@group(0) @binding(3) var<storage, read> cluster_entries: array<ClusterEntry>;
+@group(0) @binding(4) var<storage, read> cluster_light_indices: array<u32>;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+struct VsOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) world_pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) view_z: f32,
+	@location(3) albedo: vec4<f32>,
+	@location(4) emissive: vec4<f32>,
+	@location(5) mat_params: vec4<f32>,
+}
+
+@vertex
+fn vs_clustered(v: VsIn, @builtin(instance_index) inst_id: u32) -> VsOut {
+	let inst = instances[inst_id];
+	let wp = inst.model * vec4<f32>(v.pos, 1.0);
+	let vp = frame.view_mat * wp;
+	let m0 = inst.model[0].xyz;
+	let m1 = inst.model[1].xyz;
+	let m2 = inst.model[2].xyz;
+	let wn = normalize(cross(m1, m2) * v.normal.x + cross(m2, m0) * v.normal.y + cross(m0, m1) * v.normal.z);
+
+	var out: VsOut;
+	out.clip = frame.view_proj * wp;
+	out.world_pos = wp.xyz;
+	out.normal = wn;
+	out.view_z = max(-vp.z, frame.screen_z_params.z);
+	out.albedo = inst.albedo;
+	out.emissive = inst.emissive;
+	out.mat_params = inst.mat_params;
+	return out;
+}
+
+fn eval_sh9(n: vec3<f32>) -> vec3<f32> {
+	let x = n.x;
+	let y = n.y;
+	let z = n.z;
+	var irr = frame.sh_0.xyz * 0.28209479;
+	irr = irr + frame.sh_1.xyz * (0.48860251 * y);
+	irr = irr + frame.sh_2.xyz * (0.48860251 * z);
+	irr = irr + frame.sh_3.xyz * (0.48860251 * x);
+	irr = irr + frame.sh_4.xyz * (1.09254843 * x * y);
+	irr = irr + frame.sh_5.xyz * (1.09254843 * y * z);
+	irr = irr + frame.sh_6.xyz * (0.31539157 * (3.0 * z * z - 1.0));
+	irr = irr + frame.sh_7.xyz * (1.09254843 * x * z);
+	irr = irr + frame.sh_8.xyz * (0.54627422 * (x * x - y * y));
+	return max(irr, vec3<f32>(0.0));
+}
+
+fn eval_ggx_light(
+	n: vec3<f32>,
+	v: vec3<f32>,
+	l: vec3<f32>,
+	albedo: vec3<f32>,
+	metallic: f32,
+	roughness: f32,
+	f0: vec3<f32>,
+	radiance: vec3<f32>,
+) -> vec3<f32> {
+	let ndl = max(dot(n, l), 0.0);
+	if (ndl <= 0.0) { return vec3<f32>(0.0); }
+	let ndv = max(dot(n, v), 0.001);
+	let h = normalize(v + l);
+	let ndh = max(dot(n, h), 0.0);
+	let hdv = max(dot(h, v), 0.0);
+	let a = roughness * roughness;
+	let a2 = a * a;
+	let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+	let ndf = a2 / max(PI * denom * denom, 0.00001);
+	let r = roughness + 1.0;
+	let k = (r * r) * 0.125;
+	let geom = (ndv / max(ndv * (1.0 - k) + k, 0.00001)) * (ndl / max(ndl * (1.0 - k) + k, 0.00001));
+	let fres = f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - hdv, 0.0, 1.0), 5.0);
+	let spec = (ndf * geom * fres) / max(4.0 * ndv * ndl, 0.0001);
+	let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
+	return (kd * albedo / PI + spec) * radiance * ndl;
+}
+
+@fragment
+fn fs_clustered(in: VsOut) -> @location(0) vec4<f32> {
+	let albedo = pow(max(in.albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+	let metallic = clamp(in.mat_params.x, 0.0, 1.0);
+	let roughness = clamp(in.mat_params.y, 0.045, 1.0);
+	let n = normalize(in.normal);
+	let v = normalize(frame.cam_eye_exposure.xyz - in.world_pos);
+	let ndv = max(dot(n, v), 0.001);
+	let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+	// 1. Directional sun
+	let l_sun = normalize(frame.sun_dir_intensity.xyz);
+	let sun_rad = frame.sun_color_pad.rgb * frame.sun_dir_intensity.w;
+	var lo = eval_ggx_light(n, v, l_sun, albedo, metallic, roughness, f0, sun_rad);
+
+	// 2. Clustered Forward+ froxel light loop (up to 256 dynamic point & spot lights)
+	let uv = clamp(in.clip.xy / max(frame.screen_z_params.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(0.9999));
+	let cx = min(u32(uv.x * f32(frame.grid_dims.x)), frame.grid_dims.x - 1u);
+	let cy = min(u32(uv.y * f32(frame.grid_dims.y)), frame.grid_dims.y - 1u);
+	let zn = max(frame.screen_z_params.z, 0.001);
+	let zf = max(frame.screen_z_params.w, zn + 1.0);
+	let z_norm = log(clamp(in.view_z, zn, zf) / zn) / max(log(zf / zn), 0.0001);
+	let cz = min(u32(clamp(z_norm, 0.0, 0.9999) * f32(frame.grid_dims.z)), frame.grid_dims.z - 1u);
+	let cluster_id = (cz * frame.grid_dims.y + cy) * frame.grid_dims.x + cx;
+	let entry = cluster_entries[cluster_id];
+
+	for (var i: u32 = 0u; i < entry.count; i = i + 1u) {
+		let light_idx = cluster_light_indices[entry.offset + i];
+		let pl = lights[light_idx];
+		let to_l = pl.pos_radius.xyz - in.world_pos;
+		let dist = length(to_l);
+		let rad = max(pl.pos_radius.w, 0.01);
+		if (dist < rad) {
+			let l = to_l / max(dist, 0.0001);
+			let ratio = dist / rad;
+			let r2 = ratio * ratio;
+			let win = clamp(1.0 - r2 * r2, 0.0, 1.0);
+			var atten = (win * win) / (dist * dist + 0.25);
+			if (pl.spot_params.x > 0.5) {
+				let spot_dir = normalize(pl.dir_inner_cos.xyz);
+				let cos_theta = dot(-l, spot_dir);
+				let cone = clamp((cos_theta - pl.spot_params.y) / max(pl.dir_inner_cos.w - pl.spot_params.y, 0.0001), 0.0, 1.0);
+				atten = atten * cone * cone;
+			}
+			if (atten > 0.0001) {
+				let pt_rad = pl.col_intensity.rgb * pl.col_intensity.w * atten;
+				lo = lo + eval_ggx_light(n, v, l, albedo, metallic, roughness, f0, pt_rad);
+			}
+		}
+	}
+
+	// 3. SH L2 Diffuse IBL + Specular Environment (with analytical sky fallback)
+	let f_env = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+	let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+	var diff_ibl = mix(frame.ambient_pad.rgb * 0.45, frame.ambient_pad.rgb * 1.35, n.y * 0.5 + 0.5);
+	if (frame.ibl_params.y > 0.5) {
+		diff_ibl = eval_sh9(n) * frame.ibl_params.x;
+	}
+	let refl = reflect(-v, n);
+	let sky_col = mix(vec3<f32>(0.85, 0.62, 0.44), vec3<f32>(0.32, 0.52, 0.88), smoothstep(0.0, 0.7, max(refl.y, 0.0)));
+	let spec_ibl = f_env * sky_col * (0.9 - roughness * 0.6) * max(frame.ibl_params.x, 0.25);
+
+	let hdr = (lo + kd_env * albedo * diff_ibl + spec_ibl + in.emissive.rgb) * frame.cam_eye_exposure.w;
+	let mapped = hdr / (vec3<f32>(1.0) + hdr);
+	let srgb = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+	return vec4<f32>(srgb, 1.0);
+}
+"#
+
+/// Executes Clustered Forward+ (up to 256 lights) + SH9 IBL offscreen and returns RGBA8 pixels.
+pub fn render.execute_clustered_pbr_offscreen(
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let w = if width == 0u32 { 64u32 } else { width }
+	let h = if height == 0u32 { 64u32 } else { height }
+	let aspect = w.to_f32() / h.to_f32()
+
+	let view_mat = spatial.Mat4.look_at_rh(scene.camera.eye, scene.camera.target, scene.camera.up)
+	let proj_mat = spatial.Mat4.perspective_rh_zo(scene.camera.fov_y_rad, aspect, scene.camera.z_near, scene.camera.z_far)
+	let vp = proj_mat.mul(view_mat)
+	let inv_proj = proj_mat.inverse() ?? spatial.Mat4.identity()
+
+	let grid = render.ClusteredLightGrid.new(scene.camera.z_near, scene.camera.z_far)
+	render.build_cluster_aabbs(mut grid, inv_proj)
+	render.assign_lights_to_clusters(mut grid, view_mat, scene.lights, scene.spot_lights)
+	let (entries_bytes, idx_bytes, lights_bytes) = render.pack_cluster_buffers(grid)
+
+	let sh = match scene.reflection_probe {
+		.Some(p) => p.sh,
+		.None => render.ShIrradiance9.zero(),
+	}
+	let env_intensity = match scene.reflection_probe {
+		.Some(p) => p.env_intensity,
+		.None => 1.0f32,
+	}
+	let has_sh = scene.reflection_probe.is_some()
+	let sun = scene.sun_dir.normalize()
+
+	let u_frame = std.bytes.Bytes.with_capacity(384u64)
+	vp.push_bytes_le(mut u_frame)
+	view_mat.push_bytes_le(mut u_frame)
+	adv_push_f32_le(mut u_frame, scene.camera.eye.x); adv_push_f32_le(mut u_frame, scene.camera.eye.y); adv_push_f32_le(mut u_frame, scene.camera.eye.z); adv_push_f32_le(mut u_frame, scene.exposure)
+	adv_push_f32_le(mut u_frame, sun.x); adv_push_f32_le(mut u_frame, sun.y); adv_push_f32_le(mut u_frame, sun.z); adv_push_f32_le(mut u_frame, scene.sun_intensity)
+	adv_push_f32_le(mut u_frame, scene.sun_color.r); adv_push_f32_le(mut u_frame, scene.sun_color.g); adv_push_f32_le(mut u_frame, scene.sun_color.b); adv_push_f32_le(mut u_frame, 0.0f32)
+	adv_push_f32_le(mut u_frame, scene.ambient.r); adv_push_f32_le(mut u_frame, scene.ambient.g); adv_push_f32_le(mut u_frame, scene.ambient.b); adv_push_f32_le(mut u_frame, 0.0f32)
+	adv_push_f32_le(mut u_frame, w.to_f32()); adv_push_f32_le(mut u_frame, h.to_f32()); adv_push_f32_le(mut u_frame, scene.camera.z_near); adv_push_f32_le(mut u_frame, scene.camera.z_far)
+	u_frame.push_u32_le(grid.clusters_x); u_frame.push_u32_le(grid.clusters_y); u_frame.push_u32_le(grid.clusters_z); u_frame.push_u32_le(grid.lights.len().to_u32())
+	let sh_bytes = render.sh_pack_uniform_bytes(sh, env_intensity, has_sh)
+	u_frame.push_bytes(sh_bytes.view_of())
+
+	let shader = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_PBR_CLUSTERED_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move shader)
+	let pipe = gpu_api.Gpu.create_render_pipeline_ex(
+		shader, "vs_clustered", "fs_clustered",
+		gpu_api.RenderPipelineDescEx {
+			color_format: .Rgba8Unorm,
+			depth_format: .Some(.Depth32Float),
+			blend_mode: .Opaque,
+			cull_mode: .None,
+			vertex_layout: .Some(adv_mesh_vertex_layout()),
+			depth_write: true,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe)
+
+	let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move color_tex)
+	let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Depth32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move depth_tex)
+
+	let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: u_frame.len(), usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	defer gpu_api.Gpu.destroy_buffer(move ubuf)
+	gpu_api.Gpu.write_buffer(mut ubuf, 0u64, u_frame.view_of())
+
+	let lbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: lights_bytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+	defer gpu_api.Gpu.destroy_buffer(move lbuf)
+	gpu_api.Gpu.write_buffer(mut lbuf, 0u64, lights_bytes.view_of())
+
+	let ebuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: entries_bytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+	defer gpu_api.Gpu.destroy_buffer(move ebuf)
+	gpu_api.Gpu.write_buffer(mut ebuf, 0u64, entries_bytes.view_of())
+
+	let ibuf_c = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: idx_bytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+	defer gpu_api.Gpu.destroy_buffer(move ibuf_c)
+	gpu_api.Gpu.write_buffer(mut ibuf_c, 0u64, idx_bytes.view_of())
+
+	let vbufs = Vec.new_linear<gpu_api.Buffer>()
+	let ibufs = Vec.new_linear<gpu_api.Buffer>()
+	let sbufs = Vec.new_linear<gpu_api.Buffer>()
+	let bgs = Vec.new_linear<gpu_api.BindGroup>()
+	defer bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	defer sbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer vbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+
+	let vb_sizes: Vec<u64> = []
+	let ib_sizes: Vec<u64> = []
+	let idx_counts: Vec<u32> = []
+
+	for i in 0..scene.draws.len() {
+		let d = scene.draws[i]
+		let mesh = adv_resolve_mesh(scene.custom_meshes, d.mesh_id)
+		let (vbytes, ibytes) = adv_pack_mesh(mesh)
+		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
+		vbufs.push_linear(move vb)
+
+		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
+		ibufs.push_linear(move ib)
+
+		let inst_b = std.bytes.Bytes.with_capacity(112u64)
+		d.model.push_bytes_le(mut inst_b)
+		adv_push_f32_le(mut inst_b, d.material.albedo.r); adv_push_f32_le(mut inst_b, d.material.albedo.g); adv_push_f32_le(mut inst_b, d.material.albedo.b); adv_push_f32_le(mut inst_b, d.material.albedo.a)
+		adv_push_f32_le(mut inst_b, d.material.emissive.r); adv_push_f32_le(mut inst_b, d.material.emissive.g); adv_push_f32_le(mut inst_b, d.material.emissive.b); adv_push_f32_le(mut inst_b, 0.0f32)
+		adv_push_f32_le(mut inst_b, d.material.metallic); adv_push_f32_le(mut inst_b, d.material.roughness); adv_push_f32_le(mut inst_b, 0.0f32); adv_push_f32_le(mut inst_b, 0.0f32)
+		let sb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: inst_b.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut sb, 0u64, inst_b.view_of())
+		sbufs.push_linear(move sb)
+
+		let bgb = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubuf, 0u64, u_frame.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbufs[i], 0u64, inst_b.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 2u32, lbuf, 0u64, lights_bytes.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 3u32, ebuf, 0u64, entries_bytes.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 4u32, ibuf_c, 0u64, idx_bytes.len())
+		bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
+
+		vb_sizes.push(vbytes.len())
+		ib_sizes.push(ibytes.len())
+		idx_counts.push(mesh.indices.len().to_u32())
+	}
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: color_tex.target(),
+			depth: .Some(gpu_api.DepthAttachment { target: depth_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+			clear: gpu_api.ClearColor { r: 0.01f32, g: 0.01f32, b: 0.02f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
+	for i in 0..scene.draws.len() {
+		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[i])
+		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[i], 0u64, vb_sizes[i])
+		gpu_api.Gpu.set_index_buffer(mut pass, ibufs[i], .Uint32, 0u64, ib_sizes[i])
+		gpu_api.Gpu.draw_indexed(mut pass, idx_counts[i], 1u32, 0u32, 0i32, 0u32)
+	}
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	adv_readback_rgba8_tex(color_tex, w, h)?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Point & Spot Shadow Maps (2D Atlas + Dual-Paraboloid Omni Point Shadows)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.SpotShadowCaster {
+	pub view_proj: spatial.Mat4
+	pub atlas_rect: spatial.Vec4 // (x, y, width, height) in normalized [0..1] atlas UVs
+	pub bias: f32 = 0.002f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.PointShadowCaster {
+	pub position: spatial.Vec3
+	pub range: f32 = 16.0f32
+	pub front_atlas_rect: spatial.Vec4 // +Z hemisphere dual-paraboloid tile [0..1]
+	pub back_atlas_rect: spatial.Vec4  // -Z hemisphere dual-paraboloid tile [0..1]
+	pub bias: f32 = 0.003f32
+}
+
+/// Builds a perspective `SpotShadowCaster` directly from a `SpotLight`.
+pub fn render.spot_shadow_caster_from_light(
+	light: render.SpotLight,
+	atlas_rect: spatial.Vec4,
+	bias: f32,
+) -> render.SpotShadowCaster {
+	let dir = light.dir.normalize()
+	let up = if std.f32.abs(dir.y) > 0.95f32 {
+		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+	} else {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	let outer_cos = adv_clamp_f32(light.outer_cone_cos, 0.05f32, 0.995f32)
+	let half_angle = std.f32.acos(outer_cos)
+	let fov = adv_clamp_f32(half_angle * 2.0f32, 0.2f32, 2.8f32)
+	let far_d = if light.radius > 0.5f32 { light.radius } else { 16.0f32 }
+	let view = spatial.Mat4.look_at_rh(light.pos, light.pos.add(dir), up)
+	let proj = spatial.Mat4.perspective_rh_zo(fov, 1.0f32, 0.1f32, far_d)
+	render.SpotShadowCaster {
+		view_proj: proj.mul(view),
+		atlas_rect: atlas_rect,
+		bias: bias,
+	}
+}
+
+/// Projects a world-space point into dual-paraboloid `(u, v, linear_depth)` for omni point shadows.
+pub fn render.dual_paraboloid_project(
+	light_pos: spatial.Vec3,
+	world_pos: spatial.Vec3,
+	range: f32,
+	hemisphere_sign: f32,
+) -> spatial.Vec3 {
+	let sign = if hemisphere_sign >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+	let lp = spatial.Vec3.new(
+		world_pos.x - light_pos.x,
+		world_pos.y - light_pos.y,
+		(world_pos.z - light_pos.z) * sign,
+	)
+	let d = lp.len()
+	let dir = if d > 0.00001f32 { lp.scale(1.0f32 / d) } else { spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+	let denom = if dir.z + 1.0f32 > 0.05f32 { dir.z + 1.0f32 } else { 0.05f32 }
+	let u = (dir.x / denom) * 0.5f32 + 0.5f32
+	let v = 0.5f32 - (dir.y / denom) * 0.5f32
+	let depth = adv_clamp_f32(d / (if range > 0.01f32 { range } else { 1.0f32 }), 0.0f32, 1.0f32)
+	spatial.Vec3.new(u, v, depth)
+}
+
+pub const render.SHADER_POINT_SHADOW_WGSL: str = r#"
+struct PointShadowUniforms {
+	pos_range: vec4<f32>, // xyz=light_pos, w=range
+	params: vec4<f32>,    // x=hemisphere_sign (+1 or -1)
+}
+struct ShadowDraw {
+	model: mat4x4<f32>,
+}
+@group(0) @binding(0) var<uniform> u_pt: PointShadowUniforms;
+@group(0) @binding(1) var<storage, read> draws: array<ShadowDraw>;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_point_shadow(v: VsIn, @builtin(instance_index) inst_id: u32) -> @builtin(position) vec4<f32> {
+	let wp = draws[inst_id].model * vec4<f32>(v.pos, 1.0);
+	var lp = wp.xyz - u_pt.pos_range.xyz;
+	lp.z = lp.z * u_pt.params.x;
+	let d = length(lp);
+	let dir = lp / max(d, 0.0001);
+	let denom = max(dir.z + 1.0, 0.05);
+	let px = dir.x / denom;
+	let py = dir.y / denom;
+	let depth = clamp(d / max(u_pt.pos_range.w, 0.01), 0.0, 1.0);
+	return vec4<f32>(px, py, depth, 1.0);
+}
+"#
+
+/// Renders all spot casters and dual-paraboloid omni point casters into a shared 2D depth shadow atlas.
+/// Returns the number of atlas tiles rendered.
+pub fn render.render_spot_point_shadow_atlas(
+	atlas_tex: gpu_api.Texture,
+	atlas_dim: u32,
+	spot_casters: Vec<render.SpotShadowCaster>,
+	point_casters: Vec<render.PointShadowCaster>,
+	meshes: Vec<assets.MeshData>,
+	models: Vec<spatial.Mat4>,
+) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let dim_f = (if atlas_dim == 0u32 { 512u32 } else { atlas_dim }).to_f32()
+	let draw_count = if meshes.len() < models.len() { meshes.len() } else { models.len() }
+	if draw_count == 0u64 || (spot_casters.is_empty() && point_casters.is_empty()) {
+		return 0u32
+	}
+
+	let sh_spot = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SHADOW_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_spot)
+	let pipe_spot = gpu_api.Gpu.create_render_pipeline(
+		sh_spot, "vs_shadow", "",
+		gpu_api.RenderPipelineDesc {
+			depth_format: .Some(.Depth32Float),
+			vertex_layout: .Some(adv_mesh_vertex_layout()),
+			depth_write: true,
+			depth_only: true,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_spot)
+
+	let sh_point = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_POINT_SHADOW_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_point)
+	let pipe_point = gpu_api.Gpu.create_render_pipeline(
+		sh_point, "vs_point_shadow", "",
+		gpu_api.RenderPipelineDesc {
+			depth_format: .Some(.Depth32Float),
+			vertex_layout: .Some(adv_mesh_vertex_layout()),
+			depth_write: true,
+			depth_only: true,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_point)
+
+	let vbufs = Vec.new_linear<gpu_api.Buffer>()
+	let ibufs = Vec.new_linear<gpu_api.Buffer>()
+	let mbufs = Vec.new_linear<gpu_api.Buffer>()
+	defer mbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer vbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	let vb_sizes: Vec<u64> = []
+	let ib_sizes: Vec<u64> = []
+	let idx_counts: Vec<u32> = []
+
+	for i in 0..draw_count {
+		let (vbytes, ibytes) = adv_pack_mesh(meshes[i])
+		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
+		vbufs.push_linear(move vb)
+		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
+		ibufs.push_linear(move ib)
+		let mb_bytes = std.bytes.Bytes.with_capacity(64u64)
+		models[i].push_bytes_le(mut mb_bytes)
+		let mb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut mb, 0u64, mb_bytes.view_of())
+		mbufs.push_linear(move mb)
+		vb_sizes.push(vbytes.len())
+		ib_sizes.push(ibytes.len())
+		idx_counts.push(meshes[i].indices.len().to_u32())
+	}
+
+	let ubufs = Vec.new_linear<gpu_api.Buffer>()
+	let bgs = Vec.new_linear<gpu_api.BindGroup>()
+	defer bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	defer ubufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+
+	// Pre-allocate uniform buffers and bind groups for all spot tiles and point front/back hemisphere tiles.
+	let tile_rects: Vec<spatial.Vec4> = []
+	let tile_is_point: Vec<bool> = []
+	let tile_bg_start: Vec<u64> = []
+
+	for si in 0..spot_casters.len() {
+		let sc = spot_casters[si]
+		let ub_bytes = std.bytes.Bytes.with_capacity(64u64)
+		sc.view_proj.push_bytes_le(mut ub_bytes)
+		let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut ub, 0u64, ub_bytes.view_of())
+		let u_idx = ubufs.len_linear()
+		ubufs.push_linear(move ub)
+		tile_bg_start.push(bgs.len_linear())
+		for di in 0..draw_count {
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[u_idx], 0u64, 64u64)
+			gpu_api.Gpu.bind_buffer(mut bgb, 1u32, mbufs[di], 0u64, 64u64)
+			bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
+		}
+		tile_rects.push(sc.atlas_rect)
+		tile_is_point.push(false)
+	}
+
+	for pi in 0..point_casters.len() {
+		let pc = point_casters[pi]
+		for hemi in 0u32..2u32 {
+			let sign = if hemi == 0u32 { 1.0f32 } else { -1.0f32 }
+			let rect = if hemi == 0u32 { pc.front_atlas_rect } else { pc.back_atlas_rect }
+			let ub_bytes = std.bytes.Bytes.with_capacity(32u64)
+			adv_push_f32_le(mut ub_bytes, pc.position.x)
+			adv_push_f32_le(mut ub_bytes, pc.position.y)
+			adv_push_f32_le(mut ub_bytes, pc.position.z)
+			adv_push_f32_le(mut ub_bytes, pc.range)
+			adv_push_f32_le(mut ub_bytes, sign)
+			adv_push_f32_le(mut ub_bytes, 0.0f32)
+			adv_push_f32_le(mut ub_bytes, 0.0f32)
+			adv_push_f32_le(mut ub_bytes, 0.0f32)
+			let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+			gpu_api.Gpu.write_buffer(mut ub, 0u64, ub_bytes.view_of())
+			let u_idx = ubufs.len_linear()
+			ubufs.push_linear(move ub)
+			tile_bg_start.push(bgs.len_linear())
+			for di in 0..draw_count {
+				let bgb = gpu_api.Gpu.begin_bind_group()
+				gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[u_idx], 0u64, 32u64)
+				gpu_api.Gpu.bind_buffer(mut bgb, 1u32, mbufs[di], 0u64, 64u64)
+				bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
+			}
+			tile_rects.push(rect)
+			tile_is_point.push(true)
+		}
+	}
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: atlas_tex.target(),
+			depth: .Some(gpu_api.DepthAttachment { target: atlas_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			depth_only: true,
+		},
+	)
+	for ti in 0..tile_rects.len() {
+		let r = tile_rects[ti]
+		let vx = adv_clamp_f32(r.x, 0.0f32, 0.99f32) * dim_f
+		let vy = adv_clamp_f32(r.y, 0.0f32, 0.99f32) * dim_f
+		let vw = adv_clamp_f32(r.z, 0.01f32, 1.0f32 - adv_clamp_f32(r.x, 0.0f32, 0.99f32)) * dim_f
+		let vh = adv_clamp_f32(r.w, 0.01f32, 1.0f32 - adv_clamp_f32(r.y, 0.0f32, 0.99f32)) * dim_f
+		gpu_api.Gpu.set_viewport(mut pass, vx, vy, vw, vh, 0.0f32, 1.0f32)
+		if tile_is_point[ti] {
+			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_point)
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_spot)
+		}
+		let base_bg = tile_bg_start[ti]
+		for di in 0..draw_count {
+			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[base_bg + di])
+			gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[di], 0u64, vb_sizes[di])
+			gpu_api.Gpu.set_index_buffer(mut pass, ibufs[di], .Uint32, 0u64, ib_sizes[di])
+			gpu_api.Gpu.draw_indexed(mut pass, idx_counts[di], 1u32, 0u32, 0i32, 0u32)
+		}
+	}
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	tile_rects.len().to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Screen-Space Post-FX: 3-Target G-Buffer MRT, 16-Sample SSAO + Blur, SSR
+// ---------------------------------------------------------------------------
+
+pub const render.SHADER_GBUFFER_MRT_WGSL: str = r#"
+struct GBufferFrame {
+	view_proj: mat4x4<f32>,
+	view_mat: mat4x4<f32>,
+}
+
+struct GBufferInstance {
+	model: mat4x4<f32>,
+	albedo: vec4<f32>,
+	mat_params: vec4<f32>, // x=metallic, y=roughness
+}
+
+@group(0) @binding(0) var<uniform> u_frame: GBufferFrame;
+@group(0) @binding(1) var<storage, read> instances: array<GBufferInstance>;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+struct VsOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) view_normal: vec3<f32>,
+	@location(1) linear_depth: f32,
+	@location(2) albedo: vec4<f32>,
+	@location(3) mat_params: vec4<f32>,
+}
+
+struct GBufferOut {
+	@location(0) albedo_metallic: vec4<f32>,
+	@location(1) normal_roughness: vec4<f32>,
+	@location(2) linear_depth: f32,
+}
+
+@vertex
+fn vs_gbuffer(v: VsIn, @builtin(instance_index) inst_id: u32) -> VsOut {
+	let inst = instances[inst_id];
+	let wp = inst.model * vec4<f32>(v.pos, 1.0);
+	let vp = u_frame.view_mat * wp;
+	let mv = u_frame.view_mat * inst.model;
+	let vn = normalize((mv * vec4<f32>(v.normal, 0.0)).xyz);
+
+	var out: VsOut;
+	out.clip = u_frame.view_proj * wp;
+	out.view_normal = vn;
+	out.linear_depth = max(-vp.z, 0.01);
+	out.albedo = inst.albedo;
+	out.mat_params = inst.mat_params;
+	return out;
+}
+
+@fragment
+fn fs_gbuffer(in: VsOut) -> GBufferOut {
+	var out: GBufferOut;
+	out.albedo_metallic = vec4<f32>(clamp(in.albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(in.mat_params.x, 0.0, 1.0));
+	out.normal_roughness = vec4<f32>(normalize(in.view_normal), clamp(in.mat_params.y, 0.045, 1.0));
+	out.linear_depth = in.linear_depth;
+	return out;
+}
+"#
+
+pub const render.SHADER_SSAO_WGSL: str = r#"
+struct SsaoUniforms {
+	params: vec4<f32>, // x=width, y=height, z=tan_half_fov, w=aspect
+	cfg: vec4<f32>,    // x=radius, y=bias, z=power, w=z_far
+}
+
+@group(0) @binding(0) var<uniform> u_ssao: SsaoUniforms;
+@group(0) @binding(1) var g_normal: texture_2d<f32>;
+@group(0) @binding(2) var g_depth: texture_2d<f32>;
+
+struct PostOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_ssao(@builtin(vertex_index) vid: u32) -> PostOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: PostOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+fn reconstruct_view_pos(uv: vec2<f32>, lin_depth: f32) -> vec3<f32> {
+	let ndc_x = uv.x * 2.0 - 1.0;
+	let ndc_y = 1.0 - uv.y * 2.0;
+	let thf = u_ssao.params.z;
+	let aspect = u_ssao.params.w;
+	return vec3<f32>(ndc_x * thf * aspect * lin_depth, ndc_y * thf * lin_depth, -lin_depth);
+}
+
+@fragment
+fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
+	let dims = vec2<i32>(textureDimensions(g_depth));
+	let coord = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+	let depth = textureLoad(g_depth, coord, 0).r;
+	if (depth <= 0.001 || depth >= u_ssao.cfg.w * 0.99) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let n_raw = textureLoad(g_normal, coord, 0).xyz;
+	if (dot(n_raw, n_raw) < 0.0001) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let normal = normalize(n_raw);
+	let origin = reconstruct_view_pos(in.uv, depth);
+
+	// Deterministic screen-space rotation vector for hemisphere kernel
+	let h_ang = fract(sin(dot(vec2<f32>(coord), vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+	let rvec = vec3<f32>(cos(h_ang), sin(h_ang), 0.0);
+	let tangent = normalize(rvec - normal * dot(rvec, normal) + vec3<f32>(0.0001, 0.0002, 0.0));
+	let bitangent = cross(normal, tangent);
+
+	var kernel = array<vec3<f32>, 16>(
+		vec3<f32>( 0.04,  0.04, 0.10), vec3<f32>(-0.08,  0.06, 0.14),
+		vec3<f32>( 0.12, -0.05, 0.18), vec3<f32>(-0.10, -0.14, 0.22),
+		vec3<f32>( 0.20,  0.12, 0.26), vec3<f32>(-0.22,  0.15, 0.30),
+		vec3<f32>( 0.18, -0.25, 0.34), vec3<f32>(-0.28, -0.18, 0.38),
+		vec3<f32>( 0.36,  0.08, 0.42), vec3<f32>(-0.14,  0.40, 0.46),
+		vec3<f32>( 0.32, -0.32, 0.50), vec3<f32>(-0.42, -0.24, 0.54),
+		vec3<f32>( 0.48,  0.26, 0.58), vec3<f32>(-0.46,  0.34, 0.62),
+		vec3<f32>( 0.24, -0.56, 0.66), vec3<f32>(-0.30, -0.52, 0.72),
+	);
+
+	let radius = u_ssao.cfg.x;
+	let bias = u_ssao.cfg.y;
+	let thf = u_ssao.params.z;
+	let aspect = u_ssao.params.w;
+	var occlusion = 0.0;
+	for (var i: i32 = 0; i < 16; i = i + 1) {
+		let k = kernel[i];
+		let sample_dir = tangent * k.x + bitangent * k.y + normal * k.z;
+		let sample_pos = origin + sample_dir * radius;
+		let sample_z = max(-sample_pos.z, 0.001);
+		let proj_x = sample_pos.x / max(thf * aspect * sample_z, 0.0001);
+		let proj_y = sample_pos.y / max(thf * sample_z, 0.0001);
+		let suv = vec2<f32>(proj_x * 0.5 + 0.5, 0.5 - proj_y * 0.5);
+		if (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0) {
+			let scoord = clamp(vec2<i32>(suv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+			let scene_d = textureLoad(g_depth, scoord, 0).r;
+			if (scene_d > 0.001 && scene_d < sample_z - bias) {
+				let range_check = smoothstep(0.0, 1.0, radius / max(abs(depth - scene_d), 0.0001));
+				occlusion = occlusion + range_check;
+			}
+		}
+	}
+	let ao = pow(clamp(1.0 - occlusion / 16.0, 0.0, 1.0), u_ssao.cfg.z);
+	return vec4<f32>(ao, ao, ao, 1.0);
+}
+"#
+
+pub const render.SHADER_SSAO_BLUR_WGSL: str = r#"
+@group(0) @binding(0) var ssao_raw: texture_2d<f32>;
+@group(0) @binding(1) var g_depth: texture_2d<f32>;
+
+struct BlurOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_ssao_blur(@builtin(vertex_index) vid: u32) -> BlurOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: BlurOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+@fragment
+fn fs_ssao_blur(in: BlurOut) -> @location(0) vec4<f32> {
+	let dims = vec2<i32>(textureDimensions(ssao_raw));
+	let center = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+	let d0 = textureLoad(g_depth, center, 0).r;
+	var acc = 0.0;
+	var wsum = 0.0;
+	for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
+		for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
+			let c = clamp(center + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
+			let ao_s = textureLoad(ssao_raw, c, 0).r;
+			let d_s = textureLoad(g_depth, c, 0).r;
+			let spatial_w = exp(-f32(dx * dx + dy * dy) * 0.25);
+			let depth_w = exp(-abs(d0 - d_s) * 6.0);
+			let w = spatial_w * depth_w;
+			acc = acc + ao_s * w;
+			wsum = wsum + w;
+		}
+	}
+	let ao = clamp(acc / max(wsum, 0.0001), 0.0, 1.0);
+	return vec4<f32>(ao, ao, ao, 1.0);
+}
+"#
+
+pub const render.SHADER_SSR_WGSL: str = r#"
+struct SsrUniforms {
+	params: vec4<f32>, // x=width, y=height, z=tan_half_fov, w=aspect
+	cfg: vec4<f32>,    // x=max_dist, y=thickness, z=step_size, w=z_far
+}
+
+@group(0) @binding(0) var<uniform> u_ssr: SsrUniforms;
+@group(0) @binding(1) var hdr_color: texture_2d<f32>;
+@group(0) @binding(2) var g_normal: texture_2d<f32>;
+@group(0) @binding(3) var g_depth: texture_2d<f32>;
+@group(0) @binding(4) var ssao_tex: texture_2d<f32>;
+
+struct SsrOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_ssr(@builtin(vertex_index) vid: u32) -> SsrOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: SsrOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+@fragment
+fn fs_ssr(in: SsrOut) -> @location(0) vec4<f32> {
+	let dims = vec2<i32>(textureDimensions(hdr_color));
+	let coord = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+	let base_sample = textureLoad(hdr_color, coord, 0);
+	let depth = textureLoad(g_depth, coord, 0).r;
+	let ao = textureLoad(ssao_tex, coord, 0).r;
+	if (depth <= 0.001 || depth >= u_ssr.cfg.w * 0.99) {
+		return vec4<f32>(base_sample.rgb, 1.0);
+	}
+
+	let nr = textureLoad(g_normal, coord, 0);
+	let roughness = clamp(nr.w, 0.045, 1.0);
+	let metallic = clamp(base_sample.a, 0.0, 1.0);
+	let n = normalize(nr.xyz + vec3<f32>(0.0, 0.0, 0.0001));
+	let thf = u_ssr.params.z;
+	let aspect = u_ssr.params.w;
+
+	let ndc_x = in.uv.x * 2.0 - 1.0;
+	let ndc_y = 1.0 - in.uv.y * 2.0;
+	let view_pos = vec3<f32>(ndc_x * thf * aspect * depth, ndc_y * thf * depth, -depth);
+	let view_dir = normalize(view_pos);
+	let refl_dir = normalize(reflect(view_dir, n));
+
+	let ndv = max(dot(-view_dir, n), 0.001);
+	let f0 = mix(vec3<f32>(0.04), base_sample.rgb, metallic);
+	let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+
+	var hit_color = vec3<f32>(0.0);
+	var hit_weight = 0.0;
+	let step_len = max(u_ssr.cfg.z, 0.05);
+	let thickness = max(u_ssr.cfg.y, 0.05);
+	var cur = view_pos + refl_dir * step_len;
+
+	for (var step: i32 = 0; step < 24; step = step + 1) {
+		let rz = -cur.z;
+		if (rz <= 0.05 || rz >= u_ssr.cfg.w) { break; }
+		let px = cur.x / max(thf * aspect * rz, 0.0001);
+		let py = cur.y / max(thf * rz, 0.0001);
+		let suv = vec2<f32>(px * 0.5 + 0.5, 0.5 - py * 0.5);
+		if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) { break; }
+		let scoord = clamp(vec2<i32>(suv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+		let scene_d = textureLoad(g_depth, scoord, 0).r;
+		if (scene_d > 0.001 && rz > scene_d && (rz - scene_d) < thickness) {
+			let edge_x = min(suv.x, 1.0 - suv.x);
+			let edge_y = min(suv.y, 1.0 - suv.y);
+			let edge_fade = smoothstep(0.0, 0.12, min(edge_x, edge_y));
+			hit_color = textureLoad(hdr_color, scoord, 0).rgb;
+			hit_weight = edge_fade * (1.0 - roughness);
+			break;
+		}
+		cur = cur + refl_dir * step_len;
+	}
+
+	let direct = base_sample.rgb * ao;
+	let out_col = clamp(direct + hit_color * fresnel * hit_weight, vec3<f32>(0.0), vec3<f32>(1.0));
+	return vec4<f32>(out_col, 1.0);
+}
+"#
+
+pub struct render.ScreenSpaceFxOutput {
+	pub gbuffer_albedo_rgba: Vec<u8>
+	pub ssao_rgba: Vec<u8>
+	pub ssr_rgba: Vec<u8>
+}
+
+/// Runs a full 4-pass GPU pipeline:
+/// 1) 3-target MRT G-Buffer (`Rgba8Unorm` Albedo+Metallic, `Rgba16Float` View-Normal+Roughness, `R32Float` Linear-Depth)
+/// 2) 16-sample hemisphere SSAO pass
+/// 3) Edge-preserving bilateral blur pass
+/// 4) Screen-space reflection raymarch composite pass
+pub fn render.execute_gbuffer_ssao_ssr_offscreen(
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+) -> render.ScreenSpaceFxOutput needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let w = if width == 0u32 { 64u32 } else { width }
+	let h = if height == 0u32 { 64u32 } else { height }
+	let aspect = w.to_f32() / h.to_f32()
+	let tan_half_fov = std.f32.tan(scene.camera.fov_y_rad * 0.5f32)
+
+	let view_mat = spatial.Mat4.look_at_rh(scene.camera.eye, scene.camera.target, scene.camera.up)
+	let proj_mat = spatial.Mat4.perspective_rh_zo(scene.camera.fov_y_rad, aspect, scene.camera.z_near, scene.camera.z_far)
+	let vp = proj_mat.mul(view_mat)
+
+	// Compile shaders and create MRT + post pipelines
+	let sh_gbuf = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_GBUFFER_MRT_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_gbuf)
+	let pipe_gbuf = gpu_api.Gpu.create_render_pipeline_mrt(
+		sh_gbuf, "vs_gbuffer", "fs_gbuffer",
+		gpu_api.MrtPipelineDesc {
+			color_formats: [.Rgba8Unorm, .Rgba16Float, .R32Float],
+			depth_format: .Some(.Depth32Float),
+			blend_mode: .Opaque,
+			cull_mode: .None,
+			vertex_layout: .Some(adv_mesh_vertex_layout()),
+			depth_write: true,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_gbuf)
+
+	let sh_ssao = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SSAO_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_ssao)
+	let pipe_ssao = gpu_api.Gpu.create_render_pipeline_ex(
+		sh_ssao, "vs_ssao", "fs_ssao",
+		gpu_api.RenderPipelineDescEx { color_format: .Rgba8Unorm, blend_mode: .Opaque },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_ssao)
+
+	let sh_blur = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SSAO_BLUR_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_blur)
+	let pipe_blur = gpu_api.Gpu.create_render_pipeline_ex(
+		sh_blur, "vs_ssao_blur", "fs_ssao_blur",
+		gpu_api.RenderPipelineDescEx { color_format: .Rgba8Unorm, blend_mode: .Opaque },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_blur)
+
+	let sh_ssr = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SSR_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_ssr)
+	let pipe_ssr = gpu_api.Gpu.create_render_pipeline_ex(
+		sh_ssr, "vs_ssr", "fs_ssr",
+		gpu_api.RenderPipelineDescEx { color_format: .Rgba8Unorm, blend_mode: .Opaque },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_ssr)
+
+	// Allocate 3 MRT targets + hardware depth + SSAO raw/blur + SSR output
+	let rt_albedo = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move rt_albedo)
+
+	let rt_normal = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Rgba16Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move rt_normal)
+
+	let rt_lindepth = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .R32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move rt_lindepth)
+
+	let hw_depth = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Depth32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move hw_depth)
+
+	let rt_ssao_raw = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move rt_ssao_raw)
+
+	let rt_ssao_blur = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move rt_ssao_blur)
+
+	let rt_ssr = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move rt_ssr)
+
+	// Uniform buffers
+	let u_gb_bytes = std.bytes.Bytes.with_capacity(128u64)
+	vp.push_bytes_le(mut u_gb_bytes)
+	view_mat.push_bytes_le(mut u_gb_bytes)
+	let u_gb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 128u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	defer gpu_api.Gpu.destroy_buffer(move u_gb)
+	gpu_api.Gpu.write_buffer(mut u_gb, 0u64, u_gb_bytes.view_of())
+
+	let u_ssao_bytes = std.bytes.Bytes.with_capacity(32u64)
+	adv_push_f32_le(mut u_ssao_bytes, w.to_f32()); adv_push_f32_le(mut u_ssao_bytes, h.to_f32()); adv_push_f32_le(mut u_ssao_bytes, tan_half_fov); adv_push_f32_le(mut u_ssao_bytes, aspect)
+	adv_push_f32_le(mut u_ssao_bytes, 0.65f32); adv_push_f32_le(mut u_ssao_bytes, 0.025f32); adv_push_f32_le(mut u_ssao_bytes, 1.5f32); adv_push_f32_le(mut u_ssao_bytes, scene.camera.z_far)
+	let u_ssao = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	defer gpu_api.Gpu.destroy_buffer(move u_ssao)
+	gpu_api.Gpu.write_buffer(mut u_ssao, 0u64, u_ssao_bytes.view_of())
+
+	let u_ssr_bytes = std.bytes.Bytes.with_capacity(32u64)
+	adv_push_f32_le(mut u_ssr_bytes, w.to_f32()); adv_push_f32_le(mut u_ssr_bytes, h.to_f32()); adv_push_f32_le(mut u_ssr_bytes, tan_half_fov); adv_push_f32_le(mut u_ssr_bytes, aspect)
+	adv_push_f32_le(mut u_ssr_bytes, 12.0f32); adv_push_f32_le(mut u_ssr_bytes, 0.35f32); adv_push_f32_le(mut u_ssr_bytes, 0.35f32); adv_push_f32_le(mut u_ssr_bytes, scene.camera.z_far)
+	let u_ssr = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	defer gpu_api.Gpu.destroy_buffer(move u_ssr)
+	gpu_api.Gpu.write_buffer(mut u_ssr, 0u64, u_ssr_bytes.view_of())
+
+	// Upload meshes & instance data
+	let vbufs = Vec.new_linear<gpu_api.Buffer>()
+	let ibufs = Vec.new_linear<gpu_api.Buffer>()
+	let sbufs = Vec.new_linear<gpu_api.Buffer>()
+	let gb_bgs = Vec.new_linear<gpu_api.BindGroup>()
+	defer gb_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	defer sbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer vbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	let vb_sizes: Vec<u64> = []
+	let ib_sizes: Vec<u64> = []
+	let idx_counts: Vec<u32> = []
+
+	for i in 0..scene.draws.len() {
+		let d = scene.draws[i]
+		let mesh = adv_resolve_mesh(scene.custom_meshes, d.mesh_id)
+		let (vbytes, ibytes) = adv_pack_mesh(mesh)
+		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
+		vbufs.push_linear(move vb)
+		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
+		ibufs.push_linear(move ib)
+
+		let inst_b = std.bytes.Bytes.with_capacity(96u64)
+		d.model.push_bytes_le(mut inst_b)
+		adv_push_f32_le(mut inst_b, d.material.albedo.r); adv_push_f32_le(mut inst_b, d.material.albedo.g); adv_push_f32_le(mut inst_b, d.material.albedo.b); adv_push_f32_le(mut inst_b, d.material.albedo.a)
+		adv_push_f32_le(mut inst_b, d.material.metallic); adv_push_f32_le(mut inst_b, d.material.roughness); adv_push_f32_le(mut inst_b, 0.0f32); adv_push_f32_le(mut inst_b, 0.0f32)
+		let sb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: inst_b.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut sb, 0u64, inst_b.view_of())
+		sbufs.push_linear(move sb)
+
+		let bgb = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_gb, 0u64, 128u64)
+		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbufs[i], 0u64, inst_b.len())
+		gb_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
+
+		vb_sizes.push(vbytes.len())
+		ib_sizes.push(ibytes.len())
+		idx_counts.push(mesh.indices.len().to_u32())
+	}
+
+	let bgb_ssao = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_ssao, 0u32, u_ssao, 0u64, 32u64)
+	gpu_api.Gpu.bind_texture(mut bgb_ssao, 1u32, rt_normal)
+	gpu_api.Gpu.bind_texture(mut bgb_ssao, 2u32, rt_lindepth)
+	let bg_ssao = gpu_api.Gpu.build_bind_group(move bgb_ssao)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_ssao)
+
+	let bgb_blur = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_texture(mut bgb_blur, 0u32, rt_ssao_raw)
+	gpu_api.Gpu.bind_texture(mut bgb_blur, 1u32, rt_lindepth)
+	let bg_blur = gpu_api.Gpu.build_bind_group(move bgb_blur)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_blur)
+
+	let bgb_ssr = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_ssr, 0u32, u_ssr, 0u64, 32u64)
+	gpu_api.Gpu.bind_texture(mut bgb_ssr, 1u32, rt_albedo)
+	gpu_api.Gpu.bind_texture(mut bgb_ssr, 2u32, rt_normal)
+	gpu_api.Gpu.bind_texture(mut bgb_ssr, 3u32, rt_lindepth)
+	gpu_api.Gpu.bind_texture(mut bgb_ssr, 4u32, rt_ssao_blur)
+	let bg_ssr = gpu_api.Gpu.build_bind_group(move bgb_ssr)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_ssr)
+
+	// Pass 1: 3-target MRT G-Buffer
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass_gb = gpu_api.Gpu.begin_render_mrt(
+		move enc,
+		gpu_api.MrtPassDesc {
+			color_targets: [rt_albedo.target(), rt_normal.target(), rt_lindepth.target()],
+			load: .Clear,
+			store: .Store,
+			clears: [
+				gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
+				gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				gpu_api.ClearColor { r: scene.camera.z_far, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			],
+			depth: .Some(gpu_api.DepthAttachment { target: hw_depth.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass_gb, pipe_gbuf)
+	for i in 0..scene.draws.len() {
+		gpu_api.Gpu.set_render_bind_group(mut pass_gb, 0u32, gb_bgs[i])
+		gpu_api.Gpu.set_vertex_buffer(mut pass_gb, 0u32, vbufs[i], 0u64, vb_sizes[i])
+		gpu_api.Gpu.set_index_buffer(mut pass_gb, ibufs[i], .Uint32, 0u64, ib_sizes[i])
+		gpu_api.Gpu.draw_indexed(mut pass_gb, idx_counts[i], 1u32, 0u32, 0i32, 0u32)
+	}
+	let enc1 = gpu_api.Gpu.end_render(move pass_gb)
+
+	// Pass 2: SSAO
+	let pass_ssao = gpu_api.Gpu.begin_render(
+		move enc1,
+		gpu_api.RenderPassDesc {
+			color: rt_ssao_raw.target(),
+			clear: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass_ssao, pipe_ssao)
+	gpu_api.Gpu.set_render_bind_group(mut pass_ssao, 0u32, bg_ssao)
+	gpu_api.Gpu.draw(mut pass_ssao, 3u32, 1u32, 0u32, 0u32)
+	let enc2 = gpu_api.Gpu.end_render(move pass_ssao)
+
+	// Pass 3: Bilateral SSAO Blur
+	let pass_blur = gpu_api.Gpu.begin_render(
+		move enc2,
+		gpu_api.RenderPassDesc {
+			color: rt_ssao_blur.target(),
+			clear: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass_blur, pipe_blur)
+	gpu_api.Gpu.set_render_bind_group(mut pass_blur, 0u32, bg_blur)
+	gpu_api.Gpu.draw(mut pass_blur, 3u32, 1u32, 0u32, 0u32)
+	let enc3 = gpu_api.Gpu.end_render(move pass_blur)
+
+	// Pass 4: SSR Raymarch Composite
+	let pass_ssr = gpu_api.Gpu.begin_render(
+		move enc3,
+		gpu_api.RenderPassDesc {
+			color: rt_ssr.target(),
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass_ssr, pipe_ssr)
+	gpu_api.Gpu.set_render_bind_group(mut pass_ssr, 0u32, bg_ssr)
+	gpu_api.Gpu.draw(mut pass_ssr, 3u32, 1u32, 0u32, 0u32)
+	let enc4 = gpu_api.Gpu.end_render(move pass_ssr)
+
+	let cmd = gpu_api.Gpu.finish(move enc4)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	let albedo_px = adv_readback_rgba8_tex(rt_albedo, w, h)?
+	let ssao_px = adv_readback_rgba8_tex(rt_ssao_blur, w, h)?
+	let ssr_px = adv_readback_rgba8_tex(rt_ssr, w, h)?
+	render.ScreenSpaceFxOutput {
+		gbuffer_albedo_rgba: albedo_px,
+		ssao_rgba: ssao_px,
+		ssr_rgba: ssr_px,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 5. GPU Morph Targets (up to 8 blendshapes in WGSL vertex shader)
+// ---------------------------------------------------------------------------
+
+pub const render.MAX_MORPH_TARGETS: u64 = 8u64
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct render.MorphTargetDelta {
+	pub delta_pos: Vec<spatial.Vec3>
+	pub delta_norm: Vec<spatial.Vec3>
+}
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct render.MorphMeshData {
+	pub base_mesh: assets.MeshData
+	pub targets: Vec<render.MorphTargetDelta>
+}
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct render.MorphDraw3D {
+	pub mesh: render.MorphMeshData
+	pub model: spatial.Mat4
+	pub material: render.PbrMaterial
+	pub weights: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Converts a decoded glTF 2.0 primitive (including up to 8 morph targets) into GPU `MorphMeshData`.
+pub fn render.morph_mesh_from_gltf_primitive(prim: assets.GltfPrimitive) -> render.MorphMeshData {
+	let vcount = prim.mesh.vertices.len()
+	let tcount = if prim.targets.len() > render.MAX_MORPH_TARGETS {
+		render.MAX_MORPH_TARGETS
+	} else {
+		prim.targets.len()
+	}
+	let targets: Vec<render.MorphTargetDelta> = Vec.with_capacity<render.MorphTargetDelta>(tcount)
+	let zero = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	for ti in 0..tcount {
+		let gt = prim.targets[ti]
+		let dp: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(vcount)
+		let dn: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(vcount)
+		for vi in 0..vcount {
+			dp.push(if vi < gt.positions.len() { gt.positions[vi] } else { zero })
+			dn.push(if vi < gt.normals.len() { gt.normals[vi] } else { zero })
+		}
+		targets.push(render.MorphTargetDelta { delta_pos: dp, delta_norm: dn })
+	}
+	render.MorphMeshData {
+		base_mesh: prim.mesh.clone(),
+		targets: targets,
+	}
+}
+
+/// Packs all morph target deltas as `[target_idx * vertex_count + vertex_idx]` `{ delta_pos: vec4, delta_norm: vec4 }` (32 bytes/entry).
+pub fn render.pack_morph_deltas_buffer(mesh: render.MorphMeshData) -> Vec<u8> {
+	let vcount = mesh.base_mesh.vertices.len()
+	let tcount = if mesh.targets.len() > render.MAX_MORPH_TARGETS {
+		render.MAX_MORPH_TARGETS
+	} else {
+		mesh.targets.len()
+	}
+	if vcount == 0u64 || tcount == 0u64 {
+		let empty = std.bytes.Bytes.with_capacity(32u64)
+		for _ in 0..8 {
+			adv_push_f32_le(mut empty, 0.0f32)
+		}
+		return std.bytes.Bytes.into_vec(move empty)
+	}
+	let out = std.bytes.Bytes.with_capacity(tcount * vcount * 32u64)
+	for ti in 0..tcount {
+		let t = mesh.targets[ti]
+		for vi in 0..vcount {
+			let dp = if vi < t.delta_pos.len() { t.delta_pos[vi] } else { spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32) }
+			let dn = if vi < t.delta_norm.len() { t.delta_norm[vi] } else { spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32) }
+			adv_push_f32_le(mut out, dp.x); adv_push_f32_le(mut out, dp.y); adv_push_f32_le(mut out, dp.z); adv_push_f32_le(mut out, 0.0f32)
+			adv_push_f32_le(mut out, dn.x); adv_push_f32_le(mut out, dn.y); adv_push_f32_le(mut out, dn.z); adv_push_f32_le(mut out, 0.0f32)
+		}
+	}
+	std.bytes.Bytes.into_vec(move out)
+}
+
+pub const render.SHADER_PBR_MORPH_WGSL: str = r#"
+const PI: f32 = 3.14159265359;
+
+struct MorphUniforms {
+	view_proj: mat4x4<f32>,
+	model: mat4x4<f32>,
+	cam_eye_exposure: vec4<f32>,
+	sun_dir_intensity: vec4<f32>,
+	sun_color_vcount: vec4<f32>,  // w = vertex_count
+	ambient_tcount: vec4<f32>,    // w = target_count (0..8)
+	albedo: vec4<f32>,
+	emissive: vec4<f32>,
+	mat_params: vec4<f32>,        // x=metallic, y=roughness
+	weights_0_3: vec4<f32>,
+	weights_4_7: vec4<f32>,
+}
+
+struct MorphDelta {
+	delta_pos: vec4<f32>,
+	delta_norm: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u: MorphUniforms;
+@group(0) @binding(1) var<storage, read> morph_deltas: array<MorphDelta>;
+
+struct MorphVsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+struct MorphVsOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) world_pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+fn morph_weight_at(idx: u32) -> f32 {
+	switch idx {
+		case 0u: { return u.weights_0_3.x; }
+		case 1u: { return u.weights_0_3.y; }
+		case 2u: { return u.weights_0_3.z; }
+		case 3u: { return u.weights_0_3.w; }
+		case 4u: { return u.weights_4_7.x; }
+		case 5u: { return u.weights_4_7.y; }
+		case 6u: { return u.weights_4_7.z; }
+		default: { return u.weights_4_7.w; }
+	}
+}
+
+@vertex
+fn vs_morph(v: MorphVsIn, @builtin(vertex_index) vid: u32) -> MorphVsOut {
+	var pos = v.pos;
+	var norm = v.normal;
+	let vcount = u32(u.sun_color_vcount.w + 0.5);
+	let tcount = min(u32(u.ambient_tcount.w + 0.5), 8u);
+	for (var t: u32 = 0u; t < tcount; t = t + 1u) {
+		let w = morph_weight_at(t);
+		if (abs(w) > 0.00001) {
+			let d = morph_deltas[t * vcount + vid];
+			pos = pos + d.delta_pos.xyz * w;
+			norm = norm + d.delta_norm.xyz * w;
+		}
+	}
+	let wp = u.model * vec4<f32>(pos, 1.0);
+	let wn = normalize((u.model * vec4<f32>(normalize(norm), 0.0)).xyz);
+
+	var out: MorphVsOut;
+	out.clip = u.view_proj * wp;
+	out.world_pos = wp.xyz;
+	out.normal = wn;
+	out.uv = v.uv;
+	return out;
+}
+
+@fragment
+fn fs_morph(in: MorphVsOut) -> @location(0) vec4<f32> {
+	let albedo = pow(max(u.albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+	let metallic = clamp(u.mat_params.x, 0.0, 1.0);
+	let roughness = clamp(u.mat_params.y, 0.045, 1.0);
+	let n = normalize(in.normal);
+	let v = normalize(u.cam_eye_exposure.xyz - in.world_pos);
+	let l = normalize(u.sun_dir_intensity.xyz);
+	let h = normalize(v + l);
+	let ndl = max(dot(n, l), 0.0);
+	let ndv = max(dot(n, v), 0.001);
+	let ndh = max(dot(n, h), 0.0);
+	let hdv = max(dot(h, v), 0.0);
+
+	let a = roughness * roughness;
+	let a2 = a * a;
+	let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+	let ndf = a2 / max(PI * denom * denom, 0.00001);
+	let r = roughness + 1.0;
+	let k = (r * r) * 0.125;
+	let geom = (ndv / max(ndv * (1.0 - k) + k, 0.00001)) * (ndl / max(ndl * (1.0 - k) + k, 0.00001));
+	let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+	let fres = f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - hdv, 0.0, 1.0), 5.0);
+	let spec = (ndf * geom * fres) / max(4.0 * ndv * ndl, 0.0001);
+	let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
+	let direct = (kd * albedo / PI + spec) * u.sun_color_vcount.rgb * u.sun_dir_intensity.w * ndl;
+	let amb = albedo * u.ambient_tcount.rgb * mix(0.5, 1.25, n.y * 0.5 + 0.5);
+	let hdr = (direct + amb + u.emissive.rgb) * u.cam_eye_exposure.w;
+	let mapped = hdr / (vec3<f32>(1.0) + hdr);
+	let srgb = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+	return vec4<f32>(srgb, u.albedo.a);
+}
+"#
+
+/// Renders GPU morph-target draws offscreen with `SHADER_PBR_MORPH_WGSL` and returns RGBA8 pixels.
+pub fn render.render_morph_draws_offscreen(
+	camera: render.Camera3D,
+	draws: Vec<render.MorphDraw3D>,
+	width: u32,
+	height: u32,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let w = if width == 0u32 { 64u32 } else { width }
+	let h = if height == 0u32 { 64u32 } else { height }
+	let aspect = w.to_f32() / h.to_f32()
+	let vp = camera.view_proj(aspect)
+
+	let shader = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_PBR_MORPH_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move shader)
+	let pipe = gpu_api.Gpu.create_render_pipeline_ex(
+		shader, "vs_morph", "fs_morph",
+		gpu_api.RenderPipelineDescEx {
+			color_format: .Rgba8Unorm,
+			depth_format: .Some(.Depth32Float),
+			blend_mode: .Opaque,
+			cull_mode: .None,
+			vertex_layout: .Some(adv_mesh_vertex_layout()),
+			depth_write: true,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe)
+
+	let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move color_tex)
+	let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Depth32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move depth_tex)
+
+	let vbufs = Vec.new_linear<gpu_api.Buffer>()
+	let ibufs = Vec.new_linear<gpu_api.Buffer>()
+	let ubufs = Vec.new_linear<gpu_api.Buffer>()
+	let dbufs = Vec.new_linear<gpu_api.Buffer>()
+	let bgs = Vec.new_linear<gpu_api.BindGroup>()
+	defer bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	defer dbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer ubufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	defer vbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	let vb_sizes: Vec<u64> = []
+	let ib_sizes: Vec<u64> = []
+	let idx_counts: Vec<u32> = []
+
+	for i in 0..draws.len() {
+		let d = draws[i]
+		let (vbytes, ibytes) = adv_pack_mesh(d.mesh.base_mesh)
+		let dbytes = render.pack_morph_deltas_buffer(d.mesh)
+		let tcount = if d.mesh.targets.len() > render.MAX_MORPH_TARGETS { render.MAX_MORPH_TARGETS } else { d.mesh.targets.len() }
+
+		let u = std.bytes.Bytes.with_capacity(272u64)
+		vp.push_bytes_le(mut u)
+		d.model.push_bytes_le(mut u)
+		adv_push_f32_le(mut u, camera.eye.x); adv_push_f32_le(mut u, camera.eye.y); adv_push_f32_le(mut u, camera.eye.z); adv_push_f32_le(mut u, 1.15f32)
+		adv_push_f32_le(mut u, -0.4f32); adv_push_f32_le(mut u, 0.8f32); adv_push_f32_le(mut u, 0.5f32); adv_push_f32_le(mut u, 3.0f32)
+		adv_push_f32_le(mut u, 1.0f32); adv_push_f32_le(mut u, 0.96f32); adv_push_f32_le(mut u, 0.9f32); adv_push_f32_le(mut u, d.mesh.base_mesh.vertices.len().to_f32())
+		adv_push_f32_le(mut u, 0.22f32); adv_push_f32_le(mut u, 0.25f32); adv_push_f32_le(mut u, 0.30f32); adv_push_f32_le(mut u, tcount.to_f32())
+		adv_push_f32_le(mut u, d.material.albedo.r); adv_push_f32_le(mut u, d.material.albedo.g); adv_push_f32_le(mut u, d.material.albedo.b); adv_push_f32_le(mut u, d.material.albedo.a)
+		adv_push_f32_le(mut u, d.material.emissive.r); adv_push_f32_le(mut u, d.material.emissive.g); adv_push_f32_le(mut u, d.material.emissive.b); adv_push_f32_le(mut u, 0.0f32)
+		adv_push_f32_le(mut u, d.material.metallic); adv_push_f32_le(mut u, d.material.roughness); adv_push_f32_le(mut u, 0.0f32); adv_push_f32_le(mut u, 0.0f32)
+		for wi in 0..8u64 {
+			adv_push_f32_le(mut u, d.weights[wi])
+		}
+
+		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
+		vbufs.push_linear(move vb)
+		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
+		ibufs.push_linear(move ib)
+		let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: u.len(), usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut ub, 0u64, u.view_of())
+		ubufs.push_linear(move ub)
+		let db = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: dbytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut db, 0u64, dbytes.view_of())
+		dbufs.push_linear(move db)
+
+		let bgb = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[i], 0u64, u.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, dbufs[i], 0u64, dbytes.len())
+		bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
+
+		vb_sizes.push(vbytes.len())
+		ib_sizes.push(ibytes.len())
+		idx_counts.push(d.mesh.base_mesh.indices.len().to_u32())
+	}
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: color_tex.target(),
+			depth: .Some(gpu_api.DepthAttachment { target: depth_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
+	for i in 0..draws.len() {
+		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[i])
+		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[i], 0u64, vb_sizes[i])
+		gpu_api.Gpu.set_index_buffer(mut pass, ibufs[i], .Uint32, 0u64, ib_sizes[i])
+		gpu_api.Gpu.draw_indexed(mut pass, idx_counts[i], 1u32, 0u32, 0i32, 0u32)
+	}
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	adv_readback_rgba8_tex(color_tex, w, h)?
+}

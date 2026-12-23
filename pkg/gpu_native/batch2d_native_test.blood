@@ -333,3 +333,270 @@ fn fs_tri() -> @location(0) vec4<f32> {
 		assert(gpu_native.device_error_count(dev) == 0u32)
 	}
 }
+
+test "gpu_native live Metal validates compressed formats, write_texture_mip, multi-surface slots, timestamp queries, MRT G-Buffer+SSAO+SSR, Clustered 256-light+SH IBL, Spot/Point shadows, and GPU Morph targets" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		// 1. Multi-window swapchain surface slot table (0..7)
+		assert(gpu_native.active_surface(dev) == 0u32)
+		assert(gpu_native.bgn_set_active_surface(dev, 3u32))
+		assert(gpu_native.active_surface(dev) == 3u32)
+		assert(!gpu_native.bgn_set_active_surface(dev, 8u32)) // out of range rejected cleanly
+		assert(!gpu_native.bgn_attach_surface_ex(dev, 3u32, 3u32, 0u64, 0u64)) // null layer rejected cleanly
+		assert(gpu_native.bgn_detach_surface(dev, 3u32))
+		assert(gpu_native.bgn_set_active_surface(dev, 0u32))
+		assert(gpu_native.active_surface(dev) == 0u32)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			// 2. Compressed GPU texture formats & write_texture_mip
+			let mip_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 8u32, height: 8u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				mip_levels: 2u32,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move mip_tex)
+			let mip0: Vec<u8> = Vec.with_capacity<u8>(256u64)
+			for _ in 0..256 { mip0.push(200u8) }
+			let mip1: Vec<u8> = Vec.with_capacity<u8>(64u64)
+			for _ in 0..64 { mip1.push(120u8) }
+			gpu_api.Gpu.write_texture_mip(mut mip_tex, 0u32, 0u32, 8u32, 8u32, 32u32, mip0.view_of())
+			gpu_api.Gpu.write_texture_mip(mut mip_tex, 1u32, 0u32, 4u32, 4u32, 16u32, mip1.view_of())
+
+			if gpu_native.device_has_feature(dev, 1u32) {
+				let bc1 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 8u32, height: 8u32, format: .Bc1RgbaUnorm,
+					usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST, mip_levels: 2u32,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move bc1)
+				// BC1: 8 bytes per 4x4 block -> 8x8 = 2x2 blocks = 16 bytes/row * 2 rows = 32 bytes
+				let bc1_m0: Vec<u8> = Vec.with_capacity<u8>(32u64)
+				for _ in 0..32 { bc1_m0.push(0xFFu8) }
+				gpu_api.Gpu.write_texture_mip(mut bc1, 0u32, 0u32, 8u32, 8u32, 16u32, bc1_m0.view_of())
+				gpu_api.Gpu.write_texture_mip(mut bc1, 1u32, 0u32, 4u32, 4u32, 8u32, bc1_m0.items.slice(0u64, 8u64))
+
+				let bc3 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Bc3RgbaUnorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move bc3)
+				let bc4 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Bc4RUnorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move bc4)
+				let bc5 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Bc5RgUnorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move bc5)
+				let bc7 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Bc7RgbaUnorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move bc7)
+				let blk16: Vec<u8> = Vec.with_capacity<u8>(16u64)
+				for _ in 0..16 { blk16.push(0x55u8) }
+				gpu_api.Gpu.write_texture_mip(mut bc7, 0u32, 0u32, 4u32, 4u32, 16u32, blk16.view_of())
+			}
+			if gpu_native.device_has_feature(dev, 2u32) {
+				let etc2 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Etc2Rgb8Unorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move etc2)
+				let blk8: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+				gpu_api.Gpu.write_texture_mip(mut etc2, 0u32, 0u32, 4u32, 4u32, 8u32, blk8.view_of())
+			}
+			if gpu_native.device_has_feature(dev, 3u32) {
+				let astc = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Astc4x4Unorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move astc)
+				let blk16: Vec<u8> = Vec.with_capacity<u8>(16u64)
+				for _ in 0..16 { blk16.push(0u8) }
+				gpu_api.Gpu.write_texture_mip(mut astc, 0u32, 0u32, 4u32, 4u32, 16u32, blk16.view_of())
+			}
+
+			// 3. GPU Timestamp Queries live on Metal (WGPUQuerySet or monotonic fallback, 0 errors)
+			let qset = gpu_api.Gpu.create_timestamp_query_set(2u32)?
+			defer gpu_api.Gpu.destroy_timestamp_query_set(move qset)
+			let ts_resolve = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_QUERY_RESOLVE | gpu_api.BUF_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ts_resolve)
+			let ts_readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ts_readback)
+
+			let enc_ts = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.write_timestamp(mut enc_ts, qset, 0u32)
+			gpu_api.Gpu.write_timestamp(mut enc_ts, qset, 1u32)
+			gpu_api.Gpu.resolve_timestamps(mut enc_ts, qset, 0u32, 2u32, ts_resolve, 0u64)
+			gpu_api.Gpu.copy_buffer(mut enc_ts, ts_resolve, 0u64, ts_readback, 0u64, 16u64)
+			let cmd_ts = gpu_api.Gpu.finish(move enc_ts)
+			let fence_ts = gpu_api.Gpu.submit(move cmd_ts)?
+			gpu_api.Gpu.release_fence(move fence_ts)
+
+			let tk_ts = gpu_api.Gpu.request_readback(ts_readback, 0u64, 16u64)?
+			let ts_bytes: Vec<u8> = Vec.with_capacity<u8>(16u64)
+			for _ in 0..16 { ts_bytes.push(0u8) }
+			let pl_ts = gpu_api.Gpu.poll_readback(move tk_ts, mut ts_bytes.items.slice_mut(0u64, 16u64))
+			let _ = gpu_api.readback_finish(move pl_ts)
+			let t0_lo = std.bytes.load_u32_le(ts_bytes.view_of(), 0u64).to_u64()
+			let t0_hi = std.bytes.load_u32_le(ts_bytes.view_of(), 4u64).to_u64()
+			let t1_lo = std.bytes.load_u32_le(ts_bytes.view_of(), 8u64).to_u64()
+			let t1_hi = std.bytes.load_u32_le(ts_bytes.view_of(), 12u64).to_u64()
+			let t0 = t0_lo | (t0_hi << 32u64)
+			let t1 = t1_lo | (t1_hi << 32u64)
+			assert(t1 >= t0)
+
+			// 4. 3-target MRT G-Buffer + 16-sample SSAO + Bilateral Blur + SSR on live Metal
+			let scene = render.build_pbr_showcase_scene()
+			let fx = render.execute_gbuffer_ssao_ssr_offscreen(scene, 64u32, 64u32)?
+			assert(fx.gbuffer_albedo_rgba.len() == 64u64 * 64u64 * 4u64)
+			assert(fx.ssao_rgba.len() == 64u64 * 64u64 * 4u64)
+			assert(fx.ssr_rgba.len() == 64u64 * 64u64 * 4u64)
+			let gb_lit: u32 = 0u32
+			let ssr_lit: u32 = 0u32
+			let ssao_occluded: u32 = 0u32
+			for i in 0..(64u64 * 64u64) {
+				let off = i * 4u64
+				if fx.gbuffer_albedo_rgba[off] > 20u8 || fx.gbuffer_albedo_rgba[off + 1u64] > 20u8 || fx.gbuffer_albedo_rgba[off + 2u64] > 20u8 {
+					gb_lit += 1u32
+				}
+				if fx.ssr_rgba[off] > 20u8 || fx.ssr_rgba[off + 1u64] > 20u8 || fx.ssr_rgba[off + 2u64] > 20u8 {
+					ssr_lit += 1u32
+				}
+				if fx.ssao_rgba[off] < 250u8 {
+					ssao_occluded += 1u32
+				}
+			}
+			assert(gb_lit > 200u32)
+			assert(ssr_lit > 200u32)
+			assert(ssao_occluded > 0u32)
+
+			// 5. SH9 IBL + Clustered Forward+ (256 lights) on live Metal
+			let hdr_env: Vec<f32> = Vec.with_capacity<f32>(16u64 * 8u64 * 4u64)
+			for py in 0u32..8u32 {
+				for _ in 0u32..16u32 {
+					if py < 4u32 {
+						hdr_env.push(0.4f32); hdr_env.push(0.7f32); hdr_env.push(1.2f32); hdr_env.push(1.0f32)
+					} else {
+						hdr_env.push(0.3f32); hdr_env.push(0.25f32); hdr_env.push(0.2f32); hdr_env.push(1.0f32)
+					}
+				}
+			}
+			let sh_env = render.project_equirect_or_hdr(hdr_env.view_of(), 16u32, 8u32)
+			let cl_scene = render.build_pbr_showcase_scene()
+			cl_scene.reflection_probe = .Some(render.ReflectionProbe {
+				position: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				radius: 50.0f32,
+				sh: sh_env,
+				env_intensity: 1.0f32,
+			})
+			for i in 0u32..253u32 {
+				let fi = i.to_f32()
+				cl_scene.add_light(render.PointLight {
+					pos: spatial.Vec3.new(((fi % 16.0f32) - 8.0f32) * 0.6f32, 1.5f32, ((fi / 16.0f32) - 8.0f32) * 0.6f32),
+					color: render.Color.rgb(0.9f32, 0.75f32, 0.5f32),
+					intensity: 2.5f32,
+					radius: 5.0f32,
+				})
+			}
+			assert(cl_scene.lights.len() == 256u64)
+			let cl_px = render.execute_clustered_pbr_offscreen(cl_scene, 64u32, 64u32)?
+			assert(cl_px.len() == 64u64 * 64u64 * 4u64)
+			let cl_lit: u32 = 0u32
+			for i in 0..(64u64 * 64u64) {
+				let off = i * 4u64
+				if cl_px[off] > 40u8 || cl_px[off + 1u64] > 40u8 || cl_px[off + 2u64] > 40u8 {
+					cl_lit += 1u32
+				}
+			}
+			assert(cl_lit > 300u32)
+
+			// Also verify SH9 reflection probe wired into cached PBR pipeline on live Metal
+			let pbr_cache = render.GpuCache.init()?
+			defer render.GpuCache.destroy(move pbr_cache)
+			let ibl_px = render.render_pbr_offscreen_cached(mut pbr_cache, cl_scene, 64u32, 64u32)?
+			assert(ibl_px.len() == 64u64 * 64u64 * 4u64)
+
+			// 6. Spot & Point dual-paraboloid shadow atlas on live Metal
+			let shadow_atlas = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 256u32, height: 256u32, format: .Depth32Float,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move shadow_atlas)
+			let spot_c = render.spot_shadow_caster_from_light(
+				render.SpotLight {
+					pos: spatial.Vec3.new(0.0f32, 5.0f32, 4.0f32),
+					dir: spatial.Vec3.new(0.0f32, -1.0f32, -0.7f32),
+					color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+				},
+				spatial.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.5f32, w: 0.5f32 },
+				0.002f32,
+			)
+			let point_c = render.PointShadowCaster {
+				position: spatial.Vec3.new(0.0f32, 2.5f32, 0.0f32),
+				range: 14.0f32,
+				front_atlas_rect: spatial.Vec4 { x: 0.5f32, y: 0.0f32, z: 0.5f32, w: 0.5f32 },
+				back_atlas_rect: spatial.Vec4 { x: 0.0f32, y: 0.5f32, z: 0.5f32, w: 0.5f32 },
+			}
+			let tiles = render.render_spot_point_shadow_atlas(
+				shadow_atlas, 256u32,
+				[spot_c], [point_c],
+				[assets.gen_cube_mesh()], [spatial.Mat4.identity()],
+			)?
+			assert(tiles == 3u32)
+
+			// 7. GPU Morph Targets on live Metal: verify displaced silhouette vs zero-weight render!
+			let base_cube = assets.gen_cube_mesh()
+			let shift_pos: Vec<spatial.Vec3> = []
+			for _ in 0..base_cube.vertices.len() {
+				shift_pos.push(spatial.Vec3.new(1.8f32, 0.0f32, 0.0f32))
+			}
+			let prim = assets.GltfPrimitive {
+				mesh: base_cube,
+				targets: [assets.GltfMorphTarget { positions: shift_pos }],
+			}
+			let morph_mesh = render.morph_mesh_from_gltf_primitive(prim)
+			let morph_cam = render.Camera3D {
+				origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				eye: spatial.Vec3.new(0.0f32, 0.5f32, 6.0f32),
+				target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+				up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				fov_y_rad: 0.9f32,
+				z_near: 0.1f32,
+				z_far: 50.0f32,
+			}
+			let px_rest = render.render_morph_draws_offscreen(
+				morph_cam,
+				[render.MorphDraw3D {
+					mesh: morph_mesh.clone(),
+					model: spatial.Mat4.identity(),
+					material: render.PbrMaterial { albedo: render.Color.rgb(0.95f32, 0.35f32, 0.25f32) },
+					weights: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+				}],
+				64u32, 64u32,
+			)?
+			let px_morphed = render.render_morph_draws_offscreen(
+				morph_cam,
+				[render.MorphDraw3D {
+					mesh: morph_mesh,
+					model: spatial.Mat4.identity(),
+					material: render.PbrMaterial { albedo: render.Color.rgb(0.95f32, 0.35f32, 0.25f32) },
+					weights: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+				}],
+				64u32, 64u32,
+			)?
+			let changed_pixels: u32 = 0u32
+			for i in 0..(64u64 * 64u64) {
+				let off = i * 4u64
+				let dr = if px_rest[off] > px_morphed[off] { px_rest[off] - px_morphed[off] } else { px_morphed[off] - px_rest[off] }
+				if dr > 40u8 {
+					changed_pixels += 1u32
+				}
+			}
+			assert(changed_pixels > 200u32)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}

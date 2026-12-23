@@ -54,6 +54,16 @@ struct PbrFrameUniforms {
 	sun_dir_intensity: vec4<f32>,
 	sun_color_count: vec4<f32>,
 	ambient_csm_split: vec4<f32>,
+	sh_0: vec4<f32>,
+	sh_1: vec4<f32>,
+	sh_2: vec4<f32>,
+	sh_3: vec4<f32>,
+	sh_4: vec4<f32>,
+	sh_5: vec4<f32>,
+	sh_6: vec4<f32>,
+	sh_7: vec4<f32>,
+	sh_8: vec4<f32>,
+	ibl_params: vec4<f32>, // x=env_intensity, y=has_sh, z=has_prefilter, w=0
 }
 
 struct PbrInstanceData {
@@ -74,6 +84,7 @@ struct PbrInstanceData {
 @group(0) @binding(8) var mr_tex: texture_2d<f32>;
 @group(0) @binding(9) var ao_tex: texture_2d<f32>;
 @group(0) @binding(10) var emissive_tex: texture_2d<f32>;
+@group(0) @binding(11) var env_prefilter_tex: texture_2d<f32>;
 
 struct VsIn {
 	@location(0) pos: vec3<f32>,
@@ -217,6 +228,29 @@ fn sample_shadow_csm(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
 	return mix(s_near, s_far, t);
 }
 
+fn eval_sh9_pbr(n: vec3<f32>) -> vec3<f32> {
+	let x = n.x;
+	let y = n.y;
+	let z = n.z;
+	var irr = frame.sh_0.xyz * 0.28209479;
+	irr = irr + frame.sh_1.xyz * (0.48860251 * y);
+	irr = irr + frame.sh_2.xyz * (0.48860251 * z);
+	irr = irr + frame.sh_3.xyz * (0.48860251 * x);
+	irr = irr + frame.sh_4.xyz * (1.09254843 * x * y);
+	irr = irr + frame.sh_5.xyz * (1.09254843 * y * z);
+	irr = irr + frame.sh_6.xyz * (0.31539157 * (3.0 * z * z - 1.0));
+	irr = irr + frame.sh_7.xyz * (1.09254843 * x * z);
+	irr = irr + frame.sh_8.xyz * (0.54627422 * (x * x - y * y));
+	return max(irr, vec3<f32>(0.0));
+}
+
+fn dir_to_equirect_uv(d: vec3<f32>) -> vec2<f32> {
+	let phi = atan2(d.z, d.x);
+	let u = fract(phi / (2.0 * PI) + 1.0);
+	let v = acos(clamp(d.y, -1.0, 1.0)) / PI;
+	return vec2<f32>(u, v);
+}
+
 @fragment
 fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
 	// Sample all textures and screen-space derivatives in uniform control flow before any discard.
@@ -310,8 +344,11 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 		}
 	}
 
-	// 3. Hemisphere Diffuse Ambient + Analytical Sky/Studio Environment Specular + AO
+	// 3. SH L2 Diffuse IBL + Prefiltered Specular Environment (fallback to analytical sky when no probe is set)
 	let refl = reflect(-v, n);
+	let env_uv = dir_to_equirect_uv(normalize(refl));
+	let prefilter_sample = pow(max(textureSampleLevel(env_prefilter_tex, albedo_samp, env_uv, 0.0).rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+
 	let sky_up = vec3<f32>(0.34, 0.54, 0.90);
 	let sky_hor = vec3<f32>(0.90, 0.64, 0.44);
 	let gnd_col = vec3<f32>(0.08, 0.10, 0.14);
@@ -321,11 +358,19 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 	}
 	let r_sun = pow(max(dot(refl, l_sun), 0.0), mix(96.0, 8.0, roughness)) * (1.0 - roughness * 0.80);
 	env_col = env_col + frame.sun_color_count.rgb * r_sun * 1.45;
+	if (frame.ibl_params.z > 0.5) {
+		env_col = prefilter_sample * frame.ibl_params.x;
+	} else if (frame.ibl_params.y > 0.5) {
+		env_col = eval_sh9_pbr(refl) * frame.ibl_params.x + frame.sun_color_count.rgb * r_sun * 0.85;
+	}
 
 	let f_env = f_schlick_roughness(ndv, f0, roughness);
 	let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
-	let hemi = mix(frame.ambient_csm_split.rgb * 0.45, frame.ambient_csm_split.rgb * 1.35, n.y * 0.5 + 0.5);
-	let amb_diff = kd_env * albedo * hemi * ao;
+	var diff_ibl = mix(frame.ambient_csm_split.rgb * 0.45, frame.ambient_csm_split.rgb * 1.35, n.y * 0.5 + 0.5);
+	if (frame.ibl_params.y > 0.5) {
+		diff_ibl = eval_sh9_pbr(n) * frame.ibl_params.x;
+	}
+	let amb_diff = kd_env * albedo * diff_ibl * ao;
 	let amb_spec = f_env * env_col * (0.92 - roughness * 0.62) * ao;
 	let emissive_out = select(in.emissive.rgb, in.emissive.rgb * pow(max(em_sample, vec3<f32>(0.0)), vec3<f32>(2.2)), has_emissive);
 
@@ -953,7 +998,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 	let u_shadow_far_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_shadow_far_buf)
 
-	let u_pbr_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 256u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	let u_pbr_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 416u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_pbr_buf)
 
 	let u_lights_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: render.MAX_DYNAMIC_LIGHTS * 64u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
@@ -1897,6 +1942,7 @@ pub struct render.PbrScene {
 	pub skinned_draws: Vec<render.SkinnedDraw3D>
 	pub custom_meshes: Vec<assets.MeshData>
 	pub custom_textures: Vec<assets.TextureData>
+	pub reflection_probe: Option<render.ReflectionProbe> = .None
 }
 
 pub fn render.PbrScene.new() -> render.PbrScene {
@@ -1983,7 +2029,7 @@ priv fn pbr_pack_frame_uniforms(scene: render.PbrScene, aspect: f32, csm: render
 	let sun = scene.sun_dir.normalize()
 	let lcount = if total_lights > render.MAX_DYNAMIC_LIGHTS { render.MAX_DYNAMIC_LIGHTS } else { total_lights }
 
-	let u = std.bytes.Bytes.with_capacity(256u64)
+	let u = std.bytes.Bytes.with_capacity(416u64)
 	vp.push_bytes_le(mut u)
 	csm.near_vp.push_bytes_le(mut u)
 	csm.far_vp.push_bytes_le(mut u)
@@ -1991,6 +2037,24 @@ priv fn pbr_pack_frame_uniforms(scene: render.PbrScene, aspect: f32, csm: render
 	pbr_push_f32_le(mut u, sun.x); pbr_push_f32_le(mut u, sun.y); pbr_push_f32_le(mut u, sun.z); pbr_push_f32_le(mut u, scene.sun_intensity)
 	pbr_push_f32_le(mut u, scene.sun_color.r); pbr_push_f32_le(mut u, scene.sun_color.g); pbr_push_f32_le(mut u, scene.sun_color.b); pbr_push_f32_le(mut u, lcount.to_f32())
 	pbr_push_f32_le(mut u, scene.ambient.r); pbr_push_f32_le(mut u, scene.ambient.g); pbr_push_f32_le(mut u, scene.ambient.b); pbr_push_f32_le(mut u, csm.split_dist)
+	let sh = match scene.reflection_probe {
+		.Some(p) => p.sh,
+		.None => render.ShIrradiance9.zero(),
+	}
+	let env_intensity = match scene.reflection_probe {
+		.Some(p) => p.env_intensity,
+		.None => 1.0f32,
+	}
+	let has_sh: f32 = if scene.reflection_probe.is_some() { 1.0f32 } else { 0.0f32 }
+	let has_prefilter: f32 = match scene.reflection_probe {
+		.Some(p) => if p.prefilter_tex_id > 0u32 { 1.0f32 } else { 0.0f32 },
+		.None => 0.0f32,
+	}
+	for k in 0..9u64 {
+		let c = sh.coeffs[k]
+		pbr_push_f32_le(mut u, c.x); pbr_push_f32_le(mut u, c.y); pbr_push_f32_le(mut u, c.z); pbr_push_f32_le(mut u, 0.0f32)
+	}
+	pbr_push_f32_le(mut u, env_intensity); pbr_push_f32_le(mut u, has_sh); pbr_push_f32_le(mut u, has_prefilter); pbr_push_f32_le(mut u, 0.0f32)
 	std.bytes.Bytes.into_vec(move u)
 }
 
@@ -2199,6 +2263,10 @@ priv fn pbr_execute_3pass_cached(
 		let mrslot: Option<u64> = if key.mr_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, key.mr_tex_id)?) } else { .None }
 		let aoslot: Option<u64> = if key.ao_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, key.ao_tex_id)?) } else { .None }
 		let emslot: Option<u64> = if key.emissive_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, key.emissive_tex_id)?) } else { .None }
+		let envslot: Option<u64> = match scene.reflection_probe {
+			.Some(p) => if p.prefilter_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, p.prefilter_tex_id)?) } else { .None },
+			.None => .None,
+		}
 
 		mesh_slots.push(mslot)
 		inst_counts.push(items.len().to_u32())
@@ -2242,7 +2310,7 @@ priv fn pbr_execute_3pass_cached(
 		sh_far_bgs.push_linear(gpu_api.Gpu.build_bind_group(move sh_far_bgb))
 
 		let pbr_bgb = gpu_api.Gpu.begin_bind_group()
-		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 0u32, cache.u_pbr_buf, 0u64, 256u64)
+		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 0u32, cache.u_pbr_buf, 0u64, 416u64)
 		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 1u32, pbr_sbufs[bi], 0u64, pbr_bytes.len())
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 2u32, cache.tex_handles[tslot])
 		gpu_api.Gpu.bind_sampler(mut pbr_bgb, 3u32, cache.sampler_linear)
@@ -2264,6 +2332,10 @@ priv fn pbr_execute_3pass_cached(
 		match emslot {
 			.Some(s) => gpu_api.Gpu.bind_texture(mut pbr_bgb, 10u32, cache.tex_handles[s]),
 			.None => gpu_api.Gpu.bind_texture(mut pbr_bgb, 10u32, cache.default_black_tex),
+		}
+		match envslot {
+			.Some(s) => gpu_api.Gpu.bind_texture(mut pbr_bgb, 11u32, cache.tex_handles[s]),
+			.None => gpu_api.Gpu.bind_texture(mut pbr_bgb, 11u32, cache.default_black_tex),
 		}
 		pbr_bgs.push_linear(gpu_api.Gpu.build_bind_group(move pbr_bgb))
 	}
@@ -2607,7 +2679,7 @@ priv fn pbr_execute_3pass(
 		sh_far_bgs.push_linear(gpu_api.Gpu.build_bind_group(move sh_far_bgb))
 
 		let pbr_bgb = gpu_api.Gpu.begin_bind_group()
-		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 0u32, u_pbr_buf, 0u64, 256u64)
+		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 0u32, u_pbr_buf, 0u64, 416u64)
 		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 1u32, pbr_sbufs[bi], 0u64, pbr_bytes.len())
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 2u32, texs[alb_idx])
 		gpu_api.Gpu.bind_sampler(mut pbr_bgb, 3u32, cache.sampler_linear)
@@ -2618,6 +2690,7 @@ priv fn pbr_execute_3pass(
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 8u32, cache.default_white_tex)
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 9u32, cache.default_white_tex)
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 10u32, cache.default_black_tex)
+		gpu_api.Gpu.bind_texture(mut pbr_bgb, 11u32, cache.default_black_tex)
 		pbr_bgs.push_linear(gpu_api.Gpu.build_bind_group(move pbr_bgb))
 
 		vb_sizes.push(vbytes.len())

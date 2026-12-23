@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 
@@ -12,6 +13,8 @@
  * (AMD RADV, NVIDIA, Intel, Lavapipe), and DX12/Vulkan on Windows.
  */
 
+#define BGN_MAX_SURFACES 8u
+
 typedef struct BgnTexture {
     WGPUTexture texture;
     WGPUTextureView view;
@@ -19,6 +22,15 @@ typedef struct BgnTexture {
     uint32_t height;
     uint32_t format;
 } BgnTexture;
+
+typedef struct BgnSurfaceSlot {
+    WGPUSurface surface;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format; /* 0 = RGBA8, 1 = BGRA8 */
+    WGPUTexture current_tex;
+    BgnTexture bgn_tex;
+} BgnSurfaceSlot;
 
 typedef struct BgnDevice {
     WGPUInstance instance;
@@ -30,18 +42,28 @@ typedef struct BgnDevice {
     WGPUSampler sampler_linear_clamp;
     WGPUSampler sampler_nearest_clamp;
     WGPUSampler sampler_comparison;
-    WGPUSurface surface;
-    uint32_t surface_width;
-    uint32_t surface_height;
-    uint32_t surface_format; /* 0 = RGBA8, 1 = BGRA8 */
-    WGPUTexture current_surface_tex;
-    BgnTexture surface_bgn_tex;
+    BgnSurfaceSlot surfaces[BGN_MAX_SURFACES];
+    uint32_t active_surface;
     uint32_t backend_type;
     uint32_t error_count;
     uint32_t has_polygon_mode_line;
+    uint32_t has_texture_compression_bc;
+    uint32_t has_texture_compression_etc2;
+    uint32_t has_texture_compression_astc;
+    uint32_t has_timestamp_query;
+    uint32_t has_timestamp_inside_encoders;
+    uint64_t last_cpu_ts_ns;
     uint64_t submit_seq;
     volatile uint64_t completed_seq;
 } BgnDevice;
+
+typedef struct BgnQuerySet {
+    BgnDevice *dev;
+    WGPUQuerySet qs;
+    uint32_t count;
+    uint32_t is_gpu;
+    uint64_t *cpu_timestamps;
+} BgnQuerySet;
 
 typedef struct BgnWorkTicket {
     BgnDevice *dev;
@@ -197,8 +219,34 @@ static WGPUTextureFormat map_tex_format(uint32_t fmt) {
         case 8: return WGPUTextureFormat_R32Float;
         case 9: return WGPUTextureFormat_RGBA32Float;
         case 10: return WGPUTextureFormat_Depth24PlusStencil8;
+        case 11: return WGPUTextureFormat_BC1RGBAUnorm;
+        case 12: return WGPUTextureFormat_BC3RGBAUnorm;
+        case 13: return WGPUTextureFormat_BC4RUnorm;
+        case 14: return WGPUTextureFormat_BC5RGUnorm;
+        case 15: return WGPUTextureFormat_BC7RGBAUnorm;
+        case 16: return WGPUTextureFormat_ETC2RGB8Unorm;
+        case 17: return WGPUTextureFormat_ASTC4x4Unorm;
         default: return WGPUTextureFormat_RGBA8Unorm;
     }
+}
+
+static int bgn_format_is_compressed_4x4(uint32_t fmt) {
+    return (fmt >= 11u && fmt <= 17u) ? 1 : 0;
+}
+
+static uint64_t bgn_monotonic_ns(BgnDevice *d) {
+    struct timespec ts;
+    uint64_t ns = 0u;
+    if (timespec_get(&ts, TIME_UTC) == TIME_UTC) {
+        ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+    if (d) {
+        if (ns <= d->last_cpu_ts_ns) {
+            ns = d->last_cpu_ts_ns + 100ULL;
+        }
+        d->last_cpu_ts_ns = ns;
+    }
+    return ns;
 }
 
 static WGPUVertexFormat map_vert_format(uint32_t fmt) {
@@ -260,12 +308,35 @@ uint64_t bgn_init(uint32_t force_fallback) {
     ddesc.label = bgn_sv((const uint8_t *)"bloody_gpu_native", 17);
     ddesc.uncapturedErrorCallbackInfo.callback = on_uncaptured_error;
     ddesc.uncapturedErrorCallbackInfo.userdata1 = d;
-    WGPUFeatureName req_features[1];
+    WGPUFeatureName req_features[8];
+    size_t req_count = 0;
     if (wgpuAdapterHasFeature(d->adapter, (WGPUFeatureName)WGPUNativeFeature_PolygonModeLine)) {
-        req_features[0] = (WGPUFeatureName)WGPUNativeFeature_PolygonModeLine;
-        ddesc.requiredFeatureCount = 1;
-        ddesc.requiredFeatures = req_features;
+        req_features[req_count++] = (WGPUFeatureName)WGPUNativeFeature_PolygonModeLine;
         d->has_polygon_mode_line = 1u;
+    }
+    if (wgpuAdapterHasFeature(d->adapter, WGPUFeatureName_TextureCompressionBC)) {
+        req_features[req_count++] = WGPUFeatureName_TextureCompressionBC;
+        d->has_texture_compression_bc = 1u;
+    }
+    if (wgpuAdapterHasFeature(d->adapter, WGPUFeatureName_TextureCompressionETC2)) {
+        req_features[req_count++] = WGPUFeatureName_TextureCompressionETC2;
+        d->has_texture_compression_etc2 = 1u;
+    }
+    if (wgpuAdapterHasFeature(d->adapter, WGPUFeatureName_TextureCompressionASTC)) {
+        req_features[req_count++] = WGPUFeatureName_TextureCompressionASTC;
+        d->has_texture_compression_astc = 1u;
+    }
+    if (wgpuAdapterHasFeature(d->adapter, WGPUFeatureName_TimestampQuery)) {
+        req_features[req_count++] = WGPUFeatureName_TimestampQuery;
+        d->has_timestamp_query = 1u;
+        if (wgpuAdapterHasFeature(d->adapter, (WGPUFeatureName)WGPUNativeFeature_TimestampQueryInsideEncoders)) {
+            req_features[req_count++] = (WGPUFeatureName)WGPUNativeFeature_TimestampQueryInsideEncoders;
+            d->has_timestamp_inside_encoders = 1u;
+        }
+    }
+    if (req_count > 0) {
+        ddesc.requiredFeatureCount = req_count;
+        ddesc.requiredFeatures = req_features;
     }
     WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     dcb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -313,24 +384,32 @@ uint64_t bgn_init(uint32_t force_fallback) {
     return (uint64_t)(uintptr_t)d;
 }
 
+static void bgn_release_surface_slot(BgnSurfaceSlot *slot) {
+    if (!slot) return;
+    if (slot->bgn_tex.view) {
+        wgpuTextureViewRelease(slot->bgn_tex.view);
+        slot->bgn_tex.view = NULL;
+    }
+    if (slot->current_tex) {
+        wgpuTextureRelease(slot->current_tex);
+        slot->current_tex = NULL;
+    }
+    if (slot->surface) {
+        wgpuSurfaceUnconfigure(slot->surface);
+        wgpuSurfaceRelease(slot->surface);
+        slot->surface = NULL;
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
 void bgn_shutdown(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     if (!d) return;
     if (d->device) {
         (void)(wgpuDevicePoll(d->device, WGPU_TRUE, NULL) & 1u);
     }
-    if (d->surface_bgn_tex.view) {
-        wgpuTextureViewRelease(d->surface_bgn_tex.view);
-        d->surface_bgn_tex.view = NULL;
-    }
-    if (d->current_surface_tex) {
-        wgpuTextureRelease(d->current_surface_tex);
-        d->current_surface_tex = NULL;
-    }
-    if (d->surface) {
-        wgpuSurfaceUnconfigure(d->surface);
-        wgpuSurfaceRelease(d->surface);
-        d->surface = NULL;
+    for (uint32_t i = 0; i < BGN_MAX_SURFACES; ++i) {
+        bgn_release_surface_slot(&d->surfaces[i]);
     }
     if (d->sampler_comparison) wgpuSamplerRelease(d->sampler_comparison);
     if (d->sampler_linear_clamp) wgpuSamplerRelease(d->sampler_linear_clamp);
@@ -345,21 +424,27 @@ void bgn_shutdown(uint64_t dev_h) {
 }
 
 /*
- * Attaches an OS native window surface to the wgpu instance and configures its swapchain.
+ * Attaches an OS native window surface to a numbered swapchain slot [0..BGN_MAX_SURFACES-1].
  * kind: 1 = Wayland (handle_a = wl_display*, handle_b = wl_surface*),
  *       2 = Xlib (handle_a = Display*, handle_b = Window),
  *       3 = MetalLayer (handle_a = CAMetalLayer*, handle_b = 0),
  *       4 = WindowsHWND (handle_a = HINSTANCE, handle_b = HWND).
  */
-uint32_t bgn_attach_surface(uint64_t dev_h, uint32_t kind, uint64_t handle_a, uint64_t handle_b, uint32_t width, uint32_t height) {
-    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !d->instance || !d->device || width == 0 || height == 0) return 0;
-
-    if (d->surface) {
-        wgpuSurfaceUnconfigure(d->surface);
-        wgpuSurfaceRelease(d->surface);
-        d->surface = NULL;
+static uint32_t bgn_attach_surface_slot(
+    BgnDevice *d,
+    uint32_t surface_id,
+    uint32_t kind,
+    uint64_t handle_a,
+    uint64_t handle_b,
+    uint32_t width,
+    uint32_t height)
+{
+    if (!d || !d->instance || !d->device || surface_id >= BGN_MAX_SURFACES || width == 0 || height == 0) {
+        return 0;
     }
+
+    BgnSurfaceSlot *slot = &d->surfaces[surface_id];
+    bgn_release_surface_slot(slot);
 
     WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
     WGPUSurfaceSourceWaylandSurface wl_src = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
@@ -386,22 +471,22 @@ uint32_t bgn_attach_surface(uint64_t dev_h, uint32_t kind, uint64_t handle_a, ui
         return 0;
     }
 
-    d->surface = wgpuInstanceCreateSurface(d->instance, &sdesc);
-    if (!d->surface) return 0;
+    slot->surface = wgpuInstanceCreateSurface(d->instance, &sdesc);
+    if (!slot->surface) return 0;
 
     WGPUTextureFormat chosen = WGPUTextureFormat_BGRA8Unorm;
-    d->surface_format = 1;
+    slot->format = 1;
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
-    if (wgpuSurfaceGetCapabilities(d->surface, d->adapter, &caps) == WGPUStatus_Success) {
+    if (wgpuSurfaceGetCapabilities(slot->surface, d->adapter, &caps) == WGPUStatus_Success) {
         for (size_t i = 0; i < caps.formatCount; ++i) {
             if (caps.formats[i] == WGPUTextureFormat_RGBA8Unorm) {
                 chosen = WGPUTextureFormat_RGBA8Unorm;
-                d->surface_format = 0;
+                slot->format = 0;
                 break;
             }
             if (caps.formats[i] == WGPUTextureFormat_BGRA8Unorm) {
                 chosen = WGPUTextureFormat_BGRA8Unorm;
-                d->surface_format = 1;
+                slot->format = 1;
             }
         }
         wgpuSurfaceCapabilitiesFreeMembers(caps);
@@ -415,15 +500,52 @@ uint32_t bgn_attach_surface(uint64_t dev_h, uint32_t kind, uint64_t handle_a, ui
     cfg.height = height;
     cfg.presentMode = WGPUPresentMode_Fifo;
     cfg.alphaMode = WGPUCompositeAlphaMode_Auto;
-    wgpuSurfaceConfigure(d->surface, &cfg);
-    d->surface_width = width;
-    d->surface_height = height;
+    wgpuSurfaceConfigure(slot->surface, &cfg);
+    slot->width = width;
+    slot->height = height;
     return d->error_count == 0 ? 1u : 0u;
+}
+
+uint32_t bgn_attach_surface(uint64_t dev_h, uint32_t kind, uint64_t handle_a, uint64_t handle_b, uint32_t width, uint32_t height) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d) return 0;
+    uint32_t ok = bgn_attach_surface_slot(d, 0u, kind, handle_a, handle_b, width, height);
+    if (ok) {
+        d->active_surface = 0u;
+    }
+    return ok;
+}
+
+uint32_t bgn_attach_surface_ex(uint64_t dev_h, uint32_t surface_id, uint32_t kind, uint64_t p0, uint64_t p1) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d || surface_id >= BGN_MAX_SURFACES) return 0;
+    return bgn_attach_surface_slot(d, surface_id, kind, p0, p1, 1280u, 720u);
+}
+
+uint32_t bgn_detach_surface(uint64_t dev_h, uint32_t surface_id) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d || surface_id >= BGN_MAX_SURFACES) return 0;
+    bgn_release_surface_slot(&d->surfaces[surface_id]);
+    return 1u;
+}
+
+uint32_t bgn_set_active_surface(uint64_t dev_h, uint32_t surface_id) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d || surface_id >= BGN_MAX_SURFACES) return 0;
+    d->active_surface = surface_id;
+    return 1u;
+}
+
+uint32_t bgn_active_surface(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    return d ? d->active_surface : 0u;
 }
 
 uint32_t bgn_configure_surface(uint64_t dev_h, uint32_t width, uint32_t height, uint32_t fmt, uint32_t vsync) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !d->surface || width == 0 || height == 0) return 0;
+    if (!d || d->active_surface >= BGN_MAX_SURFACES || width == 0 || height == 0) return 0;
+    BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
+    if (!slot->surface) return 0;
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
     cfg.device = d->device;
     cfg.format = map_tex_format(fmt);
@@ -432,33 +554,41 @@ uint32_t bgn_configure_surface(uint64_t dev_h, uint32_t width, uint32_t height, 
     cfg.height = height;
     cfg.presentMode = vsync ? WGPUPresentMode_Fifo : WGPUPresentMode_Immediate;
     cfg.alphaMode = WGPUCompositeAlphaMode_Auto;
-    wgpuSurfaceConfigure(d->surface, &cfg);
-    d->surface_width = width;
-    d->surface_height = height;
-    d->surface_format = fmt;
+    wgpuSurfaceConfigure(slot->surface, &cfg);
+    slot->width = width;
+    slot->height = height;
+    slot->format = fmt;
     return d->error_count == 0 ? 1u : 0u;
 }
 
 uint32_t bgn_surface_format(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    return (d && d->surface) ? d->surface_format : 0u;
+    if (!d || d->active_surface >= BGN_MAX_SURFACES) return 0u;
+    BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
+    return slot->surface ? slot->format : 0u;
 }
 
 uint32_t bgn_surface_width(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    return (d && d->surface && d->surface_width > 0u) ? d->surface_width : 1280u;
+    if (!d || d->active_surface >= BGN_MAX_SURFACES) return 1280u;
+    BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
+    return (slot->surface && slot->width > 0u) ? slot->width : 1280u;
 }
 
 uint32_t bgn_surface_height(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    return (d && d->surface && d->surface_height > 0u) ? d->surface_height : 720u;
+    if (!d || d->active_surface >= BGN_MAX_SURFACES) return 720u;
+    BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
+    return (slot->surface && slot->height > 0u) ? slot->height : 720u;
 }
 
 uint64_t bgn_acquire_swapchain(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !d->surface) return 0;
+    if (!d || d->active_surface >= BGN_MAX_SURFACES) return 0;
+    BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
+    if (!slot->surface) return 0;
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
-    wgpuSurfaceGetCurrentTexture(d->surface, &st);
+    wgpuSurfaceGetCurrentTexture(slot->surface, &st);
     if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
          st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || !st.texture) {
         if (st.texture) wgpuTextureRelease(st.texture);
@@ -469,27 +599,29 @@ uint64_t bgn_acquire_swapchain(uint64_t dev_h) {
         wgpuTextureRelease(st.texture);
         return 0;
     }
-    d->current_surface_tex = st.texture;
-    d->surface_bgn_tex.texture = st.texture;
-    d->surface_bgn_tex.view = view;
-    d->surface_bgn_tex.width = d->surface_width;
-    d->surface_bgn_tex.height = d->surface_height;
-    d->surface_bgn_tex.format = d->surface_format;
-    return (uint64_t)(uintptr_t)&d->surface_bgn_tex;
+    slot->current_tex = st.texture;
+    slot->bgn_tex.texture = st.texture;
+    slot->bgn_tex.view = view;
+    slot->bgn_tex.width = slot->width;
+    slot->bgn_tex.height = slot->height;
+    slot->bgn_tex.format = slot->format;
+    return (uint64_t)(uintptr_t)&slot->bgn_tex;
 }
 
 uint32_t bgn_present_swapchain(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !d->surface) return 0;
-    WGPUStatus res = wgpuSurfacePresent(d->surface);
+    if (!d || d->active_surface >= BGN_MAX_SURFACES) return 0;
+    BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
+    if (!slot->surface) return 0;
+    WGPUStatus res = wgpuSurfacePresent(slot->surface);
     if (res != WGPUStatus_Success) d->error_count++;
-    if (d->surface_bgn_tex.view) {
-        wgpuTextureViewRelease(d->surface_bgn_tex.view);
-        d->surface_bgn_tex.view = NULL;
+    if (slot->bgn_tex.view) {
+        wgpuTextureViewRelease(slot->bgn_tex.view);
+        slot->bgn_tex.view = NULL;
     }
-    if (d->current_surface_tex) {
-        wgpuTextureRelease(d->current_surface_tex);
-        d->current_surface_tex = NULL;
+    if (slot->current_tex) {
+        wgpuTextureRelease(slot->current_tex);
+        slot->current_tex = NULL;
     }
     return res == WGPUStatus_Success ? 1u : 0u;
 }
@@ -507,9 +639,13 @@ uint32_t bgn_backend_type(uint64_t dev_h) {
 uint64_t bgn_create_buffer(uint64_t dev_h, uint64_t size, uint64_t usage) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     if (!d) return 0;
+    WGPUBufferUsage wusage = (WGPUBufferUsage)usage;
+    if ((wusage & WGPUBufferUsage_QueryResolve) && !d->has_timestamp_inside_encoders) {
+        wusage = (wusage & ~WGPUBufferUsage_QueryResolve) | WGPUBufferUsage_CopyDst;
+    }
     WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
     desc.size = size;
-    desc.usage = (WGPUBufferUsage)usage;
+    desc.usage = wusage;
     desc.mappedAtCreation = WGPU_FALSE;
     return (uint64_t)(uintptr_t)wgpuDeviceCreateBuffer(d->device, &desc);
 }
@@ -637,6 +773,42 @@ void bgn_write_texture_rgba8(uint64_t dev_h, uint64_t tex_h, uint32_t width, uin
     ext.height = height;
     ext.depthOrArrayLayers = 1;
     wgpuQueueWriteTexture(d->queue, &dst, rgba, len, &layout, &ext);
+}
+
+void bgn_write_texture_mip(
+    uint64_t dev_h,
+    uint64_t tex_h,
+    uint32_t mip_level,
+    uint32_t array_layer,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row,
+    const uint8_t *data,
+    size_t len)
+{
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    BgnTexture *t = (BgnTexture *)(uintptr_t)tex_h;
+    if (!d || !t || !data || len == 0 || width == 0 || height == 0 || bytes_per_row == 0) return;
+
+    int is_comp = bgn_format_is_compressed_4x4(t->format);
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = t->texture;
+    dst.mipLevel = mip_level;
+    dst.origin.x = 0;
+    dst.origin.y = 0;
+    dst.origin.z = array_layer;
+    dst.aspect = WGPUTextureAspect_All;
+
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.offset = 0;
+    layout.bytesPerRow = bytes_per_row;
+    layout.rowsPerImage = is_comp ? ((height + 3u) / 4u) : height;
+
+    WGPUExtent3D ext = WGPU_EXTENT_3D_INIT;
+    ext.width = is_comp ? (((width + 3u) / 4u) * 4u) : width;
+    ext.height = is_comp ? (((height + 3u) / 4u) * 4u) : height;
+    ext.depthOrArrayLayers = 1;
+    wgpuQueueWriteTexture(d->queue, &dst, data, len, &layout, &ext);
 }
 
 uint64_t bgn_compile_shader(uint64_t dev_h, const uint8_t *wgsl, size_t len) {
@@ -862,6 +1034,121 @@ uint64_t bgn_create_render_pipeline_ex(
             ds.depthBiasSlopeScale = 2.0f;
             ds.depthBiasClamp = 0.0f;
         }
+        desc.depthStencil = &ds;
+    }
+
+    return (uint64_t)(uintptr_t)wgpuDeviceCreateRenderPipeline(d->device, &desc);
+}
+
+uint64_t bgn_create_render_pipeline_mrt(
+    uint64_t dev_h,
+    uint64_t sh_h,
+    const uint8_t *vs_ptr, size_t vs_len,
+    const uint8_t *fs_ptr, size_t fs_len,
+    const uint8_t *color_fmts_bytes, size_t color_fmts_len,
+    uint32_t has_depth,
+    uint32_t depth_fmt,
+    uint32_t blend_mode,
+    uint32_t topology,
+    uint32_t cull_mode,
+    uint32_t sample_count,
+    uint32_t depth_write,
+    uint32_t vertex_stride,
+    const uint8_t *attr_bytes, size_t attr_len)
+{
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    uint32_t color_count = (uint32_t)(color_fmts_len / 4);
+    if (!d || !sh_h || color_count == 0u || color_count > 4u) return 0;
+
+    WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
+    int use_blend = 1;
+    if (blend_mode == 0u) {
+        use_blend = 0;
+    } else if (blend_mode == 2u) {
+        blend.color.operation = WGPUBlendOperation_Add;
+        blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
+        blend.color.dstFactor = WGPUBlendFactor_One;
+        blend.alpha.operation = WGPUBlendOperation_Add;
+        blend.alpha.srcFactor = WGPUBlendFactor_One;
+        blend.alpha.dstFactor = WGPUBlendFactor_One;
+    } else if (blend_mode == 3u) {
+        blend.color.operation = WGPUBlendOperation_Add;
+        blend.color.srcFactor = WGPUBlendFactor_One;
+        blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        blend.alpha.operation = WGPUBlendOperation_Add;
+        blend.alpha.srcFactor = WGPUBlendFactor_One;
+        blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    } else {
+        blend.color.operation = WGPUBlendOperation_Add;
+        blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
+        blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        blend.alpha.operation = WGPUBlendOperation_Add;
+        blend.alpha.srcFactor = WGPUBlendFactor_One;
+        blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    }
+
+    WGPUColorTargetState color_targets[4];
+    for (uint32_t i = 0; i < color_count; ++i) {
+        uint32_t cf = 0;
+        memcpy(&cf, color_fmts_bytes + i * 4, 4);
+        color_targets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
+        color_targets[i].format = map_tex_format(cf);
+        color_targets[i].blend = use_blend ? &blend : NULL;
+        color_targets[i].writeMask = WGPUColorWriteMask_All;
+    }
+
+    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+    frag.module = (WGPUShaderModule)(uintptr_t)sh_h;
+    frag.entryPoint = bgn_sv(fs_ptr, fs_len);
+    frag.targetCount = color_count;
+    frag.targets = color_targets;
+
+    WGPUVertexAttribute attrs[16];
+    WGPUVertexBufferLayout vbuf_layout = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    uint32_t attr_count = (uint32_t)(attr_len / 12);
+    if (attr_count > 16) attr_count = 16;
+    for (uint32_t i = 0; i < attr_count; ++i) {
+        uint32_t loc = 0, off = 0, vfmt = 0;
+        memcpy(&loc, attr_bytes + i * 12 + 0, 4);
+        memcpy(&off, attr_bytes + i * 12 + 4, 4);
+        memcpy(&vfmt, attr_bytes + i * 12 + 8, 4);
+        attrs[i].format = map_vert_format(vfmt);
+        attrs[i].offset = (uint64_t)off;
+        attrs[i].shaderLocation = loc;
+    }
+
+    WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    desc.layout = NULL;
+    desc.vertex.module = (WGPUShaderModule)(uintptr_t)sh_h;
+    desc.vertex.entryPoint = bgn_sv(vs_ptr, vs_len);
+    if (vertex_stride > 0 && attr_count > 0) {
+        vbuf_layout.arrayStride = (uint64_t)vertex_stride;
+        vbuf_layout.stepMode = WGPUVertexStepMode_Vertex;
+        vbuf_layout.attributeCount = attr_count;
+        vbuf_layout.attributes = attrs;
+        desc.vertex.bufferCount = 1;
+        desc.vertex.buffers = &vbuf_layout;
+    }
+
+    desc.primitive.topology = (topology == 1u) ? WGPUPrimitiveTopology_LineList : WGPUPrimitiveTopology_TriangleList;
+    desc.primitive.frontFace = WGPUFrontFace_CCW;
+    if (cull_mode == 1u) {
+        desc.primitive.cullMode = WGPUCullMode_Back;
+    } else if (cull_mode == 2u) {
+        desc.primitive.cullMode = WGPUCullMode_Front;
+    } else {
+        desc.primitive.cullMode = WGPUCullMode_None;
+    }
+
+    desc.multisample.count = sample_count > 0u ? sample_count : 1u;
+    desc.multisample.mask = 0xFFFFFFFFu;
+    desc.fragment = &frag;
+
+    WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+    if (has_depth) {
+        ds.format = map_tex_format(depth_fmt);
+        ds.depthWriteEnabled = depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+        ds.depthCompare = WGPUCompareFunction_Less;
         desc.depthStencil = &ds;
     }
 
@@ -1149,6 +1436,74 @@ uint64_t bgn_begin_render_msaa(
     return (uint64_t)(uintptr_t)rp;
 }
 
+uint64_t bgn_begin_render_mrt(
+    uint64_t enc_h,
+    const uint8_t *targets_bytes, size_t targets_len,
+    const uint8_t *clears_bytes, size_t clears_len,
+    uint32_t load_op,
+    uint32_t store_op,
+    uint32_t has_depth,
+    uint64_t depth_tex_h,
+    uint32_t depth_load_op,
+    uint32_t depth_store_op,
+    float depth_clear)
+{
+    WGPUCommandEncoder enc = (WGPUCommandEncoder)(uintptr_t)enc_h;
+    uint32_t count = (uint32_t)(targets_len / 8);
+    if (!enc || count == 0u || count > 4u) return 0;
+
+    WGPURenderPassColorAttachment color_atts[4];
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t th = 0;
+        memcpy(&th, targets_bytes + i * 8, 8);
+        BgnTexture *ct = (BgnTexture *)(uintptr_t)th;
+        if (!ct) return 0;
+
+        float cr = 0.0f, cg = 0.0f, cb = 0.0f, ca = 1.0f;
+        if ((size_t)(i + 1u) * 16u <= clears_len) {
+            memcpy(&cr, clears_bytes + i * 16 + 0, 4);
+            memcpy(&cg, clears_bytes + i * 16 + 4, 4);
+            memcpy(&cb, clears_bytes + i * 16 + 8, 4);
+            memcpy(&ca, clears_bytes + i * 16 + 12, 4);
+        }
+
+        color_atts[i] = (WGPURenderPassColorAttachment)WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        color_atts[i].view = ct->view;
+        color_atts[i].depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        color_atts[i].loadOp = (load_op == 0) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        color_atts[i].storeOp = (store_op == 0) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
+        color_atts[i].clearValue.r = (double)cr;
+        color_atts[i].clearValue.g = (double)cg;
+        color_atts[i].clearValue.b = (double)cb;
+        color_atts[i].clearValue.a = (double)ca;
+    }
+
+    WGPURenderPassDepthStencilAttachment depth_att = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    pass_desc.colorAttachmentCount = count;
+    pass_desc.colorAttachments = color_atts;
+
+    if (has_depth && depth_tex_h) {
+        BgnTexture *dt = (BgnTexture *)(uintptr_t)depth_tex_h;
+        depth_att.view = dt->view;
+        depth_att.depthLoadOp = (depth_load_op == 0) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        depth_att.depthStoreOp = (depth_store_op == 0) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
+        depth_att.depthClearValue = depth_clear;
+        if (dt->format == 10u) {
+            depth_att.stencilLoadOp = WGPULoadOp_Clear;
+            depth_att.stencilStoreOp = WGPUStoreOp_Discard;
+            depth_att.stencilClearValue = 0u;
+        }
+        pass_desc.depthStencilAttachment = &depth_att;
+    }
+
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &pass_desc);
+    BgnRenderPass *rp = (BgnRenderPass *)calloc(1, sizeof(BgnRenderPass));
+    rp->encoder = enc;
+    rp->pass = pass;
+    return (uint64_t)(uintptr_t)rp;
+}
+
 void bgn_set_render_pipeline(uint64_t pass_h, uint64_t pipe_h) {
     BgnRenderPass *rp = (BgnRenderPass *)(uintptr_t)pass_h;
     if (!rp || !rp->pass || !pipe_h) return;
@@ -1373,4 +1728,93 @@ void bgn_discard_readback(uint64_t rb_h) {
         wgpuBufferUnmap(rb->buf);
     }
     free(rb);
+}
+
+uint64_t bgn_create_timestamp_query_set(uint64_t dev_h, uint32_t count) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d || count == 0u) return 0;
+    BgnQuerySet *q = (BgnQuerySet *)calloc(1, sizeof(BgnQuerySet));
+    if (!q) return 0;
+    q->dev = d;
+    q->count = count;
+    if (d->has_timestamp_query && d->has_timestamp_inside_encoders) {
+        WGPUQuerySetDescriptor desc = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+        desc.type = WGPUQueryType_Timestamp;
+        desc.count = count;
+        q->qs = wgpuDeviceCreateQuerySet(d->device, &desc);
+        if (q->qs) {
+            q->is_gpu = 1u;
+            return (uint64_t)(uintptr_t)q;
+        }
+    }
+    q->is_gpu = 0u;
+    q->cpu_timestamps = (uint64_t *)calloc(count, sizeof(uint64_t));
+    if (!q->cpu_timestamps) {
+        free(q);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)q;
+}
+
+void bgn_destroy_timestamp_query_set(uint64_t qs_h) {
+    BgnQuerySet *q = (BgnQuerySet *)(uintptr_t)qs_h;
+    if (!q) return;
+    if (q->qs) {
+        wgpuQuerySetRelease(q->qs);
+    }
+    if (q->cpu_timestamps) {
+        free(q->cpu_timestamps);
+    }
+    free(q);
+}
+
+void bgn_write_timestamp(uint64_t enc_h, uint64_t qs_h, uint32_t query_index) {
+    BgnQuerySet *q = (BgnQuerySet *)(uintptr_t)qs_h;
+    if (!enc_h || !q || query_index >= q->count) return;
+    if (q->is_gpu && q->qs) {
+        wgpuCommandEncoderWriteTimestamp((WGPUCommandEncoder)(uintptr_t)enc_h, q->qs, query_index);
+    } else if (q->cpu_timestamps) {
+        q->cpu_timestamps[query_index] = bgn_monotonic_ns(q->dev);
+    }
+}
+
+void bgn_resolve_timestamps(
+    uint64_t enc_h,
+    uint64_t qs_h,
+    uint32_t first_query,
+    uint32_t query_count,
+    uint64_t dst_buf_h,
+    uint64_t dst_offset)
+{
+    BgnQuerySet *q = (BgnQuerySet *)(uintptr_t)qs_h;
+    if (!enc_h || !q || !dst_buf_h || query_count == 0u) return;
+    if (first_query >= q->count || first_query + query_count > q->count) return;
+    if (q->is_gpu && q->qs) {
+        wgpuCommandEncoderResolveQuerySet(
+            (WGPUCommandEncoder)(uintptr_t)enc_h,
+            q->qs,
+            first_query,
+            query_count,
+            (WGPUBuffer)(uintptr_t)dst_buf_h,
+            dst_offset);
+    } else if (q->cpu_timestamps && q->dev && q->dev->queue) {
+        wgpuQueueWriteBuffer(
+            q->dev->queue,
+            (WGPUBuffer)(uintptr_t)dst_buf_h,
+            dst_offset,
+            &q->cpu_timestamps[first_query],
+            (size_t)query_count * sizeof(uint64_t));
+    }
+}
+
+uint32_t bgn_has_feature(uint64_t dev_h, uint32_t feat_id) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d) return 0u;
+    switch (feat_id) {
+        case 1u: return d->has_texture_compression_bc;
+        case 2u: return d->has_texture_compression_etc2;
+        case 3u: return d->has_texture_compression_astc;
+        case 4u: return d->has_timestamp_inside_encoders;
+        default: return 0u;
+    }
 }

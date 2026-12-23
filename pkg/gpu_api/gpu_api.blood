@@ -10,6 +10,7 @@ pub const gpu_api.BUF_VERTEX: u64 = 0x0020u64
 pub const gpu_api.BUF_UNIFORM: u64 = 0x0040u64
 pub const gpu_api.BUF_STORAGE: u64 = 0x0080u64
 pub const gpu_api.BUF_INDIRECT: u64 = 0x0100u64
+pub const gpu_api.BUF_QUERY_RESOLVE: u64 = 0x0200u64
 
 pub const gpu_api.TEX_COPY_SRC: u64 = 0x0001u64
 pub const gpu_api.TEX_COPY_DST: u64 = 0x0002u64
@@ -62,6 +63,13 @@ pub const gpu_api.WASM_OP_DRAW_INDEXED_INDIRECT: u32 = 39u32
 pub const gpu_api.WASM_OP_CREATE_TEXTURE_ARRAY: u32 = 40u32
 pub const gpu_api.WASM_OP_CREATE_RENDER_PIPELINE_EX: u32 = 41u32
 pub const gpu_api.WASM_OP_BEGIN_RENDER_PASS_MSAA: u32 = 42u32
+pub const gpu_api.WASM_OP_WRITE_TEX_MIP: u32 = 43u32
+pub const gpu_api.WASM_OP_CREATE_RENDER_PIPELINE_MRT: u32 = 44u32
+pub const gpu_api.WASM_OP_BEGIN_RENDER_PASS_MRT: u32 = 45u32
+pub const gpu_api.WASM_OP_CREATE_TIMESTAMP_QUERY_SET: u32 = 46u32
+pub const gpu_api.WASM_OP_WRITE_TIMESTAMP: u32 = 47u32
+pub const gpu_api.WASM_OP_RESOLVE_TIMESTAMPS: u32 = 48u32
+pub const gpu_api.WASM_OP_DESTROY_TIMESTAMP_QUERY_SET: u32 = 49u32
 
 // Unified render pipeline flags (WASM_OP_CREATE_RENDER_PIPELINE)
 pub const gpu_api.WASM_PIPE_FLAG_CULL_BACK: u32 = 1u32
@@ -141,6 +149,13 @@ pub enum gpu_api.TextureFormat {
 	R32Float
 	Rgba32Float
 	Depth24PlusStencil8
+	Bc1RgbaUnorm
+	Bc3RgbaUnorm
+	Bc4RUnorm
+	Bc5RgUnorm
+	Bc7RgbaUnorm
+	Etc2Rgb8Unorm
+	Astc4x4Unorm
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -277,6 +292,27 @@ pub struct gpu_api.RenderPipelineDescEx {
 	pub depth_only: bool = false
 }
 
+@derive(std.Eq, std.Show)
+pub struct gpu_api.MrtPipelineDesc {
+	pub color_formats: Vec<gpu_api.TextureFormat>
+	pub depth_format: Option<gpu_api.TextureFormat> = .None
+	pub blend_mode: gpu_api.BlendMode = .Opaque
+	pub topology: gpu_api.PrimitiveTopology = .TriangleList
+	pub cull_mode: gpu_api.CullMode = .None
+	pub sample_count: u32 = 1u32
+	pub vertex_layout: Option<gpu_api.VertexLayoutDesc> = .None
+	pub depth_write: bool = true
+}
+
+@derive(std.Show)
+pub struct gpu_api.MrtPassDesc {
+	pub color_targets: Vec<gpu_api.TargetRef>
+	pub load: gpu_api.LoadOp = .Clear
+	pub store: gpu_api.StoreOp = .Store
+	pub clears: Vec<gpu_api.ClearColor> = []
+	pub depth: Option<gpu_api.DepthAttachment> = .None
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub struct gpu_api.BufferDesc {
 	pub size: u64
@@ -366,6 +402,7 @@ pub linear struct gpu_api.ComputePass { priv raw: u64, priv issuer: u64, priv de
 pub linear struct gpu_api.CommandBuffer { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
 pub linear struct gpu_api.Fence { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
 pub linear struct gpu_api.ReadbackTicket { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.TimestampQuerySet { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
 
 pub linear enum gpu_api.ReadbackPoll {
 	Pending { pub ticket: gpu_api.ReadbackTicket }
@@ -456,6 +493,10 @@ pub fn gpu_api.take_fence(move f: gpu_api.Fence) -> gpu_api.HandleParts { let ou
 pub fn gpu_api.make_readback_ticket(raw: u64, issuer: u64, gen: u64) -> gpu_api.ReadbackTicket { gpu_api.ReadbackTicket { raw: raw, issuer: issuer, device_gen: gen } }
 pub fn gpu_api.take_readback_ticket(move r: gpu_api.ReadbackTicket) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: r.raw, issuer: r.issuer, device_gen: r.device_gen }; let gpu_api.ReadbackTicket { .. } = r; out }
 
+pub fn gpu_api.make_timestamp_query_set(raw: u64, issuer: u64, gen: u64) -> gpu_api.TimestampQuerySet { gpu_api.TimestampQuerySet { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.timestamp_query_set_parts(q: gpu_api.TimestampQuerySet) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: q.raw, issuer: q.issuer, device_gen: q.device_gen } }
+pub fn gpu_api.take_timestamp_query_set(move q: gpu_api.TimestampQuerySet) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: q.raw, issuer: q.issuer, device_gen: q.device_gen }; let gpu_api.TimestampQuerySet { .. } = q; out }
+
 /// Engine-owned WebGPU-shaped service contract (infallible recording, linear typestate handles).
 pub service Gpu {
 	fn device_gen() -> u64
@@ -474,11 +515,13 @@ pub service Gpu {
 	fn create_texture_array(desc: gpu_api.TextureArrayDesc) -> gpu_api.Texture fails { gpu_api.Error }
 	fn destroy_texture(move t: gpu_api.Texture)
 	fn write_texture_rgba8(mut t: gpu_api.Texture, width: u32, height: u32, rgba: [u8])
+	fn write_texture_mip(mut t: gpu_api.Texture, mip_level: u32, array_layer: u32, width: u32, height: u32, bytes_per_row: u32, data: [u8])
 
 	fn compile_shader(format: gpu_api.ShaderFormat, bytes: [u8]) -> gpu_api.Shader fails { gpu_api.Error }
 	fn destroy_shader(move s: gpu_api.Shader)
 	fn create_render_pipeline(shader: gpu_api.Shader, vs_entry: str, fs_entry: str, desc: gpu_api.RenderPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error }
 	fn create_render_pipeline_ex(shader: gpu_api.Shader, vs_entry: str, fs_entry: str, desc: gpu_api.RenderPipelineDescEx) -> gpu_api.Pipeline fails { gpu_api.Error }
+	fn create_render_pipeline_mrt(shader: gpu_api.Shader, vs_entry: str, fs_entry: str, desc: gpu_api.MrtPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error }
 	fn destroy_render_pipeline(move p: gpu_api.Pipeline)
 	fn create_compute_pipeline(shader: gpu_api.Shader, entry: str) -> gpu_api.ComputePipeline fails { gpu_api.Error }
 	fn destroy_compute_pipeline(move p: gpu_api.ComputePipeline)
@@ -499,6 +542,7 @@ pub service Gpu {
 
 	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass
 	fn begin_render_msaa(move e: gpu_api.Encoder, desc: gpu_api.RenderPassMsaaDesc) -> gpu_api.RenderPass
+	fn begin_render_mrt(move e: gpu_api.Encoder, desc: gpu_api.MrtPassDesc) -> gpu_api.RenderPass
 	fn set_render_pipeline(mut p: gpu_api.RenderPass, pipe: gpu_api.Pipeline)
 	fn set_render_bind_group(mut p: gpu_api.RenderPass, index: u32, group: gpu_api.BindGroup)
 	fn set_vertex_buffer(mut p: gpu_api.RenderPass, slot: u32, b: gpu_api.Buffer, offset: u64, size: u64)
@@ -527,4 +571,9 @@ pub service Gpu {
 	fn request_readback(b: gpu_api.Buffer, offset: u64, len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error }
 	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut dst: [u8]) -> gpu_api.ReadbackPoll
 	fn discard_readback(move ticket: gpu_api.ReadbackTicket)
+
+	fn create_timestamp_query_set(count: u32) -> gpu_api.TimestampQuerySet fails { gpu_api.Error }
+	fn destroy_timestamp_query_set(move q: gpu_api.TimestampQuerySet)
+	fn write_timestamp(mut e: gpu_api.Encoder, q: gpu_api.TimestampQuerySet, query_index: u32)
+	fn resolve_timestamps(mut e: gpu_api.Encoder, q: gpu_api.TimestampQuerySet, first_query: u32, query_count: u32, dst: gpu_api.Buffer, dst_offset: u64)
 }
