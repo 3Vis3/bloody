@@ -1,0 +1,1028 @@
+namespace test_runner;
+
+// ---------------------------------------------------------------------------
+// Cross-Platform Hardening Test Suite (Linux, macOS, Windows, Web / Wasm)
+// Covers:
+//   1. Codec fuzzing, truncation sweeps, and multi-mip/non-8x8/24-bit round-trips
+//   2. WebGPU 49-opcode unified pull-ABI completeness and byte-exact framing
+//   3. Physics 3D GJK/EPA + 4-box stack + island sleeping determinism, plus 2D CCD & degenerate hulls
+//   4. BiDi text shaping, AccessKit a11y tree edge cases, and Scripting VM sandbox
+//   5. Input 10+ touch overflow, zero-distance pinch, cancel/end races, and multi-byte UTF-8 IME
+// ---------------------------------------------------------------------------
+
+priv fn is_finite_f32(v: f32) -> bool {
+	(v - v) == 0.0f32
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+	out.push((v & 255u32).to_u8())
+	out.push(((v >> 8u32) & 255u32).to_u8())
+	out.push(((v >> 16u32) & 255u32).to_u8())
+	out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+	push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+	push_u32_le(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+	data[off].to_u32()
+		| (data[off + 1u64].to_u32() << 8u32)
+		| (data[off + 2u64].to_u32() << 16u32)
+		| (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn make_fuzz_bytes(seed: u64, len: u64) -> Vec<u8> {
+	let rng = spatial.SeededRng.new(seed)
+	let out: Vec<u8> = Vec.with_capacity<u8>(len)
+	for _ in 0..len {
+		out.push((rng.next_u64() & 0xFFu64).to_u8())
+	}
+	out
+}
+
+priv fn slice_prefix(src: [u8], n: u64) -> Vec<u8> {
+	let take = if n < src.len() { n } else { src.len() }
+	let out: Vec<u8> = Vec.with_capacity<u8>(take)
+	for i in 0..take {
+		out.push(src[i])
+	}
+	out
+}
+
+priv fn build_dds_header(width: u32, height: u32, mip_count: u32, fourcc: u32, caps2: u32) -> Vec<u8> {
+	let out: Vec<u8> = Vec.with_capacity<u8>(128u64)
+	push_u32_le(mut out, 0x20534444u32) // "DDS "
+	push_u32_le(mut out, 124u32)
+	push_u32_le(mut out, 0x000A1007u32)
+	push_u32_le(mut out, height)
+	push_u32_le(mut out, width)
+	push_u32_le(mut out, 0u32)
+	push_u32_le(mut out, 0u32)
+	push_u32_le(mut out, mip_count)
+	for _ in 0..11u32 { push_u32_le(mut out, 0u32) }
+	push_u32_le(mut out, 32u32)
+	push_u32_le(mut out, 4u32)
+	push_u32_le(mut out, fourcc)
+	for _ in 0..5u32 { push_u32_le(mut out, 0u32) }
+	push_u32_le(mut out, 0x401008u32)
+	push_u32_le(mut out, caps2)
+	push_u32_le(mut out, 0u32)
+	push_u32_le(mut out, 0u32)
+	push_u32_le(mut out, 0u32)
+	out
+}
+
+priv fn assert_all_decoders_reject_cleanly(payload: [u8]) {
+	assert(assets.decode_dds(payload).is_none())
+	assert(assets.decode_ktx2(payload).is_none())
+	assert(assets.decode_jpeg_rgba8(payload).is_none())
+	assert(assets.decode_flac_pcm(payload).is_none())
+	assert(assets.parse_ogg_pages(payload).is_empty())
+	assert(assets.parse_vorbis_id_header(payload).is_none())
+	assert(assets.parse_opus_id_header(payload).is_none())
+	assert(assets.parse_mp3_frames(payload).is_empty())
+	assert(assets.decode_qoa_pcm(payload).is_none())
+	assert(assets.decode_wav_pcm(payload).is_none())
+	assert(assets.decode_tga_rgba8(payload).is_none())
+	assert(assets.decode_bmp_rgba8(payload).is_none())
+	assert(assets.decode_hdr_rgbe(payload).is_none())
+	assert(assets.decode_glb_meshes(payload).is_none())
+	assert(assets.decode_gltf_scene(payload).is_none())
+	assert(assets.decode_audio_auto(payload).is_none())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Codec Fuzz & Edge-Case Hardening
+// ---------------------------------------------------------------------------
+
+test "hardening: all 12 codecs reject empty, truncated, corrupted, and fuzzed headers cleanly" {
+	// Empty, single-byte, and short garbage inputs
+	let empty: Vec<u8> = []
+	assert_all_decoders_reject_cleanly(empty.view_of())
+
+	let one: Vec<u8> = [0xFFu8]
+	assert_all_decoders_reject_cleanly(one.view_of())
+
+	let short_bad: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x00u8, 0xFFu8, 0x7Fu8]
+	assert_all_decoders_reject_cleanly(short_bad.view_of())
+
+	// Format-specific corrupted headers with valid magic bytes but invalid/truncated fields
+	let bad_dds = build_dds_header(0u32, 0u32, 1u32, 0x31545844u32, 0u32)
+	assert(assets.decode_dds(bad_dds.view_of()).is_none())
+	let trunc_dds = build_dds_header(64u32, 64u32, 4u32, 0x35545844u32, 0u32)
+	assert(assets.decode_dds(trunc_dds.view_of()).is_none())
+
+	let bad_ktx2: Vec<u8> = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0u8, 0u8]
+	assert(assets.decode_ktx2(bad_ktx2.view_of()).is_none())
+
+	let bad_jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x04u8, 0x08u8]
+	assert(assets.decode_jpeg_rgba8(bad_jpg.view_of()).is_none())
+
+	let bad_flac: Vec<u8> = [102u8, 76u8, 97u8, 67u8, 0x80u8, 0u8, 0u8, 34u8, 0u8, 0u8]
+	assert(assets.decode_flac_pcm(bad_flac.view_of()).is_none())
+
+	let bad_ogg: Vec<u8> = [79u8, 103u8, 103u8, 83u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8]
+	assert(assets.parse_ogg_pages(bad_ogg.view_of()).is_empty())
+
+	let bad_mp3: Vec<u8> = [73u8, 68u8, 51u8, 3u8, 0u8, 0u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8]
+	assert(assets.parse_mp3_frames(bad_mp3.view_of()).is_empty())
+
+	let bad_qoa: Vec<u8> = [113u8, 111u8, 97u8, 102u8, 0u8, 0u8, 0u8, 10u8]
+	assert(assets.decode_qoa_pcm(bad_qoa.view_of()).is_none())
+
+	let bad_wav: Vec<u8> = [82u8, 73u8, 70u8, 70u8, 0xFFu8, 0xFFu8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8, 102u8, 109u8, 116u8, 32u8]
+	assert(assets.decode_wav_pcm(bad_wav.view_of()).is_none())
+
+	// TGA with huge claimed dimensions (overflow / OOB guard) and truncated body
+	let bad_tga: Vec<u8> = [0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x00u8, 0x40u8, 0x00u8, 0x40u8, 32u8, 0u8, 1u8, 2u8]
+	assert(assets.decode_tga_rgba8(bad_tga.view_of()).is_none())
+
+	// BMP with valid "BM" magic + truncated DIB header
+	let bad_bmp: Vec<u8> = Vec.with_capacity<u8>(60u64)
+	bad_bmp.push(66u8); bad_bmp.push(77u8)
+	for _ in 0..58u64 { bad_bmp.push(0u8) }
+	assert(assets.decode_bmp_rgba8(bad_bmp.view_of()).is_none())
+
+	// Radiance HDR with valid magic but missing blank line / truncated scanline
+	let bad_hdr = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 4\n\x02\x02")
+	assert(assets.decode_hdr_rgbe(bad_hdr.view_of()).is_none())
+
+	// glTF 2.0 / GLB with valid magic + truncated JSON chunk + malformed JSON
+	let bad_glb: Vec<u8> = [0x67u8, 0x6Cu8, 0x54u8, 0x46u8, 2u8, 0u8, 0u8, 0u8, 100u8, 0u8, 0u8, 0u8, 50u8, 0u8, 0u8, 0u8, 0x4Au8, 0x53u8, 0x4Fu8, 0x4Eu8, 123u8]
+	assert(assets.decode_glb_meshes(bad_glb.view_of()).is_none())
+	assert(assets.decode_gltf_scene(bad_glb.view_of()).is_none())
+	let bad_gltf_json = std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{broken")
+	assert(assets.decode_gltf_scene(bad_gltf_json.view_of()).is_none())
+
+	// Truncation sweep on valid encoded samples for DDS, KTX2, JPEG, FLAC, QOA, WAV, GLB
+	let bc1_blk: Vec<u8> = [0x00u8, 0xF8u8, 0x1Fu8, 0x00u8, 0xE4u8, 0xE4u8, 0xE4u8, 0xE4u8]
+	let valid_dds = assets.encode_dds_bc1(4u32, 4u32, bc1_blk.view_of())
+	let valid_ktx = assets.encode_ktx2_minimal(4u32, 4u32, 133u32, bc1_blk.view_of())
+	let rgba8: Vec<u8> = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+	for i in 0..64u64 {
+		rgba8.push((i * 4u64).to_u8()); rgba8.push(128u8); rgba8.push(200u8); rgba8.push(255u8)
+	}
+	let valid_jpg = assets.encode_jpeg_baseline_test(8u32, 8u32, rgba8.view_of())
+	let pcm16: Vec<i16> = [100i16, -100i16, 200i16, -200i16, 300i16, -300i16, 400i16, -400i16]
+	let valid_flac = assets.encode_flac_verbatim_16(48000u32, 2u16, pcm16.view_of())
+	let clip = assets.AudioClipData { sample_rate: 44100u32, channels: 2u16, samples: [0.1f32, -0.2f32, 0.3f32, -0.4f32, 0.5f32, -0.6f32, 0.7f32, -0.8f32] }
+	let valid_wav = assets.encode_wav_pcm24(clip)
+	let valid_qoa = assets.encode_qoa_pcm(clip)
+	let valid_glb = assets.encode_minimal_glb(assets.gen_cube_mesh())
+
+	let cut_fracs: [u64; 5] = [1u64, 4u64, 12u64, 32u64, 64u64]
+	for ci in 0..5u64 {
+		let cut = cut_fracs[ci]
+		if cut < valid_dds.len() { assert(assets.decode_dds(slice_prefix(valid_dds.view_of(), cut).view_of()).is_none()) }
+		if cut < valid_ktx.len() { assert(assets.decode_ktx2(slice_prefix(valid_ktx.view_of(), cut).view_of()).is_none()) }
+		if cut < valid_jpg.len() { assert(assets.decode_jpeg_rgba8(slice_prefix(valid_jpg.view_of(), cut).view_of()).is_none()) }
+		if cut < valid_flac.len() { assert(assets.decode_flac_pcm(slice_prefix(valid_flac.view_of(), cut).view_of()).is_none()) }
+		if cut < valid_wav.len() { assert(assets.decode_wav_pcm(slice_prefix(valid_wav.view_of(), cut).view_of()).is_none()) }
+		if cut < valid_qoa.len() { assert(assets.decode_qoa_pcm(slice_prefix(valid_qoa.view_of(), cut).view_of()).is_none()) }
+		if cut < valid_glb.len() { assert(assets.decode_glb_meshes(slice_prefix(valid_glb.view_of(), cut).view_of()).is_none()) }
+	}
+	// len - 1 truncation checks
+	assert(assets.decode_dds(slice_prefix(valid_dds.view_of(), valid_dds.len() - 1u64).view_of()).is_none())
+	assert(assets.decode_ktx2(slice_prefix(valid_ktx.view_of(), valid_ktx.len() - 1u64).view_of()).is_none())
+	assert(assets.decode_flac_pcm(slice_prefix(valid_flac.view_of(), valid_flac.len() - 1u64).view_of()).is_none())
+	assert(assets.decode_wav_pcm(slice_prefix(valid_wav.view_of(), valid_wav.len() - 1u64).view_of()).is_none())
+	assert(assets.decode_qoa_pcm(slice_prefix(valid_qoa.view_of(), valid_qoa.len() - 1u64).view_of()).is_none())
+	assert(assets.decode_glb_meshes(slice_prefix(valid_glb.view_of(), valid_glb.len() - 1u64).view_of()).is_none())
+
+	// Deterministic pseudo-random fuzz corpus across sizes 0..256 bytes (never panics or OOBs)
+	let fuzz_lens: [u64; 8] = [0u64, 3u64, 15u64, 31u64, 64u64, 128u64, 192u64, 256u64]
+	for fi in 0..8u64 {
+		let fbytes = make_fuzz_bytes(9001u64 + fi * 131u64, fuzz_lens[fi])
+		let _ = assets.decode_dds(fbytes.view_of())
+		let _ = assets.decode_ktx2(fbytes.view_of())
+		let _ = assets.decode_jpeg_rgba8(fbytes.view_of())
+		let _ = assets.decode_flac_pcm(fbytes.view_of())
+		let _ = assets.parse_ogg_pages(fbytes.view_of())
+		let _ = assets.parse_vorbis_id_header(fbytes.view_of())
+		let _ = assets.parse_opus_id_header(fbytes.view_of())
+		let _ = assets.parse_mp3_frames(fbytes.view_of())
+		let _ = assets.decode_qoa_pcm(fbytes.view_of())
+		let _ = assets.decode_wav_pcm(fbytes.view_of())
+		let _ = assets.decode_tga_rgba8(fbytes.view_of())
+		let _ = assets.decode_bmp_rgba8(fbytes.view_of())
+		let _ = assets.decode_hdr_rgbe(fbytes.view_of())
+		let _ = assets.decode_glb_meshes(fbytes.view_of())
+		let _ = assets.decode_gltf_scene(fbytes.view_of())
+	}
+}
+
+test "hardening: multi-mip DDS/KTX2, non-multiple-of-8 JPEG (13x11, 25x19), 24-bit multi-channel WAV, FLAC, and QOA round-trips" {
+	// 1. Multi-mip DDS (BC3 / DXT5 16x16 -> 8x8 -> 4x4 -> 2x2 -> 1x1 = 5 mips: 256 + 64 + 16 + 16 + 16 = 368 bytes)
+	let dds5 = build_dds_header(16u32, 16u32, 5u32, 0x35545844u32, 0u32)
+	for i in 0..256u64 { dds5.push((0x10u64 + (i & 15u64)).to_u8()) }
+	for _ in 0..64u64 { dds5.push(0x22u8) }
+	for _ in 0..16u64 { dds5.push(0x33u8) }
+	for _ in 0..16u64 { dds5.push(0x44u8) }
+	for _ in 0..16u64 { dds5.push(0x55u8) }
+	let .Some(dec_dds) = assets.decode_dds(dds5.view_of()) else { assert(false); return () }
+	assert(dec_dds.width == 16u32 && dec_dds.height == 16u32 && dec_dds.mips.len() == 5u64)
+	assert(dec_dds.mips[0].data.len() == 256u64 && dec_dds.mips[1].data.len() == 64u64)
+	assert(dec_dds.mips[4].width == 1u32 && dec_dds.mips[4].height == 1u32 && dec_dds.mips[4].data[0] == 0x55u8)
+
+	// 2. Multi-mip KTX2 (3 mips: 16x16 BC7 = 256B, 8x8 BC7 = 64B, 4x4 BC7 = 16B)
+	let ktx3: Vec<u8> = []
+	let kmagic: [u8; 12] = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+	for i in 0..12u64 { ktx3.push(kmagic[i]) }
+	push_u32_le(mut ktx3, 145u32) // VK_FORMAT_BC7_UNORM_BLOCK
+	push_u32_le(mut ktx3, 1u32)
+	push_u32_le(mut ktx3, 16u32)
+	push_u32_le(mut ktx3, 16u32)
+	push_u32_le(mut ktx3, 0u32)
+	push_u32_le(mut ktx3, 0u32)
+	push_u32_le(mut ktx3, 1u32)
+	push_u32_le(mut ktx3, 3u32) // 3 mips
+	push_u32_le(mut ktx3, 0u32)
+	for _ in 0..8u32 { push_u32_le(mut ktx3, 0u32) }
+	// 80 + 3 * 24 = 152 header + level index
+	push_u64_le(mut ktx3, 152u64); push_u64_le(mut ktx3, 256u64); push_u64_le(mut ktx3, 256u64)
+	push_u64_le(mut ktx3, 408u64); push_u64_le(mut ktx3, 64u64); push_u64_le(mut ktx3, 64u64)
+	push_u64_le(mut ktx3, 472u64); push_u64_le(mut ktx3, 16u64); push_u64_le(mut ktx3, 16u64)
+	for _ in 0..256u64 { ktx3.push(0xA1u8) }
+	for _ in 0..64u64 { ktx3.push(0xB2u8) }
+	for _ in 0..16u64 { ktx3.push(0xC3u8) }
+	let .Some(dec_ktx) = assets.decode_ktx2(ktx3.view_of()) else { assert(false); return () }
+	assert(dec_ktx.format == assets.CompressedFormat.Bc7RgbaUnorm && dec_ktx.mips.len() == 3u64)
+	assert(dec_ktx.mips[0].data[0] == 0xA1u8 && dec_ktx.mips[1].data[0] == 0xB2u8 && dec_ktx.mips[2].data[0] == 0xC3u8)
+
+	// 3. Non-multiple-of-8 JPEG round-trips: 13x11 (4:4:4) and 25x19 (4:2:0 with DRI=1)
+	let dims_w: [u32; 2] = [13u32, 25u32]
+	let dims_h: [u32; 2] = [11u32, 19u32]
+	for di in 0..2u64 {
+		let jw = dims_w[di]
+		let jh = dims_h[di]
+		let img: Vec<u8> = Vec.with_capacity<u8>((jw * jh * 4u32).to_u64())
+		for y in 0..jh {
+			for x in 0..jw {
+				img.push((30u32 + x * 8u32).to_u8())
+				img.push((40u32 + y * 9u32).to_u8())
+				img.push((220u32 - x * 5u32).to_u8())
+				img.push(255u8)
+			}
+		}
+		let sub = if di == 0u64 { assets.JpegSubsampling.Yuv444 } else { assets.JpegSubsampling.Yuv420 }
+		let dri = if di == 0u64 { 0u16 } else { 1u16 }
+		let enc = assets.encode_jpeg_with_subsampling(jw, jh, img.view_of(), sub, dri)
+		let .Some(dec) = assets.decode_jpeg_rgba8(enc.view_of()) else { assert(false); return () }
+		assert(dec.width == jw && dec.height == jh && dec.rgba.len() == img.len())
+		// Check alpha channel preserved and color error bounded
+		let max_err: i32 = 0i32
+		for p in 0..(jw.to_u64() * jh.to_u64()) {
+			let o = p * 4u64
+			assert(dec.rgba[o + 3u64] == 255u8)
+			for ch in 0..3u64 {
+				let d = dec.rgba[o + ch].to_i32() - img[o + ch].to_i32()
+				let ad = if d < 0i32 { -d } else { d }
+				if ad > max_err { max_err = ad }
+			}
+		}
+		assert(max_err <= 36i32)
+	}
+
+	// 4. Multi-channel (4-channel quadraphonic) 24-bit WAV round-trip
+	let wav_samples: Vec<f32> = Vec.with_capacity<f32>(128u64 * 4u64)
+	for i in 0..128u32 {
+		let t = i.to_f32() / 128.0f32
+		wav_samples.push(std.f32.sin(t * std.f32.TAU * 2.0f32) * 0.9f32)
+		wav_samples.push(std.f32.cos(t * std.f32.TAU * 3.0f32) * 0.8f32)
+		wav_samples.push(std.f32.sin(t * std.f32.TAU * 5.0f32) * 0.6f32)
+		wav_samples.push(-0.5f32 + t)
+	}
+	let wav_clip = assets.AudioClipData { sample_rate: 96000u32, channels: 4u16, samples: wav_samples }
+	let wav24 = assets.encode_wav_pcm24(wav_clip)
+	let .Some(dec_wav) = assets.decode_wav_pcm(wav24.view_of()) else { assert(false); return () }
+	assert(dec_wav.sample_rate == 96000u32 && dec_wav.channels == 4u16 && dec_wav.samples.len() == wav_clip.samples.len())
+	for i in 0..wav_clip.samples.len() {
+		assert(std.f32.abs(dec_wav.samples[i] - wav_clip.samples[i]) < 0.0001f32)
+	}
+
+	// 5. Stereo FLAC lossless bit-identical round-trip (fixed order 2 mid-side) + QOA stereo round-trip
+	let pcm_i16: Vec<i16> = Vec.with_capacity<i16>(512u64)
+	let qoa_f32: Vec<f32> = Vec.with_capacity<f32>(512u64)
+	for i in 0..256i32 {
+		let t = i.to_f32() / 256.0f32
+		let lf = 0.7f32 * std.f32.sin(t * std.f32.TAU * 4.0f32)
+		let rf = 0.65f32 * std.f32.cos(t * std.f32.TAU * 3.0f32)
+		pcm_i16.push(std.f32.round(lf * 30000.0f32).to_i32().to_i16())
+		pcm_i16.push(std.f32.round(rf * 30000.0f32).to_i32().to_i16())
+		qoa_f32.push(lf)
+		qoa_f32.push(rf)
+	}
+	let flac_bytes = assets.encode_flac_fixed_16(48000u32, 2u16, pcm_i16.view_of(), 2u8, true)
+	let .Some(dec_flac) = assets.decode_audio_auto(flac_bytes.view_of()) else { assert(false); return () }
+	assert(dec_flac.sample_rate == 48000u32 && dec_flac.channels == 2u16 && dec_flac.samples.len() == pcm_i16.len())
+	for i in 0..pcm_i16.len() {
+		let got = std.f32.round(dec_flac.samples[i] * 32768.0f32).to_i32()
+		assert(got == pcm_i16[i].to_i32())
+	}
+
+	let qoa_clip = assets.AudioClipData { sample_rate: 48000u32, channels: 2u16, samples: qoa_f32 }
+	let qoa_bytes = assets.encode_qoa_pcm(qoa_clip)
+	let .Some(dec_qoa) = assets.decode_audio_auto(qoa_bytes.view_of()) else { assert(false); return () }
+	assert(dec_qoa.sample_rate == 48000u32 && dec_qoa.channels == 2u16 && dec_qoa.samples.len() == qoa_clip.samples.len())
+	let sig_pow = 0.0f32
+	let err_pow = 0.0f32
+	for i in 0..qoa_clip.samples.len() {
+		let s = qoa_clip.samples[i]
+		let e = s - dec_qoa.samples[i]
+		sig_pow = sig_pow + s * s
+		err_pow = err_pow + e * e
+	}
+	assert(sig_pow > err_pow * 500.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// 2. WebGPU 49-Opcode Pull-ABI Completeness & Framing Hardening
+// ---------------------------------------------------------------------------
+
+test "hardening: Gpu.Wasm unified pull-ABI emits all extended opcodes with exact zero-trailing framing" {
+	let box_id = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(box_id)
+	gpu_api.wasm_state_begin_frame(box_id)
+
+	provide { gpu_api.Gpu.Wasm(box_id) } {
+		// Buffers & buffer writes
+		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 256u64, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC })?
+		defer gpu_api.Gpu.destroy_buffer(move vb)
+		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move ib)
+		let ind_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_INDIRECT | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move ind_buf)
+		let ts_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_QUERY_RESOLVE | gpu_api.BUF_COPY_SRC })?
+		defer gpu_api.Gpu.destroy_buffer(move ts_buf)
+
+		let data16: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+		gpu_api.Gpu.write_buffer(mut vb, 0u64, data16.view_of())
+		gpu_api.Gpu.write_buffer(mut ind_buf, 0u64, data16.view_of())
+
+		// Textures: 2D RGBA8, BC1 compressed mip, 2D array, MSAA 4x + resolve, depth, 4 MRT targets
+		let tex_rgba = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move tex_rgba)
+		let px64: Vec<u8> = Vec.with_capacity<u8>(64u64)
+		for i in 0..64u64 { px64.push(i.to_u8()) }
+		gpu_api.Gpu.write_texture_rgba8(mut tex_rgba, 4u32, 4u32, px64.view_of())
+
+		let tex_bc1 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 8u32, height: 8u32, format: .Bc1RgbaUnorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST, mip_levels: 2u32,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move tex_bc1)
+		let bc1_mip0: Vec<u8> = Vec.with_capacity<u8>(32u64)
+		for _ in 0..32u64 { bc1_mip0.push(0xAAu8) }
+		let bc1_mip1: Vec<u8> = [0x00u8, 0xF8u8, 0x1Fu8, 0x00u8, 0xE4u8, 0xE4u8, 0xE4u8, 0xE4u8]
+		gpu_api.Gpu.write_texture_mip(mut tex_bc1, 0u32, 0u32, 8u32, 8u32, 16u32, bc1_mip0.view_of())
+		gpu_api.Gpu.write_texture_mip(mut tex_bc1, 1u32, 0u32, 4u32, 4u32, 8u32, bc1_mip1.view_of())
+
+		let tex_cube = gpu_api.Gpu.create_texture_array(gpu_api.TextureArrayDesc {
+			width: 4u32, height: 4u32, array_layers: 6u32, dimension: .Cube,
+			format: .Rgba16Float, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move tex_cube)
+
+		let msaa_col = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 64u32, height: 64u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT, sample_count: 4u32,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move msaa_col)
+		let msaa_res = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 64u32, height: 64u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move msaa_res)
+		let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 64u32, height: 64u32, format: .Depth32Float, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move depth_tex)
+
+		let mrt0 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: 64u32, height: 64u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT })?
+		defer gpu_api.Gpu.destroy_texture(move mrt0)
+		let mrt1 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: 64u32, height: 64u32, format: .Rgba16Float, usage: gpu_api.TEX_RENDER_ATTACHMENT })?
+		defer gpu_api.Gpu.destroy_texture(move mrt1)
+		let mrt2 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: 64u32, height: 64u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT })?
+		defer gpu_api.Gpu.destroy_texture(move mrt2)
+		let mrt3 = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: 64u32, height: 64u32, format: .Rgba16Float, usage: gpu_api.TEX_RENDER_ATTACHMENT })?
+		defer gpu_api.Gpu.destroy_texture(move mrt3)
+
+		// Shaders & Pipelines (Standard, Ex MSAA, 4-target MRT, Compute)
+		let wgsl = std.bytes.of_str("@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); } @compute @workgroup_size(1) fn cs() {}")
+		let sh = gpu_api.Gpu.compile_shader(.Wgsl, wgsl.view_of())?
+		defer gpu_api.Gpu.destroy_shader(move sh)
+		let vlayout = gpu_api.VertexLayoutDesc {
+			stride: 16u32,
+			attrs: [gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x4 }],
+		}
+		let pipe_std = gpu_api.Gpu.create_render_pipeline(sh, "vs", "fs", gpu_api.RenderPipelineDesc {
+			color_format: .Rgba8Unorm, depth_format: .Some(.Depth32Float), cull_back: true, vertex_layout: .Some(vlayout.clone()),
+		})?
+		defer gpu_api.Gpu.destroy_render_pipeline(move pipe_std)
+		let pipe_msaa = gpu_api.Gpu.create_render_pipeline_ex(sh, "vs", "fs", gpu_api.RenderPipelineDescEx {
+			color_format: .Rgba8Unorm, blend_mode: .Alpha, topology: .TriangleList, polygon_mode: .Fill,
+			cull_mode: .Back, sample_count: 4u32, vertex_layout: .Some(vlayout.clone()),
+		})?
+		defer gpu_api.Gpu.destroy_render_pipeline(move pipe_msaa)
+		let pipe_mrt = gpu_api.Gpu.create_render_pipeline_mrt(sh, "vs", "fs", gpu_api.MrtPipelineDesc {
+			color_formats: [.Rgba8Unorm, .Rgba16Float, .Rgba8Unorm, .Rgba16Float],
+			depth_format: .Some(.Depth32Float),
+			blend_mode: .Opaque,
+			topology: .TriangleList,
+			cull_mode: .Back,
+			sample_count: 1u32,
+			vertex_layout: .Some(vlayout),
+			depth_write: true,
+		})?
+		defer gpu_api.Gpu.destroy_render_pipeline(move pipe_mrt)
+		let cpipe = gpu_api.Gpu.create_compute_pipeline(sh, "cs")?
+		defer gpu_api.Gpu.destroy_compute_pipeline(move cpipe)
+
+		// BindGroup with buffer, texture, sampler, and sampler_mode
+		let bgb = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, vb, 0u64, 256u64)
+		gpu_api.Gpu.bind_texture(mut bgb, 1u32, tex_bc1)
+		gpu_api.Gpu.bind_sampler(mut bgb, 2u32, true)
+		gpu_api.Gpu.bind_sampler_mode(mut bgb, 3u32, .ComparisonLessEqual)
+		let bg = gpu_api.Gpu.build_bind_group(move bgb)
+		defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+		// TimestampQuerySet
+		let qset = gpu_api.Gpu.create_timestamp_query_set(4u32)?
+		defer gpu_api.Gpu.destroy_timestamp_query_set(move qset)
+
+		// Encode full multi-pass frame: timestamps + standard pass + MSAA pass + 4-target MRT pass + compute pass + copy + resolve
+		let enc = gpu_api.Gpu.begin_encoder()
+		gpu_api.Gpu.write_timestamp(mut enc, qset, 0u32)
+		gpu_api.Gpu.copy_buffer(mut enc, vb, 0u64, ib, 0u64, 16u64)
+
+		// Standard render pass exercising viewport, scissor, draw, draw_indexed, draw_indirect, draw_indexed_indirect
+		let rpass = gpu_api.Gpu.begin_render(move enc, gpu_api.RenderPassDesc {
+			color: msaa_res.target(),
+			depth: .Some(gpu_api.DepthAttachment { target: depth_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+			clear: gpu_api.ClearColor { r: 0.1f32, g: 0.2f32, b: 0.3f32, a: 1.0f32 },
+		})
+		gpu_api.Gpu.set_render_pipeline(mut rpass, pipe_std)
+		gpu_api.Gpu.set_render_bind_group(mut rpass, 0u32, bg)
+		gpu_api.Gpu.set_vertex_buffer(mut rpass, 0u32, vb, 0u64, 256u64)
+		gpu_api.Gpu.set_index_buffer(mut rpass, ib, .Uint16, 0u64, 64u64)
+		gpu_api.Gpu.set_viewport(mut rpass, 0.0f32, 0.0f32, 64.0f32, 64.0f32, 0.0f32, 1.0f32)
+		gpu_api.Gpu.set_scissor(mut rpass, gpu_api.DeviceBox { x: 0u32, y: 0u32, width: 64u32, height: 64u32 })
+		gpu_api.Gpu.draw(mut rpass, 3u32, 1u32, 0u32, 0u32)
+		gpu_api.Gpu.draw_indexed(mut rpass, 6u32, 1u32, 0u32, 0i32, 0u32)
+		gpu_api.Gpu.draw_indirect(mut rpass, ind_buf, 0u64)
+		gpu_api.Gpu.draw_indexed_indirect(mut rpass, ind_buf, 16u64)
+		let enc2 = gpu_api.Gpu.end_render(move rpass)
+
+		// MSAA render pass
+		let mpass = gpu_api.Gpu.begin_render_msaa(move enc2, gpu_api.RenderPassMsaaDesc {
+			msaa_color: msaa_col.target(),
+			resolve_target: msaa_res.target(),
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+		})
+		gpu_api.Gpu.set_render_pipeline(mut mpass, pipe_msaa)
+		gpu_api.Gpu.draw(mut mpass, 3u32, 1u32, 0u32, 0u32)
+		let enc3 = gpu_api.Gpu.end_render(move mpass)
+
+		// 4-target MRT render pass
+		let mrt_pass = gpu_api.Gpu.begin_render_mrt(move enc3, gpu_api.MrtPassDesc {
+			color_targets: [mrt0.target(), mrt1.target(), mrt2.target(), mrt3.target()],
+			clears: [
+				gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				gpu_api.ClearColor { r: 0.5f32, g: 0.5f32, b: 1.0f32, a: 1.0f32 },
+				gpu_api.ClearColor { r: 0.0f32, g: 1.0f32, b: 0.0f32, a: 1.0f32 },
+				gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
+			],
+			depth: .Some(gpu_api.DepthAttachment { target: depth_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+		})
+		gpu_api.Gpu.set_render_pipeline(mut mrt_pass, pipe_mrt)
+		gpu_api.Gpu.draw(mut mrt_pass, 6u32, 1u32, 0u32, 0u32)
+		let enc4 = gpu_api.Gpu.end_render(move mrt_pass)
+
+		// Compute pass
+		let cpass = gpu_api.Gpu.begin_compute(move enc4)
+		gpu_api.Gpu.set_compute_pipeline(mut cpass, cpipe)
+		gpu_api.Gpu.set_compute_bind_group(mut cpass, 0u32, bg)
+		gpu_api.Gpu.dispatch(mut cpass, 4u32, 2u32, 1u32)
+		let enc5 = gpu_api.Gpu.end_compute(move cpass)
+
+		gpu_api.Gpu.write_timestamp(mut enc5, qset, 1u32)
+		gpu_api.Gpu.resolve_timestamps(mut enc5, qset, 0u32, 2u32, ts_buf, 0u64)
+
+		let cmd = gpu_api.Gpu.finish(move enc5)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+	}
+
+	// Walk every (op, payload_len) record in cmd_buf and verify exact framing integrity with zero trailing bytes
+	let raw_cmd = std.hot.with_box<gpu_api.WasmGpuState, Vec<u8>>(box_id) { st =>
+		let v = st.cmd_buf.view_of()
+		let copy: Vec<u8> = Vec.with_capacity<u8>(v.len())
+		for i in 0..v.len() { copy.push(v[i]) }
+		copy
+	}
+	assert(raw_cmd.len() > 256u64)
+
+	let seen_ops = Set.new<u32>()
+	let record_count: u64 = 0u64
+	let off: u64 = 0u64
+	while off < raw_cmd.len() {
+		assert(off + 8u64 <= raw_cmd.len())
+		let op = read_u32_le(raw_cmd.view_of(), off)
+		let plen = read_u32_le(raw_cmd.view_of(), off + 4u64).to_u64()
+		assert(op >= 1u32 && op <= 49u32)
+		assert(off + 8u64 + plen <= raw_cmd.len())
+		let _ = seen_ops.insert(op)
+		off = off + 8u64 + plen
+		record_count += 1u64
+	}
+	// Exact framing: cursor landed on cmd_buf.len() with zero trailing bytes
+	assert(off == raw_cmd.len())
+	assert(record_count >= 50u64)
+
+	// Verify all required unified & extended opcodes (opcodes 2..5, 8, 10, 13..49) are present
+	let required_ops: Vec<u32> = [
+		gpu_api.WASM_OP_WRITE_BUF,
+		gpu_api.WASM_OP_DRAW,
+		gpu_api.WASM_OP_DRAW_INDEXED,
+		gpu_api.WASM_OP_SUBMIT,
+		gpu_api.WASM_OP_SET_SCISSOR,
+		gpu_api.WASM_OP_WRITE_TEX,
+		gpu_api.WASM_OP_CREATE_BUFFER,
+		gpu_api.WASM_OP_DESTROY_BUFFER,
+		gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
+		gpu_api.WASM_OP_DESTROY_TEXTURE,
+		gpu_api.WASM_OP_COMPILE_SHADER,
+		gpu_api.WASM_OP_DESTROY_SHADER,
+		gpu_api.WASM_OP_CREATE_RENDER_PIPELINE,
+		gpu_api.WASM_OP_DESTROY_RENDER_PIPELINE,
+		gpu_api.WASM_OP_CREATE_COMPUTE_PIPELINE,
+		gpu_api.WASM_OP_DESTROY_COMPUTE_PIPELINE,
+		gpu_api.WASM_OP_CREATE_BIND_GROUP,
+		gpu_api.WASM_OP_DESTROY_BIND_GROUP,
+		gpu_api.WASM_OP_BEGIN_RENDER_PASS_FULL,
+		gpu_api.WASM_OP_SET_RENDER_PIPELINE,
+		gpu_api.WASM_OP_SET_RENDER_BIND_GROUP,
+		gpu_api.WASM_OP_SET_VERTEX_BUFFER,
+		gpu_api.WASM_OP_SET_INDEX_BUFFER,
+		gpu_api.WASM_OP_END_RENDER_PASS,
+		gpu_api.WASM_OP_BEGIN_COMPUTE,
+		gpu_api.WASM_OP_SET_COMPUTE_PIPELINE,
+		gpu_api.WASM_OP_SET_COMPUTE_BIND_GROUP,
+		gpu_api.WASM_OP_DISPATCH,
+		gpu_api.WASM_OP_END_COMPUTE,
+		gpu_api.WASM_OP_COPY_BUFFER,
+		gpu_api.WASM_OP_SET_VIEWPORT,
+		gpu_api.WASM_OP_DRAW_INDIRECT,
+		gpu_api.WASM_OP_DRAW_INDEXED_INDIRECT,
+		gpu_api.WASM_OP_CREATE_TEXTURE_ARRAY,
+		gpu_api.WASM_OP_CREATE_RENDER_PIPELINE_EX,
+		gpu_api.WASM_OP_BEGIN_RENDER_PASS_MSAA,
+		gpu_api.WASM_OP_WRITE_TEX_MIP,
+		gpu_api.WASM_OP_CREATE_RENDER_PIPELINE_MRT,
+		gpu_api.WASM_OP_BEGIN_RENDER_PASS_MRT,
+		gpu_api.WASM_OP_CREATE_TIMESTAMP_QUERY_SET,
+		gpu_api.WASM_OP_WRITE_TIMESTAMP,
+		gpu_api.WASM_OP_RESOLVE_TIMESTAMPS,
+		gpu_api.WASM_OP_DESTROY_TIMESTAMP_QUERY_SET,
+	]
+	for i in 0..required_ops.len() {
+		assert(seen_ops.contains(required_ops[i]))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 3. Physics 2D & 3D Stress and Determinism Hardening
+// ---------------------------------------------------------------------------
+
+priv fn run_3d_stack_scenario() -> (physics3d.RigidBody3D.Columns, u64, bool) {
+	let es = ecs.Entities.new()
+	let rb = physics3d.RigidBody3D.Columns.new()
+	let cache = physics3d.ManifoldCache3D.new()
+	let hulls = Map.new<u64, physics3d.ConvexHull3D>()
+	let no_joints: Vec<physics3d.Joint3D> = []
+
+	let floor_e = es.spawn()
+	rb.insert(floor_e, physics3d.RigidBody3D {
+		px: 0.0, py: -0.5, pz: 0.0,
+		half_x: 30.0f32, half_y: 0.5f32, half_z: 30.0f32,
+		shape: physics3d.SHAPE_BOX,
+		inv_mass: 0.0f32, inv_ix: 0.0f32, inv_iy: 0.0f32, inv_iz: 0.0f32,
+		friction: 0.7f32, restitution: 0.0f32, is_static: true,
+	}, 0u64)
+
+	let (bix, biy, biz) = physics3d.RigidBody3D.box_inv_inertia(1.0f32, 0.5f32, 0.5f32, 0.5f32)
+	for k in 0..4u64 {
+		let e = es.spawn()
+		rb.insert(e, physics3d.RigidBody3D {
+			px: 0.0, py: 0.5 + k.to_f64() * 1.0, pz: 0.0,
+			half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+			shape: physics3d.SHAPE_OBB,
+			inv_mass: 1.0f32, inv_ix: bix, inv_iy: biy, inv_iz: biz,
+			friction: 0.7f32, restitution: 0.0f32,
+			linear_damping: 0.05f32, angular_damping: 0.08f32,
+		}, 0u64)
+	}
+
+	// Distant 3D convex hull box on the same floor to exercise GJK/EPA + separate island
+	let hull_e = es.spawn()
+	hulls.insert(hull_e.to_u64(), physics3d.ConvexHull3D.box_hull(0.5f32, 0.5f32, 0.5f32))
+	rb.insert(hull_e, physics3d.RigidBody3D {
+		px: 12.0, py: 0.55, pz: 0.0,
+		half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+		shape: physics3d.SHAPE_CONVEX_HULL,
+		inv_mass: 1.0f32, inv_ix: bix, inv_iy: biy, inv_iz: biz,
+		friction: 0.7f32, restitution: 0.0f32,
+		linear_damping: 0.05f32, angular_damping: 0.08f32,
+	}, 0u64)
+
+	let dt = 1.0f32 / 60.0f32
+	for t in 1..=120u64 {
+		physics3d.integrate_rigid_bodies_3d(mut rb, 0.0f32, -9.81f32, 0.0f32, dt, t)
+		let _ = physics3d.solve_manifolds_warm_3d(mut rb, mut cache, hulls, no_joints.view_of(), dt, 10u32, t)
+		let _ = physics3d.build_and_sleep_islands_3d(mut rb, cache, no_joints.view_of(), 0.08f32, 0.08f32, 0.4f32, dt, t)
+	}
+	let islands = physics3d.build_and_sleep_islands_3d(mut rb, cache, no_joints.view_of(), 0.08f32, 0.08f32, 0.4f32, dt, 121u64)
+	let all_asleep = true
+	for r in 1u64..=5u64 {
+		if !rb.sleeping[r] { all_asleep = false }
+	}
+	(rb, islands.len(), all_asleep)
+}
+
+test "hardening: Physics 3D GJK/EPA + warm-started 4-box stack + island sleeping is bit-identical across runs" {
+	let (rb_a, isl_a, asleep_a) = run_3d_stack_scenario()
+	let (rb_b, isl_b, asleep_b) = run_3d_stack_scenario()
+
+	assert(isl_a == 2u64 && isl_b == 2u64)
+	assert(asleep_a && asleep_b)
+	// ecs.CanonicalEq verifies bit-identical positions, rotations, velocities, and sleep flags!
+	assert(rb_a == rb_b)
+
+	// Verify 4-box stack remained upright and finite
+	for k in 0..4u64 {
+		let row = 1u64 + k
+		let expected_y = 0.5 + k.to_f64() * 1.0
+		assert(std.f64.abs(rb_a.px[row]) < 0.05)
+		assert(std.f64.abs(rb_a.pz[row]) < 0.05)
+		assert(std.f64.abs(rb_a.py[row] - expected_y) < 0.08)
+	}
+
+	// Deterministic GJK/EPA query check across two independent evaluations
+	let sa = physics3d.ConvexShape3D.Hull(physics3d.ConvexHull3D.prism_hull(0.5f32, 0.5f32, 6u32))
+	let sb = physics3d.ConvexShape3D.Hull(physics3d.ConvexHull3D.box_hull(0.5f32, 0.5f32, 0.5f32))
+	let rot = spatial.Quat.from_axis_angle(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.78539816f32)
+	let h1 = physics3d.collide_convex_3d(sa, spatial.WorldPos.new(0.0, 0.0, 0.0), spatial.Quat.identity(), sb, spatial.WorldPos.new(0.95, 0.0, 0.0), rot)
+	let h2 = physics3d.collide_convex_3d(sa, spatial.WorldPos.new(0.0, 0.0, 0.0), spatial.Quat.identity(), sb, spatial.WorldPos.new(0.95, 0.0, 0.0), rot)
+	assert(h1.is_some() && h1 == h2)
+}
+
+test "hardening: Physics 2D high-speed CCD anti-tunneling and ConvexPoly2D degenerate/collinear hulls" {
+	// 1. High-speed CCD against razor-thin walls (500 u/s and 1000 u/s over dt = 0.1s)
+	let es = ecs.Entities.new()
+	let cols = physics2d.Collider2D.Columns.new()
+	let w1 = es.spawn()
+	let w2 = es.spawn()
+	cols.insert(w1, physics2d.Collider2D { x: 4.0f32, y: 0.0f32, half_w: 0.05f32, half_h: 4.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32 }, 1u64)
+	cols.insert(w2, physics2d.Collider2D { x: -4.0f32, y: 0.0f32, half_w: 0.05f32, half_h: 4.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32 }, 1u64)
+
+	let bodies_a = physics2d.Body2D.Columns.new()
+	let b1 = es.spawn()
+	let b2 = es.spawn()
+	bodies_a.insert(b1, physics2d.Body2D { x: 0.0f32, y: 0.5f32, vx: 500.0f32, vy: 0.0f32, half_w: 0.15f32, half_h: 0.15f32, inv_mass: 1.0f32, restitution: 0.6f32 }, 1u64)
+	bodies_a.insert(b2, physics2d.Body2D { x: 0.0f32, y: -0.5f32, vx: -1000.0f32, vy: 0.0f32, half_w: 0.15f32, half_h: 0.15f32, inv_mass: 1.0f32, restitution: 0.6f32 }, 1u64)
+	let bodies_b = bodies_a.clone()
+
+	let hits_a = physics2d.step_ccd_2d(mut bodies_a, cols, 0.1f32, 2u64)
+	let hits_b = physics2d.step_ccd_2d(mut bodies_b, cols, 0.1f32, 2u64)
+	assert(hits_a.len() >= 2u64 && hits_a.len() == hits_b.len())
+	assert(bodies_a == bodies_b)
+	// Neither bullet tunneled past either 0.1-wide enclosing wall (even across multi-bounce CCD in one tick!)
+	assert(bodies_a.x[0] > -3.95f32 && bodies_a.x[0] < 3.95f32)
+	assert(bodies_a.x[1] > -3.95f32 && bodies_a.x[1] < 3.95f32)
+	assert(is_finite_f32(bodies_a.vx[0]) && is_finite_f32(bodies_a.vx[1]))
+
+	// 2. Degenerate & collinear point sets for ConvexPoly2D.from_points (zero NaNs, no panics)
+	let empty_pts: Vec<spatial.Vec2> = []
+	let h_empty = physics2d.ConvexPoly2D.from_points(empty_pts.view_of())
+	assert(h_empty.vertices.is_empty() && is_finite_f32(h_empty.bounding_radius))
+
+	let dups: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(2.5f32, -1.5f32),
+		spatial.Vec2.new(2.5f32, -1.5f32),
+		spatial.Vec2.new(2.5f32, -1.5f32),
+		spatial.Vec2.new(2.5f32, -1.5f32),
+	]
+	let h_dup = physics2d.ConvexPoly2D.from_points(dups.view_of())
+	assert(h_dup.vertices.len() == 1u64)
+	assert(is_finite_f32(h_dup.centroid.x) && is_finite_f32(h_dup.centroid.y) && h_dup.bounding_radius == 0.0f32)
+
+	let collinear_h: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(1.0f32, 0.0f32),
+		spatial.Vec2.new(2.0f32, 0.0f32),
+		spatial.Vec2.new(3.0f32, 0.0f32),
+		spatial.Vec2.new(4.0f32, 0.0f32),
+	]
+	let h_col_h = physics2d.ConvexPoly2D.from_points(collinear_h.view_of())
+	assert(h_col_h.vertices.len() <= 2u64)
+	assert(is_finite_f32(h_col_h.centroid.x) && is_finite_f32(h_col_h.centroid.y) && is_finite_f32(h_col_h.bounding_radius))
+
+	let collinear_diag: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(-2.0f32, -2.0f32),
+		spatial.Vec2.new(-1.0f32, -1.0f32),
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(1.0f32, 1.0f32),
+		spatial.Vec2.new(2.0f32, 2.0f32),
+	]
+	let h_col_d = physics2d.ConvexPoly2D.from_points(collinear_diag.view_of())
+	assert(h_col_d.vertices.len() <= 2u64)
+	for i in 0..h_col_d.vertices.len() {
+		assert(is_finite_f32(h_col_d.vertices[i].x) && is_finite_f32(h_col_d.vertices[i].y))
+	}
+
+	// Zero-area degenerate inputs against a valid box in gjk_epa_2d must not NaN or panic
+	let unit_box = physics2d.ConvexPoly2D.box_poly(0.5f32, 0.5f32)
+	let c_empty = physics2d.gjk_epa_2d(h_empty, spatial.Vec2.new(0.0f32, 0.0f32), 0.0f32, unit_box, spatial.Vec2.new(0.0f32, 0.0f32), 0.0f32)
+	assert(c_empty.is_none())
+	if physics2d.gjk_epa_2d(h_col_h, spatial.Vec2.new(0.0f32, 0.0f32), 0.0f32, unit_box, spatial.Vec2.new(0.0f32, 0.0f32), 0.0f32) is .Some(hc) {
+		assert(is_finite_f32(hc.depth) && is_finite_f32(hc.normal.x) && is_finite_f32(hc.normal.y))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 4. BiDi Text Shaping, AccessKit A11y, and Scripting Sandbox Hardening
+// ---------------------------------------------------------------------------
+
+test "hardening: BiDi text shaping and wrapping handle empty, malformed UTF-8, RTL, mixed nested brackets, and huge strings" {
+	let font = render.FontAtlas.fallback()
+	let chain = render.FontFallbackChain.new()
+	chain.push_font(font, false)
+	let ligs = render.LigatureTable.default()
+
+	// 1. Empty string
+	let g_empty = render.shape_text("", chain, 16.0f32, render.BaseDirection.Auto, ligs)
+	assert(g_empty.is_empty())
+	let l_empty = render.wrap_shaped_lines("", chain, 16.0f32, 120.0f32, render.BaseDirection.Auto, ligs)
+	assert(l_empty.is_empty())
+
+	// 2. Invalid UTF-8 bytes rejected cleanly by Bytes.to_str(), plus replacement/control/orphan combining marks in shaper
+	let bad_utf8 = std.bytes.Bytes.new()
+	bad_utf8.push_byte(0xFFu8)
+	bad_utf8.push_byte(0xFEu8)
+	bad_utf8.push_byte(0xC0u8)
+	bad_utf8.push_byte(0xAFu8)
+	bad_utf8.push_byte(0xEDu8)
+	bad_utf8.push_byte(0xA0u8)
+	bad_utf8.push_byte(0x80u8)
+	let utf8_res = try bad_utf8.to_str()
+	assert(utf8_res.is_err())
+
+	let tricky_utf8 = "\u{FFFD}\u{0301}\u{064E}\u{00AD}\u{200E}\u{200F}\x00\x01ok"
+	let tricky_cps = render.decode_utf8_codepoints(tricky_utf8)
+	assert(!tricky_cps.is_empty() && tricky_cps[0] == 0xFFFDu32)
+	let g_bad = render.shape_text(tricky_utf8, chain, 16.0f32, render.BaseDirection.Auto, ligs)
+	assert(!g_bad.is_empty())
+	for i in 0..g_bad.len() {
+		assert(is_finite_f32(g_bad[i].x_advance) && is_finite_f32(g_bad[i].x_offset) && is_finite_f32(g_bad[i].y_offset))
+	}
+	let bad_lines = render.wrap_shaped_lines(tricky_utf8, chain, 16.0f32, 32.0f32, render.BaseDirection.Auto, ligs)
+	assert(!bad_lines.is_empty())
+
+	// 3. Pure RTL (Arabic + Hebrew) and mixed LTR/RTL + numbers + nested brackets
+	let pure_rtl = "مرحبا بالعالم שלום עולם"
+	let g_rtl = render.shape_text(pure_rtl, chain, 18.0f32, render.BaseDirection.Rtl, ligs)
+	assert(!g_rtl.is_empty())
+	for i in 0..g_rtl.len() {
+		assert(is_finite_f32(g_rtl[i].x_advance) && g_rtl[i].x_advance >= 0.0f32)
+	}
+
+	let mixed = "Hello שלום (123 [456 {مرحبا}]) 789 -> != end"
+	let g_mix = render.shape_text(mixed, chain, 16.0f32, render.BaseDirection.Auto, ligs)
+	assert(!g_mix.is_empty())
+	for i in 0..g_mix.len() {
+		assert(is_finite_f32(g_mix[i].x_advance) && is_finite_f32(g_mix[i].x_offset))
+	}
+	let mix_lines = render.wrap_shaped_lines(mixed, chain, 16.0f32, 64.0f32, render.BaseDirection.Auto, ligs)
+	assert(mix_lines.len() >= 2u64)
+
+	// 4. Huge string stress (2000+ chars) with tight wrap width (no infinite loop, finite advances)
+	let sb = std.bytes.Bytes.with_capacity(2400u64)
+	for i in 0..200u64 {
+		if (i & 1u64) == 0u64 {
+			sb.push_str("alpha-123 ")
+		} else {
+			sb.push_str("שלום(42) ")
+		}
+	}
+	let huge = sb.to_str()?
+	let huge_lines = render.wrap_shaped_lines(huge, chain, 14.0f32, 48.0f32, render.BaseDirection.Auto, ligs)
+	assert(huge_lines.len() >= 10u64)
+	let total_glyphs: u64 = 0u64
+	for li in 0..huge_lines.len() {
+		for gi in 0..huge_lines[li].len() {
+			assert(is_finite_f32(huge_lines[li][gi].x_advance))
+			total_glyphs += 1u64
+		}
+	}
+	assert(total_glyphs > 1000u64)
+}
+
+test "hardening: AccessKit build_a11y_tree handles disconnected roots, hidden subtrees, and cyclic ChildOf edges" {
+	let es = ecs.Entities.new()
+	let nodes = ui_layout.UiNode.Columns.new()
+	let rects = ui_layout.UiRect.Columns.new()
+	let states = ui_layout.UiWidgetStates.new()
+	let texts = ui_layout.UiTextTable.new()
+	let meta = ui_layout.A11yMetaTable.new()
+	let rel = ecs.Relation.new<ecs.ChildOf>()
+
+	// 1. Disconnected / missing root entity -> empty A11yTree without panicking
+	let ghost_root = es.spawn()
+	let empty_tree = ui_layout.build_a11y_tree(nodes, rects, states, texts, meta, rel, ghost_root)
+	assert(empty_tree.nodes.is_empty() && empty_tree.focus_id.is_none())
+
+	// 2. Hidden subtree: visible root -> hidden panel -> visible button (must be omitted!) + visible sibling
+	let root = es.spawn()
+	let hidden_panel = es.spawn()
+	let hidden_child_btn = es.spawn()
+	let visible_btn = es.spawn()
+	nodes.insert(root, ui_layout.UiNode { width: 400.0f32, height: 300.0f32, visible: true }, 0u64)
+	nodes.insert(hidden_panel, ui_layout.UiNode { width: 200.0f32, height: 100.0f32, visible: false }, 0u64)
+	nodes.insert(hidden_child_btn, ui_layout.UiNode { width: 80.0f32, height: 30.0f32, visible: true, focusable: true }, 0u64)
+	nodes.insert(visible_btn, ui_layout.UiNode { width: 80.0f32, height: 30.0f32, visible: true, focusable: true }, 0u64)
+	let _ = rel.add_acyclic(hidden_panel, root, 0u64)
+	let _ = rel.add_acyclic(hidden_child_btn, hidden_panel, 0u64)
+	let _ = rel.add_acyclic(visible_btn, root, 0u64)
+
+	let tree_vis = ui_layout.build_a11y_tree(nodes, rects, states, texts, meta, rel, root)
+	assert(tree_vis.nodes.len() == 2u64)
+	assert(tree_vis.find_node(root.to_u64()).is_some())
+	assert(tree_vis.find_node(visible_btn.to_u64()).is_some())
+	assert(tree_vis.find_node(hidden_panel.to_u64()).is_none())
+	assert(tree_vis.find_node(hidden_child_btn.to_u64()).is_none())
+
+	// 3. Cyclic ChildOf edge resistance: add_acyclic rejects cycle, AND raw cyclic Relation terminates cleanly via depth bound!
+	let cyc_a = es.spawn()
+	let cyc_b = es.spawn()
+	nodes.insert(cyc_a, ui_layout.UiNode { width: 100.0f32, height: 100.0f32, visible: true }, 1u64)
+	nodes.insert(cyc_b, ui_layout.UiNode { width: 50.0f32, height: 50.0f32, visible: true }, 1u64)
+	let cyc_rel = ecs.Relation.new<ecs.ChildOf>()
+	assert(cyc_rel.add_acyclic(cyc_b, cyc_a, 1u64))
+	assert(!cyc_rel.add_acyclic(cyc_a, cyc_b, 1u64))
+	// Force a raw cycle via non-acyclic `add` to prove build_a11y_tree never stack-overflows
+	let _ = cyc_rel.add(cyc_a, cyc_b, 2u64)
+	let cyc_tree = ui_layout.build_a11y_tree(nodes, rects, states, texts, meta, cyc_rel, cyc_a)
+	assert(!cyc_tree.nodes.is_empty() && cyc_tree.nodes.len() <= 64u64)
+}
+
+test "hardening: scripting ScriptRuntime enforces fuel, recursion depth, rollback on syntax error, and bit-identical determinism" {
+	let src = "
+let counter = 10
+
+fn spin_forever() {
+	while true {
+		counter += 1
+	}
+}
+
+fn dive(n) {
+	return dive(n + 1)
+}
+
+fn det_compute(seed) {
+	let acc = seed
+	for i in 1..25 {
+		acc = (acc * 31 + i * 7) % 10007
+	}
+	log_info(\"det=\" + str(acc))
+	return acc
+}
+"
+	let rt_a = scripting.ScriptRuntime.new(300u64, 20u64)
+	let rt_b = scripting.ScriptRuntime.new(300u64, 20u64)
+	rt_a.load_source("sandbox", src)?
+	rt_b.load_source("sandbox", src)?
+
+	// 1. Infinite loop hits FuelExhausted
+	let fuel_res = try rt_a.call_fn("sandbox", "spin_forever", [])
+	match fuel_res {
+		.Err(scripting.ScriptError.FuelExhausted { max_steps }) => assert(max_steps == 300u64),
+		_ => assert(false),
+	}
+
+	// 2. Deep recursion hits DepthExceeded
+	let depth_res = try rt_a.call_fn("sandbox", "dive", [scripting.ScriptValue.Int(0i64)])
+	match depth_res {
+		.Err(scripting.ScriptError.DepthExceeded { max_depth }) => assert(max_depth == 20u64),
+		_ => assert(false),
+	}
+
+	// 3. Syntax error during hot reload preserves prior module and state intact
+	let bad_reload = try rt_a.reload_source("sandbox", "fn det_compute(seed { return")
+	assert(bad_reload.is_err())
+	let after_err = rt_a.call_fn("sandbox", "det_compute", [scripting.ScriptValue.Int(42i64)])?
+
+	// 4. Independent runtime produces bit-identical output and deterministic log
+	let rt_b_out = rt_b.call_fn("sandbox", "det_compute", [scripting.ScriptValue.Int(42i64)])?
+	assert(after_err == rt_b_out)
+	assert(rt_a.vm.logs.len() == 1u64 && rt_b.vm.logs.len() == 1u64)
+	assert(rt_a.vm.logs[0] == rt_b.vm.logs[0])
+}
+
+// ---------------------------------------------------------------------------
+// 5. Input Touch, Gesture, and IME Edge-Case Hardening
+// ---------------------------------------------------------------------------
+
+test "hardening: input handles 10+ simultaneous touches, zero-distance pinch, rapid cancel/end, and multi-byte UTF-8 IME" {
+	// 1. 16 simultaneous touches capped gracefully at input.MAX_TOUCHES (10)
+	let ts = input.TouchState.new()
+	for i in 0u64..16u64 {
+		ts.apply_point(input.TouchPoint {
+			id: 100u64 + i,
+			x: i.to_f32() * 10.0f32,
+			y: i.to_f32() * 5.0f32,
+			phase: .Started,
+		})
+	}
+	assert(ts.active_count() == input.MAX_TOUCHES)
+	assert(ts.get(100u64).is_some())
+	assert(ts.get(109u64).is_some())
+	assert(ts.get(110u64).is_none())
+	assert(ts.get(115u64).is_none())
+
+	// Ending non-existent & active touches drains cleanly to 0
+	ts.apply_point(input.TouchPoint { id: 999u64, x: 0.0f32, y: 0.0f32, phase: .Ended })
+	assert(ts.active_count() == input.MAX_TOUCHES)
+	for i in 0u64..16u64 {
+		let ph = if (i & 1u64) == 0u64 { input.TouchPhase.Ended } else { input.TouchPhase.Cancelled }
+		ts.apply_point(input.TouchPoint { id: 100u64 + i, x: 0.0f32, y: 0.0f32, phase: ph })
+	}
+	assert(ts.active_count() == 0u64)
+	assert(ts.centroid().is_none() && ts.pair_distance().is_none())
+
+	// 2. Zero-distance pinch: two fingers start at identical coordinates, move together, then separate
+	let rec = input.GestureRecognizer.new()
+	let f0 = rec.push_batch([
+		input.TouchPoint { id: 1u64, x: 100.0f32, y: 100.0f32, phase: .Started },
+		input.TouchPoint { id: 2u64, x: 100.0f32, y: 100.0f32, phase: .Started },
+	], 1u64)
+	assert(f0.is_empty())
+
+	let f1 = rec.push_batch([
+		input.TouchPoint { id: 1u64, x: 105.0f32, y: 105.0f32, phase: .Moved },
+		input.TouchPoint { id: 2u64, x: 105.0f32, y: 105.0f32, phase: .Moved },
+	], 2u64)
+	for i in 0..f1.len() {
+		let ev = f1[i]
+		assert(ev.kind != input.GestureKind.Pinch)
+		assert(is_finite_f32(ev.scale_delta) && is_finite_f32(ev.rotation_rad) && is_finite_f32(ev.dx) && is_finite_f32(ev.dy))
+	}
+
+	let f2 = rec.push_batch([
+		input.TouchPoint { id: 1u64, x: 90.0f32, y: 105.0f32, phase: .Moved },
+		input.TouchPoint { id: 2u64, x: 120.0f32, y: 105.0f32, phase: .Moved },
+	], 3u64)
+	for i in 0..f2.len() {
+		let ev = f2[i]
+		assert(is_finite_f32(ev.scale_delta) && is_finite_f32(ev.rotation_rad) && is_finite_f32(ev.cx) && is_finite_f32(ev.cy))
+	}
+
+	// 3. Rapid cancel/end sequences must never produce spurious DoubleTap or leak active contacts
+	let _ = rec.push_batch([
+		input.TouchPoint { id: 1u64, x: 90.0f32, y: 105.0f32, phase: .Cancelled },
+		input.TouchPoint { id: 2u64, x: 120.0f32, y: 105.0f32, phase: .Ended },
+	], 4u64)
+	assert(rec.touches.active_count() == 0u64)
+
+	// Start then cancel tap 1, then normal tap 2 -> must NOT fire DoubleTap
+	let _ = rec.push_touch(input.TouchPoint { id: 3u64, x: 50.0f32, y: 50.0f32, phase: .Started }, 10u64)
+	let c_ev = rec.push_touch(input.TouchPoint { id: 3u64, x: 50.0f32, y: 50.0f32, phase: .Cancelled }, 11u64)
+	assert(c_ev.is_empty())
+	let _ = rec.push_touch(input.TouchPoint { id: 4u64, x: 50.0f32, y: 50.0f32, phase: .Started }, 14u64)
+	let e_ev = rec.push_touch(input.TouchPoint { id: 4u64, x: 50.0f32, y: 50.0f32, phase: .Ended }, 15u64)
+	assert(e_ev.is_empty())
+	// Duplicate Ended for already-ended touch is harmless
+	let dup_ev = rec.push_touch(input.TouchPoint { id: 4u64, x: 50.0f32, y: 50.0f32, phase: .Ended }, 16u64)
+	assert(dup_ev.is_empty() && rec.touches.active_count() == 0u64)
+
+	// 4. Multi-byte UTF-8 IME preedit/commit lifecycle (CJK, Arabic, Emoji, empty commit, disable)
+	let ime = input.ImeState.new()
+	assert(!ime.is_composing())
+	ime.apply_ime_event(input.ImeEvent.Enabled)
+	ime.apply_ime_event(input.ImeEvent.Preedit { text: "にほんご", cursor_start: 0u32, cursor_end: 12u32 })
+	assert(ime.is_composing() && ime.preedit == "にほんご")
+	ime.apply_ime_event(input.ImeEvent.Commit { text: "日本語" })
+	assert(!ime.is_composing() && ime.preedit == "")
+	ime.apply_ime_event(input.ImeEvent.Commit { text: "" })
+	ime.apply_ime_event(input.ImeEvent.Preedit { text: "مرحبا", cursor_start: 0u32, cursor_end: 10u32 })
+	ime.apply_ime_event(input.ImeEvent.Commit { text: " مرحبا 🎮🔥" })
+	ime.apply_ime_event(input.ImeEvent.Preedit { text: "aborted", cursor_start: 0u32, cursor_end: 7u32 })
+	ime.apply_ime_event(input.ImeEvent.Disabled)
+	assert(!ime.enabled && !ime.is_composing() && ime.preedit == "")
+
+	let committed_text = ime.take_committed_text()
+	assert(committed_text == "日本語 مرحبا 🎮🔥")
+	assert(ime.drain_committed().is_empty())
+}

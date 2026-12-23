@@ -7,4 +7,14 @@ Package {
 		Dep { name: "gpu_api" }
 		Dep { name: "audio_api" }
 	]
+	test_deps: [
+		Dep { name: "spatial" }
+		Dep { name: "assets" }
+		Dep { name: "physics2d" }
+		Dep { name: "physics3d" }
+		Dep { name: "render" }
+		Dep { name: "ui_layout" }
+		Dep { name: "scripting" }
+		Dep { name: "input" }
+	]
 }

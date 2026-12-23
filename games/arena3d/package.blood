@@ -5,6 +5,7 @@ Package {
 	deps: [
 		Dep { name: "ecs" }
 		Dep { name: "spatial" }
+		Dep { name: "input" }
 		Dep { name: "assets" }
 		Dep { name: "anim" }
 		Dep { name: "physics3d" }
@@ -12,6 +13,8 @@ Package {
 		Dep { name: "ui_layout" }
 		Dep { name: "agent" }
 		Dep { name: "agent_native" }
+		Dep { name: "plugin" }
+		Dep { name: "scripting" }
 		Dep { name: "gpu_api" }
 		Dep { name: "gpu_native", allow_ffi: true }
 		Dep { name: "render" }

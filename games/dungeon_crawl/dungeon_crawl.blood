@@ -594,6 +594,276 @@ pub fn dungeon_crawl.trigger_combat_audio(hit_count: u64, loot_count: u64) needs
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Compile-Time Plugin Architecture (`@derive(plugin.App)` + `plugin.AppLoop`)
+// ---------------------------------------------------------------------------
+
+priv fn dc_parse_f32_opt(raw: str) -> Option<f32> {
+	try {
+		.Some(std.json.decode<f32>(raw)?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+/// Combat waves plugin driving enemy wave telemetry, deferred enemy spawning,
+/// and a draggable Studio viewport spawn handle.
+@derive(Copy)
+pub struct dungeon_crawl.CombatPlugin {
+	pub wave: u32 = 1u32
+	pub damage_mult: f32 = 1.0f32
+	pub spawn_x: f32 = 0.5f32
+	pub spawn_y: f32 = 0.5f32
+	pub fixed_ticks: u64 = 0u64
+	pub spawned_enemies: u64 = 0u64
+	pub initialized: bool = false
+	pub shut_down: bool = false
+}
+
+pub fn dungeon_crawl.CombatPlugin.new() -> dungeon_crawl.CombatPlugin {
+	dungeon_crawl.CombatPlugin {}
+}
+
+impl plugin.Plugin for dungeon_crawl.CombatPlugin {
+	fn meta(_p: dungeon_crawl.CombatPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "dungeon.combat",
+			name: "Dungeon Combat",
+			version: "1.0",
+			deps: [],
+			after: [],
+			conflicts: [],
+			stage_mask: plugin.STAGE_ALL,
+		}
+	}
+	fn init(mut p: dungeon_crawl.CombatPlugin, mut ctx: plugin.PluginCtx) {
+		p.initialized = true
+		ctx.log("init:dungeon.combat")
+		let ph = ctx.commands.spawn()
+		ctx.commands.set_json("enemies", ph, std.json.encode(dungeon_crawl.Enemy { hp: 40i32, kind: 1u32 }))
+		p.spawned_enemies += 1u64
+	}
+	fn fixed_update(mut p: dungeon_crawl.CombatPlugin, mut ctx: plugin.PluginCtx) {
+		p.fixed_ticks += 1u64
+		ctx.emit_message("dungeon.combat.tick", "dungeon.combat", "{\"wave\":${p.wave},\"tick\":${ctx.tick}}")
+	}
+	fn update(mut _p: dungeon_crawl.CombatPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: dungeon_crawl.CombatPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(p: dungeon_crawl.CombatPlugin, mut rw: render.RenderWorld) {
+		rw.push_ring_2d(
+			(p.spawn_x - 0.5f32) * 1.6f32,
+			(p.spawn_y - 0.5f32) * 1.6f32,
+			0.08f32,
+			0.08f32,
+			render.Color.rgba(0.95f32, 0.35f32, 0.25f32, 0.85f32),
+		)
+	}
+	fn studio_view(p: dungeon_crawl.CombatPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: "dungeon.combat",
+			name: "Dungeon Combat",
+			version: "1.0",
+			slot: agent.StudioSlot.InspectorSection { component_table: "enemies" },
+			widgets: [
+				agent.StudioWidget.SectionHeader { title: "Combat Waves", meta: "wave=${p.wave}" },
+				agent.StudioWidget.Metric { label: "Spawned Enemies", value: "${p.spawned_enemies}", status: "info" },
+				agent.StudioWidget.Slider { id: "damage_mult", label: "Damage Mult", value: p.damage_mult, min: 0.25f32, max: 4.0f32, step: 0.25f32 },
+				agent.StudioWidget.Button { id: "spawn_enemy", label: "Spawn Enemy", accent: "red" },
+			],
+			overlays: [
+				agent.ExtOverlay {
+					kind: "ring",
+					x0: p.spawn_x - 0.05f32,
+					y0: p.spawn_y - 0.05f32,
+					x1: p.spawn_x + 0.05f32,
+					y1: p.spawn_y + 0.05f32,
+					label: "Wave Spawn",
+				},
+			],
+			handles: [
+				agent.ExtHandle {
+					id: "spawn_point",
+					x: p.spawn_x,
+					y: p.spawn_y,
+					label: "Spawn Point",
+				},
+			],
+			media_entries: [],
+		})
+	}
+	fn on_studio_event(mut p: dungeon_crawl.CombatPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "damage_mult" {
+					if dc_parse_f32_opt(value_json) is .Some(v) {
+						p.damage_mult = v
+						ctx.log("dungeon.combat:damage_mult=${v}")
+						true
+					} else {
+						false
+					}
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "spawn_enemy" {
+					let ph = ctx.commands.spawn()
+					ctx.commands.set_json("enemies", ph, std.json.encode(dungeon_crawl.Enemy { hp: 50i32, kind: 2u32 }))
+					p.spawned_enemies += 1u64
+					p.wave += 1u32
+					ctx.log("dungeon.combat:spawn_enemy=${p.spawned_enemies}")
+					true
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.HandleDragged { handle_id, nx, ny, .. } => {
+				if handle_id == "spawn_point" {
+					p.spawn_x = nx
+					p.spawn_y = ny
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut p: dungeon_crawl.CombatPlugin, mut ctx: plugin.PluginCtx) {
+		p.shut_down = true
+		ctx.log("shutdown:dungeon.combat")
+	}
+}
+
+/// Loot economy plugin declaring a hard dependency on `dungeon.combat` (`deps: ["dungeon.combat"]`).
+@derive(Copy)
+pub struct dungeon_crawl.LootPlugin {
+	pub drop_rate: f32 = 0.25f32
+	pub bonus_gold: u32 = 0u32
+	pub combat_ticks_seen: u64 = 0u64
+	pub spawned_loot: u64 = 0u64
+	pub initialized: bool = false
+	pub shut_down: bool = false
+}
+
+pub fn dungeon_crawl.LootPlugin.new() -> dungeon_crawl.LootPlugin {
+	dungeon_crawl.LootPlugin {}
+}
+
+impl plugin.Plugin for dungeon_crawl.LootPlugin {
+	fn meta(_p: dungeon_crawl.LootPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "dungeon.loot",
+			name: "Dungeon Loot",
+			version: "1.0",
+			deps: ["dungeon.combat"],
+			after: [],
+			conflicts: [],
+			stage_mask: plugin.STAGE_ALL,
+		}
+	}
+	fn init(mut p: dungeon_crawl.LootPlugin, mut ctx: plugin.PluginCtx) {
+		p.initialized = true
+		ctx.log("init:dungeon.loot")
+		let ph = ctx.commands.spawn()
+		ctx.commands.set_json("loot", ph, std.json.encode(dungeon_crawl.Loot { value: 250u32, collected: false }))
+		p.spawned_loot += 1u64
+	}
+	fn fixed_update(mut p: dungeon_crawl.LootPlugin, mut ctx: plugin.PluginCtx) {
+		for i in 0u64..ctx.messages.len() {
+			if ctx.messages[i].topic == "dungeon.combat.tick" {
+				p.combat_ticks_seen += 1u64
+			}
+		}
+	}
+	fn update(mut p: dungeon_crawl.LootPlugin, mut ctx: plugin.PluginCtx) {
+		for i in 0u64..ctx.messages.len() {
+			if ctx.messages[i].topic == "dungeon.combat.tick" {
+				p.combat_ticks_seen += 1u64
+			}
+		}
+	}
+	fn post_update(mut _p: dungeon_crawl.LootPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: dungeon_crawl.LootPlugin, mut rw: render.RenderWorld) {
+		rw.push_diamond_2d(0.0f32, 0.0f32, 0.04f32, 0.04f32, render.Color.rgb(1.0f32, 0.85f32, 0.2f32))
+	}
+	fn studio_view(p: dungeon_crawl.LootPlugin, query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: "dungeon.loot",
+			name: "Dungeon Loot",
+			version: "1.0",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: [
+				agent.StudioWidget.SectionHeader { title: "Loot Economy", meta: "tick=${query.tick}" },
+				agent.StudioWidget.Metric { label: "Bonus Gold", value: "${p.bonus_gold}", status: "ok" },
+				agent.StudioWidget.Slider { id: "drop_rate", label: "Drop Rate", value: p.drop_rate, min: 0.0f32, max: 1.0f32, step: 0.05f32 },
+				agent.StudioWidget.Button { id: "grant_bonus", label: "Grant Bonus Loot", accent: "green" },
+			],
+			overlays: [],
+			handles: [],
+			media_entries: [],
+		})
+	}
+	fn on_studio_event(mut p: dungeon_crawl.LootPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "drop_rate" {
+					if dc_parse_f32_opt(value_json) is .Some(v) {
+						p.drop_rate = v
+						ctx.log("dungeon.loot:drop_rate=${v}")
+						true
+					} else {
+						false
+					}
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "grant_bonus" {
+					p.bonus_gold += 100u32
+					let ph = ctx.commands.spawn()
+					ctx.commands.set_json("loot", ph, std.json.encode(dungeon_crawl.Loot { value: 100u32, collected: false }))
+					p.spawned_loot += 1u64
+					ctx.log("dungeon.loot:grant_bonus=${p.bonus_gold}")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut p: dungeon_crawl.LootPlugin, mut ctx: plugin.PluginCtx) {
+		p.shut_down = true
+		ctx.log("shutdown:dungeon.loot")
+	}
+}
+
+/// Composed Dungeon Crawl application driven by `@derive(plugin.App)` and `plugin.AppLoop`.
+@derive(plugin.App)
+pub struct dungeon_crawl.DungeonApp {
+	@plugin.App(kind: "world")
+	pub world: dungeon_crawl.DungeonWorld
+
+	@plugin.App(order: "10")
+	pub combat: dungeon_crawl.CombatPlugin
+
+	@plugin.App(order: "20")
+	pub loot: dungeon_crawl.LootPlugin
+}
+
+pub fn dungeon_crawl.DungeonApp.new() -> dungeon_crawl.DungeonApp {
+	let w = dungeon_crawl.DungeonWorld.new()
+	let _ = dungeon_crawl.build_dungeon(mut w, 0u64)
+	dungeon_crawl.DungeonApp {
+		world: w,
+		combat: dungeon_crawl.CombatPlugin.new(),
+		loot: dungeon_crawl.LootPlugin.new(),
+	}
+}
+
 // ---- Main entry point ----
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { gpu_api.Error, std.sys.IoError } {
@@ -614,14 +884,20 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { gpu
 			let caps = gpu_api.Gpu.capabilities()
 			out.push_str("GPU backend: ${caps.backend_name}\n")
 
-			let world = dungeon_crawl.DungeonWorld.new()
-			let spawned = dungeon_crawl.build_dungeon(mut world, 0u64)
-			out.push_str("World built: ${spawned} entities spawned, ${world.bodies.len()} physics bodies\n")
+			let app = dungeon_crawl.DungeonApp.new()
+			let lp = plugin.AppLoop.new(60u32)
+			let rep = lp.startup(mut app)
+			if !rep.ok {
+				exit_code = 1u8
+			}
+			let spawned = app.world.bodies.len()
+			out.push_str("World built: ${spawned} entities spawned, ${app.world.bodies.len()} physics bodies\n")
 
 			provide { physics2d.Integrate2DKern.Serial } {
 				let total_contacts: u64 = 0u64
 				for t in 1..=30u64 {
-					let contacts = dungeon_crawl.sim_tick(mut world, 1.0f32 / 60.0f32, t)
+					let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32, input.InputFrame.empty(t), input.HidKeys.empty())
+					let contacts = dungeon_crawl.sim_tick(mut app.world, 1.0f32 / 60.0f32, t)
 					total_contacts += contacts
 				}
 				out.push_str("Physics: 30 ticks simulated, ${total_contacts} total broadphase contacts\n")
@@ -660,7 +936,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { gpu
 				}
 				out.push_str("COMPUTE expected: [${std.text.join(expected_strs, ", ")}]\n")
 
-				let rw = dungeon_crawl.build_render_world(world, 30u64)
+				let rw = dungeon_crawl.build_render_world(app.world, 30u64)
+				lp.extract(app, mut rw)
 				out.push_str("Render: ${rw.quads_2d.len()} quads queued\n")
 
 				let rgba = render.render_2d_offscreen(rw, dungeon_crawl.RENDER_W, dungeon_crawl.RENDER_H)?
@@ -674,12 +951,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { gpu
 					exit_code = 1u8
 				}
 
-				let rw_tui = dungeon_crawl.build_render_world(world, 30u64)
+				let rw_tui = dungeon_crawl.build_render_world(app.world, 30u64)
 				let tui = render.render_tui_from_2d(rw_tui, 80u32, 24u32, false)
 				out.push_str("--- TUI FRAME (80x24) ---\n")
 				out.push_str(tui)
 				out.push_str("--- END TUI ---\n")
 			}
+			lp.shutdown(mut app)
 		}
 
 		let wgpu_errors = gpu_native.device_error_count(dev)

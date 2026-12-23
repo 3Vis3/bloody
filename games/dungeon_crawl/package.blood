@@ -13,5 +13,6 @@ Package {
 		Dep { name: "audio_api" }
 		Dep { name: "assets" }
 		Dep { name: "input" }
+		Dep { name: "plugin" }
 	]
 }

@@ -160,24 +160,343 @@ pub fn arena3d.extract_3d(w: arena3d.World) -> render.RenderWorld {
 	rw
 }
 
+// ---------------------------------------------------------------------------
+// Compile-Time Plugin Architecture (`@derive(plugin.App)` + `plugin.AppLoop`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_json_f32_opt(raw: str) -> Option<f32> {
+	try {
+		.Some(std.json.decode<f32>(raw)?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+priv fn arena3d_drone_json(index: u64, anchor_x: f32, anchor_y: f32) -> str {
+	let offset = 6.0 + index.to_f64() * 1.25
+	std.json.encode(arena3d.Body3D {
+		px: arena3d.DEEP_SPACE_ORIGIN_X + offset + (anchor_x.to_f64() - 0.5) * 4.0,
+		py: (anchor_y.to_f64() - 0.5) * 3.0,
+		pz: arena3d.DEEP_SPACE_ORIGIN_Z + offset * 0.5,
+		yaw: 0.25f32 * index.to_f32(),
+		pitch: 0.1f32,
+		scale: 0.65f32,
+		cr: 0.35f32,
+		cg: 0.92f32,
+		cb: 0.88f32,
+	})
+}
+
+/// Orbital dynamics plugin managing speed multiplier, scripted pulse evaluation,
+/// deferred drone spawning, and a draggable Studio viewport focus handle.
+pub struct arena3d.OrbitPlugin {
+	pub speed_scale: f32 = 1.0f32
+	pub auto_spawn_drone: bool = true
+	pub anchor_x: f32 = 0.5f32
+	pub anchor_y: f32 = 0.5f32
+	pub fixed_ticks: u64 = 0u64
+	pub updates: u64 = 0u64
+	pub spawned_drones: u64 = 0u64
+	pub last_pulse: f32 = 0.0f32
+	pub scripts: scripting.ScriptRuntime
+	pub initialized: bool = false
+	pub shut_down: bool = false
+}
+
+pub fn arena3d.OrbitPlugin.new() -> arena3d.OrbitPlugin {
+	arena3d.OrbitPlugin {
+		scripts: scripting.ScriptRuntime.new(10000u64, 16u64),
+	}
+}
+
+impl plugin.Plugin for arena3d.OrbitPlugin {
+	fn meta(_p: arena3d.OrbitPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "arena3d.orbit",
+			name: "Arena3D Orbital Dynamics",
+			version: "1.0",
+			deps: [],
+			after: [],
+			conflicts: [],
+			stage_mask: plugin.STAGE_ALL,
+		}
+	}
+	fn init(mut p: arena3d.OrbitPlugin, mut ctx: plugin.PluginCtx) {
+		p.initialized = true
+		let src = "fn pulse_gain(tick, speed) { return (tick % 8) * 0.125 * speed + 0.5 }"
+		let load_res = try p.scripts.load_source("orbit_pulse", src)
+		match load_res {
+			.Ok(_) => ctx.log("init:arena3d.orbit"),
+			.Err(err) => ctx.log("init:arena3d.orbit:err:${err}"),
+		}
+		if p.auto_spawn_drone {
+			let ph = ctx.commands.spawn()
+			ctx.commands.set_json("bodies", ph, arena3d_drone_json(p.spawned_drones, p.anchor_x, p.anchor_y))
+			p.spawned_drones += 1u64
+		}
+	}
+	fn fixed_update(mut p: arena3d.OrbitPlugin, mut ctx: plugin.PluginCtx) {
+		p.fixed_ticks += 1u64
+		let call_res = try p.scripts.call_fn("orbit_pulse", "pulse_gain", [
+			scripting.ScriptValue.Int(ctx.tick.to_i64()),
+			scripting.ScriptValue.Float(p.speed_scale.to_f64()),
+		])
+		let pulse = match call_res {
+			.Ok(v) => match v {
+				scripting.ScriptValue.Float(fv) => fv.to_f32(),
+				scripting.ScriptValue.Int(iv) => iv.to_f32(),
+				_ => p.speed_scale,
+			},
+			.Err(err) => {
+				ctx.log("arena3d.orbit:script_err:${err}")
+				p.speed_scale
+			}
+		}
+		p.last_pulse = pulse
+		ctx.emit_message("arena3d.orbit.pulse", "arena3d.orbit", "{\"tick\":${ctx.tick},\"pulse\":${pulse}}")
+	}
+	fn update(mut p: arena3d.OrbitPlugin, mut _ctx: plugin.PluginCtx) {
+		p.updates += 1u64
+	}
+	fn post_update(mut _p: arena3d.OrbitPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(p: arena3d.OrbitPlugin, mut rw: render.RenderWorld) {
+		rw.push_cube_3d(
+			spatial.Transform3D {
+				px: arena3d.DEEP_SPACE_ORIGIN_X + (p.anchor_x.to_f64() - 0.5) * 10.0,
+				py: 2.0 + (p.anchor_y.to_f64() - 0.5) * 4.0,
+				pz: arena3d.DEEP_SPACE_ORIGIN_Z,
+				sx: 0.45f32,
+				sy: 0.45f32,
+				sz: 0.45f32,
+			},
+			render.Color.rgb(0.25f32, 0.95f32, 0.85f32),
+		)
+	}
+	fn studio_view(p: arena3d.OrbitPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: "arena3d.orbit",
+			name: "Arena3D Orbital Dynamics",
+			version: "1.0",
+			slot: agent.StudioSlot.InspectorSection { component_table: "bodies" },
+			widgets: [
+				agent.StudioWidget.SectionHeader { title: "Orbital Controls", meta: "ticks=${p.fixed_ticks}" },
+				agent.StudioWidget.Metric { label: "Spawned Drones", value: "${p.spawned_drones}", status: "ok" },
+				agent.StudioWidget.Slider { id: "speed_scale", label: "Orbit Speed", value: p.speed_scale, min: 0.0f32, max: 4.0f32, step: 0.1f32 },
+				agent.StudioWidget.Toggle { id: "auto_spawn_drone", label: "Auto Spawn Drone", value: p.auto_spawn_drone },
+				agent.StudioWidget.Button { id: "spawn_drone", label: "Spawn Orbital Drone", accent: "blue" },
+			],
+			overlays: [
+				agent.ExtOverlay {
+					kind: "ring",
+					x0: p.anchor_x - 0.06f32,
+					y0: p.anchor_y - 0.06f32,
+					x1: p.anchor_x + 0.06f32,
+					y1: p.anchor_y + 0.06f32,
+					label: "Orbit Focus",
+				},
+			],
+			handles: [
+				agent.ExtHandle {
+					id: "orbit_focus",
+					x: p.anchor_x,
+					y: p.anchor_y,
+					label: "Orbit Focus",
+				},
+			],
+			media_entries: [],
+		})
+	}
+	fn on_studio_event(mut p: arena3d.OrbitPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "speed_scale" {
+					if parse_json_f32_opt(value_json) is .Some(v) {
+						p.speed_scale = v
+						ctx.log("arena3d.orbit:speed_scale=${v}")
+						true
+					} else {
+						false
+					}
+				} else if widget_id == "auto_spawn_drone" {
+					p.auto_spawn_drone = value_json == "true"
+					true
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "spawn_drone" {
+					let ph = ctx.commands.spawn()
+					ctx.commands.set_json("bodies", ph, arena3d_drone_json(p.spawned_drones, p.anchor_x, p.anchor_y))
+					p.spawned_drones += 1u64
+					ctx.log("arena3d.orbit:spawn_drone=${p.spawned_drones}")
+					true
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.HandleDragged { handle_id, nx, ny, .. } => {
+				if handle_id == "orbit_focus" {
+					p.anchor_x = nx
+					p.anchor_y = ny
+					ctx.log("arena3d.orbit:handle=${nx},${ny}")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut p: arena3d.OrbitPlugin, mut ctx: plugin.PluginCtx) {
+		p.shut_down = true
+		ctx.log("shutdown:arena3d.orbit")
+	}
+}
+
+/// Telemetry plugin depending on `arena3d.orbit`, recording pulse messages and exposing Studio metrics.
+pub struct arena3d.TelemetryPlugin {
+	pub pulse_messages_seen: u64 = 0u64
+	pub frame_count: u64 = 0u64
+	pub hud_visible: bool = true
+	pub pulse_history: Vec<f32> = []
+	pub initialized: bool = false
+	pub shut_down: bool = false
+}
+
+pub fn arena3d.TelemetryPlugin.new() -> arena3d.TelemetryPlugin {
+	arena3d.TelemetryPlugin {}
+}
+
+impl plugin.Plugin for arena3d.TelemetryPlugin {
+	fn meta(_p: arena3d.TelemetryPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "arena3d.telemetry",
+			name: "Arena3D Telemetry",
+			version: "1.0",
+			deps: ["arena3d.orbit"],
+			after: [],
+			conflicts: [],
+			stage_mask: plugin.STAGE_ALL,
+		}
+	}
+	fn init(mut p: arena3d.TelemetryPlugin, mut ctx: plugin.PluginCtx) {
+		p.initialized = true
+		ctx.log("init:arena3d.telemetry")
+	}
+	fn fixed_update(mut p: arena3d.TelemetryPlugin, mut ctx: plugin.PluginCtx) {
+		for i in 0u64..ctx.messages.len() {
+			if ctx.messages[i].topic == "arena3d.orbit.pulse" {
+				p.pulse_messages_seen += 1u64
+			}
+		}
+	}
+	fn update(mut p: arena3d.TelemetryPlugin, mut ctx: plugin.PluginCtx) {
+		p.frame_count += 1u64
+		for i in 0u64..ctx.messages.len() {
+			if ctx.messages[i].topic == "arena3d.orbit.pulse" {
+				p.pulse_messages_seen += 1u64
+			}
+		}
+		if p.pulse_history.len() < 16u64 {
+			p.pulse_history.push(ctx.dt * 1000.0f32)
+		}
+	}
+	fn post_update(mut _p: arena3d.TelemetryPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(p: arena3d.TelemetryPlugin, mut rw: render.RenderWorld) {
+		if p.hud_visible {
+			rw.hud_lines.push("arena3d.telemetry pulses=${p.pulse_messages_seen} frames=${p.frame_count}")
+		}
+	}
+	fn studio_view(p: arena3d.TelemetryPlugin, query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let frac = if p.frame_count >= 10u64 { 1.0f32 } else { p.frame_count.to_f32() / 10.0f32 }
+		.Some(agent.StudioContribution {
+			id: "arena3d.telemetry",
+			name: "Arena3D Telemetry",
+			version: "1.0",
+			slot: agent.StudioSlot.DockPanel { dock: "bottom" },
+			widgets: [
+				agent.StudioWidget.SectionHeader { title: "Deep Space Telemetry", meta: "tick=${query.tick}" },
+				agent.StudioWidget.Metric { label: "Pulses", value: "${p.pulse_messages_seen}", status: "info" },
+				agent.StudioWidget.ProgressBar { label: "Warmup", fraction: frac, value_text: "${p.frame_count}/10" },
+				agent.StudioWidget.Sparkline { label: "Frame ms", values: p.pulse_history.clone(), budget_line: 16.67f32, unit: "ms" },
+				agent.StudioWidget.Toggle { id: "hud_visible", label: "HUD Overlay", value: p.hud_visible },
+			],
+			overlays: [],
+			handles: [],
+			media_entries: [],
+		})
+	}
+	fn on_studio_event(mut p: arena3d.TelemetryPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "hud_visible" {
+					p.hud_visible = value_json == "true"
+					ctx.log("arena3d.telemetry:hud=${p.hud_visible}")
+					true
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.PlayStateChanged { paused, .. } => {
+				ctx.paused = paused
+				true
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut p: arena3d.TelemetryPlugin, mut ctx: plugin.PluginCtx) {
+		p.shut_down = true
+		ctx.log("shutdown:arena3d.telemetry")
+	}
+}
+
+/// Composed Arena3D application driven by `@derive(plugin.App)` and `plugin.AppLoop`.
+@derive(plugin.App)
+pub struct arena3d.ArenaApp {
+	@plugin.App(kind: "world")
+	pub world: arena3d.World
+
+	@plugin.App(order: "10")
+	pub orbit: arena3d.OrbitPlugin
+
+	@plugin.App(order: "20")
+	pub telemetry: arena3d.TelemetryPlugin
+}
+
+pub fn arena3d.ArenaApp.new() -> arena3d.ArenaApp {
+	arena3d.ArenaApp {
+		world: arena3d.new_world(),
+		orbit: arena3d.OrbitPlugin.new(),
+		telemetry: arena3d.TelemetryPlugin.new(),
+	}
+}
+
 pub fn arena3d.main() -> u8 {
 	provide { std.sys.Host } {
 		provide { gpu_native.NativeShim } {
 			let args = std.os.args()
 			let out_path = if args.len() > 0u64 { args[0] } else { "/tmp/arena3d.png" }
-			let w = arena3d.new_world()
+			let app = arena3d.ArenaApp.new()
+			let lp = plugin.AppLoop.new(60u32)
+			let rep = lp.startup(mut app)
+			if !rep.ok {
+				return 1u8
+			}
 			for t in 1..=45u64 {
-				arena3d.step(mut w, 1.0f32 / 60.0f32, t)
+				let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32, input.InputFrame.empty(t), input.HidKeys.empty())
+				arena3d.step(mut app.world, 1.0f32 / 60.0f32, t)
 			}
 			let ok = try {
 				let dev = gpu_native.device_init(false)?
 				defer gpu_native.device_shutdown(dev)
 				provide { gpu_native.Gpu.Native(dev) } {
-					let rw = arena3d.extract_3d(w)
+					let rw = arena3d.extract_3d(app.world)
+					lp.extract(app, mut rw)
 					let px = render.render_3d_offscreen(rw, 640u32, 360u32)?
 					let png = render.encode_png_rgba8(640u32, 360u32, px.view_of())
 					std.sys.Fs.write(out_path, png)?
-					std.sys.Stdio.write_out("rendered arena3d (origin=1e8m) -> ${out_path} (bodies=${w.bodies.len()}, wgpu_errors=${gpu_native.device_error_count(dev)})\n")?
+					std.sys.Stdio.write_out("rendered arena3d (origin=1e8m) -> ${out_path} (bodies=${app.world.bodies.len()}, wgpu_errors=${gpu_native.device_error_count(dev)})\n")?
 				}
 				true
 			} catch {
@@ -187,6 +506,7 @@ pub fn arena3d.main() -> u8 {
 				gpu_api.Error.DeviceError(_) => false,
 				std.sys.IoError { .. } => false,
 			}
+			lp.shutdown(mut app)
 			if ok { 0u8 } else { 1u8 }
 		}
 	}
@@ -392,4 +712,101 @@ test "arena3d integrates skinned PBR, physics3d, nav, scissored ui_layout, and l
 		let links = std.json.decode<Vec<agent.HierarchyLink>>(h_resp.result_json)?
 		assert(links.len() == 8u64)
 	}
+}
+
+test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes world commands, and dispatches Studio events" {
+	// Run two independent ArenaApp instances over identical frames to prove determinism
+	let app_a = arena3d.ArenaApp.new()
+	let app_b = arena3d.ArenaApp.new()
+	assert(app_a.world.entities.live_count == 9u64)
+
+	let lp_a = plugin.AppLoop.new(60u32)
+	let lp_b = plugin.AppLoop.new(60u32)
+
+	let rep_a = lp_a.startup(mut app_a)
+	let rep_b = lp_b.startup(mut app_b)
+	assert(rep_a.ok && rep_b.ok)
+	assert(rep_a.resolved_order.len() == 2u64)
+	assert(rep_a.resolved_order[0] == "arena3d.orbit" && rep_a.resolved_order[1] == "arena3d.telemetry")
+	assert(app_a.orbit.initialized && app_a.telemetry.initialized)
+	assert(lp_a.ctx.logs[0] == "init:arena3d.orbit" && lp_a.ctx.logs[1] == "init:arena3d.telemetry")
+
+	// Deferred spawn command from OrbitPlugin.init flushed into app_a.world (9 -> 10 bodies)
+	assert(app_a.world.entities.live_count == 10u64)
+	assert(app_a.world.bodies.len() == 10u64)
+	assert(app_a.orbit.spawned_drones == 1u64)
+
+	// Step 3 deterministic fixed ticks on both instances
+	let dt = 1.0f32 / 60.0f32 + 0.0001f32
+	for f in 1u64..=3u64 {
+		let sa = lp_a.step_frame(mut app_a, dt, input.InputFrame.empty(f), input.HidKeys.empty())
+		let sb = lp_b.step_frame(mut app_b, dt, input.InputFrame.empty(f), input.HidKeys.empty())
+		assert(sa == 1u32 && sb == 1u32)
+	}
+
+	// Verify bit-identical state across both runs
+	assert(app_a.world.bodies == app_b.world.bodies)
+	assert(app_a.orbit.fixed_ticks == 3u64 && app_b.orbit.fixed_ticks == 3u64)
+	assert(app_a.orbit.last_pulse == app_b.orbit.last_pulse)
+	assert(app_a.telemetry.pulse_messages_seen == 3u64 && app_b.telemetry.pulse_messages_seen == 3u64)
+
+	// Sync StudioContributions into ExtensionRegistry
+	lp_a.sync_studio(app_a, agent.StudioQuery { tick: lp_a.ctx.tick })
+	assert(lp_a.extensions.contributions.len() == 2u64)
+	assert(lp_a.extensions.contributions[0].id == "arena3d.orbit")
+	assert(lp_a.extensions.contributions[0].handles.len() == 1u64)
+	assert(lp_a.extensions.contributions[0].handles[0].id == "orbit_focus")
+	assert(lp_a.extensions.contributions[0].widgets.len() == 5u64)
+	assert(lp_a.extensions.contributions[1].id == "arena3d.telemetry")
+
+	// Dispatch HandleDragged, WidgetChanged, and Command StudioEvents via JSON-RPC
+	let drag_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "arena3d.orbit",
+		event: agent.StudioEvent.HandleDragged { handle_id: "orbit_focus", nx: 0.78f32, ny: 0.34f32, dx: 0.28f32, dy: -0.16f32 },
+	})
+	let .Some(r1) = lp_a.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.plugin_event", params_json: drag_p }, 4u64) else { assert(false); return () }
+	assert(r1.ok)
+
+	let speed_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "arena3d.orbit",
+		event: agent.StudioEvent.WidgetChanged { widget_id: "speed_scale", value_json: "2.5" },
+	})
+	let .Some(r2) = lp_a.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.plugin_event", params_json: speed_p }, 4u64) else { assert(false); return () }
+	assert(r2.ok)
+
+	let spawn_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "arena3d.orbit",
+		event: agent.StudioEvent.Command { command_id: "spawn_drone", params_json: "{}" },
+	})
+	let .Some(r3) = lp_a.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.plugin_event", params_json: spawn_p }, 4u64) else { assert(false); return () }
+	assert(r3.ok)
+
+	let hud_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "arena3d.telemetry",
+		event: agent.StudioEvent.WidgetChanged { widget_id: "hud_visible", value_json: "false" },
+	})
+	let .Some(r4) = lp_a.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 4u64, method: "studio.plugin_event", params_json: hud_p }, 4u64) else { assert(false); return () }
+	assert(r4.ok)
+
+	// Next frame drains Studio events, runs fixed_update, and flushes the spawned drone into app_a.world!
+	let s4 = lp_a.step_frame(mut app_a, dt, input.InputFrame.empty(4u64), input.HidKeys.empty())
+	assert(s4 == 1u32)
+	assert(app_a.orbit.anchor_x == 0.78f32 && app_a.orbit.anchor_y == 0.34f32)
+	assert(app_a.orbit.speed_scale == 2.5f32)
+	assert(app_a.orbit.spawned_drones == 2u64)
+	assert(app_a.world.entities.live_count == 11u64 && app_a.world.bodies.len() == 11u64)
+	assert(!app_a.telemetry.hud_visible)
+
+	// Extract render primitives from plugins
+	let rw = render.RenderWorld.new()
+	lp_a.extract(app_a, mut rw)
+	assert(rw.draws_3d.len() == 1u64)
+	assert(rw.hud_lines.is_empty())
+
+	// Reverse-order shutdown (`arena3d.telemetry` before `arena3d.orbit`)
+	lp_a.shutdown(mut app_a)
+	assert(app_a.orbit.shut_down && app_a.telemetry.shut_down)
+	let nlogs = lp_a.ctx.logs.len()
+	assert(lp_a.ctx.logs[nlogs - 2u64] == "shutdown:arena3d.telemetry")
+	assert(lp_a.ctx.logs[nlogs - 1u64] == "shutdown:arena3d.orbit")
 }

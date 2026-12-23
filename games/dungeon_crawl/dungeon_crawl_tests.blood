@@ -319,3 +319,92 @@ test "dungeon_crawl audio triggers combat and loot sounds" {
 		assert(audio_api.Audio.active_voices() == 6u64)
 	}
 }
+
+// ---- Test 11: @derive(plugin.App) validation, fixed-timestep AppLoop, and Studio event dispatch ----
+
+test "dungeon_crawl @derive(plugin.App) validates CombatPlugin->LootPlugin dep, runs AppLoop, and dispatches Studio events" {
+	// 1. Verify real plugin dependency validation rejects LootPlugin when CombatPlugin is absent
+	let loot_only = dungeon_crawl.LootPlugin.new()
+	let missing_rep = plugin.validate_manifests([plugin.Plugin.meta(loot_only)])
+	assert(!missing_rep.ok)
+	assert(missing_rep.errors.len() == 1u64)
+	assert(missing_rep.errors[0] == "missing_requirement:dungeon.loot->dungeon.combat")
+
+	// 2. Startup full DungeonApp through plugin.AppLoop
+	let app = dungeon_crawl.DungeonApp.new()
+	let base_enemies = app.world.enemies.len()
+	let base_loot = app.world.loot.len()
+
+	let lp = plugin.AppLoop.new(60u32)
+	let rep = lp.startup(mut app)
+	assert(rep.ok)
+	assert(rep.resolved_order.len() == 2u64)
+	assert(rep.resolved_order[0] == "dungeon.combat" && rep.resolved_order[1] == "dungeon.loot")
+	assert(app.combat.initialized && app.loot.initialized)
+	assert(lp.ctx.logs[0] == "init:dungeon.combat" && lp.ctx.logs[1] == "init:dungeon.loot")
+
+	// Deferred spawns from init flushed into DungeonWorld
+	assert(app.world.enemies.len() == base_enemies + 1u64)
+	assert(app.world.loot.len() == base_loot + 1u64)
+
+	// 3. Step 2 fixed ticks and verify CombatPlugin -> LootPlugin message delivery
+	let steps = lp.step_frame(mut app, 2.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	assert(steps == 2u32)
+	assert(app.combat.fixed_ticks == 2u64)
+	assert(app.loot.combat_ticks_seen == 2u64)
+
+	// 4. Sync Studio contributions and verify widgets + handle
+	lp.sync_studio(app, agent.StudioQuery { tick: lp.ctx.tick })
+	assert(lp.extensions.contributions.len() == 2u64)
+	assert(lp.extensions.contributions[0].id == "dungeon.combat")
+	assert(lp.extensions.contributions[0].handles.len() == 1u64)
+	assert(lp.extensions.contributions[1].id == "dungeon.loot")
+
+	// 5. Dispatch Studio events over JSON-RPC to both CombatPlugin and LootPlugin
+	let drag_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "dungeon.combat",
+		event: agent.StudioEvent.HandleDragged { handle_id: "spawn_point", nx: 0.25f32, ny: 0.8f32, dx: -0.25f32, dy: 0.3f32 },
+	})
+	let .Some(r1) = lp.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.plugin_event", params_json: drag_p }, 3u64) else { assert(false); return () }
+	assert(r1.ok)
+
+	let dmg_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "dungeon.combat",
+		event: agent.StudioEvent.WidgetChanged { widget_id: "damage_mult", value_json: "2.0" },
+	})
+	let .Some(r2) = lp.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.plugin_event", params_json: dmg_p }, 3u64) else { assert(false); return () }
+	assert(r2.ok)
+
+	let bonus_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "dungeon.loot",
+		event: agent.StudioEvent.Command { command_id: "grant_bonus", params_json: "{}" },
+	})
+	let .Some(r3) = lp.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.plugin_event", params_json: bonus_p }, 3u64) else { assert(false); return () }
+	assert(r3.ok)
+
+	let rate_p = std.json.encode(agent.PluginEventEnvelope {
+		plugin_id: "dungeon.loot",
+		event: agent.StudioEvent.WidgetChanged { widget_id: "drop_rate", value_json: "0.75" },
+	})
+	let .Some(r4) = lp.extensions.handle_rpc(agent.RpcRequest { jsonrpc: "2.0", id: 4u64, method: "studio.plugin_event", params_json: rate_p }, 3u64) else { assert(false); return () }
+	assert(r4.ok)
+
+	// Next frame delivers events and flushes bonus loot spawn into DungeonWorld
+	let steps2 = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(2u64), input.HidKeys.empty())
+	assert(steps2 == 1u32)
+	assert(app.combat.spawn_x == 0.25f32 && app.combat.spawn_y == 0.8f32)
+	assert(app.combat.damage_mult == 2.0f32)
+	assert(app.loot.bonus_gold == 100u32 && app.loot.drop_rate == 0.75f32)
+	assert(app.world.loot.len() == base_loot + 2u64)
+
+	// 6. Extract plugin debug quads and shut down in reverse order
+	let rw = render.RenderWorld.new()
+	lp.extract(app, mut rw)
+	assert(rw.quads_2d.len() == 2u64)
+
+	lp.shutdown(mut app)
+	assert(app.combat.shut_down && app.loot.shut_down)
+	let nlogs = lp.ctx.logs.len()
+	assert(lp.ctx.logs[nlogs - 2u64] == "shutdown:dungeon.loot")
+	assert(lp.ctx.logs[nlogs - 1u64] == "shutdown:dungeon.combat")
+}
