@@ -1,74 +1,667 @@
 namespace brainrot_sim;
 
-// Clean-slate skeleton for content.blood (owned by Wave 2 Nano Impl B).
+// Brainrot Inferno — static content tables, 1:1 with shared/utensils.ts,
+// shared/content.ts, shared/orders.ts, shared/maps.ts, shared/ritual.ts,
+// src/sprites.ts and src/island-terrain.ts.
+// Pure data + pure helpers. `caps: []`, zero `unsafe`.
 
-pub fn brainrot_sim.utensil_name(id: u32) -> str { match id { _ => "FORCHETTA" } }
-pub fn brainrot_sim.utensil_title(id: u32) -> str { match id { _ => "Al dente" } }
-pub fn brainrot_sim.utensil_role(id: u32) -> str { match id { _ => "Versatile" } }
-pub fn brainrot_sim.utensil_desc(id: u32) -> str { match id { _ => "" } }
-pub fn brainrot_sim.utensil_color(id: u32) -> render.Color { let _ = id; render.Color.rgb(1.0f32, 0.808f32, 0.267f32) }
-pub fn brainrot_sim.utensil_reach(id: u32) -> f32 { let _ = id; 406.0f32 }
-pub fn brainrot_sim.utensil_base_damage(id: u32, combo: u32) -> f32 { let _ = id; let _ = combo; 24.0f32 }
-pub fn brainrot_sim.utensil_rate(id: u32, combo: u32) -> f32 { let _ = id; let _ = combo; 0.305f32 }
-pub fn brainrot_sim.utensil_frost_power(id: u32) -> f32 { let _ = id; 7.0f32 }
-pub fn brainrot_sim.utensil_talent_name(id: u32) -> str { let _ = id; "Spiedo d'oro" }
-pub fn brainrot_sim.utensil_talent_desc(id: u32) -> str { let _ = id; "" }
+// ---------------------------------------------------------------------------
+// Utensils (6) — shared/utensils.ts
+// ---------------------------------------------------------------------------
 
-pub fn brainrot_sim.pact_name(id: u32) -> str { let _ = id; "TRIPLO GONG" }
-pub fn brainrot_sim.pact_god_name(id: u32) -> str { let _ = id; "TUNG TUNG TUNG SAHUR" }
-pub fn brainrot_sim.pact_role(id: u32) -> str { let _ = id; "CONTROLLO" }
-pub fn brainrot_sim.pact_passive_title(id: u32) -> str { let _ = id; "TERZO RINTOCCO" }
-pub fn brainrot_sim.pact_passive_desc(id: u32) -> str { let _ = id; "" }
-pub fn brainrot_sim.pact_special_desc(id: u32) -> str { let _ = id; "" }
-pub fn brainrot_sim.pact_color(id: u32) -> render.Color { let _ = id; render.Color.rgb(1.0f32, 0.812f32, 0.333f32) }
-
-pub fn brainrot_sim.boon_name(id: u32) -> str { let _ = id; "Terzo rintocco" }
-pub fn brainrot_sim.boon_god_name(id: u32) -> str { let _ = id; "Tung Tung Tung Sahur" }
-pub fn brainrot_sim.boon_god_title(id: u32) -> str { let _ = id; "Il terzo richiamo" }
-pub fn brainrot_sim.boon_desc(id: u32, rank: u32) -> str { let _ = id; let _ = rank; "" }
-pub fn brainrot_sim.boon_color(id: u32) -> render.Color { let _ = id; render.Color.rgb(1.0f32, 0.796f32, 0.255f32) }
-
-pub fn brainrot_sim.duo_name(id: u32) -> str { let _ = id; "Tuono all'alba" }
-pub fn brainrot_sim.duo_desc(id: u32) -> str { let _ = id; "" }
-pub fn brainrot_sim.duo_pair(id: u32) -> (u32, u32) { let _ = id; (0u32, 7u32) }
-
-pub fn brainrot_sim.breakfast_name(id: u32) -> str { let _ = id; "NESSUNA" }
-pub fn brainrot_sim.breakfast_desc(id: u32) -> str { let _ = id; "" }
-pub fn brainrot_sim.breakfast_order_desc(id: u32) -> str { let _ = id; "" }
-
-pub fn brainrot_sim.shop_upgrade_name(id: u32) -> str { let _ = id; "Cuore di moka" }
-pub fn brainrot_sim.shop_upgrade_keeper(id: u32) -> str { let _ = id; "Gallo Campanello" }
-pub fn brainrot_sim.shop_upgrade_desc(id: u32) -> str { let _ = id; "+8 PV massimi per livello" }
-pub fn brainrot_sim.shop_upgrade_cost(rank: u32) -> u32 { match rank { 0u32 => 25u32, 1u32 => 75u32, 2u32 => 150u32, 3u32 => 275u32, 4u32 => 425u32, _ => 0u32 } }
-
-pub fn brainrot_sim.enemy_name(kind: u32) -> str { let _ = kind; "Pomodoro" }
-pub fn brainrot_sim.enemy_base_hp(kind: u32) -> f32 { let _ = kind; 62.0f32 }
-pub fn brainrot_sim.enemy_base_speed(kind: u32) -> f32 { let _ = kind; 116.0f32 }
-pub fn brainrot_sim.enemy_base_radius(kind: u32) -> f32 { let _ = kind; 24.0f32 }
-pub fn brainrot_sim.enemy_sprite_height(kind: u32) -> f32 { let _ = kind; 72.0f32 }
-pub fn brainrot_sim.enemy_is_floater(kind: u32) -> bool { let _ = kind; false }
-pub fn brainrot_sim.ritual_name(kind: i32) -> str { let _ = kind; "RITUALE" }
-pub fn brainrot_sim.realm_name(realm: u32) -> str { match realm { 0u32 => "Colosseo ardente", 1u32 => "Abissi di Venezia", _ => "Trono del Vesuvio" } }
-pub fn brainrot_sim.realm_short_name(realm: u32) -> str { match realm { 0u32 => "ROMA", 1u32 => "VENEZIA", _ => "VESUVIO" } }
-pub fn brainrot_sim.realm_boss_name(realm: u32) -> str { match realm { 0u32 => "Re Carciofone", 1u32 => "Medusa Gorgonzola", _ => "Vesuvio Calamario" } }
-pub fn brainrot_sim.shrine_name(kind: u32) -> str { let _ = kind; "Fontana" }
-
-pub fn brainrot_sim.realm_palette(realm: u32) -> brainrot_sim.RealmPalette {
-	let _ = realm
-	brainrot_sim.RealmPalette {
-		air: render.Color.rgb(0.031f32, 0.043f32, 0.086f32),
-		edge: render.Color.rgb(0.84f32, 0.62f32, 0.28f32),
-		glint: render.Color.rgb(1.0f32, 0.86f32, 0.50f32),
-		light: render.Color.rgb(1.0f32, 0.64f32, 0.28f32),
-		flame: render.Color.rgb(1.0f32, 0.54f32, 0.22f32),
-		floor_tint: render.Color.rgb(0.84f32, 0.76f32, 0.80f32),
-		cliff_s: render.Color.rgb(0.84f32, 0.84f32, 0.90f32),
-		cliff_e: render.Color.rgb(0.56f32, 0.58f32, 0.68f32),
-		dusk: render.Color.rgba(0.68f32, 0.54f32, 0.62f32, 0.88f32),
+pub fn brainrot_sim.utensil_name(id: u32) -> str {
+	match id {
+		0u32 => "Forchetta",
+		1u32 => "Cucchiaio",
+		2u32 => "Coltello",
+		3u32 => "Rotella",
+		4u32 => "Cavatappi",
+		5u32 => "Sac à poche",
+		_ => "Forchetta",
 	}
 }
 
+pub fn brainrot_sim.utensil_title(id: u32) -> str {
+	match id {
+		0u32 => "Al dente",
+		1u32 => "Brodo primordiale",
+		2u32 => "Burro furioso",
+		3u32 => "Margherita express",
+		4u32 => "Stappa e scappa",
+		5u32 => "Panna cotta",
+		_ => "Al dente",
+	}
+}
+
+pub fn brainrot_sim.utensil_role(id: u32) -> str {
+	match id {
+		0u32 => "Versatile",
+		1u32 => "A cerchio",
+		2u32 => "Ravvicinato",
+		3u32 => "Andata e ritorno",
+		4u32 => "A distanza",
+		5u32 => "A ventaglio",
+		_ => "Versatile",
+	}
+}
+
+pub fn brainrot_sim.utensil_desc(id: u32) -> str {
+	match id {
+		0u32 => "Una spazzata e un'onda dorata. La terza spazzata è più ampia.",
+		1u32 => "Colpisce tutto intorno. Al terzo colpo a segno recuperi 5 PV.",
+		2u32 => "Corri l'8% più veloce. Il terzo affondo è critico e ricarica lo scatto di 0,4 s se colpisce.",
+		3u32 => "Attraversa il gruppo e torna da te. Può colpire due volte per lancio.",
+		4u32 => "Una spirale a lunga gittata attraversa tutti i mostri in fila.",
+		5u32 => "Lancia tre ciuffi di panna. Il terzo getto ne lancia cinque. Da vicino si sommano.",
+		_ => "",
+	}
+}
+
+pub fn brainrot_sim.utensil_color(id: u32) -> render.Color {
+	match id {
+		0u32 => render.Color.rgb(1.0f32, 0.808f32, 0.267f32),   // #ffce44
+		1u32 => render.Color.rgb(0.408f32, 0.937f32, 0.851f32), // #68efd9
+		2u32 => render.Color.rgb(1.0f32, 0.439f32, 0.337f32),   // #ff7056
+		3u32 => render.Color.rgb(1.0f32, 0.659f32, 0.255f32),   // #ffa841
+		4u32 => render.Color.rgb(0.851f32, 0.604f32, 1.0f32),   // #d99aff
+		5u32 => render.Color.rgb(1.0f32, 0.569f32, 0.749f32),   // #ff91bf
+		_ => render.Color.rgb(1.0f32, 0.808f32, 0.267f32),
+	}
+}
+
+pub fn brainrot_sim.utensil_reach(id: u32) -> f32 {
+	match id {
+		0u32 => 406.0f32,
+		1u32 => 218.0f32,
+		2u32 => 185.0f32,
+		3u32 => 460.0f32,
+		4u32 => 740.0f32,
+		5u32 => 530.0f32,
+		_ => 406.0f32,
+	}
+}
+
+pub fn brainrot_sim.utensil_base_damage(id: u32, combo: u32) -> f32 {
+	let c = if combo < 1u32 { 1u32 } else if combo > 3u32 { 3u32 } else { combo }
+	match id {
+		0u32 => match c { 1u32 => 24.0f32, 2u32 => 28.0f32, _ => 40.0f32 },
+		1u32 => match c { 1u32 => 41.0f32, 2u32 => 43.0f32, _ => 65.0f32 },
+		2u32 => match c { 1u32 => 21.0f32, 2u32 => 24.0f32, _ => 28.0f32 },
+		3u32 => match c { 1u32 => 24.0f32, 2u32 => 26.0f32, _ => 38.0f32 },
+		4u32 => match c { 1u32 => 27.0f32, 2u32 => 29.0f32, _ => 44.0f32 },
+		5u32 => match c { 1u32 => 13.0f32, 2u32 => 14.0f32, _ => 15.0f32 },
+		_ => 24.0f32,
+	}
+}
+
+pub fn brainrot_sim.utensil_rate(id: u32, combo: u32) -> f32 {
+	let c = if combo < 1u32 { 1u32 } else if combo > 3u32 { 3u32 } else { combo }
+	match id {
+		0u32 => match c { 1u32 => 0.305f32, 2u32 => 0.305f32, _ => 0.435f32 },
+		1u32 => match c { 1u32 => 0.43f32, 2u32 => 0.43f32, _ => 0.57f32 },
+		2u32 => match c { 1u32 => 0.19f32, 2u32 => 0.19f32, _ => 0.275f32 },
+		3u32 => match c { 1u32 => 0.51f32, 2u32 => 0.51f32, _ => 0.62f32 },
+		4u32 => match c { 1u32 => 0.39f32, 2u32 => 0.39f32, _ => 0.49f32 },
+		5u32 => match c { 1u32 => 0.455f32, 2u32 => 0.455f32, _ => 0.59f32 },
+		_ => 0.305f32,
+	}
+}
+
+pub fn brainrot_sim.utensil_frost_power(id: u32) -> f32 {
+	// frostPower(weapon): cream=3, knife=4, else 7
+	if id == brainrot_sim.UTENSIL_SAC_A_POCHE { 3.0f32 }
+	else if id == brainrot_sim.UTENSIL_COLTELLO { 4.0f32 }
+	else { 7.0f32 }
+}
+
+pub fn brainrot_sim.utensil_talent_name(id: u32) -> str {
+	match id {
+		0u32 => "Spiedo d'oro",
+		1u32 => "Mestolo reale",
+		2u32 => "Doppio taglio",
+		3u32 => "Bordo croccante",
+		4u32 => "Spirale doppia",
+		5u32 => "Ciuffi extra",
+		_ => "Spiedo d'oro",
+	}
+}
+
+pub fn brainrot_sim.utensil_talent_desc(id: u32) -> str {
+	match id {
+		0u32 => "L'onda della forchetta viaggia più lontano e guadagna il 18% di potenza.",
+		1u32 => "Il terzo colpo spinge più lontano e cura 2 PV in più anche a un alleato vicino.",
+		2u32 => "Il terzo affondo lascia una seconda lama che infligge 24 danni.",
+		3u32 => "Il ritorno colpisce il 35% più forte.",
+		4u32 => "Il terzo tiro aggiunge una spirale laterale al 60% della forza.",
+		5u32 => "Il terzo getto aggiunge due ciuffi di panna.",
+		_ => "",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Pacts (3) — shared/content.ts `pacts` + journey.ts colors
+// Pact ids are G indexes 0/1/2 (bell / moon / lava).
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.pact_name(id: u32) -> str {
+	match id {
+		0u32 => "Triplo gong",
+		1u32 => "Eclissi",
+		2u32 => "Eruzione",
+		_ => "Triplo gong",
+	}
+}
+
+pub fn brainrot_sim.pact_god_name(id: u32) -> str {
+	match id {
+		0u32 => "Tung Tung Tung Sahur",
+		1u32 => "La Vacca Saturno Saturnita",
+		2u32 => "Bombardiro Crocodilo",
+		_ => "Tung Tung Tung Sahur",
+	}
+}
+
+pub fn brainrot_sim.pact_role(id: u32) -> str {
+	match id {
+		0u32 => "Controllo",
+		1u32 => "Difesa",
+		2u32 => "Assalto",
+		_ => "Controllo",
+	}
+}
+
+pub fn brainrot_sim.pact_passive_title(id: u32) -> str {
+	// The god's gift name for the pact's boon slot.
+	match id {
+		0u32 => "Terzo rintocco",
+		1u32 => "Orbita di latte",
+		2u32 => "Pioggia di lava",
+		_ => "Terzo rintocco",
+	}
+}
+
+pub fn brainrot_sim.pact_passive_desc(id: u32) -> str {
+	match id {
+		0u32 => "Al terzo attacco stordisci i nemici vicini.",
+		1u32 => "Due lune bloccano i colpi e feriscono i mostri.",
+		2u32 => "Ogni 3 s cade una bomba di lava.",
+		_ => "",
+	}
+}
+
+pub fn brainrot_sim.pact_special_desc(id: u32) -> str {
+	match id {
+		0u32 => "Tre onde sempre più ampie.",
+		1u32 => "Scudo di gruppo per 3 s.",
+		2u32 => "Tre bombe di lava sui mostri.",
+		_ => "",
+	}
+}
+
+pub fn brainrot_sim.pact_color(id: u32) -> render.Color {
+	match id {
+		0u32 => render.Color.rgb(1.0f32, 0.812f32, 0.333f32),   // #ffcf55
+		1u32 => render.Color.rgb(0.859f32, 0.6f32, 1.0f32),     // #db99ff
+		2u32 => render.Color.rgb(1.0f32, 0.471f32, 0.337f32),   // #ff7856
+		_ => render.Color.rgb(1.0f32, 0.812f32, 0.333f32),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Boons / Gods (12) — shared/content.ts `gods`
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.boon_name(id: u32) -> str {
+	// The gift name (what the player collects).
+	match id {
+		0u32 => "Terzo rintocco",
+		1u32 => "Orbita di latte",
+		2u32 => "Pioggia di lava",
+		3u32 => "Scia marina",
+		4u32 => "Piroetta",
+		5u32 => "Forza banana",
+		6u32 => "Triplo ristretto",
+		7u32 => "Corto circuito",
+		8u32 => "Brivido blu",
+		9u32 => "Radici vitali",
+		10u32 => "Colpo grosso",
+		11u32 => "Pelle spinosa",
+		_ => "Terzo rintocco",
+	}
+}
+
+pub fn brainrot_sim.boon_god_name(id: u32) -> str {
+	match id {
+		0u32 => "Tung Tung Tung Sahur",
+		1u32 => "La Vacca Saturno Saturnita",
+		2u32 => "Bombardiro Crocodilo",
+		3u32 => "Tralalero Tralala",
+		4u32 => "Ballerina Cappuccina",
+		5u32 => "Chimpanzini Bananini",
+		6u32 => "Cappuccino Assassino",
+		7u32 => "Tric Trac Baraboom",
+		8u32 => "Frigo Camelo",
+		9u32 => "Brr Brr Patapim",
+		10u32 => "Bobrito Bandito",
+		11u32 => "Lirilì Larilà",
+		_ => "Tung Tung Tung Sahur",
+	}
+}
+
+pub fn brainrot_sim.boon_god_title(id: u32) -> str {
+	match id {
+		0u32 => "Il terzo richiamo",
+		1u32 => "Regina degli anelli",
+		2u32 => "Terrore dei cieli",
+		3u32 => "Squalo in scarpe blu",
+		4u32 => "Étoile della schiuma",
+		5u32 => "Primate della giungla gialla",
+		6u32 => "Shinobi della caffeina",
+		7u32 => "Folletto delle scintille",
+		8u32 => "Viandante refrigerato",
+		9u32 => "Guardiano del bosco",
+		10u32 => "Padrino dei castori",
+		11u32 => "Elefante del tempo",
+		_ => "Il terzo richiamo",
+	}
+}
+
+pub fn brainrot_sim.boon_desc(id: u32, rank: u32) -> str {
+	let n = if rank < 1u32 { 1u32 } else if rank > 3u32 { 3u32 } else { rank }
+	match id {
+		0u32 => "Ogni terzo attacco stordisce e infligge ${24u32 + 22u32 * n} danni intorno a te.",
+		1u32 => "${1u32 + n} lune ti orbitano attorno, bloccano i colpi e infliggono ${12u32 + n * 6u32} danni.",
+		2u32 => "Ogni 3 s una bomba di lava cade su un nemico per ${52u32 + n * 36u32} danni ad area.",
+		3u32 => "Scatto più frequente del ${20u32 * n}%. Travolgi i nemici per ${22u32 + 15u32 * n} danni.",
+		4u32 => "Alla fine dello scatto, un vortice colpisce i nemici vicini per ${21u32 + 21u32 * n} danni.",
+		5u32 => "Aumenta del ${25u32 * n}% i danni degli attacchi con il tuo utensile.",
+		6u32 => "Il tuo utensile attacca il ${25u32 * n}% più velocemente.",
+		7u32 => "I colpi diretti generano un fulmine che salta su altri ${n + 1u32} bersagli per ${9u32 + 7u32 * n} danni.",
+		8u32 => "Rallenti i nemici del ${25u32 + 15u32 * n}% per 2 s. Da ${3u32 * n} a ${7u32 * n} danni per colpo.",
+		9u32 => "+18 PV massimi e 18 PV subito. Recuperi ${n * 4u32} PV ogni 3 nemici sconfitti.",
+		10u32 => "Ogni attacco ha il ${n * 18u32}% di probabilità aggiuntiva di infliggere danni doppi.",
+		11u32 => "Riduci i danni del ${15u32 * n}% e rispondi a ogni ferita con ${25u32 * n} danni ad area.",
+		_ => "",
+	}
+}
+
+pub fn brainrot_sim.boon_color(id: u32) -> render.Color {
+	match id {
+		0u32 => render.Color.rgb(1.0f32, 0.796f32, 0.255f32),   // #ffcb41
+		1u32 => render.Color.rgb(0.816f32, 0.6f32, 1.0f32),     // #d099ff
+		2u32 => render.Color.rgb(1.0f32, 0.502f32, 0.318f32),   // #ff8051
+		3u32 => render.Color.rgb(0.263f32, 0.953f32, 1.0f32),   // #43f3ff
+		4u32 => render.Color.rgb(1.0f32, 0.51f32, 0.851f32),    // #ff82d9
+		5u32 => render.Color.rgb(1.0f32, 0.612f32, 0.294f32),   // #ff9c4b
+		6u32 => render.Color.rgb(1.0f32, 0.82f32, 0.576f32),    // #ffd193
+		7u32 => render.Color.rgb(0.459f32, 0.675f32, 1.0f32),   // #75acff
+		8u32 => render.Color.rgb(0.553f32, 0.898f32, 1.0f32),   // #8de5ff
+		9u32 => render.Color.rgb(0.737f32, 0.953f32, 0.333f32), // #bcf355
+		10u32 => render.Color.rgb(1.0f32, 0.384f32, 0.553f32),  // #ff628d
+		11u32 => render.Color.rgb(0.349f32, 0.953f32, 0.624f32), // #59f39f
+		_ => render.Color.rgb(1.0f32, 0.796f32, 0.255f32),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Duos (6) — shared/content.ts `duos`
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.duo_name(id: u32) -> str {
+	match id {
+		0u32 => "Tuono all'alba",
+		1u32 => "Fior di latte",
+		2u32 => "Granita lavica",
+		3u32 => "Tarantella",
+		4u32 => "Rapina in banana",
+		5u32 => "Ora di punta",
+		_ => "Tuono all'alba",
+	}
+}
+
+pub fn brainrot_sim.duo_desc(id: u32) -> str {
+	match id {
+		0u32 => "Al terzo attacco, fulmini su 4 nemici per 32 danni.",
+		1u32 => "Le lune curano 4 PV quando bloccano un colpo, ogni 2 s.",
+		2u32 => "La lava esplode in 8 schegge di ghiaccio.",
+		3u32 => "La piroetta colpisce anche all'inizio dello scatto.",
+		4u32 => "I critici con il tuo utensile esplodono per 55 danni ad area.",
+		5u32 => "Ogni attacco diretto a segno ricarica Espresso di 0,45 s.",
+		_ => "",
+	}
+}
+
+pub fn brainrot_sim.duo_pair(id: u32) -> (u32, u32) {
+	match id {
+		0u32 => (brainrot_sim.BOON_BELL, brainrot_sim.BOON_STORM),
+		1u32 => (brainrot_sim.BOON_MOON, brainrot_sim.BOON_HEAL),
+		2u32 => (brainrot_sim.BOON_LAVA, brainrot_sim.BOON_FROST),
+		3u32 => (brainrot_sim.BOON_SURF, brainrot_sim.BOON_SPIN),
+		4u32 => (brainrot_sim.BOON_LION, brainrot_sim.BOON_CRIT),
+		5u32 => (brainrot_sim.BOON_SPEED, brainrot_sim.BOON_SPIKES),
+		_ => (brainrot_sim.BOON_BELL, brainrot_sim.BOON_STORM),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Breakfasts (4: 0=Nessuna, 1..3 = Colazione) — shared/orders.ts `errands`
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.breakfast_name(id: u32) -> str {
+	match id {
+		0u32 => "Nessuna",
+		1u32 => "Cornetto di Ada",
+		2u32 => "Granita al limone",
+		3u32 => "Peperoncino",
+		_ => "Nessuna",
+	}
+}
+
+pub fn brainrot_sim.breakfast_desc(id: u32) -> str {
+	// The exact buff granted by the breakfast.
+	match id {
+		0u32 => "",
+		1u32 => "Una volta per run, un colpo fatale ti lascia con 25 PV.",
+		2u32 => "Il tuo scatto si ricarica il 15% prima.",
+		3u32 => "Il primo impatto di ogni Espresso infligge 40 danni extra.",
+		_ => "",
+	}
+}
+
+pub fn brainrot_sim.breakfast_order_desc(id: u32) -> str {
+	// Ada's errand task that unlocks the breakfast.
+	match id {
+		0u32 => "",
+		1u32 => "Passa sulle tre zollette prima di finire lo scontro.",
+		2u32 => "Attraversa i due cristalli con lo scatto per frantumarli.",
+		3u32 => "Entra nel cerchio della tazza e attiva l'Espresso.",
+		_ => "",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Bottega shop upgrades (3) — shared/content.ts `upgrades` + src/views.ts keepers
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.shop_upgrade_name(id: u32) -> str {
+	match id {
+		0u32 => "Cuore di moka",
+		1u32 => "Posate d'oro",
+		2u32 => "Caffè corto",
+		_ => "Cuore di moka",
+	}
+}
+
+pub fn brainrot_sim.shop_upgrade_keeper(id: u32) -> str {
+	match id {
+		0u32 => "Gallo Campanello",
+		1u32 => "Bufaluna Mozzaluna",
+		2u32 => "Pellicano Vulcano",
+		_ => "Gallo Campanello",
+	}
+}
+
+pub fn brainrot_sim.shop_upgrade_desc(id: u32) -> str {
+	match id {
+		0u32 => "+8 PV massimi per livello",
+		1u32 => "+5% danni di base per livello",
+		2u32 => "-0,4 s di ricarica speciale per livello",
+		_ => "",
+	}
+}
+
+pub fn brainrot_sim.shop_upgrade_cost(rank: u32) -> u32 {
+	// prices = [25, 75, 150, 275, 425]; Infinity beyond rank 5 -> 0 here.
+	match rank {
+		0u32 => 25u32,
+		1u32 => 75u32,
+		2u32 => 150u32,
+		3u32 => 275u32,
+		4u32 => 425u32,
+		_ => 0u32,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Enemies (12) — shared/run.ts HP/SPEED/RADIUS + src/sprites.ts heights/floats
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.enemy_name(kind: u32) -> str {
+	match kind {
+		0u32 => "Pomodoro",
+		1u32 => "Aglio",
+		2u32 => "Raviolo",
+		3u32 => "Gelato",
+		4u32 => "Basilico",
+		5u32 => "Granchio",
+		6u32 => "Re Carciofone",
+		7u32 => "Medusa Gorgonzola",
+		8u32 => "Vesuvio Calamario",
+		9u32 => "Dazio Tacchinazio",
+		10u32 => "Astice Gondoliere",
+		11u32 => "Cannolotto",
+		_ => "Pomodoro",
+	}
+}
+
+pub fn brainrot_sim.enemy_base_hp(kind: u32) -> f32 {
+	match kind {
+		0u32 => 62.0f32,
+		1u32 => 92.0f32,
+		2u32 => 48.0f32,
+		3u32 => 73.0f32,
+		4u32 => 72.0f32,
+		5u32 => 145.0f32,
+		6u32 => 1100.0f32,
+		7u32 => 1760.0f32,
+		8u32 => 2650.0f32,
+		9u32 => 1630.0f32,
+		10u32 => 2420.0f32,
+		11u32 => 3390.0f32,
+		_ => 62.0f32,
+	}
+}
+
+pub fn brainrot_sim.enemy_base_speed(kind: u32) -> f32 {
+	match kind {
+		0u32 => 116.0f32,
+		1u32 => 95.0f32,
+		2u32 => 155.0f32,
+		3u32 => 94.0f32,
+		4u32 => 135.0f32,
+		5u32 => 80.0f32,
+		6u32 => 120.0f32,
+		7u32 => 122.0f32,
+		8u32 => 102.0f32,
+		9u32 => 147.0f32,
+		10u32 => 152.0f32,
+		11u32 => 138.0f32,
+		_ => 116.0f32,
+	}
+}
+
+pub fn brainrot_sim.enemy_base_radius(kind: u32) -> f32 {
+	match kind {
+		0u32 => 24.0f32,
+		1u32 => 28.0f32,
+		2u32 => 22.0f32,
+		3u32 => 24.0f32,
+		4u32 => 23.0f32,
+		5u32 => 35.0f32,
+		6u32 => 57.0f32,
+		7u32 => 57.0f32,
+		8u32 => 63.0f32,
+		9u32 => 55.0f32,
+		10u32 => 57.0f32,
+		11u32 => 61.0f32,
+		_ => 24.0f32,
+	}
+}
+
+pub fn brainrot_sim.enemy_sprite_height(kind: u32) -> f32 {
+	// heights = [64, 77, 64, 83, 77, 83, 167, 175, 182, 162, 165, 183]
+	match kind {
+		0u32 => 64.0f32,
+		1u32 => 77.0f32,
+		2u32 => 64.0f32,
+		3u32 => 83.0f32,
+		4u32 => 77.0f32,
+		5u32 => 83.0f32,
+		6u32 => 167.0f32,
+		7u32 => 175.0f32,
+		8u32 => 182.0f32,
+		9u32 => 162.0f32,
+		10u32 => 165.0f32,
+		11u32 => 183.0f32,
+		_ => 64.0f32,
+	}
+}
+
+pub fn brainrot_sim.enemy_is_floater(kind: u32) -> bool {
+	// Float kinds: tomato, raviolo, gelato, jelly
+	kind == brainrot_sim.ENEMY_TOMATO
+		|| kind == brainrot_sim.ENEMY_RAVIOLO
+		|| kind == brainrot_sim.ENEMY_GELATO
+		|| kind == brainrot_sim.ENEMY_JELLY
+}
+
+// ---------------------------------------------------------------------------
+// Boss rituals (6) — shared/ritual.ts `rituals`
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.ritual_name(kind: i32) -> str {
+	match kind {
+		0i32 => "Corona di spine",
+		1i32 => "Alta marea",
+		2i32 => "Caldera",
+		3i32 => "Doppia imposta",
+		4i32 => "Chele della laguna",
+		5i32 => "Girarrosto",
+		_ => "",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Realms (3) — shared/content.ts REALMS/BOSSES
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.realm_name(realm: u32) -> str {
+	match realm {
+		0u32 => "Colosseo ardente",
+		1u32 => "Abissi di Venezia",
+		2u32 => "Trono del Vesuvio",
+		_ => "Colosseo ardente",
+	}
+}
+
+pub fn brainrot_sim.realm_short_name(realm: u32) -> str {
+	match realm {
+		0u32 => "ROMA",
+		1u32 => "VENEZIA",
+		2u32 => "VESUVIO",
+		_ => "ROMA",
+	}
+}
+
+pub fn brainrot_sim.realm_boss_name(realm: u32) -> str {
+	match realm {
+		0u32 => "Re Carciofone",
+		1u32 => "Medusa Gorgonzola",
+		2u32 => "Vesuvio Calamario",
+		_ => "Re Carciofone",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Shrines (4) — shared/maps.ts `blessings`
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.shrine_name(kind: u32) -> str {
+	match kind {
+		0u32 => "Fontana",
+		1u32 => "Forziere",
+		2u32 => "Campana",
+		3u32 => "Specchio",
+		_ => "Fontana",
+	}
+}
+
+pub fn brainrot_sim.shrine_color(kind: u32) -> render.Color {
+	match kind {
+		0u32 => render.Color.rgb(0.345f32, 0.937f32, 0.682f32), // #58efae
+		1u32 => render.Color.rgb(1.0f32, 0.835f32, 0.333f32),   // #ffd555
+		2u32 => render.Color.rgb(0.384f32, 0.875f32, 1.0f32),   // #62dfff
+		3u32 => render.Color.rgb(0.914f32, 0.584f32, 1.0f32),   // #e995ff
+		_ => render.Color.rgb(0.345f32, 0.937f32, 0.682f32),
+	}
+}
+
+pub fn brainrot_sim.shrine_effect(kind: u32) -> str {
+	match kind {
+		0u32 => "+18 PV a tutta la squadra",
+		1u32 => "+24 monete a testa",
+		2u32 => "Stordisce e fa 110 danni ai mostri",
+		3u32 => "+1 cambio di doni a testa",
+		_ => "",
+	}
+}
+
+pub fn brainrot_sim.shrine_short(kind: u32) -> str {
+	match kind {
+		0u32 => "+18 PV",
+		1u32 => "+24 monete",
+		2u32 => "Onda sonora",
+		3u32 => "+1 cambio",
+		_ => "",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Realm palettes — src/island-terrain.ts `palette` (3 skins)
+// ---------------------------------------------------------------------------
+
+pub fn brainrot_sim.realm_palette(realm: u32) -> brainrot_sim.RealmPalette {
+	match realm {
+		0u32 => brainrot_sim.RealmPalette {
+			air: render.Color.rgb(0.063f32, 0.043f32, 0.141f32),       // #100b24
+			edge: render.Color.rgb(0.204f32, 0.082f32, 0.157f32),      // #341528
+			glint: render.Color.rgb(1.0f32, 0.855f32, 0.486f32),       // #ffda7c
+			light: render.Color.rgb(1.0f32, 0.498f32, 0.196f32),       // #ff7f32
+			flame: render.Color.rgb(1.0f32, 0.933f32, 0.678f32),       // #ffeead
+			floor_tint: render.Color.rgb(0.302f32, 0.149f32, 0.2f32),  // #4d2633
+			cliff_s: render.Color.rgb(0.349f32, 0.141f32, 0.165f32),   // #59242a
+			cliff_e: render.Color.rgb(0.741f32, 0.459f32, 0.259f32),   // #bd7542
+			dusk: render.Color.rgba(0.243f32, 0.078f32, 0.161f32, 0.204f32), // #3e142934
+		},
+		1u32 => brainrot_sim.RealmPalette {
+			air: render.Color.rgb(0.027f32, 0.09f32, 0.169f32),        // #07172b
+			edge: render.Color.rgb(0.086f32, 0.149f32, 0.239f32),      // #16263d
+			glint: render.Color.rgb(1.0f32, 0.945f32, 0.678f32),       // #fff1ad
+			light: render.Color.rgb(0.361f32, 0.937f32, 1.0f32),       // #5cefff
+			flame: render.Color.rgb(0.757f32, 1.0f32, 0.957f32),       // #c1fff4
+			floor_tint: render.Color.rgb(0.114f32, 0.294f32, 0.322f32), // #1d4b52
+			cliff_s: render.Color.rgb(0.102f32, 0.4f32, 0.447f32),     // #1a6672
+			cliff_e: render.Color.rgb(0.655f32, 0.467f32, 0.243f32),   // #a7773e
+			dusk: render.Color.rgba(0.008f32, 0.122f32, 0.224f32, 0.333f32), // #021f3955
+		},
+		_ => brainrot_sim.RealmPalette {
+			air: render.Color.rgb(0.125f32, 0.055f32, 0.141f32),       // #200e24
+			edge: render.Color.rgb(0.149f32, 0.071f32, 0.173f32),      // #26122c
+			glint: render.Color.rgb(1.0f32, 0.808f32, 0.443f32),       // #ffce71
+			light: render.Color.rgb(1.0f32, 0.333f32, 0.094f32),       // #ff5518
+			flame: render.Color.rgb(1.0f32, 0.749f32, 0.322f32),       // #ffbf52
+			floor_tint: render.Color.rgb(0.251f32, 0.141f32, 0.212f32), // #402436
+			cliff_s: render.Color.rgb(0.349f32, 0.125f32, 0.192f32),   // #592031
+			cliff_e: render.Color.rgb(0.659f32, 0.365f32, 0.208f32),   // #a85d35
+			dusk: render.Color.rgba(0.149f32, 0.086f32, 0.188f32, 0.2f32), // #26163033
+		},
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Projection and UV helpers
+// ---------------------------------------------------------------------------
+
 pub fn brainrot_sim.iso_proj(wx: f32, wy: f32) -> (f32, f32) {
 	let dx = wx - brainrot_sim.BOARD_CX
 	let dy = wy - brainrot_sim.BOARD_CY
@@ -96,19 +689,61 @@ pub fn brainrot_sim.uv_grid(col: u32, row: u32, cols: u32, rows: u32, pad: f32) 
 	(col.to_f32() * cw + pad, row.to_f32() * ch + pad, (col + 1u32).to_f32() * cw - pad, (row + 1u32).to_f32() * ch - pad)
 }
 
+// Exact raw boxes from src/sprites.ts `moka`, normalized by 1254.
 pub fn brainrot_sim.moka_sprite_uv(frame: u32) -> (f32, f32, f32, f32) {
-	brainrot_sim.uv_grid(frame % 2u32, (frame / 2u32) % 2u32, 2u32, 2u32, 0.01f32)
-}
-
-pub fn brainrot_sim.enemy_sprite_uv(kind: u32) -> (f32, f32, f32, f32) {
-	if kind < 9u32 {
-		brainrot_sim.uv_grid(kind % 3u32, kind / 3u32, 3u32, 3u32, 0.008f32)
-	} else {
-		brainrot_sim.uv_grid((kind - 9u32) % 3u32, 0u32, 3u32, 2u32, 0.008f32)
+	let f = if frame > 3u32 { 3u32 } else { frame }
+	match f {
+		0u32 => (17.0f32 / 1254.0f32, 59.0f32 / 1254.0f32, 612.0f32 / 1254.0f32, 591.0f32 / 1254.0f32),
+		1u32 => (652.0f32 / 1254.0f32, 62.0f32 / 1254.0f32, 1241.0f32 / 1254.0f32, 593.0f32 / 1254.0f32),
+		2u32 => (15.0f32 / 1254.0f32, 688.0f32 / 1254.0f32, 576.0f32 / 1254.0f32, 1220.0f32 / 1254.0f32),
+		_ => (568.0f32 / 1254.0f32, 723.0f32 / 1254.0f32, 1248.0f32 / 1254.0f32, 1205.0f32 / 1254.0f32),
 	}
 }
 
+// Exact raw boxes from src/sprites.ts `enemies`.
+// Kinds 0..8 tile from `demoni` (raw 1254 coord space).
+// Kinds 9..11 tile from `dogana` (raw 1536x1024 coord space).
+pub fn brainrot_sim.enemy_sprite_uv(kind: u32) -> (f32, f32, f32, f32) {
+	if kind < 9u32 {
+		match kind {
+			0u32 => (6.0f32 / 1254.0f32, 21.0f32 / 1254.0f32, 430.0f32 / 1254.0f32, 393.0f32 / 1254.0f32),
+			1u32 => (430.0f32 / 1254.0f32, 19.0f32 / 1254.0f32, 842.0f32 / 1254.0f32, 406.0f32 / 1254.0f32),
+			2u32 => (849.0f32 / 1254.0f32, 29.0f32 / 1254.0f32, 1246.0f32 / 1254.0f32, 403.0f32 / 1254.0f32),
+			3u32 => (0.0f32 / 1254.0f32, 414.0f32 / 1254.0f32, 424.0f32 / 1254.0f32, 798.0f32 / 1254.0f32),
+			4u32 => (433.0f32 / 1254.0f32, 426.0f32 / 1254.0f32, 809.0f32 / 1254.0f32, 796.0f32 / 1254.0f32),
+			5u32 => (815.0f32 / 1254.0f32, 417.0f32 / 1254.0f32, 1248.0f32 / 1254.0f32, 799.0f32 / 1254.0f32),
+			6u32 => (0.0f32 / 1254.0f32, 804.0f32 / 1254.0f32, 431.0f32 / 1254.0f32, 1231.0f32 / 1254.0f32),
+			7u32 => (444.0f32 / 1254.0f32, 802.0f32 / 1254.0f32, 813.0f32 / 1254.0f32, 1254.0f32 / 1254.0f32),
+			_ => (829.0f32 / 1254.0f32, 789.0f32 / 1254.0f32, 1240.0f32 / 1254.0f32, 1241.0f32 / 1254.0f32),
+		}
+	} else {
+		match kind {
+			9u32 => (0.0f32 / 1536.0f32, 0.0f32 / 1024.0f32, 526.0f32 / 1536.0f32, 513.0f32 / 1024.0f32),
+			10u32 => (529.0f32 / 1536.0f32, 0.0f32 / 1024.0f32, 1013.0f32 / 1536.0f32, 512.0f32 / 1024.0f32),
+			_ => (1015.0f32 / 1536.0f32, 0.0f32 / 1024.0f32, 1536.0f32 / 1536.0f32, 514.0f32 / 1024.0f32),
+		}
+	}
+}
+
+// Aspect-preserving cover UV with a gentle sinusoidal drift.
+// Crops the source rect to the view aspect ratio, then pans gently within
+// the remaining slack so backdrops breathe without showing edges.
 pub fn brainrot_sim.cover_uv(u0: f32, v0: f32, u1: f32, v1: f32, view_w: f32, view_h: f32, drift: f32) -> (f32, f32, f32, f32) {
-	let _ = view_w; let _ = view_h; let _ = drift
-	(u0, v0, u1, v1)
+	let src_w = u1 - u0
+	let src_h = v1 - v0
+	if src_w <= 0.0f32 || src_h <= 0.0f32 || view_w <= 0.0f32 || view_h <= 0.0f32 {
+		return (u0, v0, u1, v1)
+	}
+	let view_aspect = view_w / view_h
+	let src_aspect = src_w / src_h
+	let cw = if src_aspect > view_aspect { src_h * view_aspect } else { src_w }
+	let ch = if src_aspect > view_aspect { src_h } else { src_w / view_aspect }
+	let slack_x = src_w - cw
+	let slack_y = src_h - ch
+	let t = drift * 0.13f32
+	let fx = 0.5f32 + 0.35f32 * std.f32.sin(t)
+	let fy = 0.5f32 + 0.35f32 * std.f32.sin(t * 0.77f32 + 1.3f32)
+	let cu0 = u0 + slack_x * fx
+	let cv0 = v0 + slack_y * fy
+	(cu0, cv0, cu0 + cw, cv0 + ch)
 }
