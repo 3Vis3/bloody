@@ -1,0 +1,11 @@
+namespace wasm_smoke;
+
+@export("tick_add")
+pub fn wasm_smoke.tick_add(a: i32, b: i32) -> i32 {
+	let xs: Vec<f32> = [a.to_f32()]
+	let vx: Vec<f32> = [b.to_f32()]
+	provide { ecs.IntegrateKern.Serial } {
+		ecs.IntegrateKern.integrate_f32(mut xs.items.slice_mut(0u64, 1u64), vx.view_of(), 1.0f32)
+	}
+	xs[0].to_i32()
+}

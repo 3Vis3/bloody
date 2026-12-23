@@ -1,0 +1,539 @@
+namespace spatial;
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct spatial.Vec2 {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+}
+
+pub fn spatial.Vec2.new(x: f32, y: f32) -> spatial.Vec2 { spatial.Vec2 { x: x, y: y } }
+pub fn spatial.Vec2.add(a: spatial.Vec2, b: spatial.Vec2) -> spatial.Vec2 { spatial.Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn spatial.Vec2.sub(a: spatial.Vec2, b: spatial.Vec2) -> spatial.Vec2 { spatial.Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn spatial.Vec2.scale(a: spatial.Vec2, s: f32) -> spatial.Vec2 { spatial.Vec2 { x: a.x * s, y: a.y * s } }
+pub fn spatial.Vec2.dot(a: spatial.Vec2, b: spatial.Vec2) -> f32 { a.x * b.x + a.y * b.y }
+pub fn spatial.Vec2.len_sq(a: spatial.Vec2) -> f32 { a.x * a.x + a.y * a.y }
+pub fn spatial.Vec2.len(a: spatial.Vec2) -> f32 { std.f32.sqrt(a.len_sq()) }
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct spatial.Vec3 {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub z: f32 = 0.0f32
+}
+
+pub fn spatial.Vec3.new(x: f32, y: f32, z: f32) -> spatial.Vec3 { spatial.Vec3 { x: x, y: y, z: z } }
+pub fn spatial.Vec3.add(a: spatial.Vec3, b: spatial.Vec3) -> spatial.Vec3 { spatial.Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn spatial.Vec3.sub(a: spatial.Vec3, b: spatial.Vec3) -> spatial.Vec3 { spatial.Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn spatial.Vec3.scale(a: spatial.Vec3, s: f32) -> spatial.Vec3 { spatial.Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn spatial.Vec3.dot(a: spatial.Vec3, b: spatial.Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn spatial.Vec3.cross(a: spatial.Vec3, b: spatial.Vec3) -> spatial.Vec3 {
+	spatial.Vec3 {
+		x: a.y * b.z - a.z * b.y,
+		y: a.z * b.x - a.x * b.z,
+		z: a.x * b.y - a.y * b.x,
+	}
+}
+pub fn spatial.Vec3.len_sq(a: spatial.Vec3) -> f32 { a.x * a.x + a.y * a.y + a.z * a.z }
+pub fn spatial.Vec3.len(a: spatial.Vec3) -> f32 { std.f32.sqrt(a.len_sq()) }
+pub fn spatial.Vec3.normalize(a: spatial.Vec3) -> spatial.Vec3 {
+	let l = a.len()
+	if l <= 0.000001f32 {
+		spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	} else {
+		a.scale(1.0f32 / l)
+	}
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct spatial.Vec4 {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub z: f32 = 0.0f32
+	pub w: f32 = 1.0f32
+}
+
+/// Column-major 4x4 matrix matching WGSL `mat4x4<f32>`.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct spatial.Mat4 {
+	pub m: [f32; 16]
+}
+
+pub fn spatial.Mat4.identity() -> spatial.Mat4 {
+	spatial.Mat4 {
+		m: [
+			1.0f32, 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, 1.0f32, 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, 1.0f32, 0.0f32,
+			0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		],
+	}
+}
+
+pub fn spatial.Mat4.translation(t: spatial.Vec3) -> spatial.Mat4 {
+	spatial.Mat4 {
+		m: [
+			1.0f32, 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, 1.0f32, 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, 1.0f32, 0.0f32,
+			t.x, t.y, t.z, 1.0f32,
+		],
+	}
+}
+
+pub fn spatial.Mat4.scale(s: spatial.Vec3) -> spatial.Mat4 {
+	spatial.Mat4 {
+		m: [
+			s.x, 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, s.y, 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, s.z, 0.0f32,
+			0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		],
+	}
+}
+
+pub fn spatial.Mat4.rotate_y(rad: f32) -> spatial.Mat4 {
+	let c = std.f32.cos(rad)
+	let s = std.f32.sin(rad)
+	spatial.Mat4 {
+		m: [
+			c, 0.0f32, -s, 0.0f32,
+			0.0f32, 1.0f32, 0.0f32, 0.0f32,
+			s, 0.0f32, c, 0.0f32,
+			0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		],
+	}
+}
+
+pub fn spatial.Mat4.rotate_x(rad: f32) -> spatial.Mat4 {
+	let c = std.f32.cos(rad)
+	let s = std.f32.sin(rad)
+	spatial.Mat4 {
+		m: [
+			1.0f32, 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, c, s, 0.0f32,
+			0.0f32, -s, c, 0.0f32,
+			0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		],
+	}
+}
+
+pub fn spatial.Mat4.mul(a: spatial.Mat4, b: spatial.Mat4) -> spatial.Mat4 {
+	let out: [f32; 16] = [
+		0.0f32, 0.0f32, 0.0f32, 0.0f32,
+		0.0f32, 0.0f32, 0.0f32, 0.0f32,
+		0.0f32, 0.0f32, 0.0f32, 0.0f32,
+		0.0f32, 0.0f32, 0.0f32, 0.0f32,
+	]
+	for col in 0..4u64 {
+		for row in 0..4u64 {
+			let sum = 0.0f32
+			for k in 0..4u64 {
+				sum = sum + a.m[k * 4u64 + row] * b.m[col * 4u64 + k]
+			}
+			out[col * 4u64 + row] = sum
+		}
+	}
+	spatial.Mat4 { m: out }
+}
+
+pub fn spatial.Mat4.mul_vec4(a: spatial.Mat4, v: spatial.Vec4) -> spatial.Vec4 {
+	spatial.Vec4 {
+		x: a.m[0] * v.x + a.m[4] * v.y + a.m[8] * v.z + a.m[12] * v.w,
+		y: a.m[1] * v.x + a.m[5] * v.y + a.m[9] * v.z + a.m[13] * v.w,
+		z: a.m[2] * v.x + a.m[6] * v.y + a.m[10] * v.z + a.m[14] * v.w,
+		w: a.m[3] * v.x + a.m[7] * v.y + a.m[11] * v.z + a.m[15] * v.w,
+	}
+}
+
+/// Right-handed perspective projection for WebGPU clip-space depth `[0, 1]`.
+pub fn spatial.Mat4.perspective_rh_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> spatial.Mat4 {
+	let half = fov_y_rad * 0.5f32
+	let f = std.f32.cos(half) / std.f32.sin(half)
+	let inv_depth = 1.0f32 / (z_near - z_far)
+	spatial.Mat4 {
+		m: [
+			f / aspect, 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, f, 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, z_far * inv_depth, -1.0f32,
+			0.0f32, 0.0f32, (z_near * z_far) * inv_depth, 0.0f32,
+		],
+	}
+}
+
+pub fn spatial.Mat4.look_at_rh(eye: spatial.Vec3, target: spatial.Vec3, up: spatial.Vec3) -> spatial.Mat4 {
+	let f = target.sub(eye).normalize()
+	let s = f.cross(up).normalize()
+	let u = s.cross(f)
+	spatial.Mat4 {
+		m: [
+			s.x, u.x, -f.x, 0.0f32,
+			s.y, u.y, -f.y, 0.0f32,
+			s.z, u.z, -f.z, 0.0f32,
+			-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0f32,
+		],
+	}
+}
+
+pub fn spatial.Mat4.push_bytes_le(mat: spatial.Mat4, mut out: std.bytes.Bytes) {
+	for i in 0..16u64 {
+		out.push_u32_le(std.f32.to_bits(mat.m[i]))
+	}
+}
+
+/// 64-bit world coordinate preserving precision far beyond the 8 km `f32` origin limit.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct spatial.WorldPos {
+	pub x: f64 = 0.0
+	pub y: f64 = 0.0
+	pub z: f64 = 0.0
+}
+
+pub fn spatial.WorldPos.new(x: f64, y: f64, z: f64) -> spatial.WorldPos {
+	spatial.WorldPos { x: x, y: y, z: z }
+}
+
+pub fn spatial.WorldPos.to_camera_relative(pos: spatial.WorldPos, camera_origin: spatial.WorldPos) -> spatial.Vec3 {
+	spatial.Vec3 {
+		x: (pos.x - camera_origin.x).to_f32(),
+		y: (pos.y - camera_origin.y).to_f32(),
+		z: (pos.z - camera_origin.z).to_f32(),
+	}
+}
+
+pub fn spatial.WorldPos.dist_sq(a: spatial.WorldPos, b: spatial.WorldPos) -> f64 {
+	let dx = a.x - b.x
+	let dy = a.y - b.y
+	let dz = a.z - b.z
+	dx * dx + dy * dy + dz * dz
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct spatial.Transform2D {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub rot: f32 = 0.0f32
+	pub sx: f32 = 1.0f32
+	pub sy: f32 = 1.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct spatial.Transform3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub yaw: f32 = 0.0f32
+	pub pitch: f32 = 0.0f32
+	pub sx: f32 = 1.0f32
+	pub sy: f32 = 1.0f32
+	pub sz: f32 = 1.0f32
+}
+
+pub fn spatial.Transform3D.world_pos(t: spatial.Transform3D) -> spatial.WorldPos {
+	spatial.WorldPos { x: t.px, y: t.py, z: t.pz }
+}
+
+pub fn spatial.Transform3D.model_matrix_relative(t: spatial.Transform3D, origin: spatial.WorldPos) -> spatial.Mat4 {
+	let rel = t.world_pos().to_camera_relative(origin)
+	let tr = spatial.Mat4.translation(rel)
+	let ry = spatial.Mat4.rotate_y(t.yaw)
+	let rx = spatial.Mat4.rotate_x(t.pitch)
+	let sc = spatial.Mat4.scale(spatial.Vec3.new(t.sx, t.sy, t.sz))
+	tr.mul(ry).mul(rx).mul(sc)
+}
+
+/// Composes world-space `Transform3D` positions from local offsets along an acyclic `ChildOf` hierarchy.
+pub fn spatial.propagate_child_transforms_3d(
+	local: spatial.Transform3D.Columns,
+	mut world: spatial.Transform3D.Columns,
+	child_of: ecs.Relation<ecs.ChildOf>,
+	tick: u64,
+) {
+	let n = local.len()
+	for i in 0..n {
+		let e = local.entities[i]
+		let px = local.px[i]
+		let py = local.py[i]
+		let pz = local.pz[i]
+		let yaw = local.yaw[i]
+		let pitch = local.pitch[i]
+		let sx = local.sx[i]
+		let sy = local.sy[i]
+		let sz = local.sz[i]
+		// Walk ancestors along ChildOf (acyclic, bounded to 64 hops)
+		let cur = e
+		let hops: u64 = 0u64
+		while hops < 64u64 {
+			let parents = child_of.objects_of(cur)
+			if parents.is_empty() {
+				hops = 64u64
+			} else {
+				let p = parents[0]
+				if local.row_of(p) is .Some(prow) {
+					let pyaw = local.yaw[prow]
+					let c = std.f32.cos(pyaw).to_f64()
+					let s = std.f32.sin(pyaw).to_f64()
+					let rx = px * c - pz * s
+					let rz = px * s + pz * c
+					px = local.px[prow] + rx * local.sx[prow].to_f64()
+					py = local.py[prow] + py * local.sy[prow].to_f64()
+					pz = local.pz[prow] + rz * local.sz[prow].to_f64()
+					yaw = yaw + pyaw
+					pitch = pitch + local.pitch[prow]
+					sx = sx * local.sx[prow]
+					sy = sy * local.sy[prow]
+					sz = sz * local.sz[prow]
+				}
+				cur = p
+				hops += 1u64
+			}
+		}
+		world.insert(
+			e,
+			spatial.Transform3D { px: px, py: py, pz: pz, yaw: yaw, pitch: pitch, sx: sx, sy: sy, sz: sz },
+			tick,
+		)
+	}
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct spatial.Aabb2D {
+	pub min_x: f32
+	pub min_y: f32
+	pub max_x: f32
+	pub max_y: f32
+}
+
+pub fn spatial.Aabb2D.from_center(cx: f32, cy: f32, hx: f32, hy: f32) -> spatial.Aabb2D {
+	spatial.Aabb2D { min_x: cx - hx, min_y: cy - hy, max_x: cx + hx, max_y: cy + hy }
+}
+
+pub fn spatial.Aabb2D.intersects(a: spatial.Aabb2D, b: spatial.Aabb2D) -> bool {
+	a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct spatial.Aabb3D {
+	pub min_x: f64
+	pub min_y: f64
+	pub min_z: f64
+	pub max_x: f64
+	pub max_y: f64
+	pub max_z: f64
+}
+
+pub fn spatial.Aabb3D.from_center(c: spatial.WorldPos, hx: f64, hy: f64, hz: f64) -> spatial.Aabb3D {
+	spatial.Aabb3D {
+		min_x: c.x - hx, min_y: c.y - hy, min_z: c.z - hz,
+		max_x: c.x + hx, max_y: c.y + hy, max_z: c.z + hz,
+	}
+}
+
+pub fn spatial.Aabb3D.intersects(a: spatial.Aabb3D, b: spatial.Aabb3D) -> bool {
+	a.min_x <= b.max_x && a.max_x >= b.min_x
+		&& a.min_y <= b.max_y && a.max_y >= b.min_y
+		&& a.min_z <= b.max_z && a.max_z >= b.min_z
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct spatial.CellKey2D {
+	pub cx: i64
+	pub cy: i64
+}
+
+/// Shared 2D uniform spatial hash grid for physics broadphase and interest queries.
+pub struct spatial.SpatialGrid2D {
+	pub cell_size: f32
+	pub cells: Map<spatial.CellKey2D, Vec<ecs.Entity>>
+}
+
+pub fn spatial.SpatialGrid2D.new(cell_size: f32) -> spatial.SpatialGrid2D {
+	let cs = if cell_size > 0.001f32 { cell_size } else { 1.0f32 }
+	spatial.SpatialGrid2D { cell_size: cs, cells: Map.new<spatial.CellKey2D, Vec<ecs.Entity>>() }
+}
+
+priv fn floor_cell(v: f32, cs: f32) -> i64 {
+	let q = v / cs
+	let i = q.to_i64()
+	if q < i.to_f32() { i - 1i64 } else { i }
+}
+
+pub fn spatial.SpatialGrid2D.clear(mut g: spatial.SpatialGrid2D) {
+	g.cells = Map.new<spatial.CellKey2D, Vec<ecs.Entity>>()
+}
+
+pub fn spatial.SpatialGrid2D.insert(mut g: spatial.SpatialGrid2D, e: ecs.Entity, bounds: spatial.Aabb2D) {
+	let min_cx = floor_cell(bounds.min_x, g.cell_size)
+	let max_cx = floor_cell(bounds.max_x, g.cell_size)
+	let min_cy = floor_cell(bounds.min_y, g.cell_size)
+	let max_cy = floor_cell(bounds.max_y, g.cell_size)
+	let cy = min_cy
+	while cy <= max_cy {
+		let cx = min_cx
+		while cx <= max_cx {
+			let key = spatial.CellKey2D { cx: cx, cy: cy }
+			let list = g.cells.lookup(key) ?? Vec.new<ecs.Entity>()
+			if !list.contains(e) {
+				list.push(e)
+			}
+			g.cells.insert(key, move list)
+			cx += 1i64
+		}
+		cy += 1i64
+	}
+}
+
+pub fn spatial.SpatialGrid2D.query(g: spatial.SpatialGrid2D, bounds: spatial.Aabb2D) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	let min_cx = floor_cell(bounds.min_x, g.cell_size)
+	let max_cx = floor_cell(bounds.max_x, g.cell_size)
+	let min_cy = floor_cell(bounds.min_y, g.cell_size)
+	let max_cy = floor_cell(bounds.max_y, g.cell_size)
+	let cy = min_cy
+	while cy <= max_cy {
+		let cx = min_cx
+		while cx <= max_cx {
+			let key = spatial.CellKey2D { cx: cx, cy: cy }
+			if g.cells.get_view(key) is .Some(list) {
+				for i in 0..list.len() {
+					let e = list[i]
+					if !out.contains(e) {
+						out.push(e)
+					}
+				}
+			}
+			cx += 1i64
+		}
+		cy += 1i64
+	}
+	out
+}
+
+/// Flat 3D spatial index for frustum culling and MMO spatial interest queries.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct spatial.BvhEntry3D {
+	pub entity: ecs.Entity
+	pub bounds: spatial.Aabb3D
+}
+
+pub struct spatial.Bvh3D {
+	pub entries: Vec<spatial.BvhEntry3D>
+}
+
+pub fn spatial.Bvh3D.new() -> spatial.Bvh3D { spatial.Bvh3D { entries: [] } }
+pub fn spatial.Bvh3D.clear(mut b: spatial.Bvh3D) { b.entries.clear() }
+pub fn spatial.Bvh3D.insert(mut b: spatial.Bvh3D, e: ecs.Entity, bounds: spatial.Aabb3D) {
+	b.entries.push(spatial.BvhEntry3D { entity: e, bounds: bounds })
+}
+pub fn spatial.Bvh3D.query_box(b: spatial.Bvh3D, query: spatial.Aabb3D) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	for i in 0..b.entries.len() {
+		if b.entries[i].bounds.intersects(query) {
+			out.push(b.entries[i].entity)
+		}
+	}
+	out
+}
+
+/// Deterministic fixed-timestep clock accumulator.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct spatial.FixedClock {
+	pub dt_sec: f64
+	pub accumulator_sec: f64
+	pub tick: u64
+}
+
+pub fn spatial.FixedClock.new(hz: u32) -> spatial.FixedClock {
+	let dt = if hz > 0u32 { 1.0 / hz.to_f64() } else { 1.0 / 60.0 }
+	spatial.FixedClock { dt_sec: dt, accumulator_sec: 0.0, tick: 0u64 }
+}
+
+pub fn spatial.FixedClock.advance(mut c: spatial.FixedClock, frame_dt_sec: f64, max_steps: u64) -> u64 {
+	c.accumulator_sec = c.accumulator_sec + frame_dt_sec
+	let steps: u64 = 0u64
+	while c.accumulator_sec >= c.dt_sec && steps < max_steps {
+		c.accumulator_sec = c.accumulator_sec - c.dt_sec
+		c.tick += 1u64
+		steps += 1u64
+	}
+	steps
+}
+
+/// Deterministic SplitMix64 PRNG for repeatable simulation randomness.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct spatial.SeededRng {
+	pub state: u64
+}
+
+pub fn spatial.SeededRng.new(seed: u64) -> spatial.SeededRng {
+	spatial.SeededRng { state: if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed } }
+}
+
+@overflow(wrap)
+pub fn spatial.SeededRng.next_u64(mut r: spatial.SeededRng) -> u64 {
+	r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+	let z = r.state
+	z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+	z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+	z ^ (z >> 31u64)
+}
+
+pub fn spatial.SeededRng.next_f32(mut r: spatial.SeededRng) -> f32 {
+	let bits = (r.next_u64() >> 40u64).to_f32()
+	bits / 16777216.0f32
+}
+
+pub fn spatial.SeededRng.range_f32(mut r: spatial.SeededRng, lo: f32, hi: f32) -> f32 {
+	lo + r.next_f32() * (hi - lo)
+}
+
+test "64-bit WorldPos preserves millimeter precision at 100000 km" {
+	let origin = spatial.WorldPos.new(100_000_000.0, 0.0, -50_000_000.0)
+	let actor = spatial.WorldPos.new(100_000_000.25, 1.5, -49_999_999.75)
+	let rel = actor.to_camera_relative(origin)
+	assert(rel.x == 0.25f32)
+	assert(rel.y == 1.5f32)
+	assert(rel.z == 0.25f32)
+}
+
+test "spatial grid 2D and Bvh3D queries and deterministic rng" {
+	let g = spatial.SpatialGrid2D.new(10.0f32)
+	let e1 = ecs.Entity { index: 0u32, gen: 1u32 }
+	let e2 = ecs.Entity { index: 1u32, gen: 1u32 }
+	g.insert(e1, spatial.Aabb2D.from_center(2.0f32, 2.0f32, 1.0f32, 1.0f32))
+	g.insert(e2, spatial.Aabb2D.from_center(100.0f32, 100.0f32, 1.0f32, 1.0f32))
+	let hits = g.query(spatial.Aabb2D.from_center(0.0f32, 0.0f32, 5.0f32, 5.0f32))
+	assert(hits.len() == 1u64 && hits[0] == e1)
+
+	let bvh = spatial.Bvh3D.new()
+	bvh.insert(e1, spatial.Aabb3D.from_center(spatial.WorldPos.new(1.0, 2.0, 3.0), 1.0, 1.0, 1.0))
+	bvh.insert(e2, spatial.Aabb3D.from_center(spatial.WorldPos.new(500.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	let hits3 = bvh.query_box(spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0))
+	assert(hits3.len() == 1u64 && hits3[0] == e1)
+
+	let r1 = spatial.SeededRng.new(42u64)
+	let r2 = spatial.SeededRng.new(42u64)
+	for _ in 0..32 {
+		assert(r1.next_u64() == r2.next_u64())
+	}
+
+	let clk = spatial.FixedClock.new(60u32)
+	let steps = clk.advance(0.05, 10u64)
+	assert(steps == 3u64 && clk.tick == 3u64)
+}
+
+test "propagate_child_transforms_3d composes parent rotation, scale, and translation along ChildOf" {
+	let es = ecs.Entities.new()
+	let parent = es.spawn()
+	let child = es.spawn()
+	let local = spatial.Transform3D.Columns.new()
+	local.insert(parent, spatial.Transform3D { px: 100.0, py: 2.0, pz: 0.0, yaw: 0.0f32, pitch: 0.0f32, sx: 2.0f32, sy: 2.0f32, sz: 2.0f32 }, 1u64)
+	local.insert(child, spatial.Transform3D { px: 3.0, py: 1.5, pz: -2.0, yaw: 0.5f32, pitch: 0.0f32, sx: 0.5f32, sy: 0.5f32, sz: 0.5f32 }, 1u64)
+	let rel = ecs.Relation.new<ecs.ChildOf>()
+	assert(rel.add_acyclic(child, parent, 1u64))
+
+	let world = spatial.Transform3D.Columns.new()
+	spatial.propagate_child_transforms_3d(local, mut world, rel, 2u64)
+	let .Some(cw) = world.get(child) else { assert(false); return () }
+	assert(cw.px == 106.0 && cw.py == 5.0 && cw.pz == -4.0)
+	assert(cw.sx == 1.0f32 && cw.sy == 1.0f32 && cw.sz == 1.0f32)
+}

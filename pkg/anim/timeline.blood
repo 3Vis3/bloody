@@ -1,0 +1,241 @@
+namespace anim;
+
+/// Keyframed 64-bit world position and orientation sample for cutscene tracks.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.TransformKeyframe {
+	pub time: f32
+	pub pos: spatial.WorldPos
+	pub rot: anim.Quat
+}
+
+/// Track animating a 64-bit world transform over time.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.TransformTrack {
+	pub name: str
+	pub target_id: u32 = 0u32
+	pub keyframes: Vec<anim.TransformKeyframe>
+}
+
+/// Keyframed scalar sample (e.g. camera FOV, opacity, exposure).
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.ScalarKeyframe {
+	pub time: f32
+	pub value: f32
+}
+
+/// Track animating a named scalar property over time.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.ScalarTrack {
+	pub name: str
+	pub target_id: u32 = 0u32
+	pub keyframes: Vec<anim.ScalarKeyframe>
+}
+
+/// Discrete event cue fired when playback crosses `time` in `(prev_t, curr_t]`.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.SignalCue {
+	pub time: f32
+	pub name: str
+	pub payload: str = ""
+}
+
+/// Track of discrete named event cues.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.SignalTrack {
+	pub name: str
+	pub cues: Vec<anim.SignalCue>
+}
+
+/// Deterministic timeline asset for cutscenes, replay, and editor scrubbing.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.TimelineAsset {
+	pub name: str
+	pub duration: f32
+	pub transform_tracks: Vec<anim.TransformTrack>
+	pub scalar_tracks: Vec<anim.ScalarTrack>
+	pub signal_tracks: Vec<anim.SignalTrack>
+}
+
+pub fn anim.TimelineAsset.new(name: str, duration: f32) -> anim.TimelineAsset {
+	anim.TimelineAsset {
+		name: name.clone(),
+		duration: duration,
+		transform_tracks: [],
+		scalar_tracks: [],
+		signal_tracks: [],
+	}
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.EvaluatedTransform {
+	pub name: str
+	pub target_id: u32
+	pub pos: spatial.WorldPos
+	pub rot: anim.Quat
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.EvaluatedScalar {
+	pub name: str
+	pub target_id: u32
+	pub value: f32
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.FiredSignal {
+	pub track_name: str
+	pub time: f32
+	pub name: str
+	pub payload: str
+}
+
+/// Output of evaluating a `TimelineAsset` over `(prev_t, curr_t]`.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.TimelineSample {
+	pub time: f32
+	pub transforms: Vec<anim.EvaluatedTransform>
+	pub scalars: Vec<anim.EvaluatedScalar>
+	pub signals: Vec<anim.FiredSignal>
+}
+
+priv fn lerp_world_pos(a: spatial.WorldPos, b: spatial.WorldPos, t: f64) -> spatial.WorldPos {
+	spatial.WorldPos {
+		x: a.x + (b.x - a.x) * t,
+		y: a.y + (b.y - a.y) * t,
+		z: a.z + (b.z - a.z) * t,
+	}
+}
+
+priv fn eval_transform_track(track: anim.TransformTrack, t: f32) -> anim.EvaluatedTransform {
+	let n = track.keyframes.len()
+	if n == 0u64 {
+		return anim.EvaluatedTransform {
+			name: track.name.clone(),
+			target_id: track.target_id,
+			pos: spatial.WorldPos.new(0.0, 0.0, 0.0),
+			rot: anim.Quat.identity(),
+		}
+	}
+	if n == 1u64 || t <= track.keyframes[0].time {
+		let k = track.keyframes[0]
+		return anim.EvaluatedTransform {
+			name: track.name.clone(),
+			target_id: track.target_id,
+			pos: k.pos,
+			rot: k.rot,
+		}
+	}
+	let last = n - 1u64
+	if t >= track.keyframes[last].time {
+		let k = track.keyframes[last]
+		return anim.EvaluatedTransform {
+			name: track.name.clone(),
+			target_id: track.target_id,
+			pos: k.pos,
+			rot: k.rot,
+		}
+	}
+	for i in 0..last {
+		let k0 = track.keyframes[i]
+		let k1 = track.keyframes[i + 1u64]
+		if t >= k0.time && t <= k1.time {
+			let span = k1.time - k0.time
+			let alpha = if span <= 0.000001f32 { 0.0f32 } else { (t - k0.time) / span }
+			return anim.EvaluatedTransform {
+				name: track.name.clone(),
+				target_id: track.target_id,
+				pos: lerp_world_pos(k0.pos, k1.pos, alpha.to_f64()),
+				rot: k0.rot.slerp(k1.rot, alpha),
+			}
+		}
+	}
+	let k = track.keyframes[last]
+	anim.EvaluatedTransform {
+		name: track.name.clone(),
+		target_id: track.target_id,
+		pos: k.pos,
+		rot: k.rot,
+	}
+}
+
+priv fn eval_scalar_track(track: anim.ScalarTrack, t: f32) -> anim.EvaluatedScalar {
+	let n = track.keyframes.len()
+	if n == 0u64 {
+		return anim.EvaluatedScalar { name: track.name.clone(), target_id: track.target_id, value: 0.0f32 }
+	}
+	if n == 1u64 || t <= track.keyframes[0].time {
+		return anim.EvaluatedScalar {
+			name: track.name.clone(),
+			target_id: track.target_id,
+			value: track.keyframes[0].value,
+		}
+	}
+	let last = n - 1u64
+	if t >= track.keyframes[last].time {
+		return anim.EvaluatedScalar {
+			name: track.name.clone(),
+			target_id: track.target_id,
+			value: track.keyframes[last].value,
+		}
+	}
+	for i in 0..last {
+		let k0 = track.keyframes[i]
+		let k1 = track.keyframes[i + 1u64]
+		if t >= k0.time && t <= k1.time {
+			let span = k1.time - k0.time
+			let alpha = if span <= 0.000001f32 { 0.0f32 } else { (t - k0.time) / span }
+			return anim.EvaluatedScalar {
+				name: track.name.clone(),
+				target_id: track.target_id,
+				value: std.f32.lerp(k0.value, k1.value, alpha),
+			}
+		}
+	}
+	anim.EvaluatedScalar {
+		name: track.name.clone(),
+		target_id: track.target_id,
+		value: track.keyframes[last].value,
+	}
+}
+
+/// Pure, deterministic timeline evaluation for playback, replay, and editor scrubbing.
+/// Signal cues fire strictly when `cue.time > prev_t && cue.time <= curr_t`.
+pub fn anim.evaluate_timeline(asset: anim.TimelineAsset, prev_t: f32, curr_t: f32) -> anim.TimelineSample {
+	let max_t = if asset.duration > 0.0f32 { asset.duration } else { 0.0f32 }
+	let eval_t = std.f32.clamp(curr_t, 0.0f32, max_t)
+
+	let transforms = Vec.with_capacity<anim.EvaluatedTransform>(asset.transform_tracks.len())
+	for i in 0..asset.transform_tracks.len() {
+		transforms.push(eval_transform_track(asset.transform_tracks[i], eval_t))
+	}
+
+	let scalars = Vec.with_capacity<anim.EvaluatedScalar>(asset.scalar_tracks.len())
+	for i in 0..asset.scalar_tracks.len() {
+		scalars.push(eval_scalar_track(asset.scalar_tracks[i], eval_t))
+	}
+
+	let signals: Vec<anim.FiredSignal> = []
+	if curr_t > prev_t {
+		for ti in 0..asset.signal_tracks.len() {
+			let st = asset.signal_tracks[ti]
+			for ci in 0..st.cues.len() {
+				let cue = st.cues[ci]
+				if cue.time > prev_t && cue.time <= curr_t {
+					signals.push(anim.FiredSignal {
+						track_name: st.name.clone(),
+						time: cue.time,
+						name: cue.name.clone(),
+						payload: cue.payload.clone(),
+					})
+				}
+			}
+		}
+	}
+
+	anim.TimelineSample {
+		time: eval_t,
+		transforms: transforms,
+		scalars: scalars,
+		signals: signals,
+	}
+}

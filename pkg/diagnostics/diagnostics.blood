@@ -1,0 +1,373 @@
+namespace diagnostics;
+
+// ---------------------------------------------------------------------------
+// 1. Frame Profiler, Scope Samples & ECS World Memory Inspector
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct diagnostics.ScopeSample {
+	pub name: str
+	pub duration_us: u64
+	pub tick: u64
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct diagnostics.FrameMetrics {
+	pub tick: u64 = 0u64
+	pub frame_us: u64 = 0u64
+	pub draw_batches: u32 = 0u32
+	pub total_instances: u32 = 0u32
+	pub total_triangles: u64 = 0u64
+	pub entity_count: u64 = 0u64
+	pub table_count: u64 = 0u64
+	pub est_bytes: u64 = 0u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct diagnostics.TableMemoryStat {
+	pub name: str
+	pub storage: str
+	pub row_count: u64
+	pub est_bytes: u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct diagnostics.WorldMemoryReport {
+	pub world_name: str
+	pub entity_count: u64
+	pub table_count: u64
+	pub est_bytes: u64
+	pub tables: Vec<diagnostics.TableMemoryStat>
+}
+
+/// Fixed-window ring-buffered frame profiler and scope timeline recorder.
+pub struct diagnostics.Profiler {
+	pub window_size: u64
+	pub frames: Vec<diagnostics.FrameMetrics>
+	pub write_idx: u64
+	pub total_frames: u64
+	pub max_scopes: u64
+	pub scopes: Vec<diagnostics.ScopeSample>
+	pub scope_write_idx: u64
+}
+
+pub fn diagnostics.Profiler.new(window_size: u64) -> diagnostics.Profiler {
+	let cap = if window_size == 0u64 { 120u64 } else { window_size }
+	diagnostics.Profiler {
+		window_size: cap,
+		frames: Vec.with_capacity<diagnostics.FrameMetrics>(cap),
+		write_idx: 0u64,
+		total_frames: 0u64,
+		max_scopes: cap * 4u64,
+		scopes: [],
+		scope_write_idx: 0u64,
+	}
+}
+
+pub fn diagnostics.Profiler.record_frame(mut p: diagnostics.Profiler, metrics: diagnostics.FrameMetrics) {
+	if p.frames.len() < p.window_size {
+		p.frames.push(metrics)
+	} else {
+		p.frames[p.write_idx] = metrics
+	}
+	p.write_idx = (p.write_idx + 1u64) % p.window_size
+	p.total_frames += 1u64
+}
+
+pub fn diagnostics.Profiler.record_scope(mut p: diagnostics.Profiler, name: str, duration_us: u64, tick: u64) {
+	let sample = diagnostics.ScopeSample {
+		name: name.clone(),
+		duration_us: duration_us,
+		tick: tick,
+	}
+	if p.scopes.len() < p.max_scopes {
+		p.scopes.push(move sample)
+	} else {
+		p.scopes[p.scope_write_idx] = move sample
+	}
+	p.scope_write_idx = (p.scope_write_idx + 1u64) % p.max_scopes
+}
+
+pub fn diagnostics.Profiler.frame_count(p: diagnostics.Profiler) -> u64 {
+	p.frames.len()
+}
+
+pub fn diagnostics.Profiler.avg_frame_us(p: diagnostics.Profiler) -> f64 {
+	let n = p.frames.len()
+	if n == 0u64 {
+		return 0.0
+	}
+	let sum: u64 = 0u64
+	for i in 0..n {
+		sum += p.frames[i].frame_us
+	}
+	sum.to_f64() / n.to_f64()
+}
+
+pub fn diagnostics.Profiler.p95_frame_us(p: diagnostics.Profiler) -> u64 {
+	let n = p.frames.len()
+	if n == 0u64 {
+		return 0u64
+	}
+	let vals: Vec<u64> = Vec.with_capacity<u64>(n)
+	for i in 0..n {
+		vals.push(p.frames[i].frame_us)
+	}
+	vals.sort()
+	let rank = ((n - 1u64) * 95u64 + 99u64) / 100u64
+	let idx = if rank >= n { n - 1u64 } else { rank }
+	vals[idx]
+}
+
+pub fn diagnostics.Profiler.max_frame_us(p: diagnostics.Profiler) -> u64 {
+	let best: u64 = 0u64
+	for i in 0..p.frames.len() {
+		if p.frames[i].frame_us > best {
+			best = p.frames[i].frame_us
+		}
+	}
+	best
+}
+
+pub fn diagnostics.Profiler.latest_frame(p: diagnostics.Profiler) -> Option<diagnostics.FrameMetrics> {
+	let n = p.frames.len()
+	if n == 0u64 {
+		return .None
+	}
+	let last = if p.write_idx == 0u64 { n - 1u64 } else { p.write_idx - 1u64 }
+	.Some(p.frames[last])
+}
+
+/// Inspects an ECS world via `ecs.Reflect` and estimates live entity and per-table memory footprint.
+pub fn diagnostics.Profiler.inspect_world_memory<W: ecs.Reflect>(w: W) -> diagnostics.WorldMemoryReport {
+	let schema = ecs.Reflect.world_schema(w)
+	let entities = ecs.Reflect.live_entities(w)
+	let entity_count = entities.len()
+	let tcount = ecs.Reflect.table_count(w)
+	let table_stats: Vec<diagnostics.TableMemoryStat> = Vec.with_capacity<diagnostics.TableMemoryStat>(tcount)
+	// Base entity allocator slots (~16 bytes per live entity for index/gen/sparse metadata)
+	let total_bytes: u64 = entity_count * 16u64
+
+	for i in 0..tcount {
+		let packed = ecs.Reflect.pack_table(w, i)
+		let tbytes = packed.len()
+		total_bytes += tbytes
+		if ecs.Reflect.table_info(w, i) is .Some(info) {
+			table_stats.push(diagnostics.TableMemoryStat {
+				name: info.name,
+				storage: info.storage,
+				row_count: info.row_count,
+				est_bytes: tbytes,
+			})
+		}
+	}
+
+	diagnostics.WorldMemoryReport {
+		world_name: schema.name,
+		entity_count: entity_count,
+		table_count: tcount,
+		est_bytes: total_bytes,
+		tables: table_stats,
+	}
+}
+
+pub fn diagnostics.inspect_world_memory<W: ecs.Reflect>(w: W) -> diagnostics.WorldMemoryReport {
+	diagnostics.Profiler.inspect_world_memory(w)
+}
+
+// ---------------------------------------------------------------------------
+// 2. 3D Wireframe Debug Gizmos Emitting Directly Into `render.ColorMesh`
+// ---------------------------------------------------------------------------
+
+/// Emits glowing 3D wireframe debug primitives directly into a `render.ColorMesh`.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct diagnostics.DebugGizmos {
+	pub line_radius: f32 = 0.025f32
+	pub emissive: f32 = 1.4f32
+	pub segments_drawn: u64 = 0u64
+}
+
+pub fn diagnostics.DebugGizmos.new() -> diagnostics.DebugGizmos {
+	diagnostics.DebugGizmos {}
+}
+
+pub fn diagnostics.DebugGizmos.with_style(line_radius: f32, emissive: f32) -> diagnostics.DebugGizmos {
+	let r = if line_radius < 0.001f32 { 0.001f32 } else { line_radius }
+	diagnostics.DebugGizmos { line_radius: r, emissive: emissive, segments_drawn: 0u64 }
+}
+
+pub fn diagnostics.DebugGizmos.draw_line(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	color: render.Color,
+) {
+	mesh.push_wire_edge(a, b, g.line_radius, color, g.emissive)
+	g.segments_drawn += 1u64
+}
+
+pub fn diagnostics.DebugGizmos.draw_aabb(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render.ColorMesh,
+	bounds: spatial.Aabb3D,
+	origin: spatial.WorldPos,
+	color: render.Color,
+) {
+	let c000 = spatial.WorldPos.new(bounds.min_x, bounds.min_y, bounds.min_z).to_camera_relative(origin)
+	let c100 = spatial.WorldPos.new(bounds.max_x, bounds.min_y, bounds.min_z).to_camera_relative(origin)
+	let c110 = spatial.WorldPos.new(bounds.max_x, bounds.max_y, bounds.min_z).to_camera_relative(origin)
+	let c010 = spatial.WorldPos.new(bounds.min_x, bounds.max_y, bounds.min_z).to_camera_relative(origin)
+	let c001 = spatial.WorldPos.new(bounds.min_x, bounds.min_y, bounds.max_z).to_camera_relative(origin)
+	let c101 = spatial.WorldPos.new(bounds.max_x, bounds.min_y, bounds.max_z).to_camera_relative(origin)
+	let c111 = spatial.WorldPos.new(bounds.max_x, bounds.max_y, bounds.max_z).to_camera_relative(origin)
+	let c011 = spatial.WorldPos.new(bounds.min_x, bounds.max_y, bounds.max_z).to_camera_relative(origin)
+
+	// Bottom face
+	g.draw_line(mut mesh, c000, c100, color)
+	g.draw_line(mut mesh, c100, c101, color)
+	g.draw_line(mut mesh, c101, c001, color)
+	g.draw_line(mut mesh, c001, c000, color)
+	// Top face
+	g.draw_line(mut mesh, c010, c110, color)
+	g.draw_line(mut mesh, c110, c111, color)
+	g.draw_line(mut mesh, c111, c011, color)
+	g.draw_line(mut mesh, c011, c010, color)
+	// Vertical struts
+	g.draw_line(mut mesh, c000, c010, color)
+	g.draw_line(mut mesh, c100, c110, color)
+	g.draw_line(mut mesh, c101, c111, color)
+	g.draw_line(mut mesh, c001, c011, color)
+}
+
+pub fn diagnostics.DebugGizmos.draw_sphere(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render.ColorMesh,
+	center: spatial.Vec3,
+	radius: f32,
+	segments: u32,
+	color: render.Color,
+) {
+	let n = if segments < 8u32 { 8u32 } else { segments }
+	let r = if radius < 0.001f32 { 0.001f32 } else { radius }
+	for i in 0..n {
+		let a0 = (i.to_f32() / n.to_f32()) * std.f32.TAU
+		let a1 = ((i + 1u32).to_f32() / n.to_f32()) * std.f32.TAU
+		let c0 = std.f32.cos(a0) * r
+		let s0 = std.f32.sin(a0) * r
+		let c1 = std.f32.cos(a1) * r
+		let s1 = std.f32.sin(a1) * r
+		// XZ equator
+		g.draw_line(
+			mut mesh,
+			spatial.Vec3.new(center.x + c0, center.y, center.z + s0),
+			spatial.Vec3.new(center.x + c1, center.y, center.z + s1),
+			color,
+		)
+		// XY meridian
+		g.draw_line(
+			mut mesh,
+			spatial.Vec3.new(center.x + c0, center.y + s0, center.z),
+			spatial.Vec3.new(center.x + c1, center.y + s1, center.z),
+			color,
+		)
+		// YZ meridian
+		g.draw_line(
+			mut mesh,
+			spatial.Vec3.new(center.x, center.y + c0, center.z + s0),
+			spatial.Vec3.new(center.x, center.y + c1, center.z + s1),
+			color,
+		)
+	}
+}
+
+pub fn diagnostics.DebugGizmos.draw_axes(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render.ColorMesh,
+	origin: spatial.Vec3,
+	length: f32,
+) {
+	let l = if length < 0.01f32 { 1.0f32 } else { length }
+	g.draw_line(mut mesh, origin, origin.add(spatial.Vec3.new(l, 0.0f32, 0.0f32)), render.Color.rgb(1.0f32, 0.2f32, 0.2f32))
+	g.draw_line(mut mesh, origin, origin.add(spatial.Vec3.new(0.0f32, l, 0.0f32)), render.Color.rgb(0.2f32, 1.0f32, 0.25f32))
+	g.draw_line(mut mesh, origin, origin.add(spatial.Vec3.new(0.0f32, 0.0f32, l)), render.Color.rgb(0.25f32, 0.45f32, 1.0f32))
+}
+
+pub fn diagnostics.DebugGizmos.draw_ray(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render.ColorMesh,
+	origin: spatial.Vec3,
+	dir: spatial.Vec3,
+	length: f32,
+	color: render.Color,
+) {
+	let d = dir.normalize()
+	if d.len() <= 0.0001f32 || length <= 0.001f32 {
+		return ()
+	}
+	let tip = origin.add(d.scale(length))
+	g.draw_line(mut mesh, origin, tip, color)
+
+	let ref_up = if std.f32.abs(d.y) < 0.9f32 {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	}
+	let side = d.cross(ref_up).normalize()
+	let head = length * 0.16f32
+	let back = tip.sub(d.scale(head))
+	g.draw_line(mut mesh, tip, back.add(side.scale(head * 0.6f32)), color)
+	g.draw_line(mut mesh, tip, back.sub(side.scale(head * 0.6f32)), color)
+}
+
+pub fn diagnostics.DebugGizmos.draw_frustum(
+	mut g: diagnostics.DebugGizmos,
+	mut mesh: render.ColorMesh,
+	cam: render.Camera3D,
+	aspect: f32,
+	color: render.Color,
+) {
+	let fwd = cam.target.sub(cam.eye).normalize()
+	let right = fwd.cross(cam.up).normalize()
+	let up = right.cross(fwd).normalize()
+	let asp = if aspect < 0.1f32 { 1.0f32 } else { aspect }
+	let half_fov = std.f32.clamp(cam.fov_y_rad * 0.5f32, 0.05f32, 1.45f32)
+	let tan_half = std.f32.tan(half_fov)
+
+	let zn = if cam.z_near < 0.01f32 { 0.1f32 } else { cam.z_near }
+	let zf = if cam.z_far <= zn { zn + 10.0f32 } else { cam.z_far }
+
+	let nh = tan_half * zn
+	let nw = nh * asp
+	let fh = tan_half * zf
+	let fw = fh * asp
+
+	let nc = cam.eye.add(fwd.scale(zn))
+	let fc = cam.eye.add(fwd.scale(zf))
+
+	let ntl = nc.add(up.scale(nh)).sub(right.scale(nw))
+	let ntr = nc.add(up.scale(nh)).add(right.scale(nw))
+	let nbl = nc.sub(up.scale(nh)).sub(right.scale(nw))
+	let nbr = nc.sub(up.scale(nh)).add(right.scale(nw))
+
+	let ftl = fc.add(up.scale(fh)).sub(right.scale(fw))
+	let ftr = fc.add(up.scale(fh)).add(right.scale(fw))
+	let fbl = fc.sub(up.scale(fh)).sub(right.scale(fw))
+	let fbr = fc.sub(up.scale(fh)).add(right.scale(fw))
+
+	// Near plane
+	g.draw_line(mut mesh, ntl, ntr, color)
+	g.draw_line(mut mesh, ntr, nbr, color)
+	g.draw_line(mut mesh, nbr, nbl, color)
+	g.draw_line(mut mesh, nbl, ntl, color)
+	// Far plane
+	g.draw_line(mut mesh, ftl, ftr, color)
+	g.draw_line(mut mesh, ftr, fbr, color)
+	g.draw_line(mut mesh, fbr, fbl, color)
+	g.draw_line(mut mesh, fbl, ftl, color)
+	// Side edges connecting near to far
+	g.draw_line(mut mesh, ntl, ftl, color)
+	g.draw_line(mut mesh, ntr, ftr, color)
+	g.draw_line(mut mesh, nbr, fbr, color)
+	g.draw_line(mut mesh, nbl, fbl, color)
+}

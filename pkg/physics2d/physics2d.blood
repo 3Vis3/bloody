@@ -1,0 +1,351 @@
+namespace physics2d;
+
+/// Fixed-timestep 2D rigid body stored in Structure-of-Arrays columns via `@derive(ecs.Columns)`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct physics2d.Body2D {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub half_w: f32 = 0.5f32
+	pub half_h: f32 = 0.5f32
+	pub inv_mass: f32 = 1.0f32
+	pub restitution: f32 = 1.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics2d.Bounds2D {
+	pub min_x: f32
+	pub max_x: f32
+	pub min_y: f32
+	pub max_y: f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct physics2d.ContactEvent {
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub nx: f32
+	pub ny: f32
+	pub penetration: f32
+}
+
+pub service Integrate2DKern {
+	fn integrate_axis(mut pos: [f32], vel: [f32], inv_mass: [f32], dt: f32)
+}
+
+pub fn physics2d.integrate_axis_chunk(mut pos: [f32], vel: [f32], inv_mass: [f32], base: u64, dt: f32) {
+	for i in 0..pos.len() {
+		let idx = base + i
+		if inv_mass[idx] > 0.0f32 {
+			pos[i] = pos[i] + vel[idx] * dt
+		}
+	}
+}
+
+pub layer Integrate2DKern.Serial: Integrate2DKern {
+	fn integrate_axis(mut pos: [f32], vel: [f32], inv_mass: [f32], dt: f32) {
+		physics2d.integrate_axis_chunk(mut pos, vel, inv_mass, 0u64, dt)
+	}
+}
+
+pub layer Integrate2DKern.Pool: Integrate2DKern needs { std.tasks.Tasks } {
+	fn integrate_axis(mut pos: [f32], vel: [f32], inv_mass: [f32], dt: f32) {
+		std.tasks.par_for_chunks_mut(mut pos, 256u64) { idx, mut chunk =>
+			physics2d.integrate_axis_chunk(mut chunk, vel, inv_mass, idx * 256u64, dt)
+		}
+	}
+}
+
+pub fn physics2d.integrate_bodies(mut bodies: physics2d.Body2D.Columns, dt: f32, tick: u64) needs { physics2d.Integrate2DKern } {
+	let n = bodies.x.len()
+	if n == 0u64 {
+		return ()
+	}
+	let vx = bodies.vx.view_of()
+	let vy = bodies.vy.view_of()
+	let im = bodies.inv_mass.view_of()
+	physics2d.Integrate2DKern.integrate_axis(mut bodies.x.items.slice_mut(0u64, n), vx, im, dt)
+	physics2d.Integrate2DKern.integrate_axis(mut bodies.y.items.slice_mut(0u64, n), vy, im, dt)
+	bodies.mark_changed(tick)
+}
+
+/// Clamps dynamic bodies against horizontal ceiling/floor bounds and reflects vertical velocity.
+pub fn physics2d.bounce_vertical_bounds(mut bodies: physics2d.Body2D.Columns, min_y: f32, max_y: f32, tick: u64) -> u64 {
+	let hits: u64 = 0u64
+	let n = bodies.x.len()
+	for i in 0..n {
+		if bodies.inv_mass[i] <= 0.0f32 {
+			// Static bodies do not bounce.
+		} else {
+			let lo = min_y + bodies.half_h[i]
+			let hi = max_y - bodies.half_h[i]
+			if bodies.y[i] < lo {
+				bodies.y[i] = lo
+				if bodies.vy[i] < 0.0f32 {
+					bodies.vy[i] = -bodies.vy[i] * bodies.restitution[i]
+					hits += 1u64
+				}
+			} else if bodies.y[i] > hi {
+				bodies.y[i] = hi
+				if bodies.vy[i] > 0.0f32 {
+					bodies.vy[i] = -bodies.vy[i] * bodies.restitution[i]
+					hits += 1u64
+				}
+			}
+		}
+	}
+	if hits > 0u64 {
+		bodies.mark_changed(tick)
+	}
+	hits
+}
+
+/// Clamps dynamic bodies against all four walls of `bounds` and reflects velocities.
+pub fn physics2d.bounce_bounds(mut bodies: physics2d.Body2D.Columns, bounds: physics2d.Bounds2D, tick: u64) -> u64 {
+	let hits = physics2d.bounce_vertical_bounds(mut bodies, bounds.min_y, bounds.max_y, tick)
+	let n = bodies.x.len()
+	for i in 0..n {
+		if bodies.inv_mass[i] > 0.0f32 {
+			let lo = bounds.min_x + bodies.half_w[i]
+			let hi = bounds.max_x - bodies.half_w[i]
+			if bodies.x[i] < lo {
+				bodies.x[i] = lo
+				if bodies.vx[i] < 0.0f32 {
+					bodies.vx[i] = -bodies.vx[i] * bodies.restitution[i]
+					hits += 1u64
+				}
+			} else if bodies.x[i] > hi {
+				bodies.x[i] = hi
+				if bodies.vx[i] > 0.0f32 {
+					bodies.vx[i] = -bodies.vx[i] * bodies.restitution[i]
+					hits += 1u64
+				}
+			}
+		}
+	}
+	if hits > 0u64 {
+		bodies.mark_changed(tick)
+	}
+	hits
+}
+
+/// Deterministic pairwise AABB impulse and separation solver returning generated contact events.
+pub fn physics2d.resolve_aabb_collisions(mut bodies: physics2d.Body2D.Columns, tick: u64) -> Vec<physics2d.ContactEvent> {
+	let events: Vec<physics2d.ContactEvent> = []
+	let n = bodies.x.len()
+	let i: u64 = 0u64
+	while i < n {
+		let j = i + 1u64
+		while j < n {
+			let im_a = bodies.inv_mass[i]
+			let im_b = bodies.inv_mass[j]
+			let im_sum = im_a + im_b
+			if im_sum > 0.0f32 {
+				let dx = bodies.x[j] - bodies.x[i]
+				let dy = bodies.y[j] - bodies.y[i]
+				let ox = (bodies.half_w[i] + bodies.half_w[j]) - (if dx < 0.0f32 { -dx } else { dx })
+				let oy = (bodies.half_h[i] + bodies.half_h[j]) - (if dy < 0.0f32 { -dy } else { dy })
+				if ox > 0.0f32 && oy > 0.0f32 {
+					let nx = 0.0f32
+					let ny = 0.0f32
+					let pen = 0.0f32
+					if ox < oy {
+						nx = if dx < 0.0f32 { -1.0f32 } else { 1.0f32 }
+						pen = ox
+					} else {
+						ny = if dy < 0.0f32 { -1.0f32 } else { 1.0f32 }
+						pen = oy
+					}
+					// Positional separation
+					let corr = pen / im_sum
+					bodies.x[i] = bodies.x[i] - nx * corr * im_a
+					bodies.y[i] = bodies.y[i] - ny * corr * im_a
+					bodies.x[j] = bodies.x[j] + nx * corr * im_b
+					bodies.y[j] = bodies.y[j] + ny * corr * im_b
+
+					// Relative velocity along contact normal
+					let rvx = bodies.vx[j] - bodies.vx[i]
+					let rvy = bodies.vy[j] - bodies.vy[i]
+					let vn = rvx * nx + rvy * ny
+					if vn < 0.0f32 {
+						let e = if bodies.restitution[i] < bodies.restitution[j] { bodies.restitution[i] } else { bodies.restitution[j] }
+						let impulse = -(1.0f32 + e) * vn / im_sum
+						bodies.vx[i] = bodies.vx[i] - impulse * nx * im_a
+						bodies.vy[i] = bodies.vy[i] - impulse * ny * im_a
+						bodies.vx[j] = bodies.vx[j] + impulse * nx * im_b
+						bodies.vy[j] = bodies.vy[j] + impulse * ny * im_b
+					}
+					events.push(physics2d.ContactEvent {
+						a: bodies.entities[i],
+						b: bodies.entities[j],
+						nx: nx,
+						ny: ny,
+						penetration: pen,
+					})
+				}
+			}
+			j += 1u64
+		}
+		i += 1u64
+	}
+	if !events.is_empty() {
+		bodies.mark_changed(tick)
+	}
+	events
+}
+
+/// Broadphase-accelerated 2D AABB solver using `spatial.SpatialGrid2D` for large rigid-body counts.
+pub fn physics2d.resolve_aabb_collisions_broadphase(
+	mut bodies: physics2d.Body2D.Columns,
+	cell_size: f32,
+	tick: u64,
+) -> Vec<physics2d.ContactEvent> {
+	let events: Vec<physics2d.ContactEvent> = []
+	let n = bodies.x.len()
+	if n < 2u64 { return events }
+
+	let grid = spatial.SpatialGrid2D.new(cell_size)
+	for i in 0..n {
+		grid.insert(
+			bodies.entities[i],
+			spatial.Aabb2D.from_center(bodies.x[i], bodies.y[i], bodies.half_w[i], bodies.half_h[i]),
+		)
+	}
+	for i in 0..n {
+		let cands = grid.query(spatial.Aabb2D.from_center(bodies.x[i], bodies.y[i], bodies.half_w[i], bodies.half_h[i]))
+		for c in 0..cands.len() {
+			if bodies.row_of(cands[c]) is .Some(j) {
+				if j > i {
+					let im_a = bodies.inv_mass[i]
+					let im_b = bodies.inv_mass[j]
+					let im_sum = im_a + im_b
+					if im_sum > 0.0f32 {
+						let dx = bodies.x[j] - bodies.x[i]
+						let dy = bodies.y[j] - bodies.y[i]
+						let ox = (bodies.half_w[i] + bodies.half_w[j]) - (if dx < 0.0f32 { -dx } else { dx })
+						let oy = (bodies.half_h[i] + bodies.half_h[j]) - (if dy < 0.0f32 { -dy } else { dy })
+						if ox > 0.0f32 && oy > 0.0f32 {
+							let nx = 0.0f32
+							let ny = 0.0f32
+							let pen = 0.0f32
+							if ox < oy {
+								nx = if dx < 0.0f32 { -1.0f32 } else { 1.0f32 }
+								pen = ox
+							} else {
+								ny = if dy < 0.0f32 { -1.0f32 } else { 1.0f32 }
+								pen = oy
+							}
+							let corr = pen / im_sum
+							bodies.x[i] = bodies.x[i] - nx * corr * im_a
+							bodies.y[i] = bodies.y[i] - ny * corr * im_a
+							bodies.x[j] = bodies.x[j] + nx * corr * im_b
+							bodies.y[j] = bodies.y[j] + ny * corr * im_b
+
+							let rvx = bodies.vx[j] - bodies.vx[i]
+							let rvy = bodies.vy[j] - bodies.vy[i]
+							let vn = rvx * nx + rvy * ny
+							if vn < 0.0f32 {
+								let e = if bodies.restitution[i] < bodies.restitution[j] { bodies.restitution[i] } else { bodies.restitution[j] }
+								let impulse = -(1.0f32 + e) * vn / im_sum
+								bodies.vx[i] = bodies.vx[i] - impulse * nx * im_a
+								bodies.vy[i] = bodies.vy[i] - impulse * ny * im_a
+								bodies.vx[j] = bodies.vx[j] + impulse * nx * im_b
+								bodies.vy[j] = bodies.vy[j] + impulse * ny * im_b
+							}
+							events.push(physics2d.ContactEvent {
+								a: bodies.entities[i],
+								b: bodies.entities[j],
+								nx: nx,
+								ny: ny,
+								penetration: pen,
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+	if !events.is_empty() {
+		bodies.mark_changed(tick)
+	}
+	events
+}
+
+priv fn make_sim_bodies(count: u64) -> physics2d.Body2D.Columns {
+	let es = ecs.Entities.new()
+	let cols = physics2d.Body2D.Columns.with_capacity(count)
+	for i in 0..count {
+		let e = es.spawn()
+		let fi = i.to_f32()
+		cols.insert(
+			e,
+			physics2d.Body2D {
+				x: (fi * 1.3f32) - 5.0f32,
+				y: (fi * 0.7f32) - 3.0f32,
+				vx: if (i & 1u64) == 0u64 { 2.5f32 } else { -2.5f32 },
+				vy: if (i % 3u64) == 0u64 { 1.75f32 } else { -1.25f32 },
+				half_w: 0.4f32,
+				half_h: 0.4f32,
+				inv_mass: 1.0f32,
+				restitution: 1.0f32,
+			},
+			0u64,
+		)
+	}
+	cols
+}
+
+test "physics2d replays bit-identically over 10000 ticks and matches across Serial and Pool" {
+	let a = make_sim_bodies(16u64)
+	let b = a.clone()
+	let dt = 1.0f32 / 120.0f32
+
+	provide { physics2d.Integrate2DKern.Serial } {
+		for t in 1..=10000u64 {
+			physics2d.integrate_bodies(mut a, dt, t)
+			let _ = physics2d.bounce_vertical_bounds(mut a, -10.0f32, 10.0f32, t)
+			let _ = physics2d.resolve_aabb_collisions(mut a, t)
+		}
+	}
+	provide { std.tasks.Tasks.Deterministic } {
+		provide { physics2d.Integrate2DKern.Pool } {
+			for t in 1..=10000u64 {
+				physics2d.integrate_bodies(mut b, dt, t)
+				let _ = physics2d.bounce_vertical_bounds(mut b, -10.0f32, 10.0f32, t)
+				let _ = physics2d.resolve_aabb_collisions(mut b, t)
+			}
+		}
+	}
+	assert(a == b)
+
+	// Also verify PoolTasks on larger 512-body batch
+	let big_s = make_sim_bodies(512u64)
+	let big_p = big_s.clone()
+	provide { physics2d.Integrate2DKern.Serial } {
+		physics2d.integrate_bodies(mut big_s, dt, 1u64)
+	}
+	provide { std.tasks.PoolTasks } {
+		provide { physics2d.Integrate2DKern.Pool } {
+			physics2d.integrate_bodies(mut big_p, dt, 1u64)
+		}
+	}
+	assert(big_s == big_p)
+}
+
+test "physics2d bounce_bounds and broadphase solver reflect all four walls and match pairwise" {
+	let es = ecs.Entities.new()
+	let cols = physics2d.Body2D.Columns.new()
+	let e = es.spawn()
+	cols.insert(e, physics2d.Body2D { x: -11.0f32, y: 11.0f32, vx: -3.0f32, vy: 4.0f32, half_w: 0.5f32, half_h: 0.5f32, inv_mass: 1.0f32, restitution: 1.0f32 }, 0u64)
+	let hits = physics2d.bounce_bounds(mut cols, physics2d.Bounds2D { min_x: -10.0f32, max_x: 10.0f32, min_y: -10.0f32, max_y: 10.0f32 }, 1u64)
+	assert(hits == 2u64)
+	assert(cols.x[0] == -9.5f32 && cols.vx[0] == 3.0f32)
+	assert(cols.y[0] == 9.5f32 && cols.vy[0] == -4.0f32)
+
+	let a = make_sim_bodies(32u64)
+	let b = a.clone()
+	let c1 = physics2d.resolve_aabb_collisions(mut a, 1u64)
+	let c2 = physics2d.resolve_aabb_collisions_broadphase(mut b, 2.0f32, 1u64)
+	assert(c1.len() == c2.len() && a == b)
+}

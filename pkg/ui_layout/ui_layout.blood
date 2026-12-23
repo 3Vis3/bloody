@@ -1,0 +1,390 @@
+namespace ui_layout;
+
+// Flex direction constants
+pub const ui_layout.FLEX_ROW: u32 = 0u32
+pub const ui_layout.FLEX_COL: u32 = 1u32
+
+// Main-axis justification constants
+pub const ui_layout.JUSTIFY_START: u32 = 0u32
+pub const ui_layout.JUSTIFY_CENTER: u32 = 1u32
+pub const ui_layout.JUSTIFY_END: u32 = 2u32
+pub const ui_layout.JUSTIFY_SPACE_BETWEEN: u32 = 3u32
+
+// Cross-axis alignment constants
+pub const ui_layout.ALIGN_START: u32 = 0u32
+pub const ui_layout.ALIGN_CENTER: u32 = 1u32
+pub const ui_layout.ALIGN_END: u32 = 2u32
+pub const ui_layout.ALIGN_STRETCH: u32 = 3u32
+
+/// Flexbox UI node component stored in Structure-of-Arrays columns.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct ui_layout.UiNode {
+	pub dir: u32 = 0u32
+	pub justify: u32 = 0u32
+	pub align: u32 = 0u32
+	pub width: f32 = 0.0f32
+	pub height: f32 = 0.0f32
+	pub flex_grow: f32 = 0.0f32
+	pub gap: f32 = 0.0f32
+	pub pad_l: f32 = 0.0f32
+	pub pad_r: f32 = 0.0f32
+	pub pad_t: f32 = 0.0f32
+	pub pad_b: f32 = 0.0f32
+	pub scroll_x: f32 = 0.0f32
+	pub scroll_y: f32 = 0.0f32
+	pub radius: f32 = 0.0f32
+	pub border_px: f32 = 0.0f32
+	pub bg_r: f32 = 0.0f32
+	pub bg_g: f32 = 0.0f32
+	pub bg_b: f32 = 0.0f32
+	pub bg_a: f32 = 0.0f32
+	pub bd_r: f32 = 0.0f32
+	pub bd_g: f32 = 0.0f32
+	pub bd_b: f32 = 0.0f32
+	pub bd_a: f32 = 0.0f32
+	pub focusable: bool = false
+	pub visible: bool = true
+}
+
+/// Resolved screen-space pixel rectangle emitted by the two-pass Flexbox solver.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct ui_layout.UiRect {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub w: f32 = 0.0f32
+	pub h: f32 = 0.0f32
+}
+
+@derive(Copy)
+priv struct ui_layout.MeasuredSize {
+	pub w: f32
+	pub h: f32
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+	if a > b { a } else { b }
+}
+
+priv fn visible_children_of(
+	nodes: ui_layout.UiNode.Columns,
+	children: ecs.Relation<ecs.ChildOf>,
+	parent: ecs.Entity,
+) -> Vec<ecs.Entity> {
+	let raw = children.subjects_of(parent)
+	let out: Vec<ecs.Entity> = []
+	for i in 0..raw.len() {
+		let kid = raw[i]
+		if nodes.get(kid) is .Some(kn) {
+			if kn.visible {
+				out.push(kid)
+			}
+		}
+	}
+	out
+}
+
+/// Pass 1: Bottom-up intrinsic size measurement for the subtree rooted at `e`.
+priv fn measure_node(
+	nodes: ui_layout.UiNode.Columns,
+	children: ecs.Relation<ecs.ChildOf>,
+	e: ecs.Entity,
+	depth: u32,
+	mut measured: Map<ecs.Entity, ui_layout.MeasuredSize>,
+) -> ui_layout.MeasuredSize {
+	if depth >= 64u32 {
+		return ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+	}
+	if measured.lookup(e) is .Some(cached) {
+		return cached
+	}
+	let .Some(node) = nodes.get(e) else {
+		return ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+	}
+	if !node.visible {
+		return ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+	}
+
+	let kids = visible_children_of(nodes, children, e)
+	let is_row = node.dir == ui_layout.FLEX_ROW
+	let content_w = 0.0f32
+	let content_h = 0.0f32
+	let n_kids = kids.len()
+	for i in 0..n_kids {
+		let ks = measure_node(nodes, children, kids[i], depth + 1u32, mut measured)
+		if is_row {
+			content_w = content_w + ks.w
+			content_h = max_f32(content_h, ks.h)
+		} else {
+			content_w = max_f32(content_w, ks.w)
+			content_h = content_h + ks.h
+		}
+	}
+	if n_kids > 1u64 {
+		let total_gap = node.gap * (n_kids - 1u64).to_f32()
+		if is_row {
+			content_w = content_w + total_gap
+		} else {
+			content_h = content_h + total_gap
+		}
+	}
+
+	let mw = if node.width > 0.0f32 { node.width } else { content_w + node.pad_l + node.pad_r }
+	let mh = if node.height > 0.0f32 { node.height } else { content_h + node.pad_t + node.pad_b }
+	let res = ui_layout.MeasuredSize { w: mw, h: mh }
+	measured.insert(e, res)
+	res
+}
+
+/// Pass 2: Top-down Flexbox placement with padding, gap, flex_grow, justify, align, and scroll offsets.
+priv fn place_node(
+	nodes: ui_layout.UiNode.Columns,
+	children: ecs.Relation<ecs.ChildOf>,
+	measured: Map<ecs.Entity, ui_layout.MeasuredSize>,
+	e: ecs.Entity,
+	rx: f32,
+	ry: f32,
+	rw: f32,
+	rh: f32,
+	depth: u32,
+	mut rects: ui_layout.UiRect.Columns,
+) {
+	if depth >= 64u32 {
+		return ()
+	}
+	let .Some(node) = nodes.get(e) else {
+		return ()
+	}
+	if !node.visible {
+		return ()
+	}
+
+	rects.insert(e, ui_layout.UiRect { x: rx, y: ry, w: rw, h: rh }, 1u64)
+
+	let kids = visible_children_of(nodes, children, e)
+	let n_kids = kids.len()
+	if n_kids == 0u64 {
+		return ()
+	}
+
+	let is_row = node.dir == ui_layout.FLEX_ROW
+	let inner_x = rx + node.pad_l - node.scroll_x
+	let inner_y = ry + node.pad_t - node.scroll_y
+	let inner_w = max_f32(0.0f32, rw - node.pad_l - node.pad_r)
+	let inner_h = max_f32(0.0f32, rh - node.pad_t - node.pad_b)
+
+	let main_avail = if is_row { inner_w } else { inner_h }
+	let cross_avail = if is_row { inner_h } else { inner_w }
+	let total_gap = if n_kids > 1u64 { node.gap * (n_kids - 1u64).to_f32() } else { 0.0f32 }
+
+	let base_mains: Vec<f32> = Vec.with_capacity<f32>(n_kids)
+	let grows: Vec<f32> = Vec.with_capacity<f32>(n_kids)
+	let total_base = 0.0f32
+	let total_grow = 0.0f32
+
+	for i in 0..n_kids {
+		let kid = kids[i]
+		let .Some(kn) = nodes.get(kid) else {
+			base_mains.push(0.0f32)
+			grows.push(0.0f32)
+			return ()
+		}
+		let ms = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+		let explicit_main = if is_row { kn.width } else { kn.height }
+		let meas_main = if is_row { ms.w } else { ms.h }
+		let grow = max_f32(0.0f32, kn.flex_grow)
+		let base_m = if explicit_main > 0.0f32 {
+			explicit_main
+		} else if grow > 0.0f32 {
+			0.0f32
+		} else {
+			meas_main
+		}
+		base_mains.push(base_m)
+		grows.push(grow)
+		total_base = total_base + base_m
+		total_grow = total_grow + grow
+	}
+
+	let extra_main = max_f32(0.0f32, main_avail - total_base - total_gap)
+	let final_mains: Vec<f32> = Vec.with_capacity<f32>(n_kids)
+	let used_main = total_gap
+	for i in 0..n_kids {
+		let fm = if total_grow > 0.0f32 && grows[i] > 0.0f32 {
+			base_mains[i] + extra_main * (grows[i] / total_grow)
+		} else {
+			base_mains[i]
+		}
+		final_mains.push(fm)
+		used_main = used_main + fm
+	}
+
+	let free_main = max_f32(0.0f32, main_avail - used_main)
+	let cursor = 0.0f32
+	let step_gap = node.gap
+	if node.justify == ui_layout.JUSTIFY_CENTER {
+		cursor = free_main * 0.5f32
+	} else if node.justify == ui_layout.JUSTIFY_END {
+		cursor = free_main
+	} else if node.justify == ui_layout.JUSTIFY_SPACE_BETWEEN {
+		if n_kids > 1u64 {
+			step_gap = node.gap + free_main / (n_kids - 1u64).to_f32()
+		}
+	}
+
+	for i in 0..n_kids {
+		let kid = kids[i]
+		let .Some(kn) = nodes.get(kid) else {
+			return ()
+		}
+		let ms = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+		let explicit_cross = if is_row { kn.height } else { kn.width }
+		let meas_cross = if is_row { ms.h } else { ms.w }
+		let child_cross = if node.align == ui_layout.ALIGN_STRETCH && explicit_cross <= 0.0f32 {
+			cross_avail
+		} else {
+			meas_cross
+		}
+		let cross_off = if node.align == ui_layout.ALIGN_CENTER {
+			(cross_avail - child_cross) * 0.5f32
+		} else if node.align == ui_layout.ALIGN_END {
+			cross_avail - child_cross
+		} else {
+			0.0f32
+		}
+
+		let cm = final_mains[i]
+		let cx = if is_row { inner_x + cursor } else { inner_x + cross_off }
+		let cy = if is_row { inner_y + cross_off } else { inner_y + cursor }
+		let cw = if is_row { cm } else { child_cross }
+		let ch = if is_row { child_cross } else { cm }
+
+		place_node(nodes, children, measured, kid, cx, cy, cw, ch, depth + 1u32, mut rects)
+		cursor = cursor + cm + step_gap
+	}
+}
+
+/// Two-pass Flexbox layout solver producing resolved screen-space `UiRect` columns in paint order.
+pub fn ui_layout.compute_layout(
+	nodes: ui_layout.UiNode.Columns,
+	children: ecs.Relation<ecs.ChildOf>,
+	root: ecs.Entity,
+	view_w: f32,
+	view_h: f32,
+) -> ui_layout.UiRect.Columns {
+	let rects = ui_layout.UiRect.Columns.with_capacity(nodes.len())
+	let .Some(root_node) = nodes.get(root) else {
+		return rects
+	}
+	if !root_node.visible {
+		return rects
+	}
+
+	let measured = Map.new<ecs.Entity, ui_layout.MeasuredSize>()
+	let _ = measure_node(nodes, children, root, 0u32, mut measured)
+
+	let root_w = if root_node.width > 0.0f32 { root_node.width } else { view_w }
+	let root_h = if root_node.height > 0.0f32 { root_node.height } else { view_h }
+	place_node(nodes, children, measured, root, 0.0f32, 0.0f32, root_w, root_h, 0u32, mut rects)
+	rects
+}
+
+/// Top-most hit test over computed UI rectangles (children take precedence over parents).
+pub fn ui_layout.hit_test(
+	rects: ui_layout.UiRect.Columns,
+	nodes: ui_layout.UiNode.Columns,
+	px: f32,
+	py: f32,
+) -> Option<ecs.Entity> {
+	let n = rects.len()
+	if n == 0u64 {
+		return .None
+	}
+	let i = n
+	while i > 0u64 {
+		i -= 1u64
+		let e = rects.entities[i]
+		if nodes.get(e) is .Some(node) {
+			if node.visible {
+				let rx = rects.x[i]
+				let ry = rects.y[i]
+				let rw = rects.w[i]
+				let rh = rects.h[i]
+				if px >= rx && px <= rx + rw && py >= ry && py <= ry + rh {
+					return .Some(e)
+				}
+			}
+		}
+	}
+	.None
+}
+
+/// Cycles focus forward (`dir >= 0`) or backward (`dir < 0`) across visible focusable UI nodes.
+pub fn ui_layout.next_focus(
+	nodes: ui_layout.UiNode.Columns,
+	current: Option<ecs.Entity>,
+	dir: i32,
+) -> Option<ecs.Entity> {
+	let focusables: Vec<ecs.Entity> = []
+	for i in 0..nodes.len() {
+		if nodes.visible[i] && nodes.focusable[i] {
+			focusables.push(nodes.entities[i])
+		}
+	}
+	let n = focusables.len()
+	if n == 0u64 {
+		return .None
+	}
+	if current is .Some(cur) {
+		for i in 0..n {
+			if focusables[i] == cur {
+				let next_idx = if dir >= 0i32 {
+					(i + 1u64) % n
+				} else {
+					(i + n - 1u64) % n
+				}
+				return .Some(focusables[next_idx])
+			}
+		}
+	}
+	if dir >= 0i32 {
+		.Some(focusables[0])
+	} else {
+		.Some(focusables[n - 1u64])
+	}
+}
+
+/// Emits crisp rounded panels for every visible computed UI node into `RenderWorld`.
+pub fn ui_layout.emit_ui_quads(
+	nodes: ui_layout.UiNode.Columns,
+	rects: ui_layout.UiRect.Columns,
+	mut rw: render.RenderWorld,
+	view_w: f32,
+	view_h: f32,
+) {
+	for i in 0..rects.len() {
+		let e = rects.entities[i]
+		if nodes.get(e) is .Some(node) {
+			if node.visible && rects.w[i] > 0.0f32 && rects.h[i] > 0.0f32 {
+				let has_bg = node.bg_a > 0.001f32
+				let has_bd = node.border_px > 0.01f32 && node.bd_a > 0.001f32
+				if has_bg || has_bd {
+					let bg = render.Color.rgba(node.bg_r, node.bg_g, node.bg_b, node.bg_a)
+					let bd = render.Color.rgba(node.bd_r, node.bd_g, node.bd_b, node.bd_a)
+					render.push_rounded_panel_px(
+						mut rw,
+						rects.x[i],
+						rects.y[i],
+						rects.w[i],
+						rects.h[i],
+						node.radius,
+						node.border_px,
+						bg,
+						bd,
+						view_w,
+						view_h,
+					)
+				}
+			}
+		}
+	}
+}

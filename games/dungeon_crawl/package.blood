@@ -1,0 +1,17 @@
+Package {
+	name: "dungeon_crawl"
+	entry: "dungeon_crawl.main"
+	caps: [.Fs, .Stdio, .Env]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "render" }
+		Dep { name: "physics2d" }
+		Dep { name: "gpu_api" }
+		Dep { name: "gpu_native", allow_ffi: true }
+		Dep { name: "agent" }
+		Dep { name: "audio_api" }
+		Dep { name: "assets" }
+		Dep { name: "input" }
+	]
+}

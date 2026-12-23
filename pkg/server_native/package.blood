@@ -1,0 +1,11 @@
+Package {
+	name: "server_native"
+	caps: []
+	test_caps: [.Scheduler, .Net]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "net" }
+		Dep { name: "agent" }
+	]
+}

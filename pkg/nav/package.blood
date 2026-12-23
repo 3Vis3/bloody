@@ -1,0 +1,9 @@
+Package {
+	name: "nav"
+	caps: []
+	test_caps: [.Scheduler]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+	]
+}

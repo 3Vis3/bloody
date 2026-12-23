@@ -1,0 +1,7 @@
+Package {
+	name: "gpu_api"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+	]
+}

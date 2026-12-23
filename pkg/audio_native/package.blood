@@ -1,0 +1,19 @@
+Package {
+	name: "audio_native"
+	deps: [
+		Dep { name: "audio_api" }
+	]
+	ffi: Ffi {
+		symbols: ["ban_*"]
+		linux: Link {
+			c_sources: ["csrc/audio_native_shim.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+			libs: ["asound", "pthread", "m"]
+		}
+		macos: Link {
+			c_sources: ["csrc/audio_native_shim.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+			libs: ["pthread", "m"]
+		}
+	}
+}

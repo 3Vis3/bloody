@@ -1,0 +1,76 @@
+namespace inspect_cli;
+
+/// Formats a standalone JSON-RPC 2.0 request line for piping to any game running `pkg/agent_native`.
+pub fn inspect_cli.build_request(cmd: str, arg1: str) -> Option<str> {
+	if cmd == "schema" {
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.schema" }))
+	} else if cmd == "entities" {
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.entities" }))
+	} else if cmd == "snapshot" {
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.snapshot" }))
+	} else if cmd == "spawn" {
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.spawn" }))
+	} else if cmd == "step" {
+		let n = if arg1.is_empty() { 1u64 } else { std.num.parse_u64(arg1) catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 } }
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "sim.step", params_json: "{\"ticks\":${n}}" }))
+	} else if cmd == "undo" {
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.undo" }))
+	} else if cmd == "redo" {
+		.Some(std.json.encode(agent.RpcRequest { id: 1u64, method: "world.redo" }))
+	} else {
+		.None
+	}
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+	let args = std.os.args()
+	if args.is_empty() {
+		std.sys.Stdio.write_out("usage: inspect_cli <schema|entities|snapshot|spawn|step [N]|undo|redo|inspect-trace <path>>\n")?
+		return 0u8
+	}
+	let cmd = args[0]
+	let arg1 = if args.len() > 1u64 { args[1] } else { "" }
+	if cmd == "inspect-trace" && !arg1.is_empty() {
+		let text = std.sys.Fs.read_text(arg1) catch {
+			std.sys.IoError { .. } => {
+				std.sys.Stdio.write_out("error: could not read ${arg1}\n")?
+				return 1u8
+			}
+			std.Malformed { .. } => {
+				std.sys.Stdio.write_out("error: non-utf8 trace ${arg1}\n")?
+				return 1u8
+			}
+		}
+		let trace = std.json.decode<agent.TraceFile>(text) catch {
+			std.json.Bad { .. } => {
+				std.sys.Stdio.write_out("error: invalid TraceFile JSON\n")?
+				return 1u8
+			}
+		}
+		std.sys.Stdio.write_out("trace ok: seed=${trace.seed} ticks=${trace.ticks} inputs=${trace.inputs.frames.len()}\n")?
+		return 0u8
+	}
+	match inspect_cli.build_request(cmd, arg1) {
+		.Some(line) => {
+			std.sys.Stdio.write_out("${line}\n")?
+			0u8
+		}
+		.None => {
+			std.sys.Stdio.write_out("error: unknown command '${cmd}'\n")?
+			1u8
+		}
+	}
+}
+
+pub fn inspect_cli.main() -> u8 {
+	provide { std.sys.Host } {
+		run_cli() catch { std.sys.IoError { .. } => 1u8 }
+	}
+}
+
+test "inspect_cli builds valid JSON-RPC requests" {
+	let .Some(s) = inspect_cli.build_request("step", "12") else { assert(false); return () }
+	let req = std.json.decode<agent.RpcRequest>(s)?
+	assert(req.method == "sim.step")
+	assert(req.params_json.contains("12"))
+}

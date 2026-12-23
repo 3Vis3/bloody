@@ -1,0 +1,10 @@
+Package {
+	name: "agent"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "input" }
+		Dep { name: "assets" }
+	]
+}

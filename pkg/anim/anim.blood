@@ -1,0 +1,641 @@
+namespace anim;
+
+/// Unit quaternion representing a 3D rotation `(x, y, z, w)`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.Quat {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub z: f32 = 0.0f32
+	pub w: f32 = 1.0f32
+}
+
+pub fn anim.Quat.new(x: f32, y: f32, z: f32, w: f32) -> anim.Quat {
+	anim.Quat { x: x, y: y, z: z, w: w }
+}
+
+pub fn anim.Quat.identity() -> anim.Quat {
+	anim.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+}
+
+pub fn anim.Quat.dot(a: anim.Quat, b: anim.Quat) -> f32 {
+	a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+pub fn anim.Quat.normalize(q: anim.Quat) -> anim.Quat {
+	let len = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+	if len <= 0.000001f32 {
+		anim.Quat.identity()
+	} else {
+		let inv = 1.0f32 / len
+		anim.Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+	}
+}
+
+pub fn anim.Quat.conjugate(q: anim.Quat) -> anim.Quat {
+	anim.Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+pub fn anim.Quat.from_axis_angle(axis: spatial.Vec3, angle_rad: f32) -> anim.Quat {
+	let l = axis.len()
+	if l <= 0.000001f32 {
+		return anim.Quat.identity()
+	}
+	let n = axis.scale(1.0f32 / l)
+	let half = angle_rad * 0.5f32
+	let s = std.f32.sin(half)
+	let c = std.f32.cos(half)
+	anim.Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }.normalize()
+}
+
+pub fn anim.Quat.from_to_rotation(from: spatial.Vec3, to: spatial.Vec3) -> anim.Quat {
+	let a = from.normalize()
+	let b = to.normalize()
+	if a.len_sq() <= 0.000001f32 || b.len_sq() <= 0.000001f32 {
+		return anim.Quat.identity()
+	}
+	let d = std.f32.clamp(a.dot(b), -1.0f32, 1.0f32)
+	if d > 0.999999f32 {
+		return anim.Quat.identity()
+	}
+	if d < -0.999999f32 {
+		let ortho = spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32).cross(a)
+		let axis = if ortho.len_sq() <= 0.000001f32 {
+			spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32).cross(a).normalize()
+		} else {
+			ortho.normalize()
+		}
+		return anim.Quat { x: axis.x, y: axis.y, z: axis.z, w: 0.0f32 }
+	}
+	let c = a.cross(b)
+	anim.Quat { x: c.x, y: c.y, z: c.z, w: 1.0f32 + d }.normalize()
+}
+
+pub fn anim.Quat.mul(a: anim.Quat, b: anim.Quat) -> anim.Quat {
+	anim.Quat {
+		x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+		y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+		z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+		w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+	}
+}
+
+pub fn anim.Quat.slerp(a: anim.Quat, b: anim.Quat, t: f32) -> anim.Quat {
+	let u = std.f32.clamp(t, 0.0f32, 1.0f32)
+	let qa = a.normalize()
+	let qb = b.normalize()
+	let d = qa.dot(qb)
+	if d < 0.0f32 {
+		qb = anim.Quat { x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
+		d = -d
+	}
+	if d > 0.9995f32 {
+		return anim.Quat {
+			x: qa.x + (qb.x - qa.x) * u,
+			y: qa.y + (qb.y - qa.y) * u,
+			z: qa.z + (qb.z - qa.z) * u,
+			w: qa.w + (qb.w - qa.w) * u,
+		}.normalize()
+	}
+	let theta = std.f32.acos(std.f32.clamp(d, -1.0f32, 1.0f32))
+	let sin_t = std.f32.sin(theta)
+	let w0 = std.f32.sin((1.0f32 - u) * theta) / sin_t
+	let w1 = std.f32.sin(u * theta) / sin_t
+	anim.Quat {
+		x: qa.x * w0 + qb.x * w1,
+		y: qa.y * w0 + qb.y * w1,
+		z: qa.z * w0 + qb.z * w1,
+		w: qa.w * w0 + qb.w * w1,
+	}.normalize()
+}
+
+pub fn anim.Quat.rotate_vec3(q: anim.Quat, v: spatial.Vec3) -> spatial.Vec3 {
+	let u = q.normalize()
+	let qv = spatial.Vec3.new(u.x, u.y, u.z)
+	let t = qv.cross(v).scale(2.0f32)
+	v.add(t.scale(u.w)).add(qv.cross(t))
+}
+
+/// Converts a quaternion to a column-major `spatial.Mat4`.
+pub fn anim.Quat.to_mat4(q: anim.Quat) -> spatial.Mat4 {
+	let u = q.normalize()
+	let xx = u.x * u.x
+	let yy = u.y * u.y
+	let zz = u.z * u.z
+	let xy = u.x * u.y
+	let xz = u.x * u.z
+	let yz = u.y * u.z
+	let wx = u.w * u.x
+	let wy = u.w * u.y
+	let wz = u.w * u.z
+	spatial.Mat4 {
+		m: [
+			1.0f32 - 2.0f32 * (yy + zz),
+			2.0f32 * (xy + wz),
+			2.0f32 * (xz - wy),
+			0.0f32,
+			2.0f32 * (xy - wz),
+			1.0f32 - 2.0f32 * (xx + zz),
+			2.0f32 * (yz + wx),
+			0.0f32,
+			2.0f32 * (xz + wy),
+			2.0f32 * (yz - wx),
+			1.0f32 - 2.0f32 * (xx + yy),
+			0.0f32,
+			0.0f32,
+			0.0f32,
+			0.0f32,
+			1.0f32,
+		],
+	}
+}
+
+/// Local TRS joint transform.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.BoneTransform {
+	pub pos: spatial.Vec3
+	pub rot: anim.Quat
+	pub scale: spatial.Vec3
+}
+
+pub fn anim.BoneTransform.identity() -> anim.BoneTransform {
+	anim.BoneTransform {
+		pos: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		rot: anim.Quat.identity(),
+		scale: spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+	}
+}
+
+pub fn anim.BoneTransform.to_mat4(t: anim.BoneTransform) -> spatial.Mat4 {
+	let tr = spatial.Mat4.translation(t.pos)
+	let rot = t.rot.to_mat4()
+	let sc = spatial.Mat4.scale(t.scale)
+	tr.mul(rot).mul(sc)
+}
+
+pub fn anim.lerp_pose(a: anim.BoneTransform, b: anim.BoneTransform, weight: f32) -> anim.BoneTransform {
+	let w = std.f32.clamp(weight, 0.0f32, 1.0f32)
+	anim.BoneTransform {
+		pos: spatial.Vec3.new(
+			std.f32.lerp(a.pos.x, b.pos.x, w),
+			std.f32.lerp(a.pos.y, b.pos.y, w),
+			std.f32.lerp(a.pos.z, b.pos.z, w),
+		),
+		rot: a.rot.slerp(b.rot, w),
+		scale: spatial.Vec3.new(
+			std.f32.lerp(a.scale.x, b.scale.x, w),
+			std.f32.lerp(a.scale.y, b.scale.y, w),
+			std.f32.lerp(a.scale.z, b.scale.z, w),
+		),
+	}
+}
+
+/// Hierarchical skeleton asset with rest poses and inverse bind matrices.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct anim.SkeletonAsset {
+	pub names: Vec<str>
+	pub parents: Vec<i32>
+	pub rest_poses: Vec<anim.BoneTransform>
+	pub inv_bind: Vec<spatial.Mat4>
+}
+
+pub fn anim.SkeletonAsset.new() -> anim.SkeletonAsset {
+	anim.SkeletonAsset { names: [], parents: [], rest_poses: [], inv_bind: [] }
+}
+
+pub fn anim.SkeletonAsset.bone_count(s: anim.SkeletonAsset) -> u64 {
+	s.rest_poses.len()
+}
+
+pub fn anim.SkeletonAsset.add_bone(
+	mut s: anim.SkeletonAsset,
+	name: str,
+	parent: i32,
+	rest: anim.BoneTransform,
+	inv_bind: spatial.Mat4,
+) -> u32 {
+	let idx = s.names.len().to_u32()
+	s.names.push(name.clone())
+	s.parents.push(parent)
+	s.rest_poses.push(rest)
+	s.inv_bind.push(inv_bind)
+	idx
+}
+
+/// Single keyframe sample along a bone animation track.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.Keyframe {
+	pub time: f32
+	pub transform: anim.BoneTransform
+}
+
+/// Sorted keyframes targeting one bone index.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.BoneTrack {
+	pub bone_index: u32
+	pub keyframes: Vec<anim.Keyframe>
+}
+
+/// Keyframed skeletal animation clip.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.AnimClip {
+	pub name: str
+	pub duration: f32
+	pub looping: bool = true
+	pub tracks: Vec<anim.BoneTrack>
+}
+
+priv fn sample_bone_track(track: anim.BoneTrack, t: f32, fallback: anim.BoneTransform) -> anim.BoneTransform {
+	let n = track.keyframes.len()
+	if n == 0u64 {
+		return fallback
+	}
+	if n == 1u64 || t <= track.keyframes[0].time {
+		return track.keyframes[0].transform
+	}
+	let last = n - 1u64
+	if t >= track.keyframes[last].time {
+		return track.keyframes[last].transform
+	}
+	for i in 0..last {
+		let k0 = track.keyframes[i]
+		let k1 = track.keyframes[i + 1u64]
+		if t >= k0.time && t <= k1.time {
+			let span = k1.time - k0.time
+			let alpha = if span <= 0.000001f32 { 0.0f32 } else { (t - k0.time) / span }
+			return anim.lerp_pose(k0.transform, k1.transform, alpha)
+		}
+	}
+	track.keyframes[last].transform
+}
+
+/// Samples an animation clip onto a skeleton rest pose at `time_sec`.
+pub fn anim.sample_clip(clip: anim.AnimClip, skel: anim.SkeletonAsset, time_sec: f32) -> Vec<anim.BoneTransform> {
+	let t = if clip.duration <= 0.0f32 {
+		0.0f32
+	} else if clip.looping {
+		std.f32.rem_euclid(time_sec, clip.duration)
+	} else {
+		std.f32.clamp(time_sec, 0.0f32, clip.duration)
+	}
+	let out = skel.rest_poses.clone()
+	let bone_count = out.len()
+	for i in 0..clip.tracks.len() {
+		let tr = clip.tracks[i]
+		let bi = tr.bone_index.to_u64()
+		if bi < bone_count {
+			out[bi] = sample_bone_track(tr, t, out[bi])
+		}
+	}
+	out
+}
+
+/// Blends two local poses uniformly by `weight` in `[0, 1]`.
+pub fn anim.blend_poses(a: [anim.BoneTransform], b: [anim.BoneTransform], weight: f32) -> Vec<anim.BoneTransform> {
+	let n = if a.len() < b.len() { a.len() } else { b.len() }
+	let out = Vec.with_capacity<anim.BoneTransform>(n)
+	for i in 0..n {
+		out.push(anim.lerp_pose(a[i], b[i], weight))
+	}
+	out
+}
+
+/// Blends an overlay pose onto a base pose using per-bone mask weights.
+pub fn anim.blend_masked(
+	base: [anim.BoneTransform],
+	overlay: [anim.BoneTransform],
+	bone_weights: [f32],
+) -> Vec<anim.BoneTransform> {
+	let n = base.len()
+	let out = Vec.with_capacity<anim.BoneTransform>(n)
+	for i in 0..n {
+		if i < overlay.len() && i < bone_weights.len() {
+			out.push(anim.lerp_pose(base[i], overlay[i], bone_weights[i]))
+		} else {
+			out.push(base[i])
+		}
+	}
+	out
+}
+
+/// Named animation state mapped to a clip index.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.AnimState {
+	pub name: str
+	pub clip_index: u32
+	pub speed: f32 = 1.0f32
+}
+
+/// Data-driven animation state machine with timed crossfade transitions.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.AnimStateMachine {
+	pub states: Vec<anim.AnimState>
+	pub current_state: u32 = 0u32
+	pub prev_state: u32 = 0u32
+	pub current_time: f32 = 0.0f32
+	pub prev_time: f32 = 0.0f32
+	pub transition_elapsed: f32 = 0.0f32
+	pub transition_duration: f32 = 0.0f32
+	pub in_transition: bool = false
+}
+
+pub fn anim.AnimStateMachine.new() -> anim.AnimStateMachine {
+	anim.AnimStateMachine { states: [] }
+}
+
+pub fn anim.AnimStateMachine.add_state(
+	mut sm: anim.AnimStateMachine,
+	name: str,
+	clip_index: u32,
+	speed: f32,
+) -> u32 {
+	let id = sm.states.len().to_u32()
+	sm.states.push(anim.AnimState { name: name.clone(), clip_index: clip_index, speed: speed })
+	id
+}
+
+pub fn anim.AnimStateMachine.transition_to(
+	mut sm: anim.AnimStateMachine,
+	state_name: str,
+	duration: f32,
+) -> bool {
+	for i in 0..sm.states.len() {
+		if sm.states[i].name == state_name {
+			let next_id = i.to_u32()
+			if next_id == sm.current_state && !sm.in_transition {
+				return true
+			}
+			sm.prev_state = sm.current_state
+			sm.prev_time = sm.current_time
+			sm.current_state = next_id
+			sm.current_time = 0.0f32
+			sm.transition_elapsed = 0.0f32
+			sm.transition_duration = if duration > 0.0f32 { duration } else { 0.0f32 }
+			sm.in_transition = sm.transition_duration > 0.0f32
+			return true
+		}
+	}
+	false
+}
+
+pub fn anim.AnimStateMachine.blend_weight(sm: anim.AnimStateMachine) -> f32 {
+	if !sm.in_transition || sm.transition_duration <= 0.000001f32 {
+		1.0f32
+	} else {
+		std.f32.clamp(sm.transition_elapsed / sm.transition_duration, 0.0f32, 1.0f32)
+	}
+}
+
+/// Steps the state machine by `dt` seconds and returns the blended local bone pose.
+pub fn anim.step_state_machine(
+	mut sm: anim.AnimStateMachine,
+	clips: [anim.AnimClip],
+	skel: anim.SkeletonAsset,
+	dt: f32,
+) -> Vec<anim.BoneTransform> {
+	let step = if dt > 0.0f32 { dt } else { 0.0f32 }
+	let cur_idx = sm.current_state.to_u64()
+	if cur_idx >= sm.states.len() {
+		return skel.rest_poses.clone()
+	}
+	let cur_state = sm.states[cur_idx]
+	sm.current_time = sm.current_time + step * cur_state.speed
+	let cur_clip_i = cur_state.clip_index.to_u64()
+	let cur_pose = if cur_clip_i < clips.len() {
+		anim.sample_clip(clips[cur_clip_i], skel, sm.current_time)
+	} else {
+		skel.rest_poses.clone()
+	}
+
+	if !sm.in_transition {
+		return cur_pose
+	}
+
+	let prev_idx = sm.prev_state.to_u64()
+	if prev_idx >= sm.states.len() {
+		sm.in_transition = false
+		return cur_pose
+	}
+	let prev_state = sm.states[prev_idx]
+	sm.prev_time = sm.prev_time + step * prev_state.speed
+	sm.transition_elapsed = sm.transition_elapsed + step
+
+	if sm.transition_duration <= 0.000001f32 || sm.transition_elapsed >= sm.transition_duration {
+		sm.in_transition = false
+		sm.transition_elapsed = sm.transition_duration
+		return cur_pose
+	}
+
+	let prev_clip_i = prev_state.clip_index.to_u64()
+	let prev_pose = if prev_clip_i < clips.len() {
+		anim.sample_clip(clips[prev_clip_i], skel, sm.prev_time)
+	} else {
+		skel.rest_poses.clone()
+	}
+	let w = std.f32.clamp(sm.transition_elapsed / sm.transition_duration, 0.0f32, 1.0f32)
+	anim.blend_poses(prev_pose.view_of(), cur_pose.view_of(), w)
+}
+
+/// Result of an analytic law-of-cosines Two-Bone IK solve.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.TwoBoneIkResult {
+	pub root_pos: spatial.Vec3
+	pub mid_pos: spatial.Vec3
+	pub tip_pos: spatial.Vec3
+	pub root_delta_rot: anim.Quat
+	pub mid_delta_rot: anim.Quat
+	pub reached: bool
+}
+
+/// Analytic law-of-cosines Two-Bone IK solver with pole-vector bend plane control.
+pub fn anim.solve_two_bone_ik(
+	root: spatial.Vec3,
+	mid: spatial.Vec3,
+	tip: spatial.Vec3,
+	target: spatial.Vec3,
+	pole: spatial.Vec3,
+) -> anim.TwoBoneIkResult {
+	let upper = mid.sub(root)
+	let lower = tip.sub(mid)
+	let l1 = upper.len()
+	let l2 = lower.len()
+	if l1 <= 0.000001f32 || l2 <= 0.000001f32 {
+		return anim.TwoBoneIkResult {
+			root_pos: root,
+			mid_pos: mid,
+			tip_pos: tip,
+			root_delta_rot: anim.Quat.identity(),
+			mid_delta_rot: anim.Quat.identity(),
+			reached: false,
+		}
+	}
+
+	let to_target = target.sub(root)
+	let raw_dist = to_target.len()
+	let min_reach = std.f32.abs(l1 - l2) + 0.00001f32
+	let max_reach = l1 + l2 - 0.00001f32
+	let reached = raw_dist >= min_reach && raw_dist <= max_reach
+	let dist = if min_reach <= max_reach {
+		std.f32.clamp(raw_dist, min_reach, max_reach)
+	} else {
+		max_reach
+	}
+
+	let dir = if raw_dist > 0.000001f32 {
+		to_target.scale(1.0f32 / raw_dist)
+	} else {
+		upper.normalize()
+	}
+
+	let cos_a = std.f32.clamp((l1 * l1 + dist * dist - l2 * l2) / (2.0f32 * l1 * dist), -1.0f32, 1.0f32)
+	let sin_a = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - cos_a * cos_a))
+
+	let to_pole = pole.sub(root)
+	let pole_proj = to_pole.sub(dir.scale(to_pole.dot(dir)))
+	let bend_dir = if pole_proj.len_sq() > 0.000001f32 {
+		pole_proj.normalize()
+	} else {
+		let cur_proj = upper.sub(dir.scale(upper.dot(dir)))
+		if cur_proj.len_sq() > 0.000001f32 {
+			cur_proj.normalize()
+		} else {
+			let fallback = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32).cross(dir)
+			if fallback.len_sq() > 0.000001f32 {
+				fallback.normalize()
+			} else {
+				spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32).cross(dir).normalize()
+			}
+		}
+	}
+
+	let solved_mid = root.add(dir.scale(l1 * cos_a)).add(bend_dir.scale(l1 * sin_a))
+	let solved_tip = root.add(dir.scale(dist))
+
+	let new_upper = solved_mid.sub(root)
+	let new_lower = solved_tip.sub(solved_mid)
+	let root_delta = anim.Quat.from_to_rotation(upper, new_upper)
+	let rotated_lower = root_delta.rotate_vec3(lower)
+	let mid_delta = anim.Quat.from_to_rotation(rotated_lower, new_lower)
+
+	anim.TwoBoneIkResult {
+		root_pos: root,
+		mid_pos: solved_mid,
+		tip_pos: solved_tip,
+		root_delta_rot: root_delta,
+		mid_delta_rot: mid_delta,
+		reached: reached,
+	}
+}
+
+/// Columnar ECS animation playback component supporting 2-clip blending.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct anim.AnimPlayer {
+	pub clip_a: u32 = 0u32
+	pub clip_b: u32 = 0u32
+	pub time_a: f32 = 0.0f32
+	pub time_b: f32 = 0.0f32
+	pub blend: f32 = 0.0f32
+	pub speed: f32 = 1.0f32
+	pub playing: bool = true
+}
+
+/// Advances all active `AnimPlayer` rows by `dt * speed`.
+pub fn anim.step_anim_players(mut players: anim.AnimPlayer.Columns, dt: f32, tick: u64) {
+	let n = players.len()
+	let changed = false
+	for i in 0..n {
+		if players.playing[i] {
+			let step = dt * players.speed[i]
+			players.time_a[i] = players.time_a[i] + step
+			players.time_b[i] = players.time_b[i] + step
+			changed = true
+		}
+	}
+	if changed {
+		players.mark_changed(tick)
+	}
+}
+
+/// Computes world-space joint skinning matrices (`world_mat * inv_bind`) from local poses and skeleton hierarchy.
+pub service SkinningKern {
+	fn compute_skin_matrices(
+		mut out_skin: [spatial.Mat4],
+		parents: [i32],
+		local_poses: [anim.BoneTransform],
+		inv_bind: [spatial.Mat4],
+	)
+}
+
+/// Pure chunk kernel computing `world_mat * inv_bind` for bones `[base, base + out_skin.len())`.
+pub fn anim.skin_chunk(
+	mut out_skin: [spatial.Mat4],
+	base: u64,
+	parents: [i32],
+	local_poses: [anim.BoneTransform],
+	inv_bind: [spatial.Mat4],
+) {
+	let total = local_poses.len()
+	for i in 0..out_skin.len() {
+		let bi = base + i
+		if bi < total && bi < parents.len() && bi < inv_bind.len() {
+			let world = local_poses[bi].to_mat4()
+			let p = parents[bi]
+			let hops: u64 = 0u64
+			while p >= 0i32 && hops < 64u64 {
+				let pu = p.to_u64()
+				if pu >= total || pu >= parents.len() {
+					p = -1i32
+				} else {
+					world = local_poses[pu].to_mat4().mul(world)
+					p = parents[pu]
+					hops += 1u64
+				}
+			}
+			out_skin[i] = world.mul(inv_bind[bi])
+		}
+	}
+}
+
+pub layer SkinningKern.Serial: SkinningKern {
+	fn compute_skin_matrices(
+		mut out_skin: [spatial.Mat4],
+		parents: [i32],
+		local_poses: [anim.BoneTransform],
+		inv_bind: [spatial.Mat4],
+	) {
+		anim.skin_chunk(mut out_skin, 0u64, parents, local_poses, inv_bind)
+	}
+}
+
+pub layer SkinningKern.Pool: SkinningKern needs { std.tasks.Tasks } {
+	fn compute_skin_matrices(
+		mut out_skin: [spatial.Mat4],
+		parents: [i32],
+		local_poses: [anim.BoneTransform],
+		inv_bind: [spatial.Mat4],
+	) {
+		std.tasks.par_for_chunks_mut(mut out_skin, 16u64) { idx, mut chunk =>
+			anim.skin_chunk(mut chunk, idx * 16u64, parents, local_poses, inv_bind)
+		}
+	}
+}
+
+/// Evaluates skinning matrices for a full skeleton using the active `SkinningKern` layer.
+pub fn anim.skin_skeleton(
+	skel: anim.SkeletonAsset,
+	local_poses: [anim.BoneTransform],
+) -> Vec<spatial.Mat4> needs { anim.SkinningKern } {
+	let n = skel.bone_count()
+	let out = Vec.with_capacity<spatial.Mat4>(n)
+	for _ in 0..n {
+		out.push(spatial.Mat4.identity())
+	}
+	if n > 0u64 {
+		anim.SkinningKern.compute_skin_matrices(
+			mut out.items.slice_mut(0u64, n),
+			skel.parents.view_of(),
+			local_poses,
+			skel.inv_bind.view_of(),
+		)
+	}
+	out
+}

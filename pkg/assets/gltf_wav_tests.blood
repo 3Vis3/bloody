@@ -1,0 +1,205 @@
+namespace assets;
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestWeaponSpec {
+	pub damage: u32
+	pub fire_rate_hz: u32
+	pub label: str
+}
+
+test "wav 16-bit PCM round-trip preserves stereo samples within 1e-3" {
+	let samples: Vec<f32> = []
+	for i in 0..256u32 {
+		let t = i.to_f32() / 256.0f32
+		samples.push(std.f32.sin(t * std.f32.TAU * 4.0f32) * 0.85f32)
+		samples.push(std.f32.cos(t * std.f32.TAU * 2.0f32) * 0.65f32)
+	}
+	let clip = assets.AudioClipData {
+		sample_rate: 48000u32,
+		channels: 2u16,
+		samples: samples,
+	}
+	let wav = assets.encode_wav_pcm16(clip)
+	let .Some(decoded) = assets.decode_wav_pcm(wav.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(decoded.sample_rate == 48000u32)
+	assert(decoded.channels == 2u16)
+	assert(decoded.samples.len() == clip.samples.len())
+	for i in 0..clip.samples.len() {
+		let diff = std.f32.abs(decoded.samples[i] - clip.samples[i])
+		assert(diff < 0.001f32)
+	}
+}
+
+test "wav float32 PCM round-trip and unknown JUNK chunk skipping" {
+	let samples: Vec<f32> = [0.0f32, 0.25f32, -0.5f32, 0.999f32, -1.0f32, 0.125f32]
+	let clip = assets.AudioClipData {
+		sample_rate: 44100u32,
+		channels: 1u16,
+		samples: samples,
+	}
+	let raw = assets.encode_wav_f32(clip)
+	// Inject a JUNK chunk right after WAVE header (offset 12) to prove unknown chunks are skipped
+	let patched = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+	patched.push_str("RIFF")
+	patched.push_u32_le((raw.len() - 8u64 + 14u64).to_u32())
+	patched.push_str("WAVE")
+	patched.push_str("JUNK")
+	patched.push_u32_le(5u32)
+	patched.push_str("hello")
+	patched.push_byte(0u8)
+	for i in 12u64..raw.len() {
+		patched.push_byte(raw[i])
+	}
+	let bytes = std.bytes.Bytes.into_vec(move patched)
+	let .Some(decoded) = assets.decode_wav_pcm(bytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(decoded.sample_rate == 44100u32)
+	assert(decoded.channels == 1u16)
+	assert(decoded.samples.len() == 6u64)
+	for i in 0..6u64 {
+		let diff = std.f32.abs(decoded.samples[i] - clip.samples[i])
+		assert(diff < 0.0001f32)
+	}
+
+	// 8-bit unsigned PCM decoding: 0 -> -1.0, 128 -> 0.0, 255 -> ~+0.992
+	let w8 = std.bytes.Bytes.new()
+	w8.push_str("RIFF")
+	w8.push_u32_le(39u32)
+	w8.push_str("WAVE")
+	w8.push_str("fmt ")
+	w8.push_u32_le(16u32)
+	w8.push_u16_le(1u16)
+	w8.push_u16_le(1u16)
+	w8.push_u32_le(22050u32)
+	w8.push_u32_le(22050u32)
+	w8.push_u16_le(1u16)
+	w8.push_u16_le(8u16)
+	w8.push_str("data")
+	w8.push_u32_le(3u32)
+	w8.push_byte(0u8)
+	w8.push_byte(128u8)
+	w8.push_byte(255u8)
+	let b8 = std.bytes.Bytes.into_vec(move w8)
+	let .Some(dec8) = assets.decode_wav_pcm(b8.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec8.sample_rate == 22050u32 && dec8.channels == 1u16 && dec8.samples.len() == 3u64)
+	assert(std.f32.abs(dec8.samples[0] + 1.0f32) < 0.01f32)
+	assert(std.f32.abs(dec8.samples[1]) < 0.01f32)
+	assert(dec8.samples[2] > 0.98f32)
+}
+
+test "glb cube mesh encode and decode round-trip matches vertices and indices" {
+	let cube = assets.gen_cube_mesh()
+	let glb = assets.encode_minimal_glb(cube)
+	let .Some(meshes) = assets.decode_glb_meshes(glb.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(meshes.len() == 1u64)
+	let out = meshes[0]
+	assert(out.vertices.len() == cube.vertices.len())
+	assert(out.indices.len() == cube.indices.len())
+	for i in 0..cube.vertices.len() {
+		let a = cube.vertices[i]
+		let b = out.vertices[i]
+		assert(a.px == b.px && a.py == b.py && a.pz == b.pz)
+		assert(a.nx == b.nx && a.ny == b.ny && a.nz == b.nz)
+		assert(a.u == b.u && a.v == b.v)
+	}
+	for i in 0..cube.indices.len() {
+		assert(cube.indices[i] == out.indices[i])
+	}
+}
+
+test "glb decoder handles u16 indices and auto-computes flat normals when NORMAL is omitted" {
+	// Single CCW triangle in XY plane -> outward normal (0, 0, +1)
+	let bin = std.bytes.Bytes.new()
+	// 3 VEC3 positions (36 bytes)
+	let coords: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+	for i in 0..coords.len() {
+		bin.push_u32_le(std.f32.to_bits(coords[i]))
+	}
+	// 3 UNSIGNED_SHORT indices (6 bytes + 2 pad = 8 bytes)
+	bin.push_u16_le(0u16)
+	bin.push_u16_le(1u16)
+	bin.push_u16_le(2u16)
+	bin.push_u16_le(0u16)
+	let bin_len = bin.len()
+
+	let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin_len}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}"
+	let jbuf = std.bytes.Bytes.new()
+	jbuf.push_str(json)
+	while (jbuf.len() % 4u64) != 0u64 {
+		jbuf.push_byte(32u8)
+	}
+	let total_len = (12u64 + 8u64 + jbuf.len() + 8u64 + bin_len).to_u32()
+	let glb = std.bytes.Bytes.with_capacity(total_len.to_u64())
+	glb.push_u32_le(0x46546C67u32)
+	glb.push_u32_le(2u32)
+	glb.push_u32_le(total_len)
+	glb.push_u32_le(jbuf.len().to_u32())
+	glb.push_u32_le(0x4E4F534Au32)
+	glb.push_bytes(jbuf.view_of())
+	glb.push_u32_le(bin_len.to_u32())
+	glb.push_u32_le(0x004E4942u32)
+	glb.push_bytes(bin.view_of())
+	let bytes = std.bytes.Bytes.into_vec(move glb)
+
+	let .Some(meshes) = assets.decode_glb_meshes(bytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(meshes.len() == 1u64)
+	let m = meshes[0]
+	assert(m.vertices.len() == 3u64 && m.indices.len() == 3u64)
+	for i in 0..3u64 {
+		assert(std.f32.abs(m.vertices[i].nx) < 0.001f32)
+		assert(std.f32.abs(m.vertices[i].ny) < 0.001f32)
+		assert(std.f32.abs(m.vertices[i].nz - 1.0f32) < 0.001f32)
+	}
+}
+
+test "DataAssetStore supports id and name lookup plus hot_replace" {
+	let store = assets.DataAssetStore.new<TestWeaponSpec>()
+	let id1 = assets.AssetId.from_bytes(std.bytes.of_str("rifle_v1").view_of())
+	let id2 = assets.AssetId.from_bytes(std.bytes.of_str("rifle_v2").view_of())
+
+	let _ = store.insert_named(
+		"weapons/pulse_rifle",
+		id1,
+		TestWeaponSpec { damage: 25u32, fire_rate_hz: 10u32, label: "Pulse Rifle v1" },
+	)
+	assert(store.len() == 1u64)
+	assert(store.generation_of_name("weapons/pulse_rifle") == 1u32)
+
+	let .Some(v_name) = store.get_by_name("weapons/pulse_rifle") else {
+		assert(false)
+		return ()
+	}
+	let .Some(v_id) = store.get_by_id(id1) else {
+		assert(false)
+		return ()
+	}
+	assert(v_name == v_id && v_name.damage == 25u32)
+
+	assert(store.hot_replace(
+		"weapons/pulse_rifle",
+		id2,
+		TestWeaponSpec { damage: 40u32, fire_rate_hz: 12u32, label: "Pulse Rifle v2" },
+	))
+	assert(store.generation_of_name("weapons/pulse_rifle") == 2u32)
+	assert(store.get_by_id(id1).is_none())
+	let .Some(v_new) = store.get_by_id(id2) else {
+		assert(false)
+		return ()
+	}
+	assert(v_new.damage == 40u32 && v_new.label == "Pulse Rifle v2")
+	assert(!store.hot_replace("weapons/missing", id1, TestWeaponSpec { damage: 1u32, fire_rate_hz: 1u32, label: "none" }))
+}

@@ -1,0 +1,8 @@
+Package {
+	name: "agent_native"
+	caps: [.Stdio]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "agent" }
+	]
+}

@@ -1,0 +1,173 @@
+namespace physics2d;
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+	std.f32.abs(a - b) <= eps
+}
+
+test "move_and_slide_2d lands on floor, slides along wall, and stops on ceiling" {
+	let es = ecs.Entities.new()
+	let cols = physics2d.Collider2D.Columns.new()
+	let floor_e = es.spawn()
+	let wall_e = es.spawn()
+	let ceil_e = es.spawn()
+	// Floor top at y = 0.0 (center y = -1.0, half_h = 1.0)
+	cols.insert(floor_e, physics2d.Collider2D { x: 0.0f32, y: -1.0f32, half_w: 20.0f32, half_h: 1.0f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32, one_way: false, is_trigger: false }, 1u64)
+	// Right wall left face at x = 5.0 (center x = 6.0, half_w = 1.0)
+	cols.insert(wall_e, physics2d.Collider2D { x: 6.0f32, y: 5.0f32, half_w: 1.0f32, half_h: 10.0f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32, one_way: false, is_trigger: false }, 1u64)
+	// Ceiling bottom at y = 10.0 (center y = 11.0, half_h = 1.0)
+	cols.insert(ceil_e, physics2d.Collider2D { x: 0.0f32, y: 11.0f32, half_w: 20.0f32, half_h: 1.0f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32, one_way: false, is_trigger: false }, 1u64)
+
+	// 1. Floor landing: drop from y=2.0 with vy=-10.0 over dt=0.5 (half_h=0.5 -> stops at y ~= 0.5)
+	let ch = physics2d.Character2D {
+		x: 0.0f32, y: 2.0f32, vx: 2.0f32, vy: -10.0f32,
+		half_w: 0.5f32, half_h: 0.5f32, snap_dist: 0.05f32, max_slope_cos: 0.70710678f32,
+		layer_bits: 1u32, mask_bits: 1u32,
+		on_floor: false, on_wall: false, on_ceiling: false, floor_nx: 0.0f32, floor_ny: 0.0f32,
+	}
+	let r_floor = physics2d.move_and_slide_2d(ch, cols, 0.5f32, 4u32, false)
+	assert(r_floor.character.on_floor)
+	assert(!r_floor.character.on_wall && !r_floor.character.on_ceiling)
+	assert(approx_eq(r_floor.character.y, 0.5f32, 0.01f32))
+	assert(approx_eq(r_floor.character.floor_ny, 1.0f32, 0.001f32))
+	assert(approx_eq(r_floor.character.vy, 0.0f32, 0.001f32))
+	// Horizontal motion continued sliding across the floor to x ~= 1.0
+	assert(approx_eq(r_floor.character.x, 1.0f32, 0.02f32))
+
+	// 2. Wall slide: approach right wall diagonally (vx=10, vy=4) from x=4.0, y=3.0 over dt=0.5
+	let ch_wall = physics2d.Character2D {
+		x: 4.0f32, y: 3.0f32, vx: 10.0f32, vy: 4.0f32,
+		half_w: 0.5f32, half_h: 0.5f32, snap_dist: 0.05f32, max_slope_cos: 0.70710678f32,
+		layer_bits: 1u32, mask_bits: 1u32,
+		on_floor: false, on_wall: false, on_ceiling: false, floor_nx: 0.0f32, floor_ny: 0.0f32,
+	}
+	let r_wall = physics2d.move_and_slide_2d(ch_wall, cols, 0.5f32, 4u32, false)
+	assert(r_wall.character.on_wall)
+	assert(approx_eq(r_wall.character.x, 4.5f32, 0.01f32))
+	assert(approx_eq(r_wall.character.vx, 0.0f32, 0.001f32))
+	// Vertical slide preserved to y ~= 5.0
+	assert(approx_eq(r_wall.character.y, 5.0f32, 0.02f32))
+
+	// 3. Ceiling hit: jump up into ceiling at y=10.0
+	let ch_ceil = physics2d.Character2D {
+		x: 0.0f32, y: 8.5f32, vx: 0.0f32, vy: 10.0f32,
+		half_w: 0.5f32, half_h: 0.5f32, snap_dist: 0.05f32, max_slope_cos: 0.70710678f32,
+		layer_bits: 1u32, mask_bits: 1u32,
+		on_floor: false, on_wall: false, on_ceiling: false, floor_nx: 0.0f32, floor_ny: 0.0f32,
+	}
+	let r_ceil = physics2d.move_and_slide_2d(ch_ceil, cols, 0.5f32, 4u32, false)
+	assert(r_ceil.character.on_ceiling)
+	assert(approx_eq(r_ceil.character.y, 9.5f32, 0.01f32))
+	assert(approx_eq(r_ceil.character.vy, 0.0f32, 0.001f32))
+}
+
+test "move_and_slide_2d one-way platform passes from below, lands from above, and drops through" {
+	let es = ecs.Entities.new()
+	let cols = physics2d.Collider2D.Columns.new()
+	let plat = es.spawn()
+	// One-way platform top at y = 5.0 (center y = 4.75, half_h = 0.25)
+	cols.insert(plat, physics2d.Collider2D { x: 0.0f32, y: 4.75f32, half_w: 5.0f32, half_h: 0.25f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32, one_way: true, is_trigger: false }, 1u64)
+
+	// Jumping up from below passes straight through
+	let up = physics2d.Character2D {
+		x: 0.0f32, y: 3.0f32, vx: 0.0f32, vy: 8.0f32,
+		half_w: 0.5f32, half_h: 0.5f32, snap_dist: 0.05f32, max_slope_cos: 0.70710678f32,
+		layer_bits: 1u32, mask_bits: 1u32,
+		on_floor: false, on_wall: false, on_ceiling: false, floor_nx: 0.0f32, floor_ny: 0.0f32,
+	}
+	let r_up = physics2d.move_and_slide_2d(up, cols, 0.5f32, 4u32, false)
+	assert(!r_up.character.on_floor && !r_up.character.on_ceiling)
+	assert(approx_eq(r_up.character.y, 7.0f32, 0.001f32))
+
+	// Falling from above lands cleanly at y = 5.5
+	let down = r_up.character
+	down.vy = -8.0f32
+	let r_down = physics2d.move_and_slide_2d(down, cols, 0.5f32, 4u32, false)
+	assert(r_down.character.on_floor)
+	assert(approx_eq(r_down.character.y, 5.5f32, 0.01f32))
+
+	// Dropping through with drop_through_one_way = true falls past platform
+	let drop = r_down.character
+	drop.vy = -6.0f32
+	let r_drop = physics2d.move_and_slide_2d(drop, cols, 0.5f32, 4u32, true)
+	assert(!r_drop.character.on_floor)
+	assert(r_drop.character.y < 3.0f32)
+}
+
+test "move_and_slide_2d handles trigger sensors without blocking and respects layer masks" {
+	let es = ecs.Entities.new()
+	let cols = physics2d.Collider2D.Columns.new()
+	let sensor = es.spawn()
+	let ghost_wall = es.spawn()
+	// Trigger sensor centered at x = 3.0
+	cols.insert(sensor, physics2d.Collider2D { x: 3.0f32, y: 0.0f32, half_w: 1.0f32, half_h: 2.0f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32, one_way: false, is_trigger: true }, 1u64)
+	// Solid wall on layer 2 (bit 2) — ignored by character with mask_bits = 1
+	cols.insert(ghost_wall, physics2d.Collider2D { x: 4.0f32, y: 0.0f32, half_w: 0.5f32, half_h: 2.0f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 2u32, mask_bits: 2u32, one_way: false, is_trigger: false }, 1u64)
+
+	let ch = physics2d.Character2D {
+		x: 0.0f32, y: 0.0f32, vx: 10.0f32, vy: 0.0f32,
+		half_w: 0.5f32, half_h: 0.5f32, snap_dist: 0.05f32, max_slope_cos: 0.70710678f32,
+		layer_bits: 1u32, mask_bits: 1u32,
+		on_floor: false, on_wall: false, on_ceiling: false, floor_nx: 0.0f32, floor_ny: 0.0f32,
+	}
+	let res = physics2d.move_and_slide_2d(ch, cols, 0.6f32, 4u32, false)
+	// Passed through both trigger sensor and unmasked wall unimpeded to x = 6.0
+	assert(approx_eq(res.character.x, 6.0f32, 0.001f32))
+	assert(!res.character.on_wall)
+	assert(res.triggers.len() == 1u64 && res.triggers[0] == sensor)
+	assert(res.hits.len() == 1u64 && res.hits[0].is_trigger && res.hits[0].collider == sensor)
+}
+
+test "raycast_2d finds nearest AABB and Circle hit respecting layer masks and trigger toggle" {
+	let es = ecs.Entities.new()
+	let cols = physics2d.Collider2D.Columns.new()
+	let trig = es.spawn()
+	let circ = es.spawn()
+	let box = es.spawn()
+	let other_layer = es.spawn()
+
+	// Trigger at x = 2.0 (half_w = 0.5 -> enters at x = 1.5)
+	cols.insert(trig, physics2d.Collider2D { x: 2.0f32, y: 0.0f32, half_w: 0.5f32, half_h: 1.0f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32, one_way: false, is_trigger: true }, 1u64)
+	// Circle at x = 5.0, radius = 1.0 -> enters at x = 4.0 with normal (-1, 0)
+	cols.insert(circ, physics2d.Collider2D { x: 5.0f32, y: 0.0f32, half_w: 0.0f32, half_h: 0.0f32, radius: 1.0f32, shape: physics2d.SHAPE2D_CIRCLE, layer_bits: 1u32, mask_bits: 1u32, one_way: false, is_trigger: false }, 1u64)
+	// Box at x = 10.0, half_w = 1.0 -> enters at x = 9.0 with normal (-1, 0)
+	cols.insert(box, physics2d.Collider2D { x: 10.0f32, y: 0.0f32, half_w: 1.0f32, half_h: 1.0f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32, one_way: false, is_trigger: false }, 1u64)
+	// Layer-2 box at x = 3.0
+	cols.insert(other_layer, physics2d.Collider2D { x: 3.0f32, y: 0.0f32, half_w: 0.5f32, half_h: 1.0f32, radius: 0.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 2u32, mask_bits: 2u32, one_way: false, is_trigger: false }, 1u64)
+
+	// Excluding triggers on layer 1 -> hits circle at dist 4.0
+	let .Some(h1) = physics2d.raycast_2d(0.0f32, 0.0f32, 1.0f32, 0.0f32, 20.0f32, 1u32, false, cols) else {
+		assert(false)
+		return ()
+	}
+	assert(h1.entity == circ && approx_eq(h1.dist, 4.0f32, 0.001f32) && approx_eq(h1.nx, -1.0f32, 0.001f32))
+
+	// Including triggers on layer 1 -> hits trigger at dist 1.5
+	let .Some(h2) = physics2d.raycast_2d(0.0f32, 0.0f32, 1.0f32, 0.0f32, 20.0f32, 1u32, true, cols) else {
+		assert(false)
+		return ()
+	}
+	assert(h2.entity == trig && approx_eq(h2.dist, 1.5f32, 0.001f32))
+
+	// Layer 2 only -> hits other_layer at dist 2.5
+	let .Some(h3) = physics2d.raycast_2d(0.0f32, 0.0f32, 1.0f32, 0.0f32, 20.0f32, 2u32, false, cols) else {
+		assert(false)
+		return ()
+	}
+	assert(h3.entity == other_layer && approx_eq(h3.dist, 2.5f32, 0.001f32))
+
+	// Ray starting past circle at x = 6.5 hits box at dist 2.5
+	let .Some(h4) = physics2d.raycast_2d(6.5f32, 0.0f32, 1.0f32, 0.0f32, 20.0f32, 1u32, false, cols) else {
+		assert(false)
+		return ()
+	}
+	assert(h4.entity == box && approx_eq(h4.dist, 2.5f32, 0.001f32) && approx_eq(h4.nx, -1.0f32, 0.001f32))
+
+	// Capsule collider raycast and circle slide check
+	let cap = es.spawn()
+	cols.insert(cap, physics2d.Collider2D { x: -5.0f32, y: 0.0f32, half_w: 0.5f32, half_h: 2.0f32, radius: 0.5f32, shape: physics2d.SHAPE2D_CAPSULE, layer_bits: 4u32, mask_bits: 4u32, one_way: false, is_trigger: false }, 2u64)
+	let .Some(h5) = physics2d.raycast_2d(0.0f32, 1.0f32, -1.0f32, 0.0f32, 10.0f32, 4u32, false, cols) else {
+		assert(false)
+		return ()
+	}
+	assert(h5.entity == cap && approx_eq(h5.dist, 4.5f32, 0.001f32) && approx_eq(h5.nx, 1.0f32, 0.001f32))
+}

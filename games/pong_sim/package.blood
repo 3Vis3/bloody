@@ -1,0 +1,16 @@
+Package {
+	name: "pong_sim"
+	caps: []
+	test_caps: [.Scheduler]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "input" }
+		Dep { name: "physics2d" }
+		Dep { name: "audio_api" }
+		Dep { name: "render" }
+		Dep { name: "assets" }
+		Dep { name: "agent" }
+		Dep { name: "editor" }
+	]
+}

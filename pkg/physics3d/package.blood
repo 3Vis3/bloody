@@ -1,0 +1,9 @@
+Package {
+	name: "physics3d"
+	caps: []
+	test_caps: [.Scheduler]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+	]
+}

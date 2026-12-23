@@ -1,0 +1,123 @@
+namespace pong_native;
+
+priv fn run_rally(ticks: u64) -> pong_sim.World {
+	let w = pong_sim.new_world()
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { ecs.IntegrateKern.Serial, audio_api.Audio.Sim(abox) } {
+		for t in 1..=ticks {
+			// Both sides play an exciting rally for visual snapshots
+			let f = pong_sim.ai_input_for(w, t, true, true)
+			pong_sim.step_tick(mut w, f, 1.0f32 / 60.0f32, t)
+		}
+	}
+	w
+}
+
+priv fn render_mode_to_png(mode: str, out_path: str, ticks: u64) needs { std.sys.Fs, std.sys.Stdio, gpu_native.NativeShim } fails { gpu_api.Error, std.sys.IoError } {
+	let w = run_rally(ticks)
+	let dev = gpu_native.device_init(false)?
+	defer gpu_native.device_shutdown(dev)
+
+	let width: u32 = 640u32
+	let height: u32 = 360u32
+	provide { gpu_native.Gpu.Native(dev) } {
+		let pixels = if mode == "3d" {
+			let rw3 = pong_sim.extract_3d(w)
+			render.render_3d_offscreen(rw3, width, height)?
+		} else {
+			let rw2 = pong_sim.extract_2d(w)
+			render.render_2d_offscreen(rw2, width, height)?
+		}
+		let png = render.encode_png_rgba8(width, height, pixels.view_of())
+		std.sys.Fs.write(out_path, png)?
+		let ms = w.match_state.data[0]
+		std.sys.Stdio.write_out("rendered pong-${mode} -> ${out_path} (${width}x${height}, tick=${ms.tick}, rally=${ms.rally_hits}, score=${ms.score_left}-${ms.score_right}, wgpu_errors=${gpu_native.device_error_count(dev)})\n")?
+	}
+}
+
+priv fn run_tui_demo(use_gpu_shader: bool) needs { std.sys.Stdio, gpu_native.NativeShim } fails { gpu_api.Error, std.sys.IoError } {
+	let w = run_rally(135u64)
+	if use_gpu_shader {
+		// Custom TUI post-process shader on top of the real Vulkan 2D GPU framebuffer!
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let rw2 = pong_sim.extract_2d(w)
+			let px = render.render_2d_offscreen(rw2, 320u32, 180u32)?
+			let header = if !rw2.hud_lines.is_empty() { rw2.hud_lines[0] } else { "BLOODY PONG GPU->TUI" }
+			std.sys.Stdio.write_out("[GPU->TUI SHADER] ${header}\n")?
+			std.sys.Stdio.write_out(render.render_tui_from_rgba(px.view_of(), 320u32, 180u32, 64u32, 20u32, false))?
+		}
+	} else {
+		// Direct TUI renderer over the exact same 2D RenderWorld
+		std.sys.Stdio.write_out(pong_sim.render_tui(w, 64u32, 20u32, false))?
+	}
+}
+
+pub fn pong_native.main() -> u8 {
+	provide { std.sys.Host } {
+		provide { gpu_native.NativeShim } {
+			let args = std.os.args()
+			let cmd = if args.len() > 0u64 { args[0] } else { "tui" }
+			let arg1 = if args.len() > 1u64 { args[1] } else { "/tmp/pong.png" }
+
+			let ok = try {
+				if cmd == "render-2d" {
+					render_mode_to_png("2d", arg1, 135u64)?
+					true
+				} else if cmd == "render-3d" {
+					render_mode_to_png("3d", arg1, 135u64)?
+					true
+				} else if cmd == "tui" {
+					run_tui_demo(false)?
+					true
+				} else if cmd == "tui-gpu" {
+					run_tui_demo(true)?
+					true
+				} else if cmd == "editor-demo" {
+					let w = run_rally(90u64)
+					let ed = editor.EditorController.new()
+					ed.selected = .Some(w.balls.entities[0])
+					let rw = pong_sim.extract_2d(w)
+					std.sys.Stdio.write_out(editor.render_dashboard_text(ed, w, rw))?
+					true
+				} else if cmd == "inspect" {
+					let w = pong_sim.new_world()
+					let session = agent.AgentSession.new()
+					let abox = audio_api.sim_state_new()
+					defer audio_api.sim_state_drop(abox)
+					let tick: u64 = 0u64
+					let queued = input.InputFrame.empty(0u64)
+					agent_native.serve_stdio(mut session, mut w, mut tick) { mut world, move ctrl, mut cur_tick =>
+						match ctrl {
+							agent.ControlAction.InjectInput { frame } => { queued = frame }
+							agent.ControlAction.Step { ticks } => {
+								provide { ecs.IntegrateKern.Serial, audio_api.Audio.Sim(abox) } {
+									for _ in 0..ticks {
+										cur_tick += 1u64
+										pong_sim.step_tick(mut world, queued.clone(), 1.0f32 / 60.0f32, cur_tick)
+									}
+								}
+							}
+						}
+					}?
+					true
+				} else {
+					std.sys.Stdio.write_out("usage: pong_native <render-2d OUT|render-3d OUT|tui|tui-gpu|editor-demo|inspect>\n")?
+					false
+				}
+			} catch {
+				gpu_api.Error.InvalidHandle => false,
+				gpu_api.Error.BadState => false,
+				gpu_api.Error.SwapchainOutdated => false,
+				gpu_api.Error.DeviceError(msg) => {
+					std.sys.Stdio.eprintln("gpu error: ${msg}")
+					false
+				}
+				std.sys.IoError { .. } => false,
+			}
+			if ok { 0u8 } else { 1u8 }
+		}
+	}
+}

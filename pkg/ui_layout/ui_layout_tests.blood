@@ -1,0 +1,235 @@
+namespace ui_layout;
+
+priv fn approx(a: f32, b: f32) -> bool {
+	let d = a - b
+	let ad = if d < 0.0f32 { -d } else { d }
+	ad <= 0.01f32
+}
+
+test "ui_layout nested row and column with flex_grow, padding, gap, justify, align, and scroll" {
+	let es = ecs.Entities.new()
+	let nodes = ui_layout.UiNode.Columns.new()
+	let rel = ecs.Relation.new<ecs.ChildOf>()
+
+	let root = es.spawn()
+	let sidebar = es.spawn()
+	let main_col = es.spawn()
+	let header = es.spawn()
+	let body = es.spawn()
+	let footer = es.spawn()
+
+	// Root: 800x600 FLEX_ROW, pad=20 all around, gap=10, ALIGN_STRETCH
+	nodes.insert(
+		root,
+		ui_layout.UiNode {
+			dir: ui_layout.FLEX_ROW,
+			justify: ui_layout.JUSTIFY_START,
+			align: ui_layout.ALIGN_STRETCH,
+			width: 800.0f32,
+			height: 600.0f32,
+			gap: 10.0f32,
+			pad_l: 20.0f32,
+			pad_r: 20.0f32,
+			pad_t: 20.0f32,
+			pad_b: 20.0f32,
+			visible: true,
+		},
+		1u64,
+	)
+
+	// Sidebar: fixed width 150, auto height (stretched to 560)
+	nodes.insert(
+		sidebar,
+		ui_layout.UiNode {
+			width: 150.0f32,
+			height: 0.0f32,
+			focusable: true,
+			visible: true,
+		},
+		1u64,
+	)
+
+	// Main column: flex_grow 1 -> gets 800 - 40 - 10 - 150 = 600 width, stretched to 560 height
+	// Pad 10 all around, gap 20, scroll_y = 15
+	nodes.insert(
+		main_col,
+		ui_layout.UiNode {
+			dir: ui_layout.FLEX_COL,
+			justify: ui_layout.JUSTIFY_START,
+			align: ui_layout.ALIGN_STRETCH,
+			width: 0.0f32,
+			height: 0.0f32,
+			flex_grow: 1.0f32,
+			gap: 20.0f32,
+			pad_l: 10.0f32,
+			pad_r: 10.0f32,
+			pad_t: 10.0f32,
+			pad_b: 10.0f32,
+			scroll_y: 15.0f32,
+			visible: true,
+		},
+		1u64,
+	)
+
+	// Children inside main_col (inner_w = 580, inner_h = 540, total_gap = 40):
+	// header: fixed height 60
+	// body: flex_grow 1 -> (540 - 60 - 40 - 40) * 1/2 = 200
+	// footer: flex_grow 1 -> 200, explicit width 200
+	nodes.insert(
+		header,
+		ui_layout.UiNode { height: 60.0f32, focusable: true, visible: true },
+		1u64,
+	)
+	nodes.insert(
+		body,
+		ui_layout.UiNode { flex_grow: 1.0f32, focusable: true, visible: true },
+		1u64,
+	)
+	nodes.insert(
+		footer,
+		ui_layout.UiNode { width: 200.0f32, flex_grow: 1.0f32, visible: true },
+		1u64,
+	)
+
+	assert(rel.add_acyclic(sidebar, root, 1u64))
+	assert(rel.add_acyclic(main_col, root, 1u64))
+	assert(rel.add_acyclic(header, main_col, 1u64))
+	assert(rel.add_acyclic(body, main_col, 1u64))
+	assert(rel.add_acyclic(footer, main_col, 1u64))
+
+	let rects = ui_layout.compute_layout(nodes, rel, root, 1280.0f32, 720.0f32)
+
+	let .Some(rr) = rects.get(root) else { assert(false); return () }
+	assert(approx(rr.x, 0.0f32) && approx(rr.y, 0.0f32) && approx(rr.w, 800.0f32) && approx(rr.h, 600.0f32))
+
+	let .Some(rs) = rects.get(sidebar) else { assert(false); return () }
+	assert(approx(rs.x, 20.0f32) && approx(rs.y, 20.0f32) && approx(rs.w, 150.0f32) && approx(rs.h, 560.0f32))
+
+	let .Some(rm) = rects.get(main_col) else { assert(false); return () }
+	assert(approx(rm.x, 180.0f32) && approx(rm.y, 20.0f32) && approx(rm.w, 600.0f32) && approx(rm.h, 560.0f32))
+
+	// Inside main_col: inner_x = 190, inner_y = 20 + 10 - 15 = 15
+	// Remaining height = 540 - 60 - 40 = 440 -> split 220 + 220
+	let .Some(rh) = rects.get(header) else { assert(false); return () }
+	assert(approx(rh.x, 190.0f32) && approx(rh.y, 15.0f32) && approx(rh.w, 580.0f32) && approx(rh.h, 60.0f32))
+
+	let .Some(rb) = rects.get(body) else { assert(false); return () }
+	assert(approx(rb.x, 190.0f32) && approx(rb.y, 95.0f32) && approx(rb.w, 580.0f32) && approx(rb.h, 220.0f32))
+
+	let .Some(rf) = rects.get(footer) else { assert(false); return () }
+	assert(approx(rf.x, 190.0f32) && approx(rf.y, 335.0f32) && approx(rf.w, 200.0f32) && approx(rf.h, 220.0f32))
+}
+
+test "ui_layout justify modes, align modes, hit_test, focus cycling, and emit_ui_quads" {
+	let es = ecs.Entities.new()
+	let nodes = ui_layout.UiNode.Columns.new()
+	let rel = ecs.Relation.new<ecs.ChildOf>()
+
+	let root = es.spawn()
+	let btn_a = es.spawn()
+	let btn_b = es.spawn()
+	let hidden_btn = es.spawn()
+
+	nodes.insert(
+		root,
+		ui_layout.UiNode {
+			dir: ui_layout.FLEX_ROW,
+			justify: ui_layout.JUSTIFY_SPACE_BETWEEN,
+			align: ui_layout.ALIGN_CENTER,
+			width: 400.0f32,
+			height: 100.0f32,
+			radius: 8.0f32,
+			border_px: 2.0f32,
+			bg_r: 0.1f32,
+			bg_g: 0.1f32,
+			bg_b: 0.2f32,
+			bg_a: 0.9f32,
+			bd_r: 0.9f32,
+			bd_g: 0.8f32,
+			bd_b: 0.3f32,
+			bd_a: 1.0f32,
+			visible: true,
+		},
+		1u64,
+	)
+	nodes.insert(
+		btn_a,
+		ui_layout.UiNode {
+			width: 80.0f32,
+			height: 40.0f32,
+			radius: 6.0f32,
+			border_px: 1.5f32,
+			bg_r: 0.2f32,
+			bg_g: 0.5f32,
+			bg_b: 0.9f32,
+			bg_a: 1.0f32,
+			bd_r: 1.0f32,
+			bd_g: 1.0f32,
+			bd_b: 1.0f32,
+			bd_a: 1.0f32,
+			focusable: true,
+			visible: true,
+		},
+		1u64,
+	)
+	nodes.insert(
+		btn_b,
+		ui_layout.UiNode {
+			width: 80.0f32,
+			height: 40.0f32,
+			radius: 6.0f32,
+			border_px: 1.5f32,
+			bg_r: 0.9f32,
+			bg_g: 0.3f32,
+			bg_b: 0.2f32,
+			bg_a: 1.0f32,
+			bd_r: 1.0f32,
+			bd_g: 1.0f32,
+			bd_b: 1.0f32,
+			bd_a: 1.0f32,
+			focusable: true,
+			visible: true,
+		},
+		1u64,
+	)
+	nodes.insert(
+		hidden_btn,
+		ui_layout.UiNode {
+			width: 80.0f32,
+			height: 40.0f32,
+			focusable: true,
+			visible: false,
+		},
+		1u64,
+	)
+
+	assert(rel.add_acyclic(btn_a, root, 1u64))
+	assert(rel.add_acyclic(btn_b, root, 1u64))
+	assert(rel.add_acyclic(hidden_btn, root, 1u64))
+
+	let rects = ui_layout.compute_layout(nodes, rel, root, 1280.0f32, 720.0f32)
+	assert(rects.get(hidden_btn).is_none())
+
+	let .Some(ra) = rects.get(btn_a) else { assert(false); return () }
+	let .Some(rb) = rects.get(btn_b) else { assert(false); return () }
+	// SPACE_BETWEEN across 400px with two 80px items => x=0 and x=320; ALIGN_CENTER in 100px => y=30
+	assert(approx(ra.x, 0.0f32) && approx(ra.y, 30.0f32))
+	assert(approx(rb.x, 320.0f32) && approx(rb.y, 30.0f32))
+
+	// Hit test returns top-most child over parent, parent in empty space, None outside
+	assert(ui_layout.hit_test(rects, nodes, 40.0f32, 50.0f32) == .Some(btn_a))
+	assert(ui_layout.hit_test(rects, nodes, 350.0f32, 50.0f32) == .Some(btn_b))
+	assert(ui_layout.hit_test(rects, nodes, 200.0f32, 50.0f32) == .Some(root))
+	assert(ui_layout.hit_test(rects, nodes, 500.0f32, 50.0f32).is_none())
+
+	// Focus cycling skips hidden nodes and wraps in both directions
+	assert(ui_layout.next_focus(nodes, .None, 1i32) == .Some(btn_a))
+	assert(ui_layout.next_focus(nodes, .Some(btn_a), 1i32) == .Some(btn_b))
+	assert(ui_layout.next_focus(nodes, .Some(btn_b), 1i32) == .Some(btn_a))
+	assert(ui_layout.next_focus(nodes, .Some(btn_a), -1i32) == .Some(btn_b))
+
+	// Emit crisp rounded panels into RenderWorld
+	let rw = render.RenderWorld.new()
+	ui_layout.emit_ui_quads(nodes, rects, mut rw, 1280.0f32, 720.0f32)
+	assert(rw.quads_2d.len() >= 30u64)
+}

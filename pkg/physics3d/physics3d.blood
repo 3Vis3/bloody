@@ -1,0 +1,1016 @@
+namespace physics3d;
+
+pub const physics3d.SHAPE_SPHERE: u32 = 0u32
+pub const physics3d.SHAPE_BOX: u32 = 1u32
+pub const physics3d.SHAPE_CAPSULE: u32 = 2u32
+
+/// Fixed-timestep 3D rigid body stored in Structure-of-Arrays columns via `@derive(ecs.Columns)`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct physics3d.Body3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub radius: f32 = 0.5f32
+	pub half_x: f32 = 0.5f32
+	pub half_y: f32 = 0.5f32
+	pub half_z: f32 = 0.5f32
+	pub shape: u32 = 0u32
+	pub inv_mass: f32 = 1.0f32
+	pub restitution: f32 = 0.2f32
+	pub friction: f32 = 0.5f32
+	pub gravity_scale: f32 = 1.0f32
+	pub layer_bits: u32 = 1u32
+	pub mask_bits: u32 = 0xFFFF_FFFFu32
+	pub is_trigger: bool = false
+	pub is_static: bool = false
+}
+
+/// Kinematic 3D capsule character controller stored in Structure-of-Arrays columns.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct physics3d.Character3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub radius: f32 = 0.4f32
+	pub half_height: f32 = 0.5f32
+	pub step_height: f32 = 0.35f32
+	pub max_slope_cos: f32 = 0.70710678f32
+	pub layer_bits: u32 = 1u32
+	pub mask_bits: u32 = 0xFFFF_FFFFu32
+	pub on_floor: bool = false
+	pub on_wall: bool = false
+	pub on_ceiling: bool = false
+	pub floor_nx: f32 = 0.0f32
+	pub floor_ny: f32 = 1.0f32
+	pub floor_nz: f32 = 0.0f32
+}
+
+/// Deterministic contact record emitted by `resolve_contacts_3d`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics3d.Contact3D {
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub nx: f32
+	pub ny: f32
+	pub nz: f32
+	pub penetration: f32
+	pub contact_pos: spatial.WorldPos
+	pub is_trigger: bool
+}
+
+/// Collision event recorded during `move_and_slide_3d`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics3d.SlideHit3D {
+	pub entity: ecs.Entity
+	pub hit_pos: spatial.WorldPos
+	pub normal: spatial.Vec3
+	pub stepped_up: bool
+}
+
+pub fn physics3d.layers_match(layer_a: u32, mask_a: u32, layer_b: u32, mask_b: u32) -> bool {
+	((layer_a & mask_b) != 0u32) && ((layer_b & mask_a) != 0u32)
+}
+
+pub fn physics3d.body_aabb(b: physics3d.Body3D) -> spatial.Aabb3D {
+	let c = spatial.WorldPos.new(b.px, b.py, b.pz)
+	if b.shape == physics3d.SHAPE_SPHERE {
+		let r = b.radius.to_f64()
+		spatial.Aabb3D.from_center(c, r, r, r)
+	} else if b.shape == physics3d.SHAPE_CAPSULE {
+		let r = b.radius.to_f64()
+		let hy = b.half_y.to_f64() + r
+		spatial.Aabb3D.from_center(c, r, hy, r)
+	} else {
+		spatial.Aabb3D.from_center(c, b.half_x.to_f64(), b.half_y.to_f64(), b.half_z.to_f64())
+	}
+}
+
+pub fn physics3d.body_row_aabb(bodies: physics3d.Body3D.Columns, row: u64) -> spatial.Aabb3D {
+	let c = spatial.WorldPos.new(bodies.px[row], bodies.py[row], bodies.pz[row])
+	let sh = bodies.shape[row]
+	if sh == physics3d.SHAPE_SPHERE {
+		let r = bodies.radius[row].to_f64()
+		spatial.Aabb3D.from_center(c, r, r, r)
+	} else if sh == physics3d.SHAPE_CAPSULE {
+		let r = bodies.radius[row].to_f64()
+		let hy = bodies.half_y[row].to_f64() + r
+		spatial.Aabb3D.from_center(c, r, hy, r)
+	} else {
+		spatial.Aabb3D.from_center(
+			c,
+			bodies.half_x[row].to_f64(),
+			bodies.half_y[row].to_f64(),
+			bodies.half_z[row].to_f64(),
+		)
+	}
+}
+
+pub fn physics3d.build_body_bvh(bodies: physics3d.Body3D.Columns) -> physics3d.BvhTree3D {
+	let n = bodies.len()
+	let entries = Vec.with_capacity<spatial.BvhEntry3D>(n)
+	for i in 0..n {
+		entries.push(spatial.BvhEntry3D {
+			entity: bodies.entities[i],
+			bounds: physics3d.body_row_aabb(bodies, i),
+		})
+	}
+	physics3d.BvhTree3D.build(entries.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Parallel 3D Integration Kernel (Serial + Pool, bit-identical)
+// ---------------------------------------------------------------------------
+
+pub service Integrate3DKern {
+	fn integrate_vel_axis(
+		mut vel: [f32],
+		gravity_scale: [f32],
+		inv_mass: [f32],
+		is_static: [bool],
+		accel: f32,
+		dt: f32,
+	)
+	fn integrate_pos_axis(
+		mut pos: [f64],
+		vel: [f32],
+		inv_mass: [f32],
+		is_static: [bool],
+		dt: f32,
+	)
+}
+
+pub fn physics3d.integrate_vel_chunk(
+	mut vel: [f32],
+	gravity_scale: [f32],
+	inv_mass: [f32],
+	is_static: [bool],
+	base: u64,
+	accel: f32,
+	dt: f32,
+) {
+	for i in 0..vel.len() {
+		let idx = base + i
+		if !is_static[idx] && inv_mass[idx] > 0.0f32 {
+			vel[i] = vel[i] + accel * gravity_scale[idx] * dt
+		}
+	}
+}
+
+pub fn physics3d.integrate_pos_chunk(
+	mut pos: [f64],
+	vel: [f32],
+	inv_mass: [f32],
+	is_static: [bool],
+	base: u64,
+	dt: f32,
+) {
+	let dt64 = dt.to_f64()
+	for i in 0..pos.len() {
+		let idx = base + i
+		if !is_static[idx] && inv_mass[idx] > 0.0f32 {
+			pos[i] = pos[i] + vel[idx].to_f64() * dt64
+		}
+	}
+}
+
+pub layer Integrate3DKern.Serial: Integrate3DKern {
+	fn integrate_vel_axis(
+		mut vel: [f32],
+		gravity_scale: [f32],
+		inv_mass: [f32],
+		is_static: [bool],
+		accel: f32,
+		dt: f32,
+	) {
+		physics3d.integrate_vel_chunk(mut vel, gravity_scale, inv_mass, is_static, 0u64, accel, dt)
+	}
+	fn integrate_pos_axis(
+		mut pos: [f64],
+		vel: [f32],
+		inv_mass: [f32],
+		is_static: [bool],
+		dt: f32,
+	) {
+		physics3d.integrate_pos_chunk(mut pos, vel, inv_mass, is_static, 0u64, dt)
+	}
+}
+
+pub layer Integrate3DKern.Pool: Integrate3DKern needs { std.tasks.Tasks } {
+	fn integrate_vel_axis(
+		mut vel: [f32],
+		gravity_scale: [f32],
+		inv_mass: [f32],
+		is_static: [bool],
+		accel: f32,
+		dt: f32,
+	) {
+		std.tasks.par_for_chunks_mut(mut vel, 32u64) { idx, mut chunk =>
+			physics3d.integrate_vel_chunk(mut chunk, gravity_scale, inv_mass, is_static, idx * 32u64, accel, dt)
+		}
+	}
+	fn integrate_pos_axis(
+		mut pos: [f64],
+		vel: [f32],
+		inv_mass: [f32],
+		is_static: [bool],
+		dt: f32,
+	) {
+		std.tasks.par_for_chunks_mut(mut pos, 32u64) { idx, mut chunk =>
+			physics3d.integrate_pos_chunk(mut chunk, vel, inv_mass, is_static, idx * 32u64, dt)
+		}
+	}
+}
+
+/// Integrates velocity with gravity acceleration and advances `f64` positions bit-identically across Serial and Pool.
+pub fn physics3d.integrate_bodies_3d(
+	mut bodies: physics3d.Body3D.Columns,
+	gx: f32,
+	gy: f32,
+	gz: f32,
+	dt: f32,
+	tick: u64,
+) needs { physics3d.Integrate3DKern } {
+	let n = bodies.len()
+	if n == 0u64 {
+		return ()
+	}
+	let gs = bodies.gravity_scale.view_of()
+	let im = bodies.inv_mass.view_of()
+	let st = bodies.is_static.view_of()
+	physics3d.Integrate3DKern.integrate_vel_axis(mut bodies.vx.items.slice_mut(0u64, n), gs, im, st, gx, dt)
+	physics3d.Integrate3DKern.integrate_vel_axis(mut bodies.vy.items.slice_mut(0u64, n), gs, im, st, gy, dt)
+	physics3d.Integrate3DKern.integrate_vel_axis(mut bodies.vz.items.slice_mut(0u64, n), gs, im, st, gz, dt)
+
+	let vx = bodies.vx.view_of()
+	let vy = bodies.vy.view_of()
+	let vz = bodies.vz.view_of()
+	physics3d.Integrate3DKern.integrate_pos_axis(mut bodies.px.items.slice_mut(0u64, n), vx, im, st, dt)
+	physics3d.Integrate3DKern.integrate_pos_axis(mut bodies.py.items.slice_mut(0u64, n), vy, im, st, dt)
+	physics3d.Integrate3DKern.integrate_pos_axis(mut bodies.pz.items.slice_mut(0u64, n), vz, im, st, dt)
+	bodies.mark_changed(tick)
+}
+
+// ---------------------------------------------------------------------------
+// Narrowphase Primitives & Rigid-Body Contact Solver
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+priv struct NarrowHit {
+	pub nx: f64
+	pub ny: f64
+	pub nz: f64
+	pub pen: f64
+	pub hit_pos: spatial.WorldPos
+}
+
+priv fn sphere_vs_sphere(
+	ax: f64,
+	ay: f64,
+	az: f64,
+	ra: f64,
+	bx: f64,
+	by: f64,
+	bz: f64,
+	rb: f64,
+) -> Option<NarrowHit> {
+	let dx = bx - ax
+	let dy = by - ay
+	let dz = bz - az
+	let r_sum = ra + rb
+	let d2 = dx * dx + dy * dy + dz * dz
+	if d2 >= r_sum * r_sum {
+		return .None
+	}
+	if d2 > 1e-18 {
+		let d = std.f64.sqrt(d2)
+		let inv = 1.0 / d
+		let nx = dx * inv
+		let ny = dy * inv
+		let nz = dz * inv
+		let pen = r_sum - d
+		let cp = spatial.WorldPos.new(ax + nx * (ra - 0.5 * pen), ay + ny * (ra - 0.5 * pen), az + nz * (ra - 0.5 * pen))
+		.Some(NarrowHit { nx: nx, ny: ny, nz: nz, pen: pen, hit_pos: cp })
+	} else {
+		.Some(NarrowHit {
+			nx: 0.0,
+			ny: 1.0,
+			nz: 0.0,
+			pen: r_sum,
+			hit_pos: spatial.WorldPos.new(ax, ay, az),
+		})
+	}
+}
+
+priv fn box_vs_box(
+	ax: f64,
+	ay: f64,
+	az: f64,
+	ahx: f64,
+	ahy: f64,
+	ahz: f64,
+	bx: f64,
+	by: f64,
+	bz: f64,
+	bhx: f64,
+	bhy: f64,
+	bhz: f64,
+) -> Option<NarrowHit> {
+	let dx = bx - ax
+	let dy = by - ay
+	let dz = bz - az
+	let ox = (ahx + bhx) - std.f64.abs(dx)
+	if ox <= 0.0 { return .None }
+	let oy = (ahy + bhy) - std.f64.abs(dy)
+	if oy <= 0.0 { return .None }
+	let oz = (ahz + bhz) - std.f64.abs(dz)
+	if oz <= 0.0 { return .None }
+
+	let nx: f64 = 0.0
+	let ny: f64 = 0.0
+	let nz: f64 = 0.0
+	let pen = ox
+	if ox <= oy && ox <= oz {
+		nx = if dx < 0.0 { -1.0 } else { 1.0 }
+		pen = ox
+	} else if oy <= oz {
+		ny = if dy < 0.0 { -1.0 } else { 1.0 }
+		pen = oy
+	} else {
+		nz = if dz < 0.0 { -1.0 } else { 1.0 }
+		pen = oz
+	}
+	let cp = spatial.WorldPos.new(0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * (az + bz))
+	.Some(NarrowHit { nx: nx, ny: ny, nz: nz, pen: pen, hit_pos: cp })
+}
+
+// Normal points from sphere A toward box B.
+priv fn sphere_vs_box(
+	sx: f64,
+	sy: f64,
+	sz: f64,
+	sr: f64,
+	bx: f64,
+	by: f64,
+	bz: f64,
+	bhx: f64,
+	bhy: f64,
+	bhz: f64,
+) -> Option<NarrowHit> {
+	let cx = std.f64.clamp(sx, bx - bhx, bx + bhx)
+	let cy = std.f64.clamp(sy, by - bhy, by + bhy)
+	let cz = std.f64.clamp(sz, bz - bhz, bz + bhz)
+	let dx = cx - sx
+	let dy = cy - sy
+	let dz = cz - sz
+	let d2 = dx * dx + dy * dy + dz * dz
+	if d2 >= sr * sr {
+		return .None
+	}
+	if d2 > 1e-18 {
+		let d = std.f64.sqrt(d2)
+		let inv = 1.0 / d
+		.Some(NarrowHit {
+			nx: dx * inv,
+			ny: dy * inv,
+			nz: dz * inv,
+			pen: sr - d,
+			hit_pos: spatial.WorldPos.new(cx, cy, cz),
+		})
+	} else {
+		// Sphere center inside box: push along shallowest axis.
+		let lx = sx - bx
+		let ly = sy - by
+		let lz = sz - bz
+		let px = bhx - std.f64.abs(lx)
+		let py = bhy - std.f64.abs(ly)
+		let pz = bhz - std.f64.abs(lz)
+		if px <= py && px <= pz {
+			let nx = if lx < 0.0 { 1.0 } else { -1.0 }
+			.Some(NarrowHit { nx: nx, ny: 0.0, nz: 0.0, pen: px + sr, hit_pos: spatial.WorldPos.new(sx, sy, sz) })
+		} else if py <= pz {
+			let ny = if ly < 0.0 { 1.0 } else { -1.0 }
+			.Some(NarrowHit { nx: 0.0, ny: ny, nz: 0.0, pen: py + sr, hit_pos: spatial.WorldPos.new(sx, sy, sz) })
+		} else {
+			let nz = if lz < 0.0 { 1.0 } else { -1.0 }
+			.Some(NarrowHit { nx: 0.0, ny: 0.0, nz: nz, pen: pz + sr, hit_pos: spatial.WorldPos.new(sx, sy, sz) })
+		}
+	}
+}
+
+priv fn flip_hit(h: NarrowHit) -> NarrowHit {
+	NarrowHit { nx: -h.nx, ny: -h.ny, nz: -h.nz, pen: h.pen, hit_pos: h.hit_pos }
+}
+
+priv fn capsule_closest_y_to_box(cy: f64, hh: f64, by: f64, bhy: f64) -> f64 {
+	let seg_lo = cy - hh
+	let seg_hi = cy + hh
+	let box_lo = by - bhy
+	let box_hi = by + bhy
+	if seg_hi < box_lo {
+		seg_hi
+	} else if seg_lo > box_hi {
+		seg_lo
+	} else {
+		let ov_lo = std.f64.max(seg_lo, box_lo)
+		let ov_hi = std.f64.min(seg_hi, box_hi)
+		0.5 * (ov_lo + ov_hi)
+	}
+}
+
+priv fn test_body_pair(bodies: physics3d.Body3D.Columns, i: u64, j: u64) -> Option<NarrowHit> {
+	let sa = bodies.shape[i]
+	let sb = bodies.shape[j]
+	let ax = bodies.px[i]
+	let ay = bodies.py[i]
+	let az = bodies.pz[i]
+	let bx = bodies.px[j]
+	let by = bodies.py[j]
+	let bz = bodies.pz[j]
+
+	if sa == physics3d.SHAPE_SPHERE && sb == physics3d.SHAPE_SPHERE {
+		sphere_vs_sphere(ax, ay, az, bodies.radius[i].to_f64(), bx, by, bz, bodies.radius[j].to_f64())
+	} else if sa == physics3d.SHAPE_BOX && sb == physics3d.SHAPE_BOX {
+		box_vs_box(
+			ax, ay, az, bodies.half_x[i].to_f64(), bodies.half_y[i].to_f64(), bodies.half_z[i].to_f64(),
+			bx, by, bz, bodies.half_x[j].to_f64(), bodies.half_y[j].to_f64(), bodies.half_z[j].to_f64(),
+		)
+	} else if sa == physics3d.SHAPE_SPHERE && sb == physics3d.SHAPE_BOX {
+		sphere_vs_box(
+			ax, ay, az, bodies.radius[i].to_f64(),
+			bx, by, bz, bodies.half_x[j].to_f64(), bodies.half_y[j].to_f64(), bodies.half_z[j].to_f64(),
+		)
+	} else if sa == physics3d.SHAPE_BOX && sb == physics3d.SHAPE_SPHERE {
+		match sphere_vs_box(
+			bx, by, bz, bodies.radius[j].to_f64(),
+			ax, ay, az, bodies.half_x[i].to_f64(), bodies.half_y[i].to_f64(), bodies.half_z[i].to_f64(),
+		) {
+			.Some(h) => .Some(flip_hit(h)),
+			.None => .None,
+		}
+	} else if sa == physics3d.SHAPE_CAPSULE && sb == physics3d.SHAPE_SPHERE {
+		let hh = bodies.half_y[i].to_f64()
+		let sy = std.f64.clamp(by, ay - hh, ay + hh)
+		sphere_vs_sphere(ax, sy, az, bodies.radius[i].to_f64(), bx, by, bz, bodies.radius[j].to_f64())
+	} else if sa == physics3d.SHAPE_SPHERE && sb == physics3d.SHAPE_CAPSULE {
+		let hh = bodies.half_y[j].to_f64()
+		let sy = std.f64.clamp(ay, by - hh, by + hh)
+		sphere_vs_sphere(ax, ay, az, bodies.radius[i].to_f64(), bx, sy, bz, bodies.radius[j].to_f64())
+	} else if sa == physics3d.SHAPE_CAPSULE && sb == physics3d.SHAPE_BOX {
+		let sy = capsule_closest_y_to_box(ay, bodies.half_y[i].to_f64(), by, bodies.half_y[j].to_f64())
+		sphere_vs_box(
+			ax, sy, az, bodies.radius[i].to_f64(),
+			bx, by, bz, bodies.half_x[j].to_f64(), bodies.half_y[j].to_f64(), bodies.half_z[j].to_f64(),
+		)
+	} else if sa == physics3d.SHAPE_BOX && sb == physics3d.SHAPE_CAPSULE {
+		let sy = capsule_closest_y_to_box(by, bodies.half_y[j].to_f64(), ay, bodies.half_y[i].to_f64())
+		match sphere_vs_box(
+			bx, sy, bz, bodies.radius[j].to_f64(),
+			ax, ay, az, bodies.half_x[i].to_f64(), bodies.half_y[i].to_f64(), bodies.half_z[i].to_f64(),
+		) {
+			.Some(h) => .Some(flip_hit(h)),
+			.None => .None,
+		}
+	} else {
+		// Capsule vs Capsule
+		let hha = bodies.half_y[i].to_f64()
+		let hhb = bodies.half_y[j].to_f64()
+		let ya = capsule_closest_y_to_box(ay, hha, by, hhb)
+		let yb = std.f64.clamp(ya, by - hhb, by + hhb)
+		sphere_vs_sphere(ax, ya, az, bodies.radius[i].to_f64(), bx, yb, bz, bodies.radius[j].to_f64())
+	}
+}
+
+/// Broadphase-accelerated (`BvhTree3D`) deterministic 3D rigid-body impulse and positional separation solver.
+/// Respects `layer_bits`/`mask_bits` and reports `is_trigger` sensor contacts without applying impulse or separation.
+pub fn physics3d.resolve_contacts_3d(mut bodies: physics3d.Body3D.Columns, tick: u64) -> Vec<physics3d.Contact3D> {
+	let contacts: Vec<physics3d.Contact3D> = []
+	let n = bodies.len()
+	if n < 2u64 {
+		return contacts
+	}
+
+	let bvh = physics3d.build_body_bvh(bodies)
+	let mutated = false
+
+	for i in 0..n {
+		let query = physics3d.body_row_aabb(bodies, i)
+		let cand_entities = bvh.query_aabb(query)
+		let cand_rows: Vec<u64> = []
+		for c in 0..cand_entities.len() {
+			if bodies.row_of(cand_entities[c]) is .Some(j) {
+				if j > i {
+					cand_rows.push(j)
+				}
+			}
+		}
+		cand_rows.sort()
+
+		for k in 0..cand_rows.len() {
+			let j = cand_rows[k]
+			if physics3d.layers_match(
+				bodies.layer_bits[i],
+				bodies.mask_bits[i],
+				bodies.layer_bits[j],
+				bodies.mask_bits[j],
+			) {
+				let trig = bodies.is_trigger[i] || bodies.is_trigger[j]
+				let im_a = if bodies.is_static[i] { 0.0f32 } else { bodies.inv_mass[i] }
+				let im_b = if bodies.is_static[j] { 0.0f32 } else { bodies.inv_mass[j] }
+				let im_sum = im_a + im_b
+				if im_sum > 0.0f32 {
+					if test_body_pair(bodies, i, j) is .Some(hit) {
+						contacts.push(physics3d.Contact3D {
+							a: bodies.entities[i],
+							b: bodies.entities[j],
+							nx: hit.nx.to_f32(),
+							ny: hit.ny.to_f32(),
+							nz: hit.nz.to_f32(),
+							penetration: hit.pen.to_f32(),
+							contact_pos: hit.hit_pos,
+							is_trigger: trig,
+						})
+						if !trig && im_sum > 0.0f32 {
+							let im_sum64 = im_sum.to_f64()
+							let corr = hit.pen / im_sum64
+							let im_a64 = im_a.to_f64()
+							let im_b64 = im_b.to_f64()
+							bodies.px[i] = bodies.px[i] - hit.nx * corr * im_a64
+							bodies.py[i] = bodies.py[i] - hit.ny * corr * im_a64
+							bodies.pz[i] = bodies.pz[i] - hit.nz * corr * im_a64
+							bodies.px[j] = bodies.px[j] + hit.nx * corr * im_b64
+							bodies.py[j] = bodies.py[j] + hit.ny * corr * im_b64
+							bodies.pz[j] = bodies.pz[j] + hit.nz * corr * im_b64
+
+							let nx = hit.nx.to_f32()
+							let ny = hit.ny.to_f32()
+							let nz = hit.nz.to_f32()
+							let rvx = bodies.vx[j] - bodies.vx[i]
+							let rvy = bodies.vy[j] - bodies.vy[i]
+							let rvz = bodies.vz[j] - bodies.vz[i]
+							let vn = rvx * nx + rvy * ny + rvz * nz
+							if vn < 0.0f32 {
+								let e = std.f32.min(bodies.restitution[i], bodies.restitution[j])
+								let jn = -(1.0f32 + e) * vn / im_sum
+								bodies.vx[i] = bodies.vx[i] - jn * nx * im_a
+								bodies.vy[i] = bodies.vy[i] - jn * ny * im_a
+								bodies.vz[i] = bodies.vz[i] - jn * nz * im_a
+								bodies.vx[j] = bodies.vx[j] + jn * nx * im_b
+								bodies.vy[j] = bodies.vy[j] + jn * ny * im_b
+								bodies.vz[j] = bodies.vz[j] + jn * nz * im_b
+
+								// Tangential Coulomb friction
+								let rvx2 = bodies.vx[j] - bodies.vx[i]
+								let rvy2 = bodies.vy[j] - bodies.vy[i]
+								let rvz2 = bodies.vz[j] - bodies.vz[i]
+								let vn2 = rvx2 * nx + rvy2 * ny + rvz2 * nz
+								let tx = rvx2 - vn2 * nx
+								let ty = rvy2 - vn2 * ny
+								let tz = rvz2 - vn2 * nz
+								let t_len = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+								if t_len > 0.0001f32 {
+									let tux = tx / t_len
+									let tuy = ty / t_len
+									let tuz = tz / t_len
+									let mu = 0.5f32 * (bodies.friction[i] + bodies.friction[j])
+									let jt_raw = -t_len / im_sum
+									let max_jt = jn * mu
+									let jt = std.f32.clamp(jt_raw, -max_jt, max_jt)
+									bodies.vx[i] = bodies.vx[i] - jt * tux * im_a
+									bodies.vy[i] = bodies.vy[i] - jt * tuy * im_a
+									bodies.vz[i] = bodies.vz[i] - jt * tuz * im_a
+									bodies.vx[j] = bodies.vx[j] + jt * tux * im_b
+									bodies.vy[j] = bodies.vy[j] + jt * tuy * im_b
+									bodies.vz[j] = bodies.vz[j] + jt * tuz * im_b
+								}
+							}
+							mutated = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if mutated {
+		bodies.mark_changed(tick)
+	}
+	contacts
+}
+
+// ---------------------------------------------------------------------------
+// Swept Capsule Character Controller (`move_and_slide_3d`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+priv struct SweepHit {
+	pub entity: ecs.Entity
+	pub frac: f64
+	pub hit_pos: spatial.WorldPos
+	pub normal: spatial.Vec3
+}
+
+priv fn ray_vertical_capsule(
+	origin: spatial.WorldPos,
+	dx: f64,
+	dy: f64,
+	dz: f64,
+	cx: f64,
+	cy: f64,
+	cz: f64,
+	r: f64,
+	hh: f64,
+	max_dist: f64,
+) -> Option<physics3d.SlabHit3D> {
+	// Check overlap at t = 0 against vertical segment [cy - hh, cy + hh].
+	let clamped_y = std.f64.clamp(origin.y, cy - hh, cy + hh)
+	let ox0 = origin.x - cx
+	let oy0 = origin.y - clamped_y
+	let oz0 = origin.z - cz
+	let d20 = ox0 * ox0 + oy0 * oy0 + oz0 * oz0
+	if d20 <= r * r {
+		if d20 > 1e-18 {
+			let inv = 1.0 / std.f64.sqrt(d20)
+			return .Some(physics3d.SlabHit3D {
+				t: 0.0,
+				hit_pos: spatial.WorldPos.new(cx, clamped_y, cz),
+				normal: spatial.Vec3.new((ox0 * inv).to_f32(), (oy0 * inv).to_f32(), (oz0 * inv).to_f32()),
+			})
+		}
+		return .Some(physics3d.SlabHit3D {
+			t: 0.0,
+			hit_pos: spatial.WorldPos.new(cx, clamped_y, cz),
+			normal: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		})
+	}
+
+	let best_t = max_dist + 1.0
+	let has_hit = false
+	let best_n = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	let best_hp = origin
+
+	// Finite vertical cylinder [cy - hh, cy + hh]
+	let qa = dx * dx + dz * dz
+	if qa > 1e-14 {
+		let mx = origin.x - cx
+		let mz = origin.z - cz
+		let qb = mx * dx + mz * dz
+		let qc = mx * mx + mz * mz - r * r
+		let disc = qb * qb - qa * qc
+		if disc >= 0.0 {
+			let t = (-qb - std.f64.sqrt(disc)) / qa
+			if t >= 0.0 && t <= max_dist {
+				let hy = origin.y + dy * t
+				if hy >= cy - hh && hy <= cy + hh {
+					best_t = t
+					has_hit = true
+					let hx = origin.x + dx * t
+					let hz = origin.z + dz * t
+					let inv = 1.0 / r
+					best_n = spatial.Vec3.new(((hx - cx) * inv).to_f32(), 0.0f32, ((hz - cz) * inv).to_f32())
+					best_hp = spatial.WorldPos.new(cx, hy, cz)
+				}
+			}
+		}
+	}
+
+	// Top and bottom hemispheres
+	let caps: [f64; 2] = [cy - hh, cy + hh]
+	for k in 0..2u64 {
+		let sy = caps[k]
+		let mx = origin.x - cx
+		let my = origin.y - sy
+		let mz = origin.z - cz
+		let b = mx * dx + my * dy + mz * dz
+		let c = mx * mx + my * my + mz * mz - r * r
+		if b <= 0.0 {
+			let disc = b * b - c
+			if disc >= 0.0 {
+				let t = -b - std.f64.sqrt(disc)
+				let limit = if has_hit { best_t } else { max_dist }
+				if t >= 0.0 && t <= limit {
+					if !has_hit || t < best_t {
+						best_t = t
+						has_hit = true
+						let hx = origin.x + dx * t
+						let hy = origin.y + dy * t
+						let hz = origin.z + dz * t
+						let inv = 1.0 / r
+						best_n = spatial.Vec3.new(((hx - cx) * inv).to_f32(), ((hy - sy) * inv).to_f32(), ((hz - cz) * inv).to_f32())
+						best_hp = spatial.WorldPos.new(cx, sy, cz)
+					}
+				}
+			}
+		}
+	}
+
+	if has_hit {
+		.Some(physics3d.SlabHit3D { t: best_t, hit_pos: best_hp, normal: best_n })
+	} else {
+		.None
+	}
+}
+
+priv fn sweep_capsule_vs_colliders(
+	pos: spatial.WorldPos,
+	radius: f64,
+	half_height: f64,
+	mx: f64,
+	my: f64,
+	mz: f64,
+	layer_bits: u32,
+	mask_bits: u32,
+	colliders: physics3d.Body3D.Columns,
+	bvh: physics3d.BvhTree3D,
+) -> Option<SweepHit> {
+	let dist = std.f64.sqrt(mx * mx + my * my + mz * mz)
+	if dist <= 1e-12 {
+		return .None
+	}
+	let dx = mx / dist
+	let dy = my / dist
+	let dz = mz / dist
+
+	let pad = 0.05
+	let end_x = pos.x + mx
+	let end_y = pos.y + my
+	let end_z = pos.z + mz
+	let swept_aabb = spatial.Aabb3D {
+		min_x: std.f64.min(pos.x, end_x) - radius - pad,
+		min_y: std.f64.min(pos.y, end_y) - half_height - radius - pad,
+		min_z: std.f64.min(pos.z, end_z) - radius - pad,
+		max_x: std.f64.max(pos.x, end_x) + radius + pad,
+		max_y: std.f64.max(pos.y, end_y) + half_height + radius + pad,
+		max_z: std.f64.max(pos.z, end_z) + radius + pad,
+	}
+
+	let cands = bvh.query_aabb(swept_aabb)
+	let best_dist = dist
+	let best: Option<SweepHit> = .None
+
+	for c in 0..cands.len() {
+		let ent = cands[c]
+		if colliders.row_of(ent) is .Some(row) {
+			if !colliders.is_trigger[row] && physics3d.layers_match(layer_bits, mask_bits, colliders.layer_bits[row], colliders.mask_bits[row]) {
+				let sh = colliders.shape[row]
+				let hit_opt: Option<physics3d.SlabHit3D> = if sh == physics3d.SHAPE_SPHERE {
+					ray_vertical_capsule(
+						pos, dx, dy, dz,
+						colliders.px[row], colliders.py[row], colliders.pz[row],
+						radius + colliders.radius[row].to_f64(),
+						half_height,
+						best_dist,
+					)
+				} else if sh == physics3d.SHAPE_CAPSULE {
+					ray_vertical_capsule(
+						pos, dx, dy, dz,
+						colliders.px[row], colliders.py[row], colliders.pz[row],
+						radius + colliders.radius[row].to_f64(),
+						half_height + colliders.half_y[row].to_f64(),
+						best_dist,
+					)
+				} else {
+					// Minkowski sum of vertical capsule segment with AABB extends AABB vertically by half_height.
+					let bx = colliders.px[row]
+					let by = colliders.py[row]
+					let bz = colliders.pz[row]
+					let hx = colliders.half_x[row].to_f64()
+					let hy = colliders.half_y[row].to_f64() + half_height
+					let hz = colliders.half_z[row].to_f64()
+					let ext_box = spatial.Aabb3D.from_center(spatial.WorldPos.new(bx, by, bz), hx, hy, hz)
+					physics3d.sweep_sphere_aabb(pos, dx, dy, dz, radius, ext_box, best_dist)
+				}
+
+				if hit_opt is .Some(h) {
+					let take = match best {
+						.None => true,
+						.Some(prev) => (h.t < prev.frac * dist) || (h.t == prev.frac * dist && ent.index < prev.entity.index),
+					}
+					if take {
+						best_dist = h.t
+						best = .Some(SweepHit {
+							entity: ent,
+							frac: h.t / dist,
+							hit_pos: h.hit_pos,
+							normal: h.normal,
+						})
+					}
+				}
+			}
+		}
+	}
+	best
+}
+
+priv fn depenetrate_character(
+	mut ch: physics3d.Character3D,
+	colliders: physics3d.Body3D.Columns,
+	bvh: physics3d.BvhTree3D,
+) {
+	let r = ch.radius.to_f64()
+	let hh = ch.half_height.to_f64()
+	let q = spatial.Aabb3D.from_center(spatial.WorldPos.new(ch.px, ch.py, ch.pz), r + 0.05, hh + r + 0.05, r + 0.05)
+	let cands = bvh.query_aabb(q)
+	for c in 0..cands.len() {
+		if colliders.row_of(cands[c]) is .Some(row) {
+			if !colliders.is_trigger[row] && physics3d.layers_match(ch.layer_bits, ch.mask_bits, colliders.layer_bits[row], colliders.mask_bits[row]) {
+				let sh = colliders.shape[row]
+				let hit_opt: Option<NarrowHit> = if sh == physics3d.SHAPE_SPHERE {
+					let sy = std.f64.clamp(colliders.py[row], ch.py - hh, ch.py + hh)
+					sphere_vs_sphere(ch.px, sy, ch.pz, r, colliders.px[row], colliders.py[row], colliders.pz[row], colliders.radius[row].to_f64())
+				} else if sh == physics3d.SHAPE_CAPSULE {
+					let hhb = colliders.half_y[row].to_f64()
+					let ya = capsule_closest_y_to_box(ch.py, hh, colliders.py[row], hhb)
+					let yb = std.f64.clamp(ya, colliders.py[row] - hhb, colliders.py[row] + hhb)
+					sphere_vs_sphere(ch.px, ya, ch.pz, r, colliders.px[row], yb, colliders.pz[row], colliders.radius[row].to_f64())
+				} else {
+					let sy = capsule_closest_y_to_box(ch.py, hh, colliders.py[row], colliders.half_y[row].to_f64())
+					sphere_vs_box(
+						ch.px, sy, ch.pz, r,
+						colliders.px[row], colliders.py[row], colliders.pz[row],
+						colliders.half_x[row].to_f64(), colliders.half_y[row].to_f64(), colliders.half_z[row].to_f64(),
+					)
+				}
+				if hit_opt is .Some(h) {
+					// NarrowHit normal points from character toward obstacle; push opposite.
+					let push = h.pen + 0.0005
+					ch.px = ch.px - h.nx * push
+					ch.py = ch.py - h.ny * push
+					ch.pz = ch.pz - h.nz * push
+				}
+			}
+		}
+	}
+}
+
+/// Swept 3D capsule character controller with iterative slide resolution, floor/wall/ceiling classification,
+/// steep-slope clamping, automatic `step_height` stair step-up, and collision layer/mask filtering.
+pub fn physics3d.move_and_slide_3d(
+	mut ch: physics3d.Character3D,
+	colliders: physics3d.Body3D.Columns,
+	bvh: physics3d.BvhTree3D,
+	dt: f32,
+	max_slides: u64,
+) -> Vec<physics3d.SlideHit3D> {
+	let hits: Vec<physics3d.SlideHit3D> = []
+	ch.on_floor = false
+	ch.on_wall = false
+	ch.on_ceiling = false
+	ch.floor_nx = 0.0f32
+	ch.floor_ny = 1.0f32
+	ch.floor_nz = 0.0f32
+
+	depenetrate_character(mut ch, colliders, bvh)
+
+	let r = ch.radius.to_f64()
+	let hh = ch.half_height.to_f64()
+	let dt64 = dt.to_f64()
+	let rem_x = ch.vx.to_f64() * dt64
+	let rem_y = ch.vy.to_f64() * dt64
+	let rem_z = ch.vz.to_f64() * dt64
+
+	let skin = 0.0005
+	let slides = if max_slides == 0u64 { 1u64 } else { max_slides }
+	let iter: u64 = 0u64
+
+	while iter < slides {
+		let rem_len_sq = rem_x * rem_x + rem_y * rem_y + rem_z * rem_z
+		if rem_len_sq <= 1e-12 {
+			iter = slides
+		} else {
+			let cur = spatial.WorldPos.new(ch.px, ch.py, ch.pz)
+			match sweep_capsule_vs_colliders(cur, r, hh, rem_x, rem_y, rem_z, ch.layer_bits, ch.mask_bits, colliders, bvh) {
+				.None => {
+					ch.px = ch.px + rem_x
+					ch.py = ch.py + rem_y
+					ch.pz = ch.pz + rem_z
+					iter = slides
+				}
+				.Some(hit) => {
+					let nx = hit.normal.x
+					let ny = hit.normal.y
+					let nz = hit.normal.z
+					let is_floor = ny >= ch.max_slope_cos
+					let is_ceiling = ny <= -ch.max_slope_cos
+					let is_wall = !is_floor && !is_ceiling
+
+					// Attempt automatic stair step-up when hitting a wall/step while moving horizontally.
+					let stepped = false
+					let rem_horiz = std.f64.sqrt(rem_x * rem_x + rem_z * rem_z)
+					if is_wall && ch.step_height > 0.0f32 && rem_horiz > 1e-5 {
+						let sh = ch.step_height.to_f64()
+						let up_dist = match sweep_capsule_vs_colliders(cur, r, hh, 0.0, sh, 0.0, ch.layer_bits, ch.mask_bits, colliders, bvh) {
+							.None => sh,
+							.Some(uh) => std.f64.max(0.0, uh.frac * sh - skin),
+						}
+						if up_dist > 0.001 {
+							let raised = spatial.WorldPos.new(ch.px, ch.py + up_dist, ch.pz)
+							let fwd_frac = match sweep_capsule_vs_colliders(raised, r, hh, rem_x, 0.0, rem_z, ch.layer_bits, ch.mask_bits, colliders, bvh) {
+								.None => 1.0,
+								.Some(fh) => std.f64.max(0.0, fh.frac - skin / rem_horiz),
+							}
+							if fwd_frac > hit.frac + 0.001 {
+								let moved_x = raised.x + rem_x * fwd_frac
+								let moved_z = raised.z + rem_z * fwd_frac
+								let top_pos = spatial.WorldPos.new(moved_x, raised.y, moved_z)
+								let down_dist = up_dist + 0.02
+								if sweep_capsule_vs_colliders(top_pos, r, hh, 0.0, -down_dist, 0.0, ch.layer_bits, ch.mask_bits, colliders, bvh) is .Some(dh) {
+									if dh.normal.y >= ch.max_slope_cos {
+										let drop = std.f64.max(0.0, dh.frac * down_dist - skin)
+										ch.px = moved_x
+										ch.py = raised.y - drop
+										ch.pz = moved_z
+										ch.on_floor = true
+										ch.floor_nx = dh.normal.x
+										ch.floor_ny = dh.normal.y
+										ch.floor_nz = dh.normal.z
+										if ch.vy < 0.0f32 {
+											ch.vy = 0.0f32
+										}
+										let left_frac = 1.0 - fwd_frac
+										rem_x = rem_x * left_frac
+										rem_y = 0.0
+										rem_z = rem_z * left_frac
+										hits.push(physics3d.SlideHit3D {
+											entity: dh.entity,
+											hit_pos: dh.hit_pos,
+											normal: dh.normal,
+											stepped_up: true,
+										})
+										stepped = true
+									}
+								}
+							}
+						}
+					}
+
+					if !stepped {
+						let rem_len = std.f64.sqrt(rem_len_sq)
+						let travel = std.f64.max(0.0, hit.frac * rem_len - skin)
+						let scale = travel / rem_len
+						ch.px = ch.px + rem_x * scale + nx.to_f64() * skin
+						ch.py = ch.py + rem_y * scale + ny.to_f64() * skin
+						ch.pz = ch.pz + rem_z * scale + nz.to_f64() * skin
+
+						if is_floor {
+							ch.on_floor = true
+							ch.floor_nx = nx
+							ch.floor_ny = ny
+							ch.floor_nz = nz
+						} else if is_ceiling {
+							ch.on_ceiling = true
+						} else {
+							ch.on_wall = true
+						}
+
+						hits.push(physics3d.SlideHit3D {
+							entity: hit.entity,
+							hit_pos: hit.hit_pos,
+							normal: hit.normal,
+							stepped_up: false,
+						})
+
+						// Steep slope clamping: block climbing surfaces steeper than max_slope_cos.
+						let slide_nx = nx.to_f64()
+						let slide_ny = ny.to_f64()
+						let slide_nz = nz.to_f64()
+						if is_wall && ny > 0.0f32 {
+							let hlen = std.f64.sqrt(slide_nx * slide_nx + slide_nz * slide_nz)
+							if hlen > 1e-6 {
+								slide_nx = slide_nx / hlen
+								slide_ny = 0.0
+								slide_nz = slide_nz / hlen
+							}
+						}
+
+						let left = 1.0 - hit.frac
+						rem_x = rem_x * left
+						rem_y = rem_y * left
+						rem_z = rem_z * left
+						let rdot = rem_x * slide_nx + rem_y * slide_ny + rem_z * slide_nz
+						if rdot < 0.0 {
+							rem_x = rem_x - rdot * slide_nx
+							rem_y = rem_y - rdot * slide_ny
+							rem_z = rem_z - rdot * slide_nz
+						}
+
+						let vdot = ch.vx.to_f64() * slide_nx + ch.vy.to_f64() * slide_ny + ch.vz.to_f64() * slide_nz
+						if vdot < 0.0 {
+							ch.vx = (ch.vx.to_f64() - vdot * slide_nx).to_f32()
+							ch.vy = (ch.vy.to_f64() - vdot * slide_ny).to_f32()
+							ch.vz = (ch.vz.to_f64() - vdot * slide_nz).to_f32()
+						}
+					}
+					iter += 1u64
+				}
+			}
+		}
+	}
+
+	hits
+}

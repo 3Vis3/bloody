@@ -1,0 +1,177 @@
+namespace vfx;
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+	std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eval_curve_zero_alloc(c: vfx.ColorCurve4, t: f32) -> render.Color {
+	c.eval(t)
+}
+
+test "4-stop color curve evaluates cleanly with zero heap allocation" {
+	let curve = vfx.ColorCurve4 {
+		k0: vfx.ColorKey { t: 0.0f32, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+		k1: vfx.ColorKey { t: 0.25f32, r: 1.0f32, g: 0.8f32, b: 0.2f32, a: 1.0f32 },
+		k2: vfx.ColorKey { t: 0.75f32, r: 1.0f32, g: 0.2f32, b: 0.0f32, a: 0.5f32 },
+		k3: vfx.ColorKey { t: 1.0f32, r: 0.2f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
+		count: 4u32,
+	}
+	let c0 = eval_curve_zero_alloc(curve, 0.0f32)
+	let c_mid = eval_curve_zero_alloc(curve, 0.5f32)
+	let c1 = eval_curve_zero_alloc(curve, 1.0f32)
+	assert(approx_f32(c0.b, 1.0f32, 0.001f32))
+	assert(approx_f32(c_mid.g, 0.5f32, 0.001f32))
+	assert(approx_f32(c_mid.a, 0.75f32, 0.001f32))
+	assert(approx_f32(c1.a, 0.0f32, 0.001f32))
+}
+
+priv fn make_test_emitter(seed: u64, burst: u32, rate: f32) -> vfx.ParticleEmitter {
+	vfx.ParticleEmitter {
+		px: 10.0,
+		py: 2.0,
+		pz: -5.0,
+		rate: rate,
+		burst: burst,
+		accum: 0.0f32,
+		speed_min: 2.0f32,
+		speed_max: 5.0f32,
+		spread_rad: 0.6f32,
+		life_min: 0.5f32,
+		life_max: 1.5f32,
+		size_start: 0.2f32,
+		size_end: 0.05f32,
+		gravity_y: -9.8f32,
+		seed: seed,
+		r0: 1.0f32, g0: 0.9f32, b0: 0.4f32, a0: 1.0f32,
+		r1: 1.0f32, g1: 0.1f32, b1: 0.0f32, a1: 0.0f32,
+		additive: true,
+		active: true,
+	}
+}
+
+test "deterministic burst and rate emission produces identical particles across runs" {
+	let origin = spatial.WorldPos.new(10.0, 0.0, -5.0)
+
+	let es1 = ecs.Entities.new()
+	let em1 = vfx.ParticleEmitter.Columns.new()
+	let p1 = vfx.Particle.Columns.new()
+	em1.insert(es1.spawn(), make_test_emitter(1337u64, 12u32, 20.0f32), 1u64)
+
+	let es2 = ecs.Entities.new()
+	let em2 = vfx.ParticleEmitter.Columns.new()
+	let p2 = vfx.Particle.Columns.new()
+	em2.insert(es2.spawn(), make_test_emitter(1337u64, 12u32, 20.0f32), 1u64)
+
+	// Frame 1 (dt = 0.1s): 12 burst + 2 rate = 14 particles
+	let n1_a = vfx.spawn_from_emitters(mut es1, mut em1, mut p1, origin, 0.1f32, 2u64)
+	let n2_a = vfx.spawn_from_emitters(mut es2, mut em2, mut p2, origin, 0.1f32, 2u64)
+	assert(n1_a == 14u64 && n2_a == 14u64)
+	assert(em1.burst[0] == 0u32)
+
+	// Frame 2 (dt = 0.15s): 0 burst + 3 rate = 3 more particles
+	let n1_b = vfx.spawn_from_emitters(mut es1, mut em1, mut p1, origin, 0.15f32, 3u64)
+	let n2_b = vfx.spawn_from_emitters(mut es2, mut em2, mut p2, origin, 0.15f32, 3u64)
+	assert(n1_b == 3u64 && n2_b == 3u64)
+	assert(p1.len() == 17u64)
+	assert(p1 == p2)
+	assert(approx_f32(p1.x[0], 0.0f32, 0.0001f32))
+	assert(approx_f32(p1.y[0], 2.0f32, 0.0001f32))
+	assert(approx_f32(p1.z[0], 0.0f32, 0.0001f32))
+}
+
+test "VfxKern serial equals pool bit-identically across 256 particles" {
+	let es = ecs.Entities.new()
+	let emitters = vfx.ParticleEmitter.Columns.new()
+	let p_serial = vfx.Particle.Columns.with_capacity(256u64)
+	emitters.insert(es.spawn(), make_test_emitter(4242u64, 256u32, 0.0f32), 1u64)
+
+	let spawned = vfx.spawn_from_emitters(
+		mut es,
+		mut emitters,
+		mut p_serial,
+		spatial.WorldPos.new(0.0, 0.0, 0.0),
+		0.016f32,
+		2u64,
+	)
+	assert(spawned == 256u64 && p_serial.len() == 256u64)
+
+	let p_det = p_serial.clone()
+	let p_pool = p_serial.clone()
+
+	provide { vfx.VfxKern.Serial } {
+		for t in 0..8u64 {
+			vfx.step_particles(mut p_serial, 0.016f32, 3u64 + t)
+		}
+	}
+	provide { std.tasks.Tasks.Deterministic } {
+		provide { vfx.VfxKern.Pool } {
+			for t in 0..8u64 {
+				vfx.step_particles(mut p_det, 0.016f32, 3u64 + t)
+			}
+		}
+	}
+	provide { std.tasks.PoolTasks } {
+		provide { vfx.VfxKern.Pool } {
+			for t in 0..8u64 {
+				vfx.step_particles(mut p_pool, 0.016f32, 3u64 + t)
+			}
+		}
+	}
+
+	assert(p_serial == p_det)
+	assert(p_serial == p_pool)
+	assert(approx_f32(p_serial.age[0], 0.128f32, 0.0001f32))
+}
+
+test "dead particle compaction and 2D billboard extraction into RenderWorld" {
+	let es = ecs.Entities.new()
+	let ps = vfx.Particle.Columns.new()
+	let e_dead = es.spawn()
+	let e_live = es.spawn()
+	let e_dead2 = es.spawn()
+
+	ps.insert(e_dead, vfx.Particle { age: 1.2f32, max_age: 1.0f32 }, 1u64)
+	ps.insert(
+		e_live,
+		vfx.Particle {
+			x: 2.0f32, y: 1.0f32, z: 0.0f32,
+			age: 0.5f32, max_age: 1.0f32,
+			size_start: 1.0f32, size_end: 0.2f32,
+			r0: 1.0f32, g0: 0.0f32, b0: 0.0f32, a0: 1.0f32,
+			r1: 0.0f32, g1: 1.0f32, b1: 0.0f32, a1: 0.0f32,
+			additive: true,
+		},
+		1u64,
+	)
+	ps.insert(e_dead2, vfx.Particle { age: 2.0f32, max_age: 2.0f32 }, 1u64)
+
+	let removed = vfx.compact_dead_particles(mut es, mut ps, 2u64)
+	assert(removed == 2u64)
+	assert(ps.len() == 1u64)
+	assert(ps.entities[0] == e_live)
+	assert(!es.is_alive(e_dead))
+	assert(!es.is_alive(e_dead2))
+	assert(es.is_alive(e_live))
+
+	let rw = render.RenderWorld.new()
+	let drawn = vfx.extract_particles_2d(ps, mut rw, 8.0f32, 4.0f32)
+	assert(drawn == 1u64)
+	assert(rw.quads_2d.len() == 1u64)
+	let q = rw.quads_2d[0]
+	assert(q.texture_id == render.TEX_RADIAL_GLOW)
+	assert(q.additive)
+	assert(approx_f32(q.cx, 0.5f32, 0.001f32))
+	assert(approx_f32(q.cy, 0.5f32, 0.001f32))
+	assert(approx_f32(q.color.r, 0.5f32, 0.001f32))
+	assert(approx_f32(q.color.g, 0.5f32, 0.001f32))
+	assert(approx_f32(q.color.a, 0.5f32, 0.001f32))
+
+	// Sanity check GPU compute shader constant and descriptors
+	assert(vfx.VFX_COMPUTE_WGSL.contains("@compute"))
+	assert(vfx.VFX_COMPUTE_WGSL.contains(vfx.VFX_COMPUTE_ENTRY))
+	let pbuf = vfx.gpu_particle_buffer_desc(256u64)
+	assert(pbuf.size == 256u64 * 48u64)
+	let ubuf = vfx.gpu_params_buffer_desc()
+	assert(ubuf.size == 16u64)
+}

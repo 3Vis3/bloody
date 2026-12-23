@@ -1,0 +1,8 @@
+.blood/
+*.wasm
+*.o
+*.a
+*.so
+*.dylib
+target/
+.agents/skills/blood

@@ -1,0 +1,8 @@
+Package {
+	name: "hot_reload"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "assets" }
+	]
+}

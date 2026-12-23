@@ -1,0 +1,701 @@
+namespace dungeon_crawl;
+
+// ---------------------------------------------------------------------------
+// Dungeon Crawl: Textured Sprites + SDF Shapes + Broadphase Physics2D
+//               + Live GPU Compute + Audio + Name-Based Agent RPC
+// ---------------------------------------------------------------------------
+
+// Game-world coordinate system: x in [-8.0, 8.0], y in [-4.5, 4.5] (16:9 room).
+// NDC conversion: ndc_x = gx / 8.0, ndc_y = gy / 4.5.
+
+pub const dungeon_crawl.ROOM_HX: f32 = 8.0f32
+pub const dungeon_crawl.ROOM_HY: f32 = 4.5f32
+pub const dungeon_crawl.WALL_THICK: f32 = 0.5f32
+pub const dungeon_crawl.RENDER_W: u32 = 800u32
+pub const dungeon_crawl.RENDER_H: u32 = 450u32
+
+// ---- Component types ----
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct dungeon_crawl.Hero {
+	pub hp: i32
+	pub max_hp: i32
+	pub energy: f32
+	pub score: u64
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct dungeon_crawl.Enemy {
+	pub hp: i32
+	pub kind: u32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct dungeon_crawl.Loot {
+	pub value: u32
+	pub collected: bool
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct dungeon_crawl.EnergyOrb {
+	pub charge: f32
+	pub pulse: f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct dungeon_crawl.Wall {
+	pub tile_x: u32
+	pub tile_y: u32
+	pub is_pillar: bool
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct dungeon_crawl.Projectile {
+	pub damage: i32
+	pub life: f32
+}
+
+// ---- ECS World ----
+
+@derive(ecs.World)
+pub struct dungeon_crawl.DungeonWorld {
+	pub entities: ecs.Entities
+	pub bodies: physics2d.Body2D.Columns
+	pub heroes: ecs.Sparse<dungeon_crawl.Hero>
+	pub enemies: ecs.Sparse<dungeon_crawl.Enemy>
+	pub loot: ecs.Sparse<dungeon_crawl.Loot>
+	pub orbs: ecs.Sparse<dungeon_crawl.EnergyOrb>
+	pub walls: ecs.Sparse<dungeon_crawl.Wall>
+	pub projectiles: ecs.Sparse<dungeon_crawl.Projectile>
+}
+
+pub fn dungeon_crawl.DungeonWorld.new() -> dungeon_crawl.DungeonWorld {
+	dungeon_crawl.DungeonWorld {
+		entities: ecs.Entities.new(),
+		bodies: physics2d.Body2D.Columns.new(),
+		heroes: ecs.Sparse.new<dungeon_crawl.Hero>(),
+		enemies: ecs.Sparse.new<dungeon_crawl.Enemy>(),
+		loot: ecs.Sparse.new<dungeon_crawl.Loot>(),
+		orbs: ecs.Sparse.new<dungeon_crawl.EnergyOrb>(),
+		walls: ecs.Sparse.new<dungeon_crawl.Wall>(),
+		projectiles: ecs.Sparse.new<dungeon_crawl.Projectile>(),
+	}
+}
+
+// ---- Coordinate helpers ----
+
+pub fn dungeon_crawl.gx_to_ndc(gx: f32) -> f32 {
+	gx / dungeon_crawl.ROOM_HX
+}
+
+pub fn dungeon_crawl.gy_to_ndc(gy: f32) -> f32 {
+	gy / dungeon_crawl.ROOM_HY
+}
+
+pub fn dungeon_crawl.gr_to_ndc_w(gr: f32) -> f32 {
+	gr / dungeon_crawl.ROOM_HX
+}
+
+pub fn dungeon_crawl.gr_to_ndc_h(gr: f32) -> f32 {
+	gr / dungeon_crawl.ROOM_HY
+}
+
+// ---- Deterministic sin/cos approximations (no std.math dependency) ----
+
+pub fn dungeon_crawl.sin_approx(x: f32) -> f32 {
+	let two_pi = 6.28318530718f32
+	let pi = 3.14159265359f32
+	let xw = x - (x / two_pi).to_i64().to_f32() * two_pi
+	let x2 = if xw < 0.0f32 { xw + two_pi } else { xw }
+	if x2 <= pi {
+		let num = 16.0f32 * x2 * (pi - x2)
+		let den = 5.0f32 * pi * pi - 4.0f32 * x2 * (pi - x2)
+		num / den
+	} else {
+		let x3 = x2 - pi
+		let num = 16.0f32 * x3 * (pi - x3)
+		let den = 5.0f32 * pi * pi - 4.0f32 * x3 * (pi - x3)
+		0.0f32 - (num / den)
+	}
+}
+
+pub fn dungeon_crawl.cos_approx(x: f32) -> f32 {
+	dungeon_crawl.sin_approx(x + 1.57079632679f32)
+}
+
+// ---- World builder ----
+
+/// Builds the full dungeon arena in-place: perimeter brick walls, interior pillars,
+/// hero, 24 enemies, 16 projectiles, 8 energy orbs, 6 loot crystals.
+/// Returns the number of entities spawned.
+pub fn dungeon_crawl.build_dungeon(mut w: dungeon_crawl.DungeonWorld, tick: u64) -> u64 {
+	let spawned: u64 = 0u64
+	let wall_step = 1.0f32
+
+	// Perimeter walls: top and bottom rows
+	let x = -dungeon_crawl.ROOM_HX + dungeon_crawl.WALL_THICK
+	while x <= dungeon_crawl.ROOM_HX - dungeon_crawl.WALL_THICK {
+		let e_top = w.entities.spawn()
+		w.walls.insert(e_top, dungeon_crawl.Wall { tile_x: x.to_u32(), tile_y: 0u32, is_pillar: false }, tick)
+		w.bodies.insert(e_top, physics2d.Body2D {
+			x: x, y: dungeon_crawl.ROOM_HY - dungeon_crawl.WALL_THICK,
+			vx: 0.0f32, vy: 0.0f32,
+			half_w: wall_step * 0.5f32, half_h: dungeon_crawl.WALL_THICK * 0.5f32,
+			inv_mass: 0.0f32, restitution: 0.8f32,
+		}, tick)
+		spawned += 1u64
+		let e_bot = w.entities.spawn()
+		w.walls.insert(e_bot, dungeon_crawl.Wall { tile_x: x.to_u32(), tile_y: 1u32, is_pillar: false }, tick)
+		w.bodies.insert(e_bot, physics2d.Body2D {
+			x: x, y: -dungeon_crawl.ROOM_HY + dungeon_crawl.WALL_THICK,
+			vx: 0.0f32, vy: 0.0f32,
+			half_w: wall_step * 0.5f32, half_h: dungeon_crawl.WALL_THICK * 0.5f32,
+			inv_mass: 0.0f32, restitution: 0.8f32,
+		}, tick)
+		spawned += 1u64
+		x += wall_step
+	}
+
+	// Perimeter walls: left and right columns
+	let y = -dungeon_crawl.ROOM_HY + dungeon_crawl.WALL_THICK + wall_step
+	while y <= dungeon_crawl.ROOM_HY - dungeon_crawl.WALL_THICK - wall_step {
+		let e_left = w.entities.spawn()
+		w.walls.insert(e_left, dungeon_crawl.Wall { tile_x: 0u32, tile_y: y.to_u32(), is_pillar: false }, tick)
+		w.bodies.insert(e_left, physics2d.Body2D {
+			x: -dungeon_crawl.ROOM_HX + dungeon_crawl.WALL_THICK, y: y,
+			vx: 0.0f32, vy: 0.0f32,
+			half_w: dungeon_crawl.WALL_THICK * 0.5f32, half_h: wall_step * 0.5f32,
+			inv_mass: 0.0f32, restitution: 0.8f32,
+		}, tick)
+		spawned += 1u64
+		let e_right = w.entities.spawn()
+		w.walls.insert(e_right, dungeon_crawl.Wall { tile_x: 1u32, tile_y: y.to_u32(), is_pillar: false }, tick)
+		w.bodies.insert(e_right, physics2d.Body2D {
+			x: dungeon_crawl.ROOM_HX - dungeon_crawl.WALL_THICK, y: y,
+			vx: 0.0f32, vy: 0.0f32,
+			half_w: dungeon_crawl.WALL_THICK * 0.5f32, half_h: wall_step * 0.5f32,
+			inv_mass: 0.0f32, restitution: 0.8f32,
+		}, tick)
+		spawned += 1u64
+		y += wall_step
+	}
+
+	// Interior pillars (4 brick pillars)
+	let pillar_xs: Vec<f32> = [-4.0f32, 4.0f32, -4.0f32, 4.0f32]
+	let pillar_ys: Vec<f32> = [-2.0f32, -2.0f32, 2.0f32, 2.0f32]
+	for pi in 0..4u64 {
+		let px = pillar_xs[pi]
+		let py = pillar_ys[pi]
+		let e = w.entities.spawn()
+		w.walls.insert(e, dungeon_crawl.Wall { tile_x: pi.to_u32(), tile_y: 99u32, is_pillar: true }, tick)
+		w.bodies.insert(e, physics2d.Body2D {
+			x: px, y: py,
+			vx: 0.0f32, vy: 0.0f32,
+			half_w: 0.6f32, half_h: 0.6f32,
+			inv_mass: 0.0f32, restitution: 0.8f32,
+		}, tick)
+		spawned += 1u64
+	}
+
+	// Hero at center
+	let hero_e = w.entities.spawn()
+	w.heroes.insert(hero_e, dungeon_crawl.Hero { hp: 100i32, max_hp: 100i32, energy: 50.0f32, score: 0u64 }, tick)
+	w.bodies.insert(hero_e, physics2d.Body2D {
+		x: 0.0f32, y: 0.0f32,
+		vx: 0.0f32, vy: 0.0f32,
+		half_w: 0.35f32, half_h: 0.35f32,
+		inv_mass: 1.0f32, restitution: 0.5f32,
+	}, tick)
+	spawned += 1u64
+
+	// 24 enemies in a deterministic ring pattern
+	for i in 0..24u64 {
+		let fi = i.to_f32()
+		let angle = fi * 0.2618f32
+		let radius = 3.0f32 + (fi * 0.13f32)
+		let ex = radius * dungeon_crawl.cos_approx(angle)
+		let ey = radius * dungeon_crawl.sin_approx(angle) * 0.6f32
+		let e = w.entities.spawn()
+		let kind = (i % 3u64).to_u32()
+		let hp = if kind == 0u32 { 30i32 } else if kind == 1u32 { 50i32 } else { 20i32 }
+		w.enemies.insert(e, dungeon_crawl.Enemy { hp: hp, kind: kind }, tick)
+		w.bodies.insert(e, physics2d.Body2D {
+			x: ex, y: ey,
+			vx: dungeon_crawl.cos_approx(angle + 1.57f32) * 0.8f32,
+			vy: dungeon_crawl.sin_approx(angle + 1.57f32) * 0.8f32,
+			half_w: 0.25f32, half_h: 0.25f32,
+			inv_mass: 1.0f32, restitution: 0.9f32,
+		}, tick)
+		spawned += 1u64
+	}
+
+	// 16 projectiles
+	for i in 0..16u64 {
+		let fi = i.to_f32()
+		let angle = fi * 0.3927f32
+		let px = 1.5f32 * dungeon_crawl.cos_approx(angle)
+		let py = 1.5f32 * dungeon_crawl.sin_approx(angle) * 0.6f32
+		let e = w.entities.spawn()
+		w.projectiles.insert(e, dungeon_crawl.Projectile { damage: 10i32 + (i.to_i32() * 2i32), life: 2.0f32 }, tick)
+		w.bodies.insert(e, physics2d.Body2D {
+			x: px, y: py,
+			vx: dungeon_crawl.cos_approx(angle) * 3.0f32,
+			vy: dungeon_crawl.sin_approx(angle) * 3.0f32,
+			half_w: 0.12f32, half_h: 0.12f32,
+			inv_mass: 1.0f32, restitution: 1.0f32,
+		}, tick)
+		spawned += 1u64
+	}
+
+	// 8 energy orbs
+	for i in 0..8u64 {
+		let fi = i.to_f32()
+		let angle = fi * 0.7854f32
+		let ox = 5.5f32 * dungeon_crawl.cos_approx(angle)
+		let oy = 3.0f32 * dungeon_crawl.sin_approx(angle)
+		let e = w.entities.spawn()
+		w.orbs.insert(e, dungeon_crawl.EnergyOrb { charge: 20.0f32 + fi * 5.0f32, pulse: fi * 0.5f32 }, tick)
+		w.bodies.insert(e, physics2d.Body2D {
+			x: ox, y: oy,
+			vx: 0.0f32, vy: 0.0f32,
+			half_w: 0.2f32, half_h: 0.2f32,
+			inv_mass: 0.0f32, restitution: 0.0f32,
+		}, tick)
+		spawned += 1u64
+	}
+
+	// 6 loot crystals
+	for i in 0..6u64 {
+		let fi = i.to_f32()
+		let lx = -6.0f32 + fi * 2.4f32
+		let ly = if (i & 1u64) == 0u64 { -3.5f32 } else { 3.5f32 }
+		let e = w.entities.spawn()
+		w.loot.insert(e, dungeon_crawl.Loot { value: 100u32 + (i.to_u32() * 50u32), collected: false }, tick)
+		w.bodies.insert(e, physics2d.Body2D {
+			x: lx, y: ly,
+			vx: 0.0f32, vy: 0.0f32,
+			half_w: 0.18f32, half_h: 0.18f32,
+			inv_mass: 0.0f32, restitution: 0.0f32,
+		}, tick)
+		spawned += 1u64
+	}
+
+	spawned
+}
+
+// ---- Simulation step ----
+
+/// Runs one physics tick: integrate, bounce off room bounds, broadphase collisions.
+/// Returns the number of contact events generated.
+pub fn dungeon_crawl.sim_tick(mut w: dungeon_crawl.DungeonWorld, dt: f32, tick: u64) -> u64 needs { physics2d.Integrate2DKern } {
+	physics2d.integrate_bodies(mut w.bodies, dt, tick)
+	let _ = physics2d.bounce_vertical_bounds(mut w.bodies, -dungeon_crawl.ROOM_HY + 0.5f32, dungeon_crawl.ROOM_HY - 0.5f32, tick)
+	let n = w.bodies.x.len()
+	for i in 0..n {
+		if w.bodies.inv_mass[i] > 0.0f32 {
+			let lo = -dungeon_crawl.ROOM_HX + 0.5f32 + w.bodies.half_w[i]
+			let hi = dungeon_crawl.ROOM_HX - 0.5f32 - w.bodies.half_w[i]
+			if w.bodies.x[i] < lo {
+				w.bodies.x[i] = lo
+				if w.bodies.vx[i] < 0.0f32 { w.bodies.vx[i] = -w.bodies.vx[i] * w.bodies.restitution[i] }
+			} else if w.bodies.x[i] > hi {
+				w.bodies.x[i] = hi
+				if w.bodies.vx[i] > 0.0f32 { w.bodies.vx[i] = -w.bodies.vx[i] * w.bodies.restitution[i] }
+			}
+		}
+	}
+	let events = physics2d.resolve_aabb_collisions_broadphase(mut w.bodies, 1.0f32, tick)
+	events.len()
+}
+
+// ---- Render world builder ----
+
+/// Builds a RenderWorld from the current game state with all visual layers:
+/// neon grid floor, brick walls/pillars, hero circle + aura ring, enemies,
+/// projectiles, radial-glow energy orbs, and diamond loot crystals.
+pub fn dungeon_crawl.build_render_world(w: dungeon_crawl.DungeonWorld, tick: u64) -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.02f32, g: 0.02f32, b: 0.06f32, a: 1.0f32 }
+
+	// Neon grid floor (full room)
+	rw.push_sprite_2d(0.0f32, 0.0f32, 1.0f32, 1.0f32, render.TEX_NEON_GRID, render.Color.rgba(0.3f32, 0.5f32, 0.8f32, 0.25f32))
+
+	// Checker floor accent tiles
+	for i in 0..8u64 {
+		let fi = i.to_f32()
+		let cx = -7.0f32 + fi * 2.0f32
+		rw.push_sprite_2d(
+			dungeon_crawl.gx_to_ndc(cx), dungeon_crawl.gy_to_ndc(0.0f32),
+			dungeon_crawl.gr_to_ndc_w(0.8f32), dungeon_crawl.gr_to_ndc_h(0.8f32),
+			render.TEX_CHECKER, render.Color.rgba(0.15f32, 0.2f32, 0.35f32, 0.3f32),
+		)
+	}
+
+	// Brick walls and pillars from the walls table (Sparse.entities is a pub Vec)
+	let wall_count = w.walls.entities.len()
+	for i in 0..wall_count {
+		let wall_e = w.walls.entities[i]
+		if w.bodies.row_of(wall_e) is .Some(bi) {
+			let bx = w.bodies.x[bi]
+			let by = w.bodies.y[bi]
+			let bhw = w.bodies.half_w[bi]
+			let bhh = w.bodies.half_h[bi]
+			rw.push_sprite_2d(
+				dungeon_crawl.gx_to_ndc(bx), dungeon_crawl.gy_to_ndc(by),
+				dungeon_crawl.gr_to_ndc_w(bhw), dungeon_crawl.gr_to_ndc_h(bhh),
+				render.TEX_BRICK, render.Color.rgb(0.7f32, 0.5f32, 0.4f32),
+			)
+		}
+	}
+
+	// Energy orbs (radial glow sprites)
+	let orb_count = w.orbs.entities.len()
+	for i in 0..orb_count {
+		let orb_e = w.orbs.entities[i]
+		if w.bodies.row_of(orb_e) is .Some(bi) {
+			let ox = w.bodies.x[bi]
+			let oy = w.bodies.y[bi]
+			if w.orbs.get_cloned(orb_e) is .Some(orb) {
+				let pulse = 0.8f32 + 0.4f32 * dungeon_crawl.sin_approx(orb.pulse + tick.to_f32() * 0.1f32)
+				rw.push_sprite_2d(
+					dungeon_crawl.gx_to_ndc(ox), dungeon_crawl.gy_to_ndc(oy),
+					dungeon_crawl.gr_to_ndc_w(0.5f32 * pulse), dungeon_crawl.gr_to_ndc_h(0.5f32 * pulse),
+					render.TEX_RADIAL_GLOW, render.Color.rgba(0.2f32, 0.8f32, 1.0f32, 0.8f32),
+				)
+			}
+		}
+	}
+
+	// Loot crystals (diamonds)
+	let loot_count = w.loot.entities.len()
+	for i in 0..loot_count {
+		let loot_e = w.loot.entities[i]
+		if w.bodies.row_of(loot_e) is .Some(bi) {
+			let lx = w.bodies.x[bi]
+			let ly = w.bodies.y[bi]
+			if w.loot.get_cloned(loot_e) is .Some(loot) {
+				if !loot.collected {
+					let bob = 0.1f32 * dungeon_crawl.sin_approx(tick.to_f32() * 0.15f32 + lx)
+					rw.push_diamond_2d(
+						dungeon_crawl.gx_to_ndc(lx), dungeon_crawl.gy_to_ndc(ly + bob),
+						dungeon_crawl.gr_to_ndc_w(0.2f32), dungeon_crawl.gr_to_ndc_h(0.2f32),
+						render.Color.rgb(1.0f32, 0.85f32, 0.2f32),
+					)
+				}
+			}
+		}
+	}
+
+	// Enemies (circles colored by kind)
+	let enemy_count = w.enemies.entities.len()
+	for i in 0..enemy_count {
+		let enemy_e = w.enemies.entities[i]
+		if w.bodies.row_of(enemy_e) is .Some(bi) {
+			let ex = w.bodies.x[bi]
+			let ey = w.bodies.y[bi]
+			if w.enemies.get_cloned(enemy_e) is .Some(enemy) {
+				let col = if enemy.kind == 0u32 {
+					render.Color.rgb(0.9f32, 0.3f32, 0.2f32)
+				} else if enemy.kind == 1u32 {
+					render.Color.rgb(0.6f32, 0.2f32, 0.8f32)
+				} else {
+					render.Color.rgb(0.9f32, 0.6f32, 0.1f32)
+				}
+				rw.push_circle_2d(
+					dungeon_crawl.gx_to_ndc(ex), dungeon_crawl.gy_to_ndc(ey),
+					dungeon_crawl.gr_to_ndc_w(0.25f32), dungeon_crawl.gr_to_ndc_h(0.25f32),
+					col,
+				)
+			}
+		}
+	}
+
+	// Projectiles (small bright circles)
+	let proj_count = w.projectiles.entities.len()
+	for i in 0..proj_count {
+		let proj_e = w.projectiles.entities[i]
+		if w.bodies.row_of(proj_e) is .Some(bi) {
+			let px = w.bodies.x[bi]
+			let py = w.bodies.y[bi]
+			rw.push_circle_2d(
+				dungeon_crawl.gx_to_ndc(px), dungeon_crawl.gy_to_ndc(py),
+				dungeon_crawl.gr_to_ndc_w(0.1f32), dungeon_crawl.gr_to_ndc_h(0.1f32),
+				render.Color.rgb(1.0f32, 0.9f32, 0.3f32),
+			)
+		}
+	}
+
+	// Hero (circle + pulsing aura ring)
+	let hero_count = w.heroes.entities.len()
+	for i in 0..hero_count {
+		let hero_e = w.heroes.entities[i]
+		if w.bodies.row_of(hero_e) is .Some(bi) {
+			let hx = w.bodies.x[bi]
+			let hy = w.bodies.y[bi]
+			let pulse = 0.5f32 + 0.15f32 * dungeon_crawl.sin_approx(tick.to_f32() * 0.2f32)
+			rw.push_ring_2d(
+				dungeon_crawl.gx_to_ndc(hx), dungeon_crawl.gy_to_ndc(hy),
+				dungeon_crawl.gr_to_ndc_w(pulse), dungeon_crawl.gr_to_ndc_h(pulse),
+				render.Color.rgba(0.3f32, 0.6f32, 1.0f32, 0.7f32),
+			)
+			rw.push_circle_2d(
+				dungeon_crawl.gx_to_ndc(hx), dungeon_crawl.gy_to_ndc(hy),
+				dungeon_crawl.gr_to_ndc_w(0.3f32), dungeon_crawl.gr_to_ndc_h(0.3f32),
+				render.Color.rgb(0.2f32, 0.9f32, 0.5f32),
+			)
+		}
+	}
+
+	// HUD lines
+	rw.hud_lines.push("=== DUNGEON CRAWL ===")
+	rw.hud_lines.push("tick=${tick} entities=${w.entities.live_entities().len()} bodies=${w.bodies.len()}")
+
+	rw
+}
+
+// ---- GPU Compute Shader ----
+
+/// WGSL compute shader: applies damage then energy regen to a buffer of u32 values.
+/// energy[i] = max(energy[i] - damage[i], 0) + 5
+pub const dungeon_crawl.COMBAT_WGSL: str = r#"
+@group(0) @binding(0) var<storage, read_write> energy: array<u32>;
+@group(0) @binding(1) var<storage, read> damage: array<u32>;
+@compute @workgroup_size(8)
+fn cs_combat(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let i = gid.x;
+	if (i < 16u) {
+		let e = energy[i];
+		let d = damage[i];
+		var result = 0u;
+		if (e > d) { result = e - d; }
+		energy[i] = result + 5u;
+	}
+}
+"#
+
+pub fn dungeon_crawl.combat_energy_init() -> Vec<u32> {
+	[100u32, 50u32, 30u32, 10u32, 0u32, 80u32, 60u32, 40u32, 20u32, 90u32, 70u32, 55u32, 35u32, 15u32, 5u32, 45u32]
+}
+
+pub fn dungeon_crawl.combat_damage_init() -> Vec<u32> {
+	[10u32, 20u32, 30u32, 40u32, 50u32, 5u32, 15u32, 25u32, 35u32, 45u32, 55u32, 65u32, 75u32, 85u32, 95u32, 3u32]
+}
+
+/// Expected output after cs_combat: max(e - d, 0) + 5
+pub fn dungeon_crawl.combat_expected() -> Vec<u32> {
+	let energy = dungeon_crawl.combat_energy_init()
+	let damage = dungeon_crawl.combat_damage_init()
+	let out: Vec<u32> = []
+	for i in 0..16u64 {
+		let e = energy[i]
+		let d = damage[i]
+		let diff = if e > d { e - d } else { 0u32 }
+		out.push(diff + 5u32)
+	}
+	out
+}
+
+/// Runs the combat compute shader on the GPU and returns the readback values.
+pub fn dungeon_crawl.run_combat_compute() -> Vec<u32> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let energy_init = dungeon_crawl.combat_energy_init()
+	let damage_init = dungeon_crawl.combat_damage_init()
+
+	let energy_bytes = std.bytes.Bytes.with_capacity(64u64)
+	for i in 0..16u64 {
+		energy_bytes.push_u32_le(energy_init[i])
+	}
+	let damage_bytes = std.bytes.Bytes.with_capacity(64u64)
+	for i in 0..16u64 {
+		damage_bytes.push_u32_le(damage_init[i])
+	}
+
+	let energy_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 64u64,
+		usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move energy_buf)
+
+	let damage_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 64u64,
+		usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move damage_buf)
+
+	let readback_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 64u64,
+		usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move readback_buf)
+
+	gpu_api.Gpu.write_buffer(mut energy_buf, 0u64, energy_bytes.view_of())
+	gpu_api.Gpu.write_buffer(mut damage_buf, 0u64, damage_bytes.view_of())
+
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, dungeon_crawl.COMBAT_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh)
+
+	let pipe = gpu_api.Gpu.create_compute_pipeline(sh, "cs_combat")?
+	defer gpu_api.Gpu.destroy_compute_pipeline(move pipe)
+
+	let bgb = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, energy_buf, 0u64, 64u64)
+	gpu_api.Gpu.bind_buffer(mut bgb, 1u32, damage_buf, 0u64, 64u64)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)
+	defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let cpass = gpu_api.Gpu.begin_compute(move enc)
+	gpu_api.Gpu.set_compute_pipeline(mut cpass, pipe)
+	gpu_api.Gpu.set_compute_bind_group(mut cpass, 0u32, bg)
+	gpu_api.Gpu.dispatch(mut cpass, 2u32, 1u32, 1u32)
+	let enc2 = gpu_api.Gpu.end_compute(move cpass)
+	gpu_api.Gpu.copy_buffer(mut enc2, energy_buf, 0u64, readback_buf, 0u64, 64u64)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	defer gpu_api.Gpu.release_fence(move fence)
+
+	let ticket = gpu_api.Gpu.request_readback(readback_buf, 0u64, 64u64)?
+	let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+	for _ in 0..64u64 { out.push(0u8) }
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut out.items.slice_mut(0u64, 64u64))
+	let _ = gpu_api.readback_finish(move poll)
+
+	let results: Vec<u32> = []
+	for i in 0..16u64 {
+		results.push(std.bytes.load_u32_le(out.view_of(), i * 4u64))
+	}
+	results
+}
+
+// ---- Audio trigger helper ----
+
+/// Plays combat hit and loot pickup sounds via the Audio service.
+pub fn dungeon_crawl.trigger_combat_audio(hit_count: u64, loot_count: u64) needs { audio_api.Audio } {
+	for i in 0..hit_count {
+		if i >= 4u64 { break }
+		let _ = audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 },
+			freq_hz: 220.0f32 + (i.to_f32() * 55.0f32),
+			gain: 0.3f32,
+			pan: 0.0f32,
+			duration_sec: 0.08f32,
+			looping: false,
+		})
+	}
+	for i in 0..loot_count {
+		if i >= 2u64 { break }
+		let _ = audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 2u32 },
+			freq_hz: 880.0f32 + (i.to_f32() * 220.0f32),
+			gain: 0.4f32,
+			pan: 0.0f32,
+			duration_sec: 0.12f32,
+			looping: false,
+		})
+	}
+}
+
+// ---- Main entry point ----
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { gpu_api.Error, std.sys.IoError } {
+	let args = std.os.args()
+	let out_path: str = if args.len() > 0u64 { args[0].clone() } else { "/tmp/bloody-proofs/dungeon_2d.png" }
+
+	let out = std.bytes.Bytes.new()
+	out.push_str("=== DUNGEON CRAWL v0.0.19 Stress Test ===\n")
+
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		let exit_code: u8 = 0u8
+		let compute_ok = false
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let caps = gpu_api.Gpu.capabilities()
+			out.push_str("GPU backend: ${caps.backend_name}\n")
+
+			let world = dungeon_crawl.DungeonWorld.new()
+			let spawned = dungeon_crawl.build_dungeon(mut world, 0u64)
+			out.push_str("World built: ${spawned} entities spawned, ${world.bodies.len()} physics bodies\n")
+
+			provide { physics2d.Integrate2DKern.Serial } {
+				let total_contacts: u64 = 0u64
+				for t in 1..=30u64 {
+					let contacts = dungeon_crawl.sim_tick(mut world, 1.0f32 / 60.0f32, t)
+					total_contacts += contacts
+				}
+				out.push_str("Physics: 30 ticks simulated, ${total_contacts} total broadphase contacts\n")
+
+				let audio_box = audio_api.sim_state_new()
+				defer audio_api.sim_state_drop(audio_box)
+				provide { audio_api.Audio.Sim(audio_box) } {
+					dungeon_crawl.trigger_combat_audio(total_contacts, 3u64)
+					let voices = audio_api.Audio.active_voices()
+					out.push_str("Audio: ${voices} active voices, ${audio_api.sim_total_played(audio_box)} total played\n")
+				}
+
+				let results = dungeon_crawl.run_combat_compute()?
+				let expected = dungeon_crawl.combat_expected()
+				let match_count: u64 = 0u64
+				for i in 0..results.len() {
+					if i < expected.len() && results[i] == expected[i] {
+						match_count += 1u64
+					}
+				}
+				if match_count == 16u64 {
+					compute_ok = true
+					out.push_str("COMPUTE OK: 16/16 values match expected\n")
+				} else {
+					out.push_str("COMPUTE MISMATCH: ${match_count}/16 values match\n")
+					exit_code = 1u8
+				}
+				let result_strs: Vec<str> = []
+				for i in 0..results.len() {
+					result_strs.push("${results[i]}")
+				}
+				out.push_str("COMPUTE results: [${std.text.join(result_strs, ", ")}]\n")
+				let expected_strs: Vec<str> = []
+				for i in 0..expected.len() {
+					expected_strs.push("${expected[i]}")
+				}
+				out.push_str("COMPUTE expected: [${std.text.join(expected_strs, ", ")}]\n")
+
+				let rw = dungeon_crawl.build_render_world(world, 30u64)
+				out.push_str("Render: ${rw.quads_2d.len()} quads queued\n")
+
+				let rgba = render.render_2d_offscreen(rw, dungeon_crawl.RENDER_W, dungeon_crawl.RENDER_H)?
+				if rgba.len() == (dungeon_crawl.RENDER_W.to_u64() * dungeon_crawl.RENDER_H.to_u64() * 4u64) {
+					out.push_str("RENDER OK: ${dungeon_crawl.RENDER_W}x${dungeon_crawl.RENDER_H} RGBA (${rgba.len()} bytes)\n")
+					let png = render.encode_png_rgba8(dungeon_crawl.RENDER_W, dungeon_crawl.RENDER_H, rgba.view_of())
+					std.sys.Fs.write(out_path, png)?
+					out.push_str("PNG written: ${out_path} (${png.len()} bytes)\n")
+				} else {
+					out.push_str("RENDER FAILED: unexpected buffer size ${rgba.len()}\n")
+					exit_code = 1u8
+				}
+
+				let rw_tui = dungeon_crawl.build_render_world(world, 30u64)
+				let tui = render.render_tui_from_2d(rw_tui, 80u32, 24u32, false)
+				out.push_str("--- TUI FRAME (80x24) ---\n")
+				out.push_str(tui)
+				out.push_str("--- END TUI ---\n")
+			}
+		}
+
+		let wgpu_errors = gpu_native.device_error_count(dev)
+		out.push_str("wgpu_errors=${wgpu_errors}\n")
+		if wgpu_errors != 0u32 {
+			out.push_str("FATAL: wgpu reported ${wgpu_errors} errors\n")
+			exit_code = 1u8
+		}
+		if compute_ok && exit_code == 0u8 {
+			out.push_str("ALL CHECKS PASSED\n")
+		} else {
+			out.push_str("SOME CHECKS FAILED\n")
+			exit_code = 1u8
+		}
+
+		std.sys.Stdio.write_out(out.view_of())?
+		exit_code
+	}
+}

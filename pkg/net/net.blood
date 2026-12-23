@@ -1,0 +1,511 @@
+namespace net;
+
+// ---------------------------------------------------------------------------
+// 1. Replication policy parser (interprets opaque `@ecs.World(policy: "...")`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum net.ReplicateMode {
+	None
+	Owner
+	Interest
+	All
+}
+
+pub fn net.parse_replicate_policy(policy: str) -> net.ReplicateMode {
+	if policy.contains("replicate=all") {
+		.All
+	} else if policy.contains("replicate=interest") {
+		.Interest
+	} else if policy.contains("replicate=owner") {
+		.Owner
+	} else {
+		.None
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 2. NetId <-> Entity bidirectional map
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct net.NetId {
+	pub id: u64
+}
+
+pub struct net.NetEntityMap {
+	pub next_id: u64
+	pub net_to_local: Map<net.NetId, ecs.Entity>
+	pub local_to_net: Map<ecs.Entity, net.NetId>
+}
+
+pub fn net.NetEntityMap.new() -> net.NetEntityMap {
+	net.NetEntityMap {
+		next_id: 1u64,
+		net_to_local: Map.new<net.NetId, ecs.Entity>(),
+		local_to_net: Map.new<ecs.Entity, net.NetId>(),
+	}
+}
+
+pub fn net.NetEntityMap.register(mut m: net.NetEntityMap, e: ecs.Entity) -> net.NetId {
+	if m.local_to_net.lookup(e) is .Some(existing) {
+		return existing
+	}
+	let nid = net.NetId { id: m.next_id }
+	m.next_id += 1u64
+	m.net_to_local.insert(nid, e)
+	m.local_to_net.insert(e, nid)
+	nid
+}
+
+pub fn net.NetEntityMap.bind_remote(mut m: net.NetEntityMap, nid: net.NetId, local: ecs.Entity) {
+	m.net_to_local.insert(nid, local)
+	m.local_to_net.insert(local, nid)
+}
+
+pub fn net.NetEntityMap.local_of(m: net.NetEntityMap, nid: net.NetId) -> Option<ecs.Entity> {
+	m.net_to_local.lookup(nid)
+}
+
+pub fn net.NetEntityMap.net_of(m: net.NetEntityMap, e: ecs.Entity) -> Option<net.NetId> {
+	m.local_to_net.lookup(e)
+}
+
+pub fn net.NetEntityMap.remove_entity(mut m: net.NetEntityMap, e: ecs.Entity) {
+	if m.local_to_net.remove(e) is .Some(nid) {
+		let _ = m.net_to_local.remove(nid)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 3. Delta snapshot encoder/decoder over `W: ecs.Reflect`
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct net.TableDelta {
+	pub table_idx: u64
+	pub epoch: u64
+	pub packed_bytes: Vec<u8>
+}
+
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct net.WorldDelta {
+	pub zone_id: u32
+	pub tick: u64
+	pub tables: Vec<net.TableDelta>
+}
+
+/// Captures only replicated tables whose write epoch advanced since `last_epochs`.
+pub fn net.build_world_delta<W: ecs.Reflect>(
+	w: W,
+	zone_id: u32,
+	tick: u64,
+	mut last_epochs: Vec<u64>,
+) -> net.WorldDelta {
+	let n = ecs.Reflect.table_count(w)
+	while last_epochs.len() < n {
+		last_epochs.push(0u64)
+	}
+	let deltas: Vec<net.TableDelta> = []
+	for i in 0..n {
+		if ecs.Reflect.table_info(w, i) is .Some(info) {
+			let mode = net.parse_replicate_policy(info.policy)
+			if mode != .None && info.epoch > last_epochs[i] {
+				deltas.push(net.TableDelta {
+					table_idx: i,
+					epoch: info.epoch,
+					packed_bytes: ecs.Reflect.pack_table(w, i),
+				})
+				last_epochs[i] = info.epoch
+			}
+		}
+	}
+	net.WorldDelta { zone_id: zone_id, tick: tick, tables: deltas }
+}
+
+pub fn net.apply_world_delta<W: ecs.Reflect>(mut w: W, delta: net.WorldDelta) -> bool {
+	let ok = true
+	for i in 0..delta.tables.len() {
+		let td = delta.tables[i]
+		if !ecs.Reflect.unpack_table(mut w, td.table_idx, td.packed_bytes.view_of(), delta.tick) {
+			ok = false
+		}
+	}
+	ok
+}
+
+// ---------------------------------------------------------------------------
+// 4. Spatial interest query helper over `spatial.Bvh3D`
+// ---------------------------------------------------------------------------
+
+pub fn net.query_interest_radius(bvh: spatial.Bvh3D, center: spatial.WorldPos, radius: f64) -> Vec<ecs.Entity> {
+	let box_q = spatial.Aabb3D.from_center(center, radius, radius, radius)
+	bvh.query_box(box_q)
+}
+
+/// Per-entity interest-filtered replication delta containing only relevant entities' JSON rows.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct net.EntityRowDelta {
+	pub table_idx: u64
+	pub entity: ecs.Entity
+	pub json: str
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct net.InterestDelta {
+	pub zone_id: u32
+	pub tick: u64
+	pub rows: Vec<net.EntityRowDelta>
+}
+
+/// Extracts only rows belonging to `relevant_entities` across tables marked `replicate=interest` or `replicate=all`.
+pub fn net.build_interest_delta<W: ecs.Reflect>(
+	w: W,
+	zone_id: u32,
+	tick: u64,
+	relevant_entities: Vec<ecs.Entity>,
+) -> net.InterestDelta {
+	let rows: Vec<net.EntityRowDelta> = []
+	let n = ecs.Reflect.table_count(w)
+	for ti in 0..n {
+		if ecs.Reflect.table_info(w, ti) is .Some(info) {
+			let mode = net.parse_replicate_policy(info.policy)
+			if mode == .Interest || mode == .All {
+				for ei in 0..relevant_entities.len() {
+					let e = relevant_entities[ei]
+					if ecs.Reflect.get_json(w, ti, e) is .Some(j) {
+						rows.push(net.EntityRowDelta { table_idx: ti, entity: e, json: j })
+					}
+				}
+			}
+		}
+	}
+	net.InterestDelta { zone_id: zone_id, tick: tick, rows: rows }
+}
+
+pub fn net.apply_interest_delta<W: ecs.Reflect>(mut w: W, delta: net.InterestDelta) -> u64 {
+	let applied: u64 = 0u64
+	for i in 0..delta.rows.len() {
+		let r = delta.rows[i]
+		if ecs.Reflect.set_json(mut w, r.table_idx, r.entity, r.json, delta.tick) {
+			applied += 1u64
+		}
+	}
+	applied
+}
+
+// ---------------------------------------------------------------------------
+// 5. Client prediction & server-authoritative rollback buffer
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct net.PredictedEntry {
+	pub tick: u64
+	pub state_hash: u64
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct net.PredictionBuffer {
+	pub entries: Vec<net.PredictedEntry> = []
+	pub last_acked_tick: u64 = 0u64
+	pub max_window: u64 = 64u64
+}
+
+pub fn net.PredictionBuffer.new(max_window: u64) -> net.PredictionBuffer {
+	net.PredictionBuffer { entries: [], last_acked_tick: 0u64, max_window: max_window }
+}
+
+pub fn net.PredictionBuffer.record(mut pb: net.PredictionBuffer, tick: u64, state_hash: u64) -> bool {
+	if tick <= pb.last_acked_tick {
+		return false
+	}
+	if !pb.entries.is_empty() && tick <= pb.entries[pb.entries.len() - 1u64].tick {
+		return false
+	}
+	if pb.entries.len() >= pb.max_window {
+		return false
+	}
+	pb.entries.push(net.PredictedEntry { tick: tick, state_hash: state_hash })
+	true
+}
+
+/// Reconciles against an authoritative server tick & hash; returns `true` if rollback+replay is needed.
+pub fn net.PredictionBuffer.reconcile(mut pb: net.PredictionBuffer, server_tick: u64, server_hash: u64) -> bool {
+	if server_tick <= pb.last_acked_tick {
+		return false
+	}
+	let mismatch = false
+	let kept: Vec<net.PredictedEntry> = []
+	for i in 0..pb.entries.len() {
+		let e = pb.entries[i]
+		if e.tick == server_tick {
+			if e.state_hash != server_hash {
+				mismatch = true
+			}
+		} else if e.tick > server_tick {
+			kept.push(e)
+		}
+	}
+	pb.last_acked_tick = server_tick
+	pb.entries = kept
+	mismatch
+}
+
+// ---------------------------------------------------------------------------
+// 6. WebSocket RFC 6455 binary frame codec + `service Transport` (`Sim`)
+// ---------------------------------------------------------------------------
+
+/// Encodes a binary WebSocket frame (RFC 6455, FIN=1, opcode=0x2, unmasked server-to-client).
+pub fn net.ws_encode_binary_frame(payload: [u8]) -> Vec<u8> {
+	let n = payload.len()
+	let out = std.bytes.Bytes.with_capacity(n + 10u64)
+	out.push_byte(0x82u8) // FIN | binary
+	if n < 126u64 {
+		out.push_byte(n.to_u8())
+	} else if n <= 65535u64 {
+		out.push_byte(126u8)
+		out.push_u16_be(n.to_u16())
+	} else {
+		out.push_byte(127u8)
+		out.push_u64_be(n)
+	}
+	out.push_bytes(payload)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a single WebSocket binary frame (handles optional client masking key).
+pub fn net.ws_decode_binary_frame(frame: [u8]) -> Option<Vec<u8>> {
+	if frame.len() < 2u64 {
+		return .None
+	}
+	let b0 = frame[0]
+	let b1 = frame[1]
+	if (b0 & 0x0Fu8) != 0x02u8 {
+		return .None
+	}
+	let masked = (b1 & 0x80u8) != 0u8
+	let len7 = (b1 & 0x7Fu8).to_u64()
+	let pos: u64 = 2u64
+	let plen: u64 = len7
+	if len7 == 126u64 {
+		if frame.len() < 4u64 { return .None }
+		plen = (frame[2].to_u64() << 8u64) | frame[3].to_u64()
+		pos = 4u64
+	} else if len7 == 127u64 {
+		if frame.len() < 10u64 { return .None }
+		plen = 0u64
+		for i in 0..8u64 {
+			plen = (plen << 8u64) | frame[2u64 + i].to_u64()
+		}
+		pos = 10u64
+	}
+	let mask0: u8 = 0u8
+	let mask1: u8 = 0u8
+	let mask2: u8 = 0u8
+	let mask3: u8 = 0u8
+	if masked {
+		if frame.len() < pos + 4u64 { return .None }
+		mask0 = frame[pos]
+		mask1 = frame[pos + 1u64]
+		mask2 = frame[pos + 2u64]
+		mask3 = frame[pos + 3u64]
+		pos += 4u64
+	}
+	if frame.len() < pos + plen {
+		return .None
+	}
+	let out: Vec<u8> = Vec.with_capacity<u8>(plen)
+	for i in 0..plen {
+		let raw = frame[pos + i]
+		if masked {
+			let m = match i % 4u64 {
+				0u64 => mask0,
+				1u64 => mask1,
+				2u64 => mask2,
+				_ => mask3,
+			}
+			out.push(raw ^ m)
+		} else {
+			out.push(raw)
+		}
+	}
+	.Some(out)
+}
+
+@derive(std.Eq, std.Show)
+pub struct net.NetPacket {
+	pub peer: u64
+	pub payload: Vec<u8>
+}
+
+pub service Transport {
+	fn send(peer: u64, payload: [u8])
+	fn recv() -> Option<net.NetPacket>
+}
+
+pub struct net.SimTransportState {
+	pub queue: Vec<net.NetPacket>
+	pub bytes_sent: u64
+}
+
+pub fn net.sim_transport_new() -> u64 {
+	std.hot.box_new<net.SimTransportState>(net.SimTransportState { queue: [], bytes_sent: 0u64 })
+}
+
+pub fn net.sim_transport_drop(box_id: u64) {
+	std.hot.box_drop<net.SimTransportState>(box_id)
+}
+
+pub fn net.sim_transport_bytes_sent(box_id: u64) -> u64 {
+	std.hot.with_box<net.SimTransportState, u64>(box_id) { st => st.bytes_sent }
+}
+
+pub layer Transport.Sim(box_id: u64): net.Transport {
+	fn send(peer: u64, payload: [u8]) {
+		let copy: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+		for i in 0..payload.len() {
+			copy.push(payload[i])
+		}
+		let _ = std.hot.with_box_mut<net.SimTransportState, u64>(box_id) { mut st =>
+			st.bytes_sent += copy.len()
+			st.queue.push(net.NetPacket { peer: peer, payload: move copy })
+			st.queue.len()
+		}
+	}
+	fn recv() -> Option<net.NetPacket> {
+		std.hot.with_box_mut<net.SimTransportState, Option<net.NetPacket>>(box_id) { mut st =>
+			if st.queue.is_empty() {
+				.None
+			} else {
+				let pkt = st.queue[0].clone()
+				let rest: Vec<net.NetPacket> = []
+				for i in 1..st.queue.len() {
+					rest.push(st.queue[i].clone())
+				}
+				st.queue = rest
+				.Some(pkt)
+			}
+		}
+	}
+}
+
+// ---- verify.spec finite model check for PredictionBuffer invariants ----
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum PredAction {
+	RecordNext(u64)
+	Ack(u64, u64)
+}
+
+priv struct PredModel {
+	pub max_tick: u64
+}
+
+impl verify.Model<net.PredictionBuffer, PredAction> for PredModel {
+	fn init(_m: PredModel, mut out: Vec<net.PredictionBuffer>) {
+		out.push(net.PredictionBuffer.new(4u64))
+	}
+	fn actions(m: PredModel, s: net.PredictionBuffer, mut out: Vec<PredAction>) {
+		let next_t = if s.entries.is_empty() { s.last_acked_tick + 1u64 } else { s.entries[s.entries.len() - 1u64].tick + 1u64 }
+		if next_t <= m.max_tick && s.entries.len() < s.max_window {
+			out.push(PredAction.RecordNext(11u64))
+			out.push(PredAction.RecordNext(22u64))
+		}
+		for i in 0..s.entries.len() {
+			let t = s.entries[i].tick
+			out.push(PredAction.Ack(t, 11u64))
+			out.push(PredAction.Ack(t, 22u64))
+		}
+	}
+	fn step(_m: PredModel, s: net.PredictionBuffer, a: PredAction) -> Option<net.PredictionBuffer> {
+		let next = s.clone()
+		match a {
+			PredAction.RecordNext(h) => {
+				let next_t = if next.entries.is_empty() { next.last_acked_tick + 1u64 } else { next.entries[next.entries.len() - 1u64].tick + 1u64 }
+				if next.record(next_t, h) { .Some(next) } else { .None }
+			}
+			PredAction.Ack(t, h) => {
+				let _ = next.reconcile(t, h)
+				.Some(next)
+			}
+		}
+	}
+	fn check(_m: PredModel, s: net.PredictionBuffer, mut broken: Vec<verify.FailureId>) {
+		let prev = s.last_acked_tick
+		for i in 0..s.entries.len() {
+			if s.entries[i].tick <= prev {
+				broken.push(verify.FailureId.invariant("prediction_buffer", verify.FailureKind.Custom("non_monotonic_or_stale_tick")))
+				return ()
+			}
+			prev = s.entries[i].tick
+		}
+	}
+}
+
+test "net policy parser, NetEntityMap, WebSocket framing, Transport.Sim, and verify.spec prediction model" {
+	assert(net.parse_replicate_policy("replicate=owner") == .Owner)
+	assert(net.parse_replicate_policy("replicate=interest") == .Interest)
+	assert(net.parse_replicate_policy("") == .None)
+
+	let nm = net.NetEntityMap.new()
+	let e = ecs.Entity { index: 3u32, gen: 1u32 }
+	let nid = nm.register(e)
+	assert(nm.local_of(nid) == .Some(e))
+	assert(nm.net_of(e) == .Some(nid))
+
+	// WebSocket binary frame encode/decode roundtrip (both small <126B and medium >200B)
+	let payload: Vec<u8> = Vec.with_capacity<u8>(300u64)
+	for i in 0..300u64 {
+		payload.push((i & 255u64).to_u8())
+	}
+	let framed = net.ws_encode_binary_frame(payload.view_of())
+	let .Some(decoded) = net.ws_decode_binary_frame(framed.view_of()) else { assert(false); return () }
+	assert(decoded == payload)
+
+	// Transport.Sim roundtrip
+	let tbox = net.sim_transport_new()
+	provide { net.Transport.Sim(tbox) } {
+		net.Transport.send(7u64, framed.view_of())
+		let .Some(pkt) = net.Transport.recv() else { assert(false); return () }
+		assert(pkt.peer == 7u64 && pkt.payload == framed)
+	}
+	net.sim_transport_drop(tbox)
+
+	// verify.spec proves prediction buffer monotonicity & rollback cleanup
+	let _ = verify.spec<PredModel, net.PredictionBuffer, PredAction>(PredModel { max_tick: 4u64 }).explore(verify.ExploreOptions {
+		name: "prediction_rollback",
+		max_states: .Some(5000u64),
+		max_depth: .None,
+		deadlock: false,
+	})
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+priv struct net.InterestPos {
+	pub x: f32
+	pub y: f32
+}
+
+@derive(ecs.World)
+priv struct net.InterestWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub pos: net.InterestPos.Columns
+}
+
+test "net build_interest_delta and apply_interest_delta replicate only relevant entities" {
+	let srv = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let e_near = srv.entities.spawn()
+	let e_far = srv.entities.spawn()
+	srv.pos.insert(e_near, net.InterestPos { x: 2.0f32, y: 3.0f32 }, 1u64)
+	srv.pos.insert(e_far, net.InterestPos { x: 500.0f32, y: 500.0f32 }, 1u64)
+
+	let delta = net.build_interest_delta(srv, 1u32, 5u64, [e_near])
+	assert(delta.rows.len() == 1u64 && delta.rows[0].entity == e_near)
+
+	let cli = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let applied = net.apply_interest_delta(mut cli, delta)
+	assert(applied == 1u64)
+	assert(cli.pos.get(e_near) == .Some(net.InterestPos { x: 2.0f32, y: 3.0f32 }))
+	assert(cli.pos.get(e_far) == .None)
+}

@@ -1,0 +1,332 @@
+namespace world_stream;
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct world_stream.TestProp {
+	pub kind: u32 = 0u32
+	pub hp: f32 = 100.0f32
+}
+
+@derive(ecs.World)
+pub struct world_stream.TestStreamWorld {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub pos: spatial.WorldPos.Columns
+	pub props: world_stream.TestProp.Columns
+	pub child_of: ecs.Relation<ecs.ChildOf>
+}
+
+priv fn make_test_stream_world() -> world_stream.TestStreamWorld {
+	world_stream.TestStreamWorld {
+		entities: ecs.Entities.new(),
+		pos: spatial.WorldPos.Columns.new(),
+		props: world_stream.TestProp.Columns.new(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: verify.spec finite model check of WorldPartition cell lifecycle
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum StreamAction {
+	Transition(u32, world_stream.CellState)
+}
+
+@derive(std.Eq, std.Hash)
+priv struct StreamModelState {
+	pub states: Vec<world_stream.CellState>
+	pub cell_handles: Vec<Vec<ecs.Entity>>
+	pub entities: ecs.Entities
+}
+
+@derive(Copy)
+priv struct PartitionLifecycleModel {
+	pub cell_count: u32
+	pub loaded_per_cell: u32
+	pub hlod_per_cell: u32
+}
+
+impl verify.Model<StreamModelState, StreamAction> for PartitionLifecycleModel {
+	fn init(m: PartitionLifecycleModel, mut out: Vec<StreamModelState>) {
+		let states: Vec<world_stream.CellState> = []
+		let handles: Vec<Vec<ecs.Entity>> = []
+		for _ in 0..m.cell_count {
+			states.push(world_stream.CellState.Unloaded)
+			handles.push(Vec.new<ecs.Entity>())
+		}
+		out.push(StreamModelState {
+			states: states,
+			cell_handles: handles,
+			entities: ecs.Entities.new(),
+		})
+	}
+	fn actions(m: PartitionLifecycleModel, s: StreamModelState, mut out: Vec<StreamAction>) {
+		// Cap entity generation to keep the explored state space finite
+		for i in 0..s.entities.gens.len() {
+			if s.entities.gens[i] >= 3u32 {
+				return ()
+			}
+		}
+		for c in 0..m.cell_count {
+			let cur = s.states[c.to_u64()]
+			if cur != world_stream.CellState.Unloaded {
+				out.push(StreamAction.Transition(c, world_stream.CellState.Unloaded))
+			}
+			if cur != world_stream.CellState.Hlod {
+				out.push(StreamAction.Transition(c, world_stream.CellState.Hlod))
+			}
+			if cur != world_stream.CellState.Loaded {
+				out.push(StreamAction.Transition(c, world_stream.CellState.Loaded))
+			}
+		}
+	}
+	fn step(m: PartitionLifecycleModel, s: StreamModelState, a: StreamAction) -> Option<StreamModelState> {
+		let next = s.clone()
+		match a {
+			StreamAction.Transition(ci, want) => {
+				let idx = ci.to_u64()
+				if next.states[idx] == want {
+					return .None
+				}
+				// Replicate exact WorldPartition.transition_cell semantics on real WorldPartition
+				let part = world_stream.WorldPartition.new(100.0, 1i32, 2i32, 1u64)
+				let w = make_test_stream_world()
+				w.entities = next.entities.clone()
+				let coord = world_stream.CellCoord { cx: ci.to_i32(), cy: 0i32, cz: 0i32, layer_id: 0u16, hlod_level: 0u8 }
+				let hcoord = world_stream.hlod_cell(coord)
+				for r in 0..m.loaded_per_cell {
+					part.register_record(world_stream.EntityRecord {
+						guid: "cell_${ci}_det_${r}",
+						cell: coord,
+						rows: [],
+					})
+				}
+				for r in 0..m.hlod_per_cell {
+					part.register_record(world_stream.EntityRecord {
+						guid: "cell_${ci}_hlod_${r}",
+						cell: hcoord,
+						rows: [],
+					})
+				}
+				match next.states[idx] {
+					world_stream.CellState.Loaded => { let _ = part.loaded_cells.insert(coord) }
+					world_stream.CellState.Hlod => { let _ = part.hlod_cells.insert(coord) }
+					world_stream.CellState.Unloaded => {}
+				}
+				if !next.cell_handles[idx].is_empty() {
+					part.cell_entities.insert(coord, next.cell_handles[idx].clone())
+				}
+
+				let _ = world_stream.transition_cell(mut part, mut w, coord, want, 1u64)
+				next.entities = w.entities
+				next.states[idx] = part.cell_state(coord)
+				next.cell_handles[idx] = part.cell_entities.lookup(coord) ?? Vec.new<ecs.Entity>()
+				.Some(next)
+			}
+		}
+	}
+	fn check(m: PartitionLifecycleModel, s: StreamModelState, mut broken: Vec<verify.FailureId>) {
+		let seen: Vec<ecs.Entity> = []
+		let total_tracked: u64 = 0u64
+		for c in 0..m.cell_count {
+			let idx = c.to_u64()
+			let expected: u64 = match s.states[idx] {
+				world_stream.CellState.Unloaded => 0u64,
+				world_stream.CellState.Hlod => m.hlod_per_cell.to_u64(),
+				world_stream.CellState.Loaded => m.loaded_per_cell.to_u64(),
+			}
+			let hs = s.cell_handles[idx]
+			if hs.len() != expected {
+				broken.push(verify.FailureId.invariant("world_partition", verify.FailureKind.Custom("cell_entity_count_mismatch")))
+			}
+			for j in 0..hs.len() {
+				let e = hs[j]
+				if !s.entities.is_alive(e) {
+					broken.push(verify.FailureId.invariant("world_partition", verify.FailureKind.Custom("dead_entity_tracked")))
+				}
+				if seen.contains(e) {
+					broken.push(verify.FailureId.invariant("world_partition", verify.FailureKind.Custom("double_loaded_entity")))
+				}
+				seen.push(e)
+				total_tracked += 1u64
+			}
+		}
+		if total_tracked != s.entities.live_count {
+			broken.push(verify.FailureId.invariant("world_partition", verify.FailureKind.Custom("leaked_entity")))
+		}
+	}
+}
+
+test "verify.spec proves WorldPartition cell lifecycle never leaks or double-loads entities" {
+	let _ = verify.spec<PartitionLifecycleModel, StreamModelState, StreamAction>(
+		PartitionLifecycleModel { cell_count: 2u32, loaded_per_cell: 2u32, hlod_per_cell: 1u32 },
+	).explore(verify.ExploreOptions {
+		name: "world_partition_lifecycle",
+		max_states: .Some(5000u64),
+		max_depth: .None,
+		deadlock: false,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Live sync_cells at 50,000 units with HLOD & DataLayerMask filtering
+// ---------------------------------------------------------------------------
+
+test "world_stream sync_cells streams at 50000 units with HLOD transitions and DataLayer filtering" {
+	let part = world_stream.WorldPartition.new(100.0, 1i32, 2i32, 1u64)
+	let w = make_test_stream_world()
+
+	// Base cell near (50050, 0, 50050) -> cx=500, cy=0, cz=500
+	let far_pos = spatial.WorldPos.new(50050.0, 0.0, 50050.0)
+	let cell_a = world_stream.world_pos_to_cell(far_pos, 100.0, 0u16, 0u8)
+	assert(cell_a.cx == 500i32 && cell_a.cy == 0i32 && cell_a.cz == 500i32)
+
+	let rec_a = world_stream.EntityRecord {
+		guid: "tower-50k",
+		cell: cell_a,
+		rows: [
+			("pos", std.json.encode(far_pos)),
+			("props", std.json.encode(world_stream.TestProp { kind: 7u32, hp: 250.0f32 })),
+		],
+	}
+	let aid = world_stream.record_asset_id(rec_a)
+	assert(aid.hex().len() == 64u64)
+	part.register_record(move rec_a)
+
+	// HLOD proxy for cell_a (kind=99)
+	let cell_a_hlod = world_stream.hlod_cell(cell_a)
+	part.register_record(world_stream.EntityRecord {
+		guid: "tower-50k-hlod",
+		cell: cell_a_hlod,
+		rows: [
+			("pos", std.json.encode(far_pos)),
+			("props", std.json.encode(world_stream.TestProp { kind: 99u32, hp: 1.0f32 })),
+		],
+	})
+
+	// Secondary layer cell (layer_id = 1) at the exact same position, initially inactive in active_layers=1
+	let cell_layer1 = world_stream.CellCoord { cx: 500i32, cy: 0i32, cz: 500i32, layer_id: 1u16, hlod_level: 0u8 }
+	part.register_record(world_stream.EntityRecord {
+		guid: "quest-prop-layer1",
+		cell: cell_layer1,
+		rows: [
+			("pos", std.json.encode(far_pos)),
+			("props", std.json.encode(world_stream.TestProp { kind: 42u32, hp: 50.0f32 })),
+		],
+	})
+
+	// 1. Source right at 50,050: cell_a loads, layer 1 stays unloaded
+	let src_near: Vec<spatial.WorldPos> = [far_pos]
+	let st1 = world_stream.sync_cells(mut part, mut w, src_near.view_of(), 1u64)
+	assert(st1.spawned_entities == 1u64 && st1.despawned_entities == 0u64)
+	assert(st1.loaded_cells == 1u64 && st1.hlod_cells == 0u64)
+	assert(w.entities.live_count == 1u64)
+	assert(w.props.kind[0] == 7u32)
+	assert(w.pos.x[0] == 50050.0 && w.pos.z[0] == 50050.0)
+
+	// 2. Enable DataLayer 1 (bitmask = 0b11 = 3): layer 1 cell streams in
+	part.active_layers = 3u64
+	let st2 = world_stream.sync_cells(mut part, mut w, src_near.view_of(), 2u64)
+	assert(st2.spawned_entities == 1u64 && st2.loaded_cells == 2u64)
+	assert(w.entities.live_count == 2u64)
+
+	// 3. Move source 2 cells away (distance 2 = hlod_radius): detailed despawns, HLOD proxy spawns
+	let src_hlod: Vec<spatial.WorldPos> = [spatial.WorldPos.new(50250.0, 0.0, 50050.0)]
+	let st3 = world_stream.sync_cells(mut part, mut w, src_hlod.view_of(), 3u64)
+	assert(st3.despawned_entities == 2u64 && st3.spawned_entities == 1u64)
+	assert(st3.loaded_cells == 0u64 && st3.hlod_cells == 2u64)
+	assert(w.entities.live_count == 1u64)
+	assert(w.props.kind[0] == 99u32)
+
+	// 4. Move source far away (origin 0,0,0): everything unloads with 0 leaks
+	let src_far: Vec<spatial.WorldPos> = [spatial.WorldPos.new(0.0, 0.0, 0.0)]
+	let st4 = world_stream.sync_cells(mut part, mut w, src_far.view_of(), 4u64)
+	assert(st4.despawned_entities == 1u64 && st4.loaded_cells == 0u64 && st4.hlod_cells == 0u64)
+	assert(w.entities.live_count == 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Nested 3-node prefab instantiation with sparse variant override
+// ---------------------------------------------------------------------------
+
+test "world_stream instantiate_prefab remaps 3-node ChildOf hierarchy and applies sparse variant override" {
+	let w = make_test_stream_world()
+	let anchor = ecs.Reflect.spawn_entity(mut w)
+
+	let base_prefab = world_stream.PrefabDef {
+		name: "TurretUnit",
+		nodes: [
+			world_stream.PrefabNode {
+				local_id: 10u32,
+				parent_local: -1i32,
+				group_bits: 1u64,
+				rows: [
+					("pos", std.json.encode(spatial.WorldPos.new(10.0, 0.0, 20.0))),
+					("props", std.json.encode(world_stream.TestProp { kind: 1u32, hp: 100.0f32 })),
+				],
+			},
+			world_stream.PrefabNode {
+				local_id: 20u32,
+				parent_local: 10i32,
+				group_bits: 1u64,
+				rows: [
+					("pos", std.json.encode(spatial.WorldPos.new(0.0, 2.0, 0.0))),
+					("props", std.json.encode(world_stream.TestProp { kind: 2u32, hp: 50.0f32 })),
+				],
+			},
+			world_stream.PrefabNode {
+				local_id: 30u32,
+				parent_local: 20i32,
+				group_bits: 1u64,
+				rows: [
+					("pos", std.json.encode(spatial.WorldPos.new(0.0, 0.5, 1.5))),
+					("props", std.json.encode(world_stream.TestProp { kind: 3u32, hp: 25.0f32 })),
+				],
+			},
+		],
+		overrides: [],
+	}
+
+	// Sparse variant override upgrades the barrel (local_id 30) to heavy kind=33, hp=999
+	let variant = base_prefab.with_overrides(
+		"HeavyTurretVariant",
+		[
+			world_stream.PrefabOverride {
+				local_id: 30u32,
+				table_name: "props",
+				json_val: std.json.encode(world_stream.TestProp { kind: 33u32, hp: 999.0f32 }),
+			},
+		],
+	)
+	assert(world_stream.prefab_asset_id(variant) != world_stream.prefab_asset_id(base_prefab))
+
+	let ents = world_stream.instantiate_prefab(mut w, variant, .Some(anchor), "child_of", 1u64)
+	assert(ents.len() == 3u64)
+	let e_root = ents[0]
+	let e_turret = ents[1]
+	let e_barrel = ents[2]
+
+	// Verify remapped ChildOf links: root -> anchor, turret -> root, barrel -> turret
+	assert(w.child_of.has(e_root, anchor))
+	assert(w.child_of.has(e_turret, e_root))
+	assert(w.child_of.has(e_barrel, e_turret))
+	assert(w.child_of.len() == 3u64)
+
+	// Verify base rows and sparse override
+	let .Some(p_root) = w.props.get(e_root) else { assert(false); return () }
+	let .Some(p_turret) = w.props.get(e_turret) else { assert(false); return () }
+	let .Some(p_barrel) = w.props.get(e_barrel) else { assert(false); return () }
+	assert(p_root.kind == 1u32 && p_root.hp == 100.0f32)
+	assert(p_turret.kind == 2u32 && p_turret.hp == 50.0f32)
+	assert(p_barrel.kind == 33u32 && p_barrel.hp == 999.0f32)
+
+	// Second instantiation allocates distinct entities with independent ChildOf links
+	let ents2 = world_stream.instantiate_prefab(mut w, base_prefab, .None, "child_of", 2u64)
+	assert(ents2.len() == 3u64)
+	assert(ents2[0] != e_root && ents2[2] != e_barrel)
+	assert(w.child_of.has(ents2[1], ents2[0]))
+	assert(w.child_of.has(ents2[2], ents2[1]))
+	let .Some(p_barrel2) = w.props.get(ents2[2]) else { assert(false); return () }
+	assert(p_barrel2.kind == 3u32 && p_barrel2.hp == 25.0f32)
+}

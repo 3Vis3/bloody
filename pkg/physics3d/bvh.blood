@@ -1,0 +1,969 @@
+namespace physics3d;
+
+/// Result of a 3D raycast or sphere-cast query against a `BvhTree3D`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics3d.RayHit3D {
+	pub entity: ecs.Entity
+	pub dist: f64
+	pub hit_pos: spatial.WorldPos
+	pub normal: spatial.Vec3
+}
+
+/// 3D plane defined by `nx * x + ny * y + nz * z + d >= 0` for points inside the half-space.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics3d.Plane3D {
+	pub nx: f64 = 0.0
+	pub ny: f64 = 1.0
+	pub nz: f64 = 0.0
+	pub d: f64 = 0.0
+}
+
+pub fn physics3d.Plane3D.new(nx: f64, ny: f64, nz: f64, d: f64) -> physics3d.Plane3D {
+	let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+	if len <= 1e-12 {
+		physics3d.Plane3D { nx: 0.0, ny: 1.0, nz: 0.0, d: 0.0 }
+	} else {
+		let inv = 1.0 / len
+		physics3d.Plane3D { nx: nx * inv, ny: ny * inv, nz: nz * inv, d: d * inv }
+	}
+}
+
+pub fn physics3d.Plane3D.from_point_normal(point: spatial.WorldPos, normal: spatial.Vec3) -> physics3d.Plane3D {
+	let nx = normal.x.to_f64()
+	let ny = normal.y.to_f64()
+	let nz = normal.z.to_f64()
+	let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+	if len <= 1e-12 {
+		physics3d.Plane3D { nx: 0.0, ny: 1.0, nz: 0.0, d: 0.0 }
+	} else {
+		let inv = 1.0 / len
+		let ux = nx * inv
+		let uy = ny * inv
+		let uz = nz * inv
+		let d = -(ux * point.x + uy * point.y + uz * point.z)
+		physics3d.Plane3D { nx: ux, ny: uy, nz: uz, d: d }
+	}
+}
+
+pub fn physics3d.Plane3D.signed_distance(plane: physics3d.Plane3D, p: spatial.WorldPos) -> f64 {
+	plane.nx * p.x + plane.ny * p.y + plane.nz * p.z + plane.d
+}
+
+/// Extracts six inward-pointing frustum planes from a column-major view-projection matrix (WebGPU `[0, 1]` depth).
+pub fn physics3d.frustum_planes_from_view_proj(vp: spatial.Mat4) -> Vec<physics3d.Plane3D> {
+	let m = vp.m
+	let r0x = m[0].to_f64()
+	let r0y = m[4].to_f64()
+	let r0z = m[8].to_f64()
+	let r0w = m[12].to_f64()
+
+	let r1x = m[1].to_f64()
+	let r1y = m[5].to_f64()
+	let r1z = m[9].to_f64()
+	let r1w = m[13].to_f64()
+
+	let r2x = m[2].to_f64()
+	let r2y = m[6].to_f64()
+	let r2z = m[10].to_f64()
+	let r2w = m[14].to_f64()
+
+	let r3x = m[3].to_f64()
+	let r3y = m[7].to_f64()
+	let r3z = m[11].to_f64()
+	let r3w = m[15].to_f64()
+
+	[
+		physics3d.Plane3D.new(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w),
+		physics3d.Plane3D.new(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w),
+		physics3d.Plane3D.new(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w),
+		physics3d.Plane3D.new(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w),
+		physics3d.Plane3D.new(r2x, r2y, r2z, r2w),
+		physics3d.Plane3D.new(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w),
+	]
+}
+
+/// Internal or leaf node in a hierarchical binary AABB tree.
+/// When `is_leaf` is true, `left` is the starting index in `entries` and `right` is the entry count.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct physics3d.BvhNode3D {
+	pub bounds: spatial.Aabb3D
+	pub left: u32
+	pub right: u32
+	pub is_leaf: bool
+}
+
+/// Hierarchical SAH-style binary AABB tree over `f64` `spatial.Aabb3D` bounds.
+pub struct physics3d.BvhTree3D {
+	pub nodes: Vec<physics3d.BvhNode3D>
+	pub entries: Vec<spatial.BvhEntry3D>
+	pub root: u64
+	pub empty: bool
+}
+
+priv fn aabb_empty() -> spatial.Aabb3D {
+	spatial.Aabb3D {
+		min_x: std.f64.INFINITY,
+		min_y: std.f64.INFINITY,
+		min_z: std.f64.INFINITY,
+		max_x: std.f64.NEG_INFINITY,
+		max_y: std.f64.NEG_INFINITY,
+		max_z: std.f64.NEG_INFINITY,
+	}
+}
+
+priv fn aabb_union(a: spatial.Aabb3D, b: spatial.Aabb3D) -> spatial.Aabb3D {
+	spatial.Aabb3D {
+		min_x: std.f64.min(a.min_x, b.min_x),
+		min_y: std.f64.min(a.min_y, b.min_y),
+		min_z: std.f64.min(a.min_z, b.min_z),
+		max_x: std.f64.max(a.max_x, b.max_x),
+		max_y: std.f64.max(a.max_y, b.max_y),
+		max_z: std.f64.max(a.max_z, b.max_z),
+	}
+}
+
+priv fn aabb_surface_area(b: spatial.Aabb3D) -> f64 {
+	let dx = b.max_x - b.min_x
+	let dy = b.max_y - b.min_y
+	let dz = b.max_z - b.min_z
+	if dx < 0.0 || dy < 0.0 || dz < 0.0 {
+		0.0
+	} else {
+		2.0 * (dx * dy + dy * dz + dz * dx)
+	}
+}
+
+priv fn aabb_centroid_axis(b: spatial.Aabb3D, axis: u64) -> f64 {
+	if axis == 0u64 {
+		0.5 * (b.min_x + b.max_x)
+	} else if axis == 1u64 {
+		0.5 * (b.min_y + b.max_y)
+	} else {
+		0.5 * (b.min_z + b.max_z)
+	}
+}
+
+priv fn aabb_expand(b: spatial.Aabb3D, r: f64) -> spatial.Aabb3D {
+	spatial.Aabb3D {
+		min_x: b.min_x - r,
+		min_y: b.min_y - r,
+		min_z: b.min_z - r,
+		max_x: b.max_x + r,
+		max_y: b.max_y + r,
+		max_z: b.max_z + r,
+	}
+}
+
+priv fn aabb_in_frustum(b: spatial.Aabb3D, planes: [physics3d.Plane3D]) -> bool {
+	for i in 0..planes.len() {
+		let pl = planes[i]
+		let px = if pl.nx >= 0.0 { b.max_x } else { b.min_x }
+		let py = if pl.ny >= 0.0 { b.max_y } else { b.min_y }
+		let pz = if pl.nz >= 0.0 { b.max_z } else { b.min_z }
+		if pl.nx * px + pl.ny * py + pl.nz * pz + pl.d < 0.0 {
+			return false
+		}
+	}
+	true
+}
+
+priv fn build_bvh_node(
+	mut nodes: Vec<physics3d.BvhNode3D>,
+	mut entries: Vec<spatial.BvhEntry3D>,
+	start: u64,
+	count: u64,
+) -> u64 {
+	let bounds = aabb_empty()
+	let cmin_x = std.f64.INFINITY
+	let cmin_y = std.f64.INFINITY
+	let cmin_z = std.f64.INFINITY
+	let cmax_x = std.f64.NEG_INFINITY
+	let cmax_y = std.f64.NEG_INFINITY
+	let cmax_z = std.f64.NEG_INFINITY
+
+	for k in 0..count {
+		let eb = entries[start + k].bounds
+		bounds = aabb_union(bounds, eb)
+		let cx = 0.5 * (eb.min_x + eb.max_x)
+		let cy = 0.5 * (eb.min_y + eb.max_y)
+		let cz = 0.5 * (eb.min_z + eb.max_z)
+		cmin_x = std.f64.min(cmin_x, cx)
+		cmin_y = std.f64.min(cmin_y, cy)
+		cmin_z = std.f64.min(cmin_z, cz)
+		cmax_x = std.f64.max(cmax_x, cx)
+		cmax_y = std.f64.max(cmax_y, cy)
+		cmax_z = std.f64.max(cmax_z, cz)
+	}
+
+	let node_idx = nodes.len()
+	nodes.push(physics3d.BvhNode3D {
+		bounds: bounds,
+		left: start.to_u32(),
+		right: count.to_u32(),
+		is_leaf: true,
+	})
+
+	if count <= 2u64 {
+		return node_idx
+	}
+
+	// Evaluate binned SAH (8 bins per axis) across X, Y, Z.
+	let best_axis: u64 = 0u64
+	let best_split: f64 = 0.0
+	let best_cost = std.f64.INFINITY
+	let found_split = false
+
+	let cmins: [f64; 3] = [cmin_x, cmin_y, cmin_z]
+	let cmaxs: [f64; 3] = [cmax_x, cmax_y, cmax_z]
+
+	for axis in 0..3u64 {
+		let extent = cmaxs[axis] - cmins[axis]
+		if extent > 1e-12 {
+			let bin_counts: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+			let bin_boxes: [spatial.Aabb3D; 8] = [
+				aabb_empty(), aabb_empty(), aabb_empty(), aabb_empty(),
+				aabb_empty(), aabb_empty(), aabb_empty(), aabb_empty(),
+			]
+			let scale = 8.0 / extent
+			for k in 0..count {
+				let eb = entries[start + k].bounds
+				let c = aabb_centroid_axis(eb, axis)
+				let bi = ((c - cmins[axis]) * scale).to_i64()
+				let b_idx: u64 = if bi < 0i64 {
+					0u64
+				} else if bi >= 8i64 {
+					7u64
+				} else {
+					bi.to_u64()
+				}
+				bin_counts[b_idx] = bin_counts[b_idx] + 1u64
+				bin_boxes[b_idx] = aabb_union(bin_boxes[b_idx], eb)
+			}
+
+			let left_areas: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+			let left_counts: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+			let run_box = aabb_empty()
+			let run_count: u64 = 0u64
+			for s in 0..7u64 {
+				run_count += bin_counts[s]
+				run_box = aabb_union(run_box, bin_boxes[s])
+				left_counts[s] = run_count
+				left_areas[s] = aabb_surface_area(run_box)
+			}
+
+			let right_box = aabb_empty()
+			let right_count: u64 = 0u64
+			let s_rev: u64 = 7u64
+			while s_rev > 0u64 {
+				let split_idx = s_rev - 1u64
+				right_count += bin_counts[s_rev]
+				right_box = aabb_union(right_box, bin_boxes[s_rev])
+				let lc = left_counts[split_idx]
+				if lc > 0u64 && right_count > 0u64 {
+					let cost = lc.to_f64() * left_areas[split_idx] + right_count.to_f64() * aabb_surface_area(right_box)
+					if cost < best_cost {
+						best_cost = cost
+						best_axis = axis
+						best_split = cmins[axis] + (s_rev.to_f64() / 8.0) * extent
+						found_split = true
+					}
+				}
+				s_rev -= 1u64
+			}
+		}
+	}
+
+	let mid: u64 = start + count / 2u64
+	if found_split {
+		// Deterministic in-place Hoare-style partition preserving relative progress.
+		let i = start
+		let j = start + count
+		while i < j {
+			let c = aabb_centroid_axis(entries[i].bounds, best_axis)
+			if c < best_split {
+				i += 1u64
+			} else {
+				j -= 1u64
+				let tmp = entries[i]
+				entries[i] = entries[j]
+				entries[j] = tmp
+			}
+		}
+		if i > start && i < start + count {
+			mid = i
+		}
+	}
+
+	let left_count = mid - start
+	let right_count = (start + count) - mid
+	let left_child = build_bvh_node(mut nodes, mut entries, start, left_count)
+	let right_child = build_bvh_node(mut nodes, mut entries, mid, right_count)
+	nodes[node_idx] = physics3d.BvhNode3D {
+		bounds: bounds,
+		left: left_child.to_u32(),
+		right: right_child.to_u32(),
+		is_leaf: false,
+	}
+	node_idx
+}
+
+pub fn physics3d.BvhTree3D.new() -> physics3d.BvhTree3D {
+	physics3d.BvhTree3D { nodes: [], entries: [], root: 0u64, empty: true }
+}
+
+pub fn physics3d.BvhTree3D.build(entries: [spatial.BvhEntry3D]) -> physics3d.BvhTree3D {
+	let n = entries.len()
+	if n == 0u64 {
+		return physics3d.BvhTree3D.new()
+	}
+	let copied = Vec.with_capacity<spatial.BvhEntry3D>(n)
+	for i in 0..n {
+		copied.push(entries[i])
+	}
+	let nodes = Vec.with_capacity<physics3d.BvhNode3D>(n * 2u64)
+	let root = build_bvh_node(mut nodes, mut copied, 0u64, n)
+	physics3d.BvhTree3D { nodes: move nodes, entries: move copied, root: root, empty: false }
+}
+
+pub fn physics3d.BvhTree3D.len(tree: physics3d.BvhTree3D) -> u64 {
+	tree.entries.len()
+}
+
+pub fn physics3d.BvhTree3D.node_count(tree: physics3d.BvhTree3D) -> u64 {
+	tree.nodes.len()
+}
+
+pub fn physics3d.BvhTree3D.query_aabb(tree: physics3d.BvhTree3D, query: spatial.Aabb3D) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	if tree.empty {
+		return out
+	}
+	let stack: Vec<u64> = [tree.root]
+	while !stack.is_empty() {
+		let idx = stack.pop() catch { NotFound {} => 0u64 }
+		let node = tree.nodes[idx]
+		if node.bounds.intersects(query) {
+			if node.is_leaf {
+				let base = node.left.to_u64()
+				let cnt = node.right.to_u64()
+				for k in 0..cnt {
+					let entry = tree.entries[base + k]
+					if entry.bounds.intersects(query) {
+						out.push(entry.entity)
+					}
+				}
+			} else {
+				stack.push(node.right.to_u64())
+				stack.push(node.left.to_u64())
+			}
+		}
+	}
+	out
+}
+
+pub fn physics3d.BvhTree3D.query_frustum(tree: physics3d.BvhTree3D, planes: [physics3d.Plane3D]) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	if tree.empty {
+		return out
+	}
+	let stack: Vec<u64> = [tree.root]
+	while !stack.is_empty() {
+		let idx = stack.pop() catch { NotFound {} => 0u64 }
+		let node = tree.nodes[idx]
+		if aabb_in_frustum(node.bounds, planes) {
+			if node.is_leaf {
+				let base = node.left.to_u64()
+				let cnt = node.right.to_u64()
+				for k in 0..cnt {
+					let entry = tree.entries[base + k]
+					if aabb_in_frustum(entry.bounds, planes) {
+						out.push(entry.entity)
+					}
+				}
+			} else {
+				stack.push(node.right.to_u64())
+				stack.push(node.left.to_u64())
+			}
+		}
+	}
+	out
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct physics3d.SlabHit3D {
+	pub t: f64
+	pub hit_pos: spatial.WorldPos
+	pub normal: spatial.Vec3
+}
+
+/// Ray-vs-AABB slab intersection returning entry distance, hit point, and outward unit normal.
+pub fn physics3d.ray_aabb_intersect(
+	origin: spatial.WorldPos,
+	dx: f64,
+	dy: f64,
+	dz: f64,
+	aabb: spatial.Aabb3D,
+	max_dist: f64,
+) -> Option<physics3d.SlabHit3D> {
+	let tmin = std.f64.NEG_INFINITY
+	let tmax = max_dist
+	let hit_axis: u64 = 0u64
+	let hit_sign: f64 = -1.0
+
+	// X slab
+	if std.f64.abs(dx) < 1e-12 {
+		if origin.x < aabb.min_x || origin.x > aabb.max_x {
+			return .None
+		}
+	} else {
+		let inv = 1.0 / dx
+		let t0 = (aabb.min_x - origin.x) * inv
+		let t1 = (aabb.max_x - origin.x) * inv
+		let sign: f64 = -1.0
+		if t0 > t1 {
+			let tmp = t0
+			t0 = t1
+			t1 = tmp
+			sign = 1.0
+		}
+		if t0 > tmin {
+			tmin = t0
+			hit_axis = 0u64
+			hit_sign = sign
+		}
+		if t1 < tmax {
+			tmax = t1
+		}
+		if tmin > tmax {
+			return .None
+		}
+	}
+
+	// Y slab
+	if std.f64.abs(dy) < 1e-12 {
+		if origin.y < aabb.min_y || origin.y > aabb.max_y {
+			return .None
+		}
+	} else {
+		let inv = 1.0 / dy
+		let t0 = (aabb.min_y - origin.y) * inv
+		let t1 = (aabb.max_y - origin.y) * inv
+		let sign: f64 = -1.0
+		if t0 > t1 {
+			let tmp = t0
+			t0 = t1
+			t1 = tmp
+			sign = 1.0
+		}
+		if t0 > tmin {
+			tmin = t0
+			hit_axis = 1u64
+			hit_sign = sign
+		}
+		if t1 < tmax {
+			tmax = t1
+		}
+		if tmin > tmax {
+			return .None
+		}
+	}
+
+	// Z slab
+	if std.f64.abs(dz) < 1e-12 {
+		if origin.z < aabb.min_z || origin.z > aabb.max_z {
+			return .None
+		}
+	} else {
+		let inv = 1.0 / dz
+		let t0 = (aabb.min_z - origin.z) * inv
+		let t1 = (aabb.max_z - origin.z) * inv
+		let sign: f64 = -1.0
+		if t0 > t1 {
+			let tmp = t0
+			t0 = t1
+			t1 = tmp
+			sign = 1.0
+		}
+		if t0 > tmin {
+			tmin = t0
+			hit_axis = 2u64
+			hit_sign = sign
+		}
+		if t1 < tmax {
+			tmax = t1
+		}
+		if tmin > tmax {
+			return .None
+		}
+	}
+
+	if tmax < 0.0 || tmin > max_dist {
+		return .None
+	}
+
+	if tmin < 0.0 {
+		// Origin starts inside AABB: choose nearest face normal.
+		let d_min_x = std.f64.abs(origin.x - aabb.min_x)
+		let d_max_x = std.f64.abs(aabb.max_x - origin.x)
+		let d_min_y = std.f64.abs(origin.y - aabb.min_y)
+		let d_max_y = std.f64.abs(aabb.max_y - origin.y)
+		let d_min_z = std.f64.abs(origin.z - aabb.min_z)
+		let d_max_z = std.f64.abs(aabb.max_z - origin.z)
+		let best_d = d_min_x
+		let nx = -1.0f32
+		let ny = 0.0f32
+		let nz = 0.0f32
+		if d_max_x < best_d { best_d = d_max_x; nx = 1.0f32; ny = 0.0f32; nz = 0.0f32 }
+		if d_min_y < best_d { best_d = d_min_y; nx = 0.0f32; ny = -1.0f32; nz = 0.0f32 }
+		if d_max_y < best_d { best_d = d_max_y; nx = 0.0f32; ny = 1.0f32; nz = 0.0f32 }
+		if d_min_z < best_d { best_d = d_min_z; nx = 0.0f32; ny = 0.0f32; nz = -1.0f32 }
+		if d_max_z < best_d { nx = 0.0f32; ny = 0.0f32; nz = 1.0f32 }
+		return .Some(physics3d.SlabHit3D {
+			t: 0.0,
+			hit_pos: origin,
+			normal: spatial.Vec3.new(nx, ny, nz),
+		})
+	}
+
+	let nx = if hit_axis == 0u64 { hit_sign.to_f32() } else { 0.0f32 }
+	let ny = if hit_axis == 1u64 { hit_sign.to_f32() } else { 0.0f32 }
+	let nz = if hit_axis == 2u64 { hit_sign.to_f32() } else { 0.0f32 }
+	let hp = spatial.WorldPos.new(origin.x + dx * tmin, origin.y + dy * tmin, origin.z + dz * tmin)
+	.Some(physics3d.SlabHit3D {
+		t: tmin,
+		hit_pos: hp,
+		normal: spatial.Vec3.new(nx, ny, nz),
+	})
+}
+
+priv fn ray_aabb_tmin(
+	origin: spatial.WorldPos,
+	dx: f64,
+	dy: f64,
+	dz: f64,
+	aabb: spatial.Aabb3D,
+	max_dist: f64,
+) -> Option<f64> {
+	let tmin = 0.0
+	let tmax = max_dist
+	if std.f64.abs(dx) < 1e-12 {
+		if origin.x < aabb.min_x || origin.x > aabb.max_x { return .None }
+	} else {
+		let inv = 1.0 / dx
+		let t0 = (aabb.min_x - origin.x) * inv
+		let t1 = (aabb.max_x - origin.x) * inv
+		let lo = std.f64.min(t0, t1)
+		let hi = std.f64.max(t0, t1)
+		tmin = std.f64.max(tmin, lo)
+		tmax = std.f64.min(tmax, hi)
+		if tmin > tmax { return .None }
+	}
+	if std.f64.abs(dy) < 1e-12 {
+		if origin.y < aabb.min_y || origin.y > aabb.max_y { return .None }
+	} else {
+		let inv = 1.0 / dy
+		let t0 = (aabb.min_y - origin.y) * inv
+		let t1 = (aabb.max_y - origin.y) * inv
+		let lo = std.f64.min(t0, t1)
+		let hi = std.f64.max(t0, t1)
+		tmin = std.f64.max(tmin, lo)
+		tmax = std.f64.min(tmax, hi)
+		if tmin > tmax { return .None }
+	}
+	if std.f64.abs(dz) < 1e-12 {
+		if origin.z < aabb.min_z || origin.z > aabb.max_z { return .None }
+	} else {
+		let inv = 1.0 / dz
+		let t0 = (aabb.min_z - origin.z) * inv
+		let t1 = (aabb.max_z - origin.z) * inv
+		let lo = std.f64.min(t0, t1)
+		let hi = std.f64.max(t0, t1)
+		tmin = std.f64.max(tmin, lo)
+		tmax = std.f64.min(tmax, hi)
+		if tmin > tmax { return .None }
+	}
+	.Some(tmin)
+}
+
+priv fn ray_sphere_t(
+	ox: f64,
+	oy: f64,
+	oz: f64,
+	dx: f64,
+	dy: f64,
+	dz: f64,
+	cx: f64,
+	cy: f64,
+	cz: f64,
+	r: f64,
+	max_t: f64,
+) -> Option<f64> {
+	let mx = ox - cx
+	let my = oy - cy
+	let mz = oz - cz
+	let b = mx * dx + my * dy + mz * dz
+	let c = mx * mx + my * my + mz * mz - r * r
+	if c <= 0.0 {
+		return .Some(0.0)
+	}
+	if b > 0.0 {
+		return .None
+	}
+	let disc = b * b - c
+	if disc < 0.0 {
+		return .None
+	}
+	let t = -b - std.f64.sqrt(disc)
+	if t >= 0.0 && t <= max_t {
+		.Some(t)
+	} else {
+		.None
+	}
+}
+
+priv fn ray_edge_cylinder_t(
+	o_a: f64,
+	o_u: f64,
+	o_v: f64,
+	d_a: f64,
+	d_u: f64,
+	d_v: f64,
+	a_min: f64,
+	a_max: f64,
+	e_u: f64,
+	e_v: f64,
+	r: f64,
+	max_t: f64,
+) -> Option<f64> {
+	let qa = d_u * d_u + d_v * d_v
+	if qa <= 1e-14 {
+		return .None
+	}
+	let mu = o_u - e_u
+	let mv = o_v - e_v
+	let qb = mu * d_u + mv * d_v
+	let qc = mu * mu + mv * mv - r * r
+	let disc = qb * qb - qa * qc
+	if disc < 0.0 {
+		return .None
+	}
+	let t = (-qb - std.f64.sqrt(disc)) / qa
+	if t < 0.0 || t > max_t {
+		return .None
+	}
+	let hit_a = o_a + d_a * t
+	if hit_a >= a_min && hit_a <= a_max {
+		.Some(t)
+	} else {
+		.None
+	}
+}
+
+/// Exact swept sphere-vs-AABB intersection returning travel distance `t`, contact point on box, and outward normal.
+pub fn physics3d.sweep_sphere_aabb(
+	origin: spatial.WorldPos,
+	dx: f64,
+	dy: f64,
+	dz: f64,
+	radius: f64,
+	aabb: spatial.Aabb3D,
+	max_dist: f64,
+) -> Option<physics3d.SlabHit3D> {
+	if radius <= 1e-9 {
+		return physics3d.ray_aabb_intersect(origin, dx, dy, dz, aabb, max_dist)
+	}
+
+	// Check initial overlap at t = 0.
+	let cx0 = std.f64.clamp(origin.x, aabb.min_x, aabb.max_x)
+	let cy0 = std.f64.clamp(origin.y, aabb.min_y, aabb.max_y)
+	let cz0 = std.f64.clamp(origin.z, aabb.min_z, aabb.max_z)
+	let vx0 = origin.x - cx0
+	let vy0 = origin.y - cy0
+	let vz0 = origin.z - cz0
+	let d20 = vx0 * vx0 + vy0 * vy0 + vz0 * vz0
+	if d20 <= radius * radius {
+		if d20 > 1e-18 {
+			let inv = 1.0 / std.f64.sqrt(d20)
+			return .Some(physics3d.SlabHit3D {
+				t: 0.0,
+				hit_pos: spatial.WorldPos.new(cx0, cy0, cz0),
+				normal: spatial.Vec3.new((vx0 * inv).to_f32(), (vy0 * inv).to_f32(), (vz0 * inv).to_f32()),
+			})
+		}
+		return physics3d.ray_aabb_intersect(origin, dx, dy, dz, aabb, max_dist)
+	}
+
+	let expanded = aabb_expand(aabb, radius)
+	let .Some(exp_hit) = physics3d.ray_aabb_intersect(origin, dx, dy, dz, expanded, max_dist) else {
+		return .None
+	}
+
+	let px = origin.x + dx * exp_hit.t
+	let py = origin.y + dy * exp_hit.t
+	let pz = origin.z + dz * exp_hit.t
+	let out_x = if px < aabb.min_x || px > aabb.max_x { 1u64 } else { 0u64 }
+	let out_y = if py < aabb.min_y || py > aabb.max_y { 1u64 } else { 0u64 }
+	let out_z = if pz < aabb.min_z || pz > aabb.max_z { 1u64 } else { 0u64 }
+
+	// Flat face hit on Minkowski-expanded box is exact.
+	if out_x + out_y + out_z <= 1u64 {
+		let hp = spatial.WorldPos.new(
+			px - exp_hit.normal.x.to_f64() * radius,
+			py - exp_hit.normal.y.to_f64() * radius,
+			pz - exp_hit.normal.z.to_f64() * radius,
+		)
+		return .Some(physics3d.SlabHit3D {
+			t: exp_hit.t,
+			hit_pos: hp,
+			normal: exp_hit.normal,
+		})
+	}
+
+	// Edge/corner region: solve exact earliest intersection against 12 edge cylinders and 8 corner spheres.
+	let best_t = max_dist + 1.0
+	let has_hit = false
+	let best_hp = origin
+	let best_n = exp_hit.normal
+
+	let xs: [f64; 2] = [aabb.min_x, aabb.max_x]
+	let ys: [f64; 2] = [aabb.min_y, aabb.max_y]
+	let zs: [f64; 2] = [aabb.min_z, aabb.max_z]
+
+	// 8 corner spheres
+	for ix in 0..2u64 {
+		for iy in 0..2u64 {
+			for iz in 0..2u64 {
+				let limit = if has_hit { best_t } else { max_dist }
+				if ray_sphere_t(origin.x, origin.y, origin.z, dx, dy, dz, xs[ix], ys[iy], zs[iz], radius, limit) is .Some(t) {
+					if !has_hit || t < best_t {
+						best_t = t
+						has_hit = true
+						let hx = origin.x + dx * t
+						let hy = origin.y + dy * t
+						let hz = origin.z + dz * t
+						let inv = 1.0 / radius
+						best_hp = spatial.WorldPos.new(xs[ix], ys[iy], zs[iz])
+						best_n = spatial.Vec3.new(((hx - xs[ix]) * inv).to_f32(), ((hy - ys[iy]) * inv).to_f32(), ((hz - zs[iz]) * inv).to_f32())
+					}
+				}
+			}
+		}
+	}
+
+	// 4 X-aligned edges
+	for iy in 0..2u64 {
+		for iz in 0..2u64 {
+			let limit = if has_hit { best_t } else { max_dist }
+			if ray_edge_cylinder_t(origin.x, origin.y, origin.z, dx, dy, dz, aabb.min_x, aabb.max_x, ys[iy], zs[iz], radius, limit) is .Some(t) {
+				if !has_hit || t < best_t {
+					best_t = t
+					has_hit = true
+					let hx = origin.x + dx * t
+					let hy = origin.y + dy * t
+					let hz = origin.z + dz * t
+					let inv = 1.0 / radius
+					best_hp = spatial.WorldPos.new(hx, ys[iy], zs[iz])
+					best_n = spatial.Vec3.new(0.0f32, ((hy - ys[iy]) * inv).to_f32(), ((hz - zs[iz]) * inv).to_f32())
+				}
+			}
+		}
+	}
+
+	// 4 Y-aligned edges
+	for ix in 0..2u64 {
+		for iz in 0..2u64 {
+			let limit = if has_hit { best_t } else { max_dist }
+			if ray_edge_cylinder_t(origin.y, origin.x, origin.z, dy, dx, dz, aabb.min_y, aabb.max_y, xs[ix], zs[iz], radius, limit) is .Some(t) {
+				if !has_hit || t < best_t {
+					best_t = t
+					has_hit = true
+					let hx = origin.x + dx * t
+					let hy = origin.y + dy * t
+					let hz = origin.z + dz * t
+					let inv = 1.0 / radius
+					best_hp = spatial.WorldPos.new(xs[ix], hy, zs[iz])
+					best_n = spatial.Vec3.new(((hx - xs[ix]) * inv).to_f32(), 0.0f32, ((hz - zs[iz]) * inv).to_f32())
+				}
+			}
+		}
+	}
+
+	// 4 Z-aligned edges
+	for ix in 0..2u64 {
+		for iy in 0..2u64 {
+			let limit = if has_hit { best_t } else { max_dist }
+			if ray_edge_cylinder_t(origin.z, origin.x, origin.y, dz, dx, dy, aabb.min_z, aabb.max_z, xs[ix], ys[iy], radius, limit) is .Some(t) {
+				if !has_hit || t < best_t {
+					best_t = t
+					has_hit = true
+					let hx = origin.x + dx * t
+					let hy = origin.y + dy * t
+					let hz = origin.z + dz * t
+					let inv = 1.0 / radius
+					best_hp = spatial.WorldPos.new(xs[ix], ys[iy], hz)
+					best_n = spatial.Vec3.new(((hx - xs[ix]) * inv).to_f32(), ((hy - ys[iy]) * inv).to_f32(), 0.0f32)
+				}
+			}
+		}
+	}
+
+	if has_hit {
+		.Some(physics3d.SlabHit3D { t: best_t, hit_pos: best_hp, normal: best_n })
+	} else {
+		.None
+	}
+}
+
+pub fn physics3d.BvhTree3D.raycast(
+	tree: physics3d.BvhTree3D,
+	origin: spatial.WorldPos,
+	dir: spatial.Vec3,
+	max_dist: f64,
+) -> Option<physics3d.RayHit3D> {
+	if tree.empty || max_dist < 0.0 {
+		return .None
+	}
+	let raw_x = dir.x.to_f64()
+	let raw_y = dir.y.to_f64()
+	let raw_z = dir.z.to_f64()
+	let len = std.f64.sqrt(raw_x * raw_x + raw_y * raw_y + raw_z * raw_z)
+	if len <= 1e-12 {
+		return .None
+	}
+	let dx = raw_x / len
+	let dy = raw_y / len
+	let dz = raw_z / len
+
+	let best_t = max_dist
+	let best_hit: Option<physics3d.RayHit3D> = .None
+	let stack: Vec<u64> = [tree.root]
+
+	while !stack.is_empty() {
+		let idx = stack.pop() catch { NotFound {} => 0u64 }
+		let node = tree.nodes[idx]
+		if ray_aabb_tmin(origin, dx, dy, dz, node.bounds, best_t) is .Some(_) {
+			if node.is_leaf {
+				let base = node.left.to_u64()
+				let cnt = node.right.to_u64()
+				for k in 0..cnt {
+					let entry = tree.entries[base + k]
+					if physics3d.ray_aabb_intersect(origin, dx, dy, dz, entry.bounds, best_t) is .Some(h) {
+						let take = match best_hit {
+							.None => true,
+							.Some(prev) => (h.t < prev.dist) || (h.t == prev.dist && entry.entity.index < prev.entity.index),
+						}
+						if take {
+							best_t = h.t
+							best_hit = .Some(physics3d.RayHit3D {
+								entity: entry.entity,
+								dist: h.t,
+								hit_pos: h.hit_pos,
+								normal: h.normal,
+							})
+						}
+					}
+				}
+			} else {
+				let li = node.left.to_u64()
+				let ri = node.right.to_u64()
+				let l_node = tree.nodes[li]
+				let r_node = tree.nodes[ri]
+				let lt = ray_aabb_tmin(origin, dx, dy, dz, l_node.bounds, best_t)
+				let rt = ray_aabb_tmin(origin, dx, dy, dz, r_node.bounds, best_t)
+				match (lt, rt) {
+					(.Some(tl), .Some(tr)) => {
+						if tl <= tr {
+							stack.push(ri)
+							stack.push(li)
+						} else {
+							stack.push(li)
+							stack.push(ri)
+						}
+					}
+					(.Some(_), .None) => stack.push(li),
+					(.None, .Some(_)) => stack.push(ri),
+					(.None, .None) => {}
+				}
+			}
+		}
+	}
+	best_hit
+}
+
+pub fn physics3d.BvhTree3D.sphere_cast(
+	tree: physics3d.BvhTree3D,
+	origin: spatial.WorldPos,
+	dir: spatial.Vec3,
+	radius: f64,
+	max_dist: f64,
+) -> Option<physics3d.RayHit3D> {
+	if tree.empty || max_dist < 0.0 {
+		return .None
+	}
+	let raw_x = dir.x.to_f64()
+	let raw_y = dir.y.to_f64()
+	let raw_z = dir.z.to_f64()
+	let len = std.f64.sqrt(raw_x * raw_x + raw_y * raw_y + raw_z * raw_z)
+	if len <= 1e-12 {
+		return .None
+	}
+	let dx = raw_x / len
+	let dy = raw_y / len
+	let dz = raw_z / len
+	let r = std.f64.max(radius, 0.0)
+
+	let best_t = max_dist
+	let best_hit: Option<physics3d.RayHit3D> = .None
+	let stack: Vec<u64> = [tree.root]
+
+	while !stack.is_empty() {
+		let idx = stack.pop() catch { NotFound {} => 0u64 }
+		let node = tree.nodes[idx]
+		if ray_aabb_tmin(origin, dx, dy, dz, aabb_expand(node.bounds, r), best_t) is .Some(_) {
+			if node.is_leaf {
+				let base = node.left.to_u64()
+				let cnt = node.right.to_u64()
+				for k in 0..cnt {
+					let entry = tree.entries[base + k]
+					if physics3d.sweep_sphere_aabb(origin, dx, dy, dz, r, entry.bounds, best_t) is .Some(h) {
+						let take = match best_hit {
+							.None => true,
+							.Some(prev) => (h.t < prev.dist) || (h.t == prev.dist && entry.entity.index < prev.entity.index),
+						}
+						if take {
+							best_t = h.t
+							best_hit = .Some(physics3d.RayHit3D {
+								entity: entry.entity,
+								dist: h.t,
+								hit_pos: h.hit_pos,
+								normal: h.normal,
+							})
+						}
+					}
+				}
+			} else {
+				let li = node.left.to_u64()
+				let ri = node.right.to_u64()
+				let l_node = tree.nodes[li]
+				let r_node = tree.nodes[ri]
+				let lt = ray_aabb_tmin(origin, dx, dy, dz, aabb_expand(l_node.bounds, r), best_t)
+				let rt = ray_aabb_tmin(origin, dx, dy, dz, aabb_expand(r_node.bounds, r), best_t)
+				match (lt, rt) {
+					(.Some(tl), .Some(tr)) => {
+						if tl <= tr {
+							stack.push(ri)
+							stack.push(li)
+						} else {
+							stack.push(li)
+							stack.push(ri)
+						}
+					}
+					(.Some(_), .None) => stack.push(li),
+					(.None, .Some(_)) => stack.push(ri),
+					(.None, .None) => {}
+				}
+			}
+		}
+	}
+	best_hit
+}

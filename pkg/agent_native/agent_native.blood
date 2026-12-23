@@ -1,0 +1,67 @@
+namespace agent_native;
+
+/// Processes newline-delimited JSON-RPC commands from a batch buffer (or stdio)
+/// against any `W: ecs.Reflect` world, invoking `on_control` for game-specific `Step`/`InjectInput`.
+pub fn agent_native.process_rpc_lines<W: ecs.Reflect>(
+	mut session: agent.AgentSession,
+	mut w: W,
+	lines_text: str,
+	mut tick: u64,
+	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
+) -> Vec<str> {
+	let responses: Vec<str> = []
+	let lines = lines_text.lines()
+	for i in 0..lines.len() {
+		let line = lines[i].trim()
+		if !line.is_empty() {
+			let out = agent.dispatch_rpc(mut session, mut w, line, tick)
+			if out.control is .Some(ctrl) {
+				on_control(mut w, move ctrl, mut tick)
+			}
+			responses.push(out.response_json)
+		}
+	}
+	responses
+}
+
+/// Serves newline-delimited JSON-RPC over stdin/stdout for live coding-agent inspection.
+pub fn agent_native.serve_stdio<W: ecs.Reflect>(
+	mut session: agent.AgentSession,
+	mut w: W,
+	mut tick: u64,
+	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+	let buf = std.bytes.Bytes.new()
+	while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+	let text = try { buf.to_str()? } catch { std.Malformed { .. } => "{}" }
+	let resps = agent_native.process_rpc_lines(mut session, mut w, text, mut tick, on_control)
+	for i in 0..resps.len() {
+		std.sys.Stdio.write_out("${resps[i]}\n")?
+	}
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+priv struct PingComp { pub v: u32 }
+
+@derive(ecs.World)
+priv struct PingWorld {
+	pub entities: ecs.Entities
+	pub pings: ecs.Dense<PingComp>
+}
+
+test "agent_native processes batched JSON-RPC lines with control callbacks" {
+	let w = PingWorld { entities: ecs.Entities.new(), pings: ecs.Dense.new<PingComp>() }
+	let session = agent.AgentSession.new()
+	let tick: u64 = 0u64
+	let req1 = std.json.encode(agent.RpcRequest { id: 1u64, method: "world.spawn" })
+	let req2 = std.json.encode(agent.RpcRequest { id: 2u64, method: "sim.step", params_json: "{\"ticks\":3}" })
+	let resps = agent_native.process_rpc_lines(mut session, mut w, "${req1}\n${req2}\n", mut tick) { mut _w, move ctrl, mut t =>
+		match ctrl {
+			agent.ControlAction.Step { ticks } => { t = t + ticks }
+			agent.ControlAction.InjectInput { .. } => {}
+		}
+	}
+	assert(resps.len() == 2u64)
+	assert(tick == 3u64)
+	assert(w.entities.live_count == 1u64)
+}

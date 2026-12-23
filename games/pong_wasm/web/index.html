@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bloody Engine WebGPU — Pong</title>
+  <style>
+    body { margin: 0; background: #090d19; color: #dbe7ff; font-family: monospace; display: grid; place-items: center; height: 100vh; }
+    canvas { width: 800px; height: 450px; border: 1px solid #2c3e66; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <div>
+    <h3>Bloody Engine — WebGPU Pull-ABI Pong</h3>
+    <canvas id="gpu" width="800" height="450"></canvas>
+  </div>
+  <script type="module">
+    import { mountBloodyWebGpu } from "../../../pkg/platform_wasm/web/bloody_webgpu.js";
+    mountBloodyWebGpu(document.getElementById("gpu"), "./pong.wasm");
+  </script>
+</body>
+</html>

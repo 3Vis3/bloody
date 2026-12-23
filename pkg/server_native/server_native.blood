@@ -1,0 +1,252 @@
+namespace server_native;
+
+/// Headless multi-zone server hosting multiple independent `W: ecs.Reflect` worlds
+/// in one process with zero GPU or window dependencies.
+pub struct server_native.Zone<W> {
+	pub zone_id: u32
+	pub name: str
+	pub world: W
+	pub last_epochs: Vec<u64>
+	pub tick: u64
+}
+
+pub struct server_native.MultiZoneServer<W> {
+	pub zones: Vec<server_native.Zone<W>>
+}
+
+pub fn server_native.MultiZoneServer.new<W>() -> server_native.MultiZoneServer<W> {
+	server_native.MultiZoneServer { zones: [] }
+}
+
+pub fn server_native.MultiZoneServer.add_zone<W>(mut srv: server_native.MultiZoneServer<W>, name: str, move world: W) -> u32 {
+	let id = srv.zones.len().to_u32()
+	srv.zones.push(server_native.Zone<W> {
+		zone_id: id,
+		name: name.clone(),
+		world: move world,
+		last_epochs: [],
+		tick: 0u64,
+	})
+	id
+}
+
+/// Replicates changed tables from `zone_idx` to `peer` framed as WebSocket binary packets over `net.Transport`.
+pub fn server_native.replicate_zone_to_peer<W: ecs.Reflect>(
+	mut srv: server_native.MultiZoneServer<W>,
+	zone_idx: u64,
+	peer: u64,
+) -> u64 needs { net.Transport } {
+	if zone_idx >= srv.zones.len() {
+		return 0u64
+	}
+	let zid = srv.zones[zone_idx].zone_id
+	let t = srv.zones[zone_idx].tick
+	let epochs = srv.zones[zone_idx].last_epochs.clone()
+	let delta = net.build_world_delta(srv.zones[zone_idx].world, zid, t, mut epochs)
+	srv.zones[zone_idx].last_epochs = epochs
+	if delta.tables.is_empty() {
+		return 0u64
+	}
+	let raw = ecs.pack_value(delta)
+	let frame = net.ws_encode_binary_frame(raw.view_of())
+	net.Transport.send(peer, frame.view_of())
+	frame.len()
+}
+
+// ---- Live OS TCP + WebSocket binary framing transport over `std.sys.Net` ----
+
+/// Binds a live IPv4 TCP listener on `127.0.0.1:port` (pass `0` for an ephemeral port).
+pub fn server_native.tcp_listen_loopback(port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+	let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+	let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 })?
+	errdefer std.sys.Net.close_quiet(move listener)
+	let bound_port = std.sys.Net.local_port(listener)?
+	(move listener, bound_port)
+}
+
+/// Connects a live IPv4 TCP client socket to `127.0.0.1:port`.
+pub fn server_native.tcp_connect_loopback(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+	let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+	std.sys.Net.connect(addr, .None)?
+}
+
+/// Sends a length-prefixed RFC 6455 binary WebSocket frame over a live TCP socket.
+pub fn server_native.send_ws_binary_socket(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+	let frame = net.ws_encode_binary_frame(payload)
+	let hdr = std.bytes.Bytes.with_capacity(4u64 + frame.len())
+	hdr.push_u32_be(frame.len().to_u32())
+	hdr.push_bytes(frame.view_of())
+	std.sys.Net.send(fd, hdr.view_of())?
+}
+
+/// Receives one length-prefixed RFC 6455 binary WebSocket frame from a live TCP socket.
+pub fn server_native.recv_ws_binary_socket(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError } {
+	let buf = std.bytes.Bytes.with_capacity(256u64)
+	while buf.len() < 4u64 {
+		let got = std.sys.Net.recv(fd, mut buf)?
+		if got == 0u64 { return .None }
+	}
+	let v0 = buf.view_of()
+	let frame_len = (v0[0].to_u64() << 24u64) | (v0[1].to_u64() << 16u64) | (v0[2].to_u64() << 8u64) | v0[3].to_u64()
+	if frame_len == 0u64 || frame_len > 4_194_304u64 { return .None }
+	let total_needed = 4u64 + frame_len
+	while buf.len() < total_needed {
+		let got = std.sys.Net.recv(fd, mut buf)?
+		if got == 0u64 { return .None }
+	}
+	let full = buf.view_of()
+	net.ws_decode_binary_frame(full[4u64..total_needed])
+}
+
+/// Live OS TCP socket `net.Transport` layer borrowing a linear `std.os.Fd` (zero heap boxing, zero fd leaks).
+pub layer Transport.TcpPeer(peer_id: u64, fd: std.os.Fd): net.Transport needs { std.sys.Net } {
+	fn send(_peer: u64, payload: [u8]) {
+		let hdr = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+		hdr.push_u32_be(payload.len().to_u32())
+		hdr.push_bytes(payload)
+		let _ = try { std.sys.Net.send(fd, hdr.view_of())?; true } catch { std.sys.IoError { .. } => false }
+	}
+	fn recv() -> Option<net.NetPacket> {
+		let buf = std.bytes.Bytes.with_capacity(256u64)
+		let ok_hdr = try {
+			let got = std.sys.Net.recv(fd, mut buf)?
+			got > 0u64
+		} catch {
+			std.sys.IoError { .. } => false,
+		}
+		if !ok_hdr { return .None }
+		while buf.len() < 4u64 {
+			let got = try { std.sys.Net.recv(fd, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+			if got == 0u64 { return .None }
+		}
+		let v0 = buf.view_of()
+		let plen = (v0[0].to_u64() << 24u64) | (v0[1].to_u64() << 16u64) | (v0[2].to_u64() << 8u64) | v0[3].to_u64()
+		let total = 4u64 + plen
+		while buf.len() < total {
+			let got = try { std.sys.Net.recv(fd, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+			if got == 0u64 { return .None }
+		}
+		let full = buf.view_of()
+		let out: Vec<u8> = Vec.with_capacity<u8>(plen)
+		for k in 4u64..total { out.push(full[k]) }
+		.Some(net.NetPacket { peer: peer_id, payload: out })
+	}
+}
+
+// ---- Milestone 4 proof: 5,000 replicated entities across 2 headless zones ----
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+priv struct RepActor {
+	pub px: f32
+	pub py: f32
+	pub pz: f32
+	pub vx: f32
+}
+
+@derive(ecs.World)
+priv struct ZoneWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub actors: RepActor.Columns
+}
+
+priv fn make_populated_zone(count: u64, base_x: f32) -> ZoneWorld {
+	let w = ZoneWorld {
+		entities: ecs.Entities.new(),
+		actors: RepActor.Columns.with_capacity(count),
+	}
+	for i in 0..count {
+		let e = w.entities.spawn()
+		w.actors.insert(
+			e,
+			RepActor {
+				px: base_x + (i % 100u64).to_f32(),
+				py: 0.0f32,
+				pz: (i / 100u64).to_f32(),
+				vx: 1.5f32,
+			},
+			1u64,
+		)
+	}
+	w
+}
+
+test "headless multi-zone server simulates and replicates 5000 entities across 2 zones" {
+	let srv = server_native.MultiZoneServer.new<ZoneWorld>()
+	let z0 = srv.add_zone("north_sector", make_populated_zone(2500u64, 0.0f32))
+	let z1 = srv.add_zone("south_sector", make_populated_zone(2500u64, 1000.0f32))
+	assert(z0 == 0u32 && z1 == 1u32)
+
+	// Step both zones with parallel PoolTasks kernel
+	provide { std.tasks.PoolTasks } {
+		provide { ecs.IntegrateKern.Pool } {
+			for zi in 0..srv.zones.len() {
+				let n = srv.zones[zi].world.actors.px.len()
+				let vx = srv.zones[zi].world.actors.vx.view_of()
+				ecs.IntegrateKern.integrate_f32(
+					mut srv.zones[zi].world.actors.px.items.slice_mut(0u64, n),
+					vx,
+					0.1f32,
+				)
+				srv.zones[zi].tick += 1u64
+				srv.zones[zi].world.actors.mark_changed(srv.zones[zi].tick + 1u64)
+			}
+		}
+	}
+
+	// Replicate both zones over Transport.Sim + WebSocket binary framing to client worlds
+	let tbox = net.sim_transport_new()
+	let client0 = ZoneWorld { entities: ecs.Entities.new(), actors: RepActor.Columns.new() }
+	let client1 = ZoneWorld { entities: ecs.Entities.new(), actors: RepActor.Columns.new() }
+	provide { net.Transport.Sim(tbox) } {
+		let b0 = server_native.replicate_zone_to_peer(mut srv, 0u64, 101u64)
+		let b1 = server_native.replicate_zone_to_peer(mut srv, 1u64, 102u64)
+		assert(b0 > 1000u64 && b1 > 1000u64)
+
+		let .Some(p0) = net.Transport.recv() else { assert(false); return () }
+		let .Some(p1) = net.Transport.recv() else { assert(false); return () }
+		let .Some(raw0) = net.ws_decode_binary_frame(p0.payload.view_of()) else { assert(false); return () }
+		let .Some(raw1) = net.ws_decode_binary_frame(p1.payload.view_of()) else { assert(false); return () }
+		let .Some(d0) = ecs.unpack_value<net.WorldDelta>(raw0.view_of()) else { assert(false); return () }
+		let .Some(d1) = ecs.unpack_value<net.WorldDelta>(raw1.view_of()) else { assert(false); return () }
+		assert(net.apply_world_delta(mut client0, d0))
+		assert(net.apply_world_delta(mut client1, d1))
+	}
+	net.sim_transport_drop(tbox)
+
+	assert(client0.actors.len() == 2500u64)
+	assert(client1.actors.len() == 2500u64)
+	assert(client0.actors.px[0] == 0.15f32)
+	assert(client1.actors.px[0] == 1000.15f32)
+}
+
+test "server_native replicates WorldDelta over live OS TCP loopback sockets via Transport.TcpPeer" {
+	provide { std.sys.Net.Live } {
+		let (listener, port) = server_native.tcp_listen_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move listener)
+		assert(port > 0u16)
+		let client_fd = server_native.tcp_connect_loopback(port)?
+		defer std.sys.Net.close_quiet(move client_fd)
+		let server_fd = std.sys.Net.accept(listener)?
+		defer std.sys.Net.close_quiet(move server_fd)
+
+		let srv = server_native.MultiZoneServer.new<ZoneWorld>()
+		let _ = srv.add_zone("tcp_zone", make_populated_zone(16u64, 42.0f32))
+
+		provide { server_native.Transport.TcpPeer(1u64, server_fd) } {
+			let sent = server_native.replicate_zone_to_peer(mut srv, 0u64, 1u64)
+			assert(sent > 64u64)
+		}
+
+		let client_w = ZoneWorld { entities: ecs.Entities.new(), actors: RepActor.Columns.new() }
+		provide { server_native.Transport.TcpPeer(1u64, client_fd) } {
+			let .Some(pkt) = net.Transport.recv() else { assert(false); return () }
+			let .Some(raw) = net.ws_decode_binary_frame(pkt.payload.view_of()) else { assert(false); return () }
+			let .Some(delta) = ecs.unpack_value<net.WorldDelta>(raw.view_of()) else { assert(false); return () }
+			assert(net.apply_world_delta(mut client_w, delta))
+		}
+
+		assert(client_w.actors.len() == 16u64)
+		assert(client_w.actors.px[0] == 42.0f32)
+	}
+}

@@ -1,0 +1,104 @@
+namespace skybreak_wasm;
+
+priv struct skybreak_wasm.WasmApp {
+	pub world: skybreak_sim.SkybreakWorld
+	pub gpu_box: u64
+	pub audio_box: u64
+	pub tick: u64
+}
+
+@export("init")
+pub fn skybreak_wasm.init() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		if platform_wasm.slot_get() != 0u64 {
+			return 1u32
+		}
+		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+		let abox = audio_api.sim_state_new()
+		let app = skybreak_wasm.WasmApp {
+			world: move w,
+			gpu_box: gpu_api.wasm_state_new(),
+			audio_box: abox,
+			tick: 0u64,
+		}
+		let h = std.hot.box_new<skybreak_wasm.WasmApp>(move app)
+		platform_wasm.slot_set(h)
+		1u32
+	}
+}
+
+@export("step_frame")
+pub fn skybreak_wasm.step_frame(axis_x: f32, axis_y: f32, buttons: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box_mut<skybreak_wasm.WasmApp, u32>(h) { mut app =>
+			app.tick += 1u64
+			let tick = app.tick
+			let f = input.InputFrame.empty(tick)
+			f.axis_x = axis_x
+			f.axis_y = axis_y
+			if (buttons & 1u32) != 0u32 { f.set_action(skybreak_sim.ACT_JUMP) }
+			if (buttons & 2u32) != 0u32 { f.set_action(skybreak_sim.ACT_PLACE) }
+			if (buttons & 4u32) != 0u32 { f.set_action(skybreak_sim.ACT_ROTATE) }
+
+			let abox = app.audio_box
+			let gbox = app.gpu_box
+			provide { audio_api.Audio.Sim(abox) } {
+				skybreak_sim.step_tick(mut app.world, f, skybreak_sim.STEP, tick)
+			}
+			gpu_api.wasm_state_begin_frame(gbox)
+			let rw = skybreak_sim.extract_2d_view(app.world)
+			let ok = provide { gpu_api.Gpu.Wasm(gbox) } {
+				try {
+					render.render_2d_swapchain(rw)?
+					true
+				} catch {
+					gpu_api.Error.InvalidHandle => false,
+					gpu_api.Error.BadState => false,
+					gpu_api.Error.SwapchainOutdated => false,
+					gpu_api.Error.DeviceError(_) => false,
+				}
+			}
+			if ok { platform_wasm.gpu_cmd_len(gbox) } else { 0u32 }
+		}
+	}
+}
+
+@export("cmd_ptr")
+pub fn skybreak_wasm.cmd_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		let gbox = std.hot.with_box<skybreak_wasm.WasmApp, u64>(h) { app => app.gpu_box }
+		platform_wasm.gpu_cmd_ptr(gbox)
+	}
+}
+
+@export("cmd_len")
+pub fn skybreak_wasm.cmd_len() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		let gbox = std.hot.with_box<skybreak_wasm.WasmApp, u64>(h) { app => app.gpu_box }
+		platform_wasm.gpu_cmd_len(gbox)
+	}
+}
+
+@export("island_num")
+pub fn skybreak_wasm.island_num() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => if app.world.match_state.len() > 0u64 { app.world.match_state.island[0] } else { 0u32 } }
+	}
+}
+
+@export("build_count")
+pub fn skybreak_wasm.build_count() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let h = platform_wasm.slot_get()
+		if h == 0u64 { return 0u32 }
+		std.hot.with_box<skybreak_wasm.WasmApp, u32>(h) { app => app.world.builds.len().to_u32() }
+	}
+}

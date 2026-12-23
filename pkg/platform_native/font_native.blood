@@ -1,0 +1,97 @@
+namespace platform_native;
+
+// ---------------------------------------------------------------------------
+// Native TrueType Font Atlas Loader (FreeType via dlopen in csrc/font_raster.c)
+// ---------------------------------------------------------------------------
+
+pub extern service FontShim {
+	fn font_load(path: [u8], pixel_size: u32, outline_px: u32) -> u64 = "bpn_font_load"
+	fn font_width(h: u64) -> u32 = "bpn_font_width"
+	fn font_height(h: u64) -> u32 = "bpn_font_height"
+	fn font_cell_w(h: u64) -> u32 = "bpn_font_cell_w"
+	fn font_cell_h(h: u64) -> u32 = "bpn_font_cell_h"
+	fn font_cols(h: u64) -> u32 = "bpn_font_cols"
+	fn font_rows(h: u64) -> u32 = "bpn_font_rows"
+	fn font_baseline_ratio(h: u64) -> f32 = "bpn_font_baseline_ratio"
+	fn font_origin_x_ratio(h: u64) -> f32 = "bpn_font_origin_x_ratio"
+	fn font_advance(h: u64, slot: u32) -> f32 = "bpn_font_advance"
+	fn font_bearing_x(h: u64, slot: u32) -> f32 = "bpn_font_bearing_x"
+	fn font_copy_and_free(h: u64, mut dst: [u8]) -> u64 = "bpn_font_copy_and_free"
+}
+
+/// Rasterizes a system TrueType font file into a high-resolution RGBA8 `render.FontAtlasData`
+/// with smooth anti-aliased glyphs and optional circular dark outline (`outline_px`).
+pub fn platform_native.load_ttf_font_atlas(
+	path: str,
+	pixel_size: u32,
+	outline_px: u32,
+) -> Option<render.FontAtlasData> needs { platform_native.FontShim } {
+	let h = platform_native.FontShim.font_load(path, pixel_size, outline_px)
+	if h == 0u64 { return .None }
+
+	let w = platform_native.FontShim.font_width(h)
+	let ht = platform_native.FontShim.font_height(h)
+	let cell_w = platform_native.FontShim.font_cell_w(h)
+	let cell_h = platform_native.FontShim.font_cell_h(h)
+	let cols = platform_native.FontShim.font_cols(h)
+	let rows = platform_native.FontShim.font_rows(h)
+	let baseline_ratio = platform_native.FontShim.font_baseline_ratio(h)
+	let origin_x_ratio = platform_native.FontShim.font_origin_x_ratio(h)
+
+	let advances: Vec<f32> = Vec.with_capacity<f32>(96u64)
+	let bearing_x: Vec<f32> = Vec.with_capacity<f32>(96u64)
+	for slot in 0u32..96u32 {
+		advances.push(platform_native.FontShim.font_advance(h, slot))
+		bearing_x.push(platform_native.FontShim.font_bearing_x(h, slot))
+	}
+
+	let need = w.to_u64() * ht.to_u64() * 4u64
+	let buf: Vec<u8> = Vec.with_capacity<u8>(need)
+	for _ in 0..need { buf.push(0u8) }
+	let copied = platform_native.FontShim.font_copy_and_free(h, mut buf.items.slice_mut(0u64, need))
+	if copied != need { return .None }
+
+	.Some(render.FontAtlasData {
+		texture: assets.TextureData { width: w, height: ht, rgba: buf },
+		advances: advances,
+		bearing_x: bearing_x,
+		cell_w: cell_w,
+		cell_h: cell_h,
+		cols: cols,
+		rows: rows,
+		pixel_size: pixel_size,
+		baseline_ratio: baseline_ratio,
+		origin_x_ratio: origin_x_ratio,
+	})
+}
+
+/// Loads a TrueType font from the first existing path in `candidates` and registers it in `rw`,
+/// falling back cleanly to `render.FontAtlas.fallback()`.
+pub fn platform_native.register_ttf_font(
+	mut rw: render.RenderWorld,
+	candidates: Vec<str>,
+	pixel_size: u32,
+	outline_px: u32,
+) -> render.FontAtlas needs { platform_native.FontShim } {
+	for i in 0..candidates.len() {
+		if platform_native.load_ttf_font_atlas(candidates[i], pixel_size, outline_px) is .Some(data) {
+			return render.FontAtlas.from_data(mut rw, move data)
+		}
+	}
+	render.FontAtlas.fallback()
+}
+
+test "platform_native load_ttf_font_atlas rasterizes system Inter font cleanly" {
+	provide { platform_native.FontShim } {
+		let missing = platform_native.load_ttf_font_atlas("/nonexistent/font.ttf", 44u32, 3u32)
+		assert(missing.is_none())
+		let loaded = platform_native.load_ttf_font_atlas("/usr/share/fonts/rsms-inter-fonts/Inter-Black.ttf", 44u32, 3u32)
+		assert(loaded.is_some())
+		if loaded is .Some(data) {
+			assert(data.texture.width == 1152u32)
+			assert(data.texture.height == 432u32)
+			assert(data.advances.len() == 96u64)
+			assert(data.advances[33] > 0.4f32 && data.advances[33] < 1.2f32) // 'A'
+		}
+	}
+}

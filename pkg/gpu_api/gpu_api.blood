@@ -1,0 +1,375 @@
+namespace gpu_api;
+
+// WebGPU-compatible usage bitflags
+pub const gpu_api.BUF_MAP_READ: u64 = 0x0001u64
+pub const gpu_api.BUF_MAP_WRITE: u64 = 0x0002u64
+pub const gpu_api.BUF_COPY_SRC: u64 = 0x0004u64
+pub const gpu_api.BUF_COPY_DST: u64 = 0x0008u64
+pub const gpu_api.BUF_INDEX: u64 = 0x0010u64
+pub const gpu_api.BUF_VERTEX: u64 = 0x0020u64
+pub const gpu_api.BUF_UNIFORM: u64 = 0x0040u64
+pub const gpu_api.BUF_STORAGE: u64 = 0x0080u64
+
+pub const gpu_api.TEX_COPY_SRC: u64 = 0x0001u64
+pub const gpu_api.TEX_COPY_DST: u64 = 0x0002u64
+pub const gpu_api.TEX_SAMPLED: u64 = 0x0004u64
+pub const gpu_api.TEX_STORAGE: u64 = 0x0008u64
+pub const gpu_api.TEX_RENDER_ATTACHMENT: u64 = 0x0010u64
+
+// Wasm pull-ABI binary command opcodes
+pub const gpu_api.WASM_OP_CLEAR_PASS: u32 = 1u32
+pub const gpu_api.WASM_OP_WRITE_BUF: u32 = 2u32
+pub const gpu_api.WASM_OP_DRAW: u32 = 3u32
+pub const gpu_api.WASM_OP_DRAW_INDEXED: u32 = 4u32
+pub const gpu_api.WASM_OP_SUBMIT: u32 = 5u32
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum gpu_api.CapabilityTier {
+	Tier0WebGpu
+	Tier1Desktop
+	Tier2HighEnd
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum gpu_api.TextureFormat {
+	Rgba8Unorm
+	Bgra8Unorm
+	Depth32Float
+	Rgba16Float
+	Rgba8UnormSrgb
+	Bgra8UnormSrgb
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum gpu_api.ShaderFormat {
+	Wgsl
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum gpu_api.IndexFormat {
+	Uint16
+	Uint32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum gpu_api.LoadOp {
+	Clear
+	Load
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum gpu_api.StoreOp {
+	Store
+	Discard
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum gpu_api.VertexFormat {
+	Float32x2
+	Float32x3
+	Float32x4
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum gpu_api.FenceState {
+	Pending
+	Signaled
+}
+
+@derive(std.Eq, std.Show)
+pub enum gpu_api.Error {
+	InvalidHandle
+	BadState
+	SwapchainOutdated
+	DeviceError(str)
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct gpu_api.ClearColor {
+	pub r: f32
+	pub g: f32
+	pub b: f32
+	pub a: f32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.HandleParts {
+	pub raw: u64
+	pub issuer: u64
+	pub device_gen: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.TargetRef {
+	priv raw: u64
+	priv issuer: u64
+	priv device_gen: u64
+}
+
+pub fn gpu_api.target_ref_parts(t: gpu_api.TargetRef) -> gpu_api.HandleParts {
+	gpu_api.HandleParts { raw: t.raw, issuer: t.issuer, device_gen: t.device_gen }
+}
+
+pub fn gpu_api.target_ref_from_parts(p: gpu_api.HandleParts) -> gpu_api.TargetRef {
+	gpu_api.TargetRef { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen }
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct gpu_api.DepthAttachment {
+	pub target: gpu_api.TargetRef
+	pub load: gpu_api.LoadOp
+	pub store: gpu_api.StoreOp
+	pub clear: f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct gpu_api.RenderPassDesc {
+	pub color: gpu_api.TargetRef
+	pub depth: Option<gpu_api.DepthAttachment> = .None
+	pub load: gpu_api.LoadOp = .Clear
+	pub store: gpu_api.StoreOp = .Store
+	pub clear: gpu_api.ClearColor
+	pub color_format_hdr: bool = false
+	pub depth_only: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.VertexAttrDesc {
+	pub location: u32
+	pub offset: u32
+	pub format: gpu_api.VertexFormat
+}
+
+@derive(std.Eq, std.Show)
+pub struct gpu_api.VertexLayoutDesc {
+	pub stride: u32
+	pub attrs: Vec<gpu_api.VertexAttrDesc>
+}
+
+@derive(std.Eq, std.Show)
+pub struct gpu_api.RenderPipelineDesc {
+	pub color_format: gpu_api.TextureFormat = .Rgba8Unorm
+	pub depth_format: Option<gpu_api.TextureFormat> = .None
+	pub cull_back: bool = false
+	pub additive: bool = false
+	pub vertex_layout: Option<gpu_api.VertexLayoutDesc> = .None
+	pub depth_write: bool = true
+	pub depth_only: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.BufferDesc {
+	pub size: u64
+	pub usage: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.TextureDesc {
+	pub width: u32
+	pub height: u32
+	pub format: gpu_api.TextureFormat
+	pub usage: u64
+	pub mip_levels: u32 = 1u32
+	pub sample_count: u32 = 1u32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.SwapchainDesc {
+	pub width: u32
+	pub height: u32
+	pub format: gpu_api.TextureFormat
+	pub vsync: bool = true
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.RowLayout {
+	pub offset: u64
+	pub bytes_per_row: u32
+	pub rows_per_image: u32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.DeviceBox {
+	pub x: u32
+	pub y: u32
+	pub width: u32
+	pub height: u32
+}
+
+@derive(std.Eq, std.Show)
+pub struct gpu_api.Capabilities {
+	pub tier: gpu_api.CapabilityTier
+	pub swapchain_format: gpu_api.TextureFormat
+	pub max_texture_dim: u32
+	pub backend_name: str
+	pub swapchain_width: u32 = 1280u32
+	pub swapchain_height: u32 = 720u32
+}
+
+// ---- Linear typestate GPU handles ----
+
+pub linear struct gpu_api.Buffer { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.Texture { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.SwapchainTexture { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.Shader { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.Pipeline { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.ComputePipeline { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.BindGroupBuilder { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.BindGroup { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.Encoder { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.RenderPass { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.ComputePass { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.CommandBuffer { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.Fence { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+pub linear struct gpu_api.ReadbackTicket { priv raw: u64, priv issuer: u64, priv device_gen: u64 }
+
+pub linear enum gpu_api.ReadbackPoll {
+	Pending { pub ticket: gpu_api.ReadbackTicket }
+	Ready { pub bytes: u64 }
+}
+
+pub fn gpu_api.readback_ready(bytes: u64) -> gpu_api.ReadbackPoll {
+	gpu_api.ReadbackPoll.Ready { bytes: bytes }
+}
+
+pub fn gpu_api.readback_pending(move ticket: gpu_api.ReadbackTicket) -> gpu_api.ReadbackPoll {
+	gpu_api.ReadbackPoll.Pending { ticket: move ticket }
+}
+
+pub fn gpu_api.readback_finish(move poll: gpu_api.ReadbackPoll) -> Option<u64> needs { gpu_api.Gpu } {
+	match poll {
+		gpu_api.ReadbackPoll.Ready { bytes } => .Some(bytes),
+		gpu_api.ReadbackPoll.Pending { ticket } => {
+			gpu_api.Gpu.discard_readback(move ticket)
+			.None
+		}
+	}
+}
+
+pub fn gpu_api.Texture.target(t: gpu_api.Texture) -> gpu_api.TargetRef {
+	gpu_api.TargetRef { raw: t.raw, issuer: t.issuer, device_gen: t.device_gen }
+}
+
+pub fn gpu_api.SwapchainTexture.target(t: gpu_api.SwapchainTexture) -> gpu_api.TargetRef {
+	gpu_api.TargetRef { raw: t.raw, issuer: t.issuer, device_gen: t.device_gen }
+}
+
+// Public bridge constructors and destructors for sibling backend packages (`gpu_native`, `platform_wasm`).
+pub fn gpu_api.make_buffer(raw: u64, issuer: u64, gen: u64) -> gpu_api.Buffer { gpu_api.Buffer { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.buffer_parts(b: gpu_api.Buffer) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: b.raw, issuer: b.issuer, device_gen: b.device_gen } }
+pub fn gpu_api.take_buffer(move b: gpu_api.Buffer) -> gpu_api.HandleParts { let p = gpu_api.HandleParts { raw: b.raw, issuer: b.issuer, device_gen: b.device_gen }; let gpu_api.Buffer { .. } = b; p }
+
+pub fn gpu_api.make_texture(raw: u64, issuer: u64, gen: u64) -> gpu_api.Texture { gpu_api.Texture { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.texture_parts(t: gpu_api.Texture) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: t.raw, issuer: t.issuer, device_gen: t.device_gen } }
+pub fn gpu_api.take_texture(move t: gpu_api.Texture) -> gpu_api.HandleParts { let p = gpu_api.HandleParts { raw: t.raw, issuer: t.issuer, device_gen: t.device_gen }; let gpu_api.Texture { .. } = t; p }
+
+pub fn gpu_api.make_swapchain_texture(raw: u64, issuer: u64, gen: u64) -> gpu_api.SwapchainTexture { gpu_api.SwapchainTexture { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.take_swapchain_texture(move t: gpu_api.SwapchainTexture) -> gpu_api.HandleParts { let p = gpu_api.HandleParts { raw: t.raw, issuer: t.issuer, device_gen: t.device_gen }; let gpu_api.SwapchainTexture { .. } = t; p }
+
+pub fn gpu_api.make_shader(raw: u64, issuer: u64, gen: u64) -> gpu_api.Shader { gpu_api.Shader { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.shader_parts(s: gpu_api.Shader) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: s.raw, issuer: s.issuer, device_gen: s.device_gen } }
+pub fn gpu_api.take_shader(move s: gpu_api.Shader) -> gpu_api.HandleParts { let p = gpu_api.HandleParts { raw: s.raw, issuer: s.issuer, device_gen: s.device_gen }; let gpu_api.Shader { .. } = s; p }
+
+pub fn gpu_api.make_pipeline(raw: u64, issuer: u64, gen: u64) -> gpu_api.Pipeline { gpu_api.Pipeline { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.pipeline_parts(p: gpu_api.Pipeline) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen } }
+pub fn gpu_api.take_pipeline(move p: gpu_api.Pipeline) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen }; let gpu_api.Pipeline { .. } = p; out }
+
+pub fn gpu_api.make_compute_pipeline(raw: u64, issuer: u64, gen: u64) -> gpu_api.ComputePipeline { gpu_api.ComputePipeline { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.compute_pipeline_parts(p: gpu_api.ComputePipeline) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen } }
+pub fn gpu_api.take_compute_pipeline(move p: gpu_api.ComputePipeline) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen }; let gpu_api.ComputePipeline { .. } = p; out }
+
+pub fn gpu_api.make_bind_group_builder(raw: u64, issuer: u64, gen: u64) -> gpu_api.BindGroupBuilder { gpu_api.BindGroupBuilder { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.bind_group_builder_parts(b: gpu_api.BindGroupBuilder) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: b.raw, issuer: b.issuer, device_gen: b.device_gen } }
+pub fn gpu_api.take_bind_group_builder(move b: gpu_api.BindGroupBuilder) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: b.raw, issuer: b.issuer, device_gen: b.device_gen }; let gpu_api.BindGroupBuilder { .. } = b; out }
+
+pub fn gpu_api.make_bind_group(raw: u64, issuer: u64, gen: u64) -> gpu_api.BindGroup { gpu_api.BindGroup { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.bind_group_parts(g: gpu_api.BindGroup) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: g.raw, issuer: g.issuer, device_gen: g.device_gen } }
+pub fn gpu_api.take_bind_group(move g: gpu_api.BindGroup) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: g.raw, issuer: g.issuer, device_gen: g.device_gen }; let gpu_api.BindGroup { .. } = g; out }
+
+pub fn gpu_api.make_encoder(raw: u64, issuer: u64, gen: u64) -> gpu_api.Encoder { gpu_api.Encoder { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.encoder_parts(e: gpu_api.Encoder) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: e.raw, issuer: e.issuer, device_gen: e.device_gen } }
+pub fn gpu_api.take_encoder(move e: gpu_api.Encoder) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: e.raw, issuer: e.issuer, device_gen: e.device_gen }; let gpu_api.Encoder { .. } = e; out }
+
+pub fn gpu_api.make_render_pass(raw: u64, issuer: u64, gen: u64) -> gpu_api.RenderPass { gpu_api.RenderPass { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.render_pass_parts(p: gpu_api.RenderPass) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen } }
+pub fn gpu_api.take_render_pass(move p: gpu_api.RenderPass) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen }; let gpu_api.RenderPass { .. } = p; out }
+
+pub fn gpu_api.make_compute_pass(raw: u64, issuer: u64, gen: u64) -> gpu_api.ComputePass { gpu_api.ComputePass { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.compute_pass_parts(p: gpu_api.ComputePass) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen } }
+pub fn gpu_api.take_compute_pass(move p: gpu_api.ComputePass) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: p.raw, issuer: p.issuer, device_gen: p.device_gen }; let gpu_api.ComputePass { .. } = p; out }
+
+pub fn gpu_api.make_command_buffer(raw: u64, issuer: u64, gen: u64) -> gpu_api.CommandBuffer { gpu_api.CommandBuffer { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.take_command_buffer(move c: gpu_api.CommandBuffer) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: c.raw, issuer: c.issuer, device_gen: c.device_gen }; let gpu_api.CommandBuffer { .. } = c; out }
+
+pub fn gpu_api.make_fence(raw: u64, issuer: u64, gen: u64) -> gpu_api.Fence { gpu_api.Fence { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.fence_parts(f: gpu_api.Fence) -> gpu_api.HandleParts { gpu_api.HandleParts { raw: f.raw, issuer: f.issuer, device_gen: f.device_gen } }
+pub fn gpu_api.take_fence(move f: gpu_api.Fence) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: f.raw, issuer: f.issuer, device_gen: f.device_gen }; let gpu_api.Fence { .. } = f; out }
+
+pub fn gpu_api.make_readback_ticket(raw: u64, issuer: u64, gen: u64) -> gpu_api.ReadbackTicket { gpu_api.ReadbackTicket { raw: raw, issuer: issuer, device_gen: gen } }
+pub fn gpu_api.take_readback_ticket(move r: gpu_api.ReadbackTicket) -> gpu_api.HandleParts { let out = gpu_api.HandleParts { raw: r.raw, issuer: r.issuer, device_gen: r.device_gen }; let gpu_api.ReadbackTicket { .. } = r; out }
+
+/// Engine-owned WebGPU-shaped service contract (infallible recording, linear typestate handles).
+pub service Gpu {
+	fn device_gen() -> u64
+	fn capabilities() -> gpu_api.Capabilities
+	fn poll_error() -> Option<gpu_api.Error>
+
+	fn configure_swapchain(desc: gpu_api.SwapchainDesc) fails { gpu_api.Error }
+	fn acquire_swapchain_texture() -> gpu_api.SwapchainTexture fails { gpu_api.Error }
+	fn present_swapchain_texture(move tex: gpu_api.SwapchainTexture)
+
+	fn create_buffer(desc: gpu_api.BufferDesc) -> gpu_api.Buffer fails { gpu_api.Error }
+	fn destroy_buffer(move b: gpu_api.Buffer)
+	fn write_buffer(mut b: gpu_api.Buffer, offset: u64, bytes: [u8])
+
+	fn create_texture(desc: gpu_api.TextureDesc) -> gpu_api.Texture fails { gpu_api.Error }
+	fn destroy_texture(move t: gpu_api.Texture)
+	fn write_texture_rgba8(mut t: gpu_api.Texture, width: u32, height: u32, rgba: [u8])
+
+	fn compile_shader(format: gpu_api.ShaderFormat, bytes: [u8]) -> gpu_api.Shader fails { gpu_api.Error }
+	fn destroy_shader(move s: gpu_api.Shader)
+	fn create_render_pipeline(shader: gpu_api.Shader, vs_entry: str, fs_entry: str, desc: gpu_api.RenderPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error }
+	fn destroy_render_pipeline(move p: gpu_api.Pipeline)
+	fn create_compute_pipeline(shader: gpu_api.Shader, entry: str) -> gpu_api.ComputePipeline fails { gpu_api.Error }
+	fn destroy_compute_pipeline(move p: gpu_api.ComputePipeline)
+
+	fn begin_bind_group() -> gpu_api.BindGroupBuilder
+	fn bind_buffer(mut bg: gpu_api.BindGroupBuilder, binding: u32, b: gpu_api.Buffer, offset: u64, size: u64)
+	fn bind_texture(mut bg: gpu_api.BindGroupBuilder, binding: u32, t: gpu_api.Texture)
+	fn bind_sampler(mut bg: gpu_api.BindGroupBuilder, binding: u32, linear_filter: bool)
+	fn build_bind_group(move bg: gpu_api.BindGroupBuilder) -> gpu_api.BindGroup
+	fn discard_bind_group(move bg: gpu_api.BindGroupBuilder)
+	fn destroy_bind_group(move g: gpu_api.BindGroup)
+
+	fn begin_encoder() -> gpu_api.Encoder
+	fn copy_buffer(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, dst: gpu_api.Buffer, dst_off: u64, len: u64)
+	fn copy_buf_to_tex(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, layout: gpu_api.RowLayout, dst: gpu_api.Texture)
+	fn copy_tex_to_buf(mut e: gpu_api.Encoder, src: gpu_api.Texture, dst: gpu_api.Buffer, layout: gpu_api.RowLayout)
+
+	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass
+	fn set_render_pipeline(mut p: gpu_api.RenderPass, pipe: gpu_api.Pipeline)
+	fn set_render_bind_group(mut p: gpu_api.RenderPass, index: u32, group: gpu_api.BindGroup)
+	fn set_vertex_buffer(mut p: gpu_api.RenderPass, slot: u32, b: gpu_api.Buffer, offset: u64, size: u64)
+	fn set_index_buffer(mut p: gpu_api.RenderPass, b: gpu_api.Buffer, format: gpu_api.IndexFormat, offset: u64, size: u64)
+	fn set_scissor(mut p: gpu_api.RenderPass, rect: gpu_api.DeviceBox)
+	fn draw(mut p: gpu_api.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32)
+	fn draw_indexed(mut p: gpu_api.RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32)
+	fn end_render(move p: gpu_api.RenderPass) -> gpu_api.Encoder
+
+	fn begin_compute(move e: gpu_api.Encoder) -> gpu_api.ComputePass
+	fn set_compute_pipeline(mut p: gpu_api.ComputePass, pipe: gpu_api.ComputePipeline)
+	fn set_compute_bind_group(mut p: gpu_api.ComputePass, index: u32, group: gpu_api.BindGroup)
+	fn dispatch(mut p: gpu_api.ComputePass, x: u32, y: u32, z: u32)
+	fn end_compute(move p: gpu_api.ComputePass) -> gpu_api.Encoder
+
+	fn finish(move e: gpu_api.Encoder) -> gpu_api.CommandBuffer
+	fn discard_encoder(move e: gpu_api.Encoder)
+	fn discard_commands(move cmd: gpu_api.CommandBuffer)
+
+	fn submit(move cmd: gpu_api.CommandBuffer) -> gpu_api.Fence fails { gpu_api.Error }
+	fn poll_fence(fence: gpu_api.Fence) -> gpu_api.FenceState
+	fn release_fence(move fence: gpu_api.Fence)
+	fn request_readback(b: gpu_api.Buffer, offset: u64, len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error }
+	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut dst: [u8]) -> gpu_api.ReadbackPoll
+	fn discard_readback(move ticket: gpu_api.ReadbackTicket)
+}

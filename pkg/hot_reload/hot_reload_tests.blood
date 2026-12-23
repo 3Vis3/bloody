@@ -1,0 +1,97 @@
+namespace hot_reload;
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct hot_reload.ReloadUnit {
+	pub x: f32
+	pub y: f32
+	pub team: u32
+}
+
+@derive(ecs.World)
+pub struct hot_reload.ReloadWorld {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub units: hot_reload.ReloadUnit.Columns
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestShaderAsset {
+	pub version: u32
+	pub source: str
+}
+
+priv fn make_reload_world() -> hot_reload.ReloadWorld {
+	hot_reload.ReloadWorld {
+		entities: ecs.Entities.new(),
+		units: hot_reload.ReloadUnit.Columns.new(),
+	}
+}
+
+test "apply_reload chooses direct fast-path on matching ABI and JSON migration on schema change" {
+	let w_src = make_reload_world()
+	let e1 = ecs.Reflect.spawn_entity(mut w_src)
+	let e2 = ecs.Reflect.spawn_entity(mut w_src)
+	w_src.units.insert(e1, hot_reload.ReloadUnit { x: 10.0f32, y: 20.0f32, team: 1u32 }, 1u64)
+	w_src.units.insert(e2, hot_reload.ReloadUnit { x: -5.0f32, y: 8.5f32, team: 2u32 }, 1u64)
+	let snap = ecs.Reflect.snapshot_json(w_src)
+
+	let abi_v1 = hot_reload.schema_abi_hash(w_src)
+	let abi_v2 = abi_v1 ^ 0x55AA_1234u64
+	let sess = hot_reload.ReloadSession.new(abi_v1)
+
+	// 1. Same ABI hash -> direct fast path (zero migration)
+	let w_live = make_reload_world()
+	let out1 = hot_reload.apply_reload(mut sess, mut w_live, abi_v1, snap)
+	assert(out1 == hot_reload.ReloadOutcome.Direct)
+	assert(sess.generation == 1u32 && sess.reloads_direct == 1u32 && sess.reloads_migrated == 0u32)
+
+	// 2. Changed ABI hash -> automatic JSON schema migration restores all entities/components
+	let out2 = hot_reload.apply_reload(mut sess, mut w_live, abi_v2, snap)
+	assert(out2 == hot_reload.ReloadOutcome.Migrated)
+	assert(sess.current_abi_hash == abi_v2)
+	assert(sess.generation == 2u32 && sess.reloads_migrated == 1u32)
+	assert(w_live == w_src)
+
+	// 3. Changed ABI hash with corrupt JSON -> fails cleanly without advancing ABI hash
+	let out3 = hot_reload.apply_reload(mut sess, mut w_live, abi_v2 + 1u64, "{not valid json")
+	assert(out3 == hot_reload.ReloadOutcome.Failed)
+	assert(sess.reloads_failed == 1u32 && sess.current_abi_hash == abi_v2)
+}
+
+test "FileWatcher.Null and FileWatcher.Mock drive DataAssetStore hot invalidation" {
+	// Null watcher always yields empty list
+	provide { hot_reload.FileWatcher.Null } {
+		assert(hot_reload.FileWatcher.poll_changed().is_empty())
+	}
+
+	// Mock watcher triggers deterministic hot_replace on changed assets
+	let store = assets.DataAssetStore.new<TestShaderAsset>()
+	let id_v1 = assets.AssetId.from_bytes(std.bytes.of_str("pbr_v1").view_of())
+	let _ = store.insert_named(
+		"shaders/pbr.wgsl",
+		id_v1,
+		TestShaderAsset { version: 1u32, source: "fn fs_v1() {}" },
+	)
+
+	let wbox = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(wbox)
+	hot_reload.mock_watcher_push(wbox, "shaders/pbr.wgsl")
+	hot_reload.mock_watcher_push(wbox, "textures/untracked.png")
+
+	provide { hot_reload.FileWatcher.Mock(wbox) } {
+		let count = hot_reload.reload_changed_assets(mut store) { path =>
+			let new_id = assets.AssetId.from_bytes(std.bytes.of_str("${path}#v2").view_of())
+			.Some((new_id, TestShaderAsset { version: 2u32, source: "fn fs_v2() {}" }))
+		}
+		assert(count == 1u64)
+		// Second poll after drain is empty
+		assert(hot_reload.FileWatcher.poll_changed().is_empty())
+	}
+
+	assert(store.generation_of_name("shaders/pbr.wgsl") == 2u32)
+	let .Some(updated) = store.get_by_name("shaders/pbr.wgsl") else {
+		assert(false)
+		return ()
+	}
+	assert(updated.version == 2u32 && updated.source == "fn fs_v2() {}")
+}

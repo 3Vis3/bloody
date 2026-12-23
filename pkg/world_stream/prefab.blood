@@ -1,0 +1,202 @@
+namespace world_stream;
+
+/// Single node inside a `PrefabDef` hierarchy with local ID, optional local parent, and JSON component rows.
+@derive(std.Eq, std.Show)
+pub struct world_stream.PrefabNode {
+	pub local_id: u32
+	pub parent_local: i32 = -1i32
+	pub group_bits: u64 = 1u64
+	pub rows: Vec<(str, str)> = []
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+priv struct world_stream.PrefabRowWire {
+	pub table_name: str
+	pub json_val: str
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+priv struct world_stream.PrefabNodeWire {
+	pub local_id: u32
+	pub parent_local: i32 = -1i32
+	pub group_bits: u64 = 1u64
+	pub rows: Vec<world_stream.PrefabRowWire> = []
+}
+
+priv fn prefab_rows_to_wire(rows: Vec<(str, str)>) -> Vec<world_stream.PrefabRowWire> {
+	let out: Vec<world_stream.PrefabRowWire> = Vec.with_capacity<world_stream.PrefabRowWire>(rows.len())
+	for i in 0..rows.len() {
+		let (tname, jval) = rows[i]
+		out.push(world_stream.PrefabRowWire { table_name: tname.clone(), json_val: jval.clone() })
+	}
+	out
+}
+
+priv fn prefab_wire_to_rows(wire: Vec<world_stream.PrefabRowWire>) -> Vec<(str, str)> {
+	let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(wire.len())
+	for i in 0..wire.len() {
+		out.push((wire[i].table_name.clone(), wire[i].json_val.clone()))
+	}
+	out
+}
+
+impl std.Json for world_stream.PrefabNode {
+	fn to_json(x: world_stream.PrefabNode, mut out: [u8], mut at: u64) {
+		let w = world_stream.PrefabNodeWire {
+			local_id: x.local_id,
+			parent_local: x.parent_local,
+			group_bits: x.group_bits,
+			rows: prefab_rows_to_wire(x.rows),
+		}
+		std.Json.to_json(w, mut out, mut at)
+	}
+	fn from_json(bytes: [u8], mut at: u64) -> world_stream.PrefabNode fails { std.json.Bad } {
+		let w = std.Json.from_json<world_stream.PrefabNodeWire>(bytes, mut at)?
+		world_stream.PrefabNode {
+			local_id: w.local_id,
+			parent_local: w.parent_local,
+			group_bits: w.group_bits,
+			rows: prefab_wire_to_rows(w.rows),
+		}
+	}
+	fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> world_stream.PrefabNode fails { std.json.Bad } {
+		let w = std.Json.from_json_at<world_stream.PrefabNodeWire>(bytes, mut at, depth)?
+		world_stream.PrefabNode {
+			local_id: w.local_id,
+			parent_local: w.parent_local,
+			group_bits: w.group_bits,
+			rows: prefab_wire_to_rows(w.rows),
+		}
+	}
+	fn absent() -> world_stream.PrefabNode fails { std.json.Bad } {
+		let w = std.Json.absent<world_stream.PrefabNodeWire>()?
+		world_stream.PrefabNode {
+			local_id: w.local_id,
+			parent_local: w.parent_local,
+			group_bits: w.group_bits,
+			rows: prefab_wire_to_rows(w.rows),
+		}
+	}
+}
+
+impl bind.Pack for world_stream.PrefabNode {
+	fn pack(x: world_stream.PrefabNode, mut out: buf<u8>) {
+		let w = world_stream.PrefabNodeWire {
+			local_id: x.local_id,
+			parent_local: x.parent_local,
+			group_bits: x.group_bits,
+			rows: prefab_rows_to_wire(x.rows),
+		}
+		bind.Pack.pack(w, mut out)
+	}
+	fn unpack(bytes: [u8], mut r: bind.Reader) -> world_stream.PrefabNode fails { std.Malformed } {
+		let w = bind.Pack.unpack<world_stream.PrefabNodeWire>(bytes, mut r)?
+		world_stream.PrefabNode {
+			local_id: w.local_id,
+			parent_local: w.parent_local,
+			group_bits: w.group_bits,
+			rows: prefab_wire_to_rows(w.rows),
+		}
+	}
+}
+
+/// Sparse prefab variant override replacing one component row on a targeted `local_id`.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct world_stream.PrefabOverride {
+	pub local_id: u32
+	pub table_name: str
+	pub json_val: str
+}
+
+/// Nested prefab blueprint with optional sparse variant overrides.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct world_stream.PrefabDef {
+	pub name: str
+	pub nodes: Vec<world_stream.PrefabNode> = []
+	pub overrides: Vec<world_stream.PrefabOverride> = []
+}
+
+/// Computes a deterministic content-addressed `assets.AssetId` for a `PrefabDef`.
+pub fn world_stream.prefab_asset_id(prefab: world_stream.PrefabDef) -> assets.AssetId {
+	let json = std.json.encode(prefab)
+	let bytes = std.bytes.of_str(json)
+	assets.AssetId.from_bytes(bytes.view_of())
+}
+
+/// Produces a derived prefab variant by appending sparse overrides to `base`.
+pub fn world_stream.PrefabDef.with_overrides(
+	base: world_stream.PrefabDef,
+	name: str,
+	extra_overrides: Vec<world_stream.PrefabOverride>,
+) -> world_stream.PrefabDef {
+	let merged = base.overrides.clone()
+	for i in 0..extra_overrides.len() {
+		merged.push(extra_overrides[i].clone())
+	}
+	world_stream.PrefabDef {
+		name: name.clone(),
+		nodes: base.nodes.clone(),
+		overrides: merged,
+	}
+}
+
+/// Instantiates a nested `PrefabDef` into any `@derive(ecs.World)` implementing `ecs.Reflect`,
+/// allocating fresh `ecs.Entity` IDs, applying base rows + sparse variant overrides,
+/// and remapping all local `ChildOf` links into world `ecs.Entity` pairs.
+pub fn world_stream.instantiate_prefab<W: ecs.Reflect>(
+	mut w: W,
+	prefab: world_stream.PrefabDef,
+	parent: Option<ecs.Entity>,
+	child_table_name: str,
+	tick: u64,
+) -> Vec<ecs.Entity> {
+	let n = prefab.nodes.len()
+	let spawned: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(n)
+	let id_map = Map.new<u32, ecs.Entity>()
+
+	// Pass 1: Allocate fresh world entity IDs and record local_id -> Entity remapping
+	for i in 0..n {
+		let e = ecs.Reflect.spawn_entity(mut w)
+		spawned.push(e)
+		id_map.insert(prefab.nodes[i].local_id, e)
+	}
+
+	// Pass 2: Populate base component rows, then apply sparse variant overrides in order
+	for i in 0..n {
+		let node = prefab.nodes[i]
+		let e = spawned[i]
+		for r in 0..node.rows.len() {
+			let (tname, jval) = node.rows[r]
+			if ecs.find_table_by_name(w, tname) is .Some(tidx) {
+				let _ = ecs.Reflect.set_json(mut w, tidx, e, jval, tick)
+			}
+		}
+		for o in 0..prefab.overrides.len() {
+			let ov = prefab.overrides[o]
+			if ov.local_id == node.local_id {
+				if ecs.find_table_by_name(w, ov.table_name) is .Some(tidx) {
+					let _ = ecs.Reflect.set_json(mut w, tidx, e, ov.json_val, tick)
+				}
+			}
+		}
+	}
+
+	// Pass 3: Remap local parent_local links (and optional external root parent) into ChildOf table
+	if ecs.find_table_by_name(w, child_table_name) is .Some(child_tidx) {
+		for i in 0..n {
+			let node = prefab.nodes[i]
+			let e = spawned[i]
+			if node.parent_local >= 0i32 {
+				if id_map.lookup(node.parent_local.to_u32()) is .Some(p_ent) {
+					let p_json = std.json.encode(p_ent)
+					let _ = ecs.Reflect.set_json(mut w, child_tidx, e, p_json, tick)
+				}
+			} else if parent is .Some(ext_parent) {
+				let p_json = std.json.encode(ext_parent)
+				let _ = ecs.Reflect.set_json(mut w, child_tidx, e, p_json, tick)
+			}
+		}
+	}
+
+	spawned
+}

@@ -1,0 +1,26 @@
+Package {
+	name: "gpu_native"
+	deps: [
+		Dep { name: "gpu_api" }
+	]
+	test_deps: [
+		Dep { name: "render" }
+		Dep { name: "spatial" }
+	]
+	ffi: Ffi {
+		symbols: ["bgn_*"]
+		linux: Link {
+			c_sources: ["csrc/gpu_native_shim.c"]
+			c_flags: ["-I/usr/local/include", "-std=c11", "-Wall", "-Wextra"]
+			libs: ["wgpu_native"]
+			ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+		}
+		macos: Link {
+			c_sources: ["csrc/gpu_native_shim.c"]
+			c_flags: ["-I/usr/local/include", "-std=c11", "-Wall", "-Wextra"]
+			libs: ["wgpu_native"]
+			ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+			frameworks: ["Metal", "QuartzCore", "Foundation", "CoreGraphics"]
+		}
+	}
+}

@@ -1,0 +1,10 @@
+Package {
+	name: "inspect_cli"
+	entry: "inspect_cli.main"
+	caps: [.Stdio, .Fs, .Env]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "input" }
+		Dep { name: "agent" }
+	]
+}

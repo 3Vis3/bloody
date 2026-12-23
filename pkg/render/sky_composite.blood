@@ -1,0 +1,1197 @@
+namespace render;
+
+// ---------------------------------------------------------------------------
+// Game-agnostic 3D Procedural Sky + Vertex-Colored Faceted + Translucent +
+// Additive + 2D HUD Composite Renderer
+//
+// Pass 1: Procedural Sky Dome (3-stop gradient, sun disc + Mie halo, stylized
+//         clouds, optional night stars + aurora curtain).
+// Pass 2+3: Single depth-tested 3D pass:
+//         - Opaque flat-faceted vertex-colored geometry with hemisphere ambient,
+//           directional sun diffuse, rim Fresnel, emissive bypass, and fog.
+//         - Back-to-front depth-sorted translucent geometry with optional
+//           procedural world-space holographic grid lines.
+//         - Back-to-front depth-sorted additive emissive geometry (beams, trails,
+//           glows, embers).
+// Pass 4: Crisp 2D HUD overlay (`scene.hud.quads_2d`) composited with LoadOp.Load.
+// ---------------------------------------------------------------------------
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct render.SkyConfig {
+	pub zenith_r: f32 = 0.28f32
+	pub zenith_g: f32 = 0.15f32
+	pub zenith_b: f32 = 0.52f32
+	pub mid_r: f32 = 0.89f32
+	pub mid_g: f32 = 0.29f32
+	pub mid_b: f32 = 0.52f32
+	pub horizon_r: f32 = 1.0f32
+	pub horizon_g: f32 = 0.69f32
+	pub horizon_b: f32 = 0.37f32
+	pub sun_dir_x: f32 = 0.36f32
+	pub sun_dir_y: f32 = 0.28f32
+	pub sun_dir_z: f32 = -0.89f32
+	pub sun_r: f32 = 1.0f32
+	pub sun_g: f32 = 0.96f32
+	pub sun_b: f32 = 0.78f32
+	pub sun_size: f32 = 0.115f32
+	pub cloud_r: f32 = 1.0f32
+	pub cloud_g: f32 = 0.79f32
+	pub cloud_b: f32 = 0.56f32
+	pub cloud_glow_r: f32 = 1.0f32
+	pub cloud_glow_g: f32 = 0.54f32
+	pub cloud_glow_b: f32 = 0.22f32
+	pub cloud_density: f32 = 0.55f32
+	pub fog_r: f32 = 0.96f32
+	pub fog_g: f32 = 0.65f32
+	pub fog_b: f32 = 0.52f32
+	pub fog_start: f32 = 45.0f32
+	pub fog_end: f32 = 240.0f32
+	pub ambient_sky_r: f32 = 0.96f32
+	pub ambient_sky_g: f32 = 0.86f32
+	pub ambient_sky_b: f32 = 0.95f32
+	pub ambient_ground_r: f32 = 0.56f32
+	pub ambient_ground_g: f32 = 0.42f32
+	pub ambient_ground_b: f32 = 0.50f32
+	pub sun_light_r: f32 = 1.0f32
+	pub sun_light_g: f32 = 0.92f32
+	pub sun_light_b: f32 = 0.76f32
+	pub night_factor: f32 = 0.0f32
+	pub aurora_r: f32 = 0.10f32
+	pub aurora_g: f32 = 0.92f32
+	pub aurora_b: f32 = 0.72f32
+	pub clock: f32 = 0.0f32
+}
+
+pub fn render.SkyConfig.default() -> render.SkyConfig {
+	render.SkyConfig {}
+}
+
+/// 48-byte vertex-colored 3D vertex for stylized flat-faceted, glowing, or gridded geometry.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.ColorVert3D {
+	pub px: f32
+	pub py: f32
+	pub pz: f32
+	pub nx: f32
+	pub ny: f32
+	pub nz: f32
+	pub r: f32
+	pub g: f32
+	pub b: f32
+	pub a: f32 = 1.0f32
+	pub emissive: f32 = 0.0f32
+	pub grid_freq: f32 = 0.0f32
+}
+
+/// Triangle-list procedural low-poly mesh with per-vertex color, flat normals, and emissive flag.
+pub struct render.ColorMesh {
+	pub verts: Vec<render.ColorVert3D>
+}
+
+pub fn render.ColorMesh.new() -> render.ColorMesh {
+	render.ColorMesh { verts: [] }
+}
+
+pub fn render.ColorMesh.clear(mut m: render.ColorMesh) {
+	m.verts.clear()
+}
+
+pub fn render.ColorMesh.tri_count(m: render.ColorMesh) -> u64 {
+	m.verts.len() / 3u64
+}
+
+/// Full 3D sky + opaque + translucent + additive + 2D HUD composite scene.
+pub struct render.SkyScene {
+	pub sky: render.SkyConfig
+	pub camera: render.Camera3D
+	pub opaque: render.ColorMesh
+	pub translucent: render.ColorMesh
+	pub additive: render.ColorMesh
+	pub hud: render.RenderWorld
+}
+
+pub fn render.SkyScene.new() -> render.SkyScene {
+	render.SkyScene {
+		sky: render.SkyConfig.default(),
+		camera: render.Camera3D.default(),
+		opaque: render.ColorMesh.new(),
+		translucent: render.ColorMesh.new(),
+		additive: render.ColorMesh.new(),
+		hud: render.RenderWorld.new(),
+	}
+}
+
+pub fn render.SkyScene.clear(mut s: render.SkyScene) {
+	s.opaque.clear()
+	s.translucent.clear()
+	s.additive.clear()
+	s.hud.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Game-Agnostic Procedural Low-Poly Geometry Builders
+// ---------------------------------------------------------------------------
+
+priv fn sky_tri_normal(a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3) -> spatial.Vec3 {
+	let e1 = b.sub(a)
+	let e2 = c.sub(a)
+	let n = e1.cross(e2)
+	let l = n.len()
+	if l <= 0.000001f32 {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else {
+		n.scale(1.0f32 / l)
+	}
+}
+
+pub fn render.ColorMesh.push_tri_flat_ex(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	ca: render.Color,
+	cb: render.Color,
+	cc: render.Color,
+	emissive: f32,
+	grid_freq: f32,
+) {
+	let n = sky_tri_normal(a, b, c)
+	m.verts.push(render.ColorVert3D {
+		px: a.x, py: a.y, pz: a.z, nx: n.x, ny: n.y, nz: n.z,
+		r: ca.r, g: ca.g, b: ca.b, a: ca.a, emissive: emissive, grid_freq: grid_freq,
+	})
+	m.verts.push(render.ColorVert3D {
+		px: b.x, py: b.y, pz: b.z, nx: n.x, ny: n.y, nz: n.z,
+		r: cb.r, g: cb.g, b: cb.b, a: cb.a, emissive: emissive, grid_freq: grid_freq,
+	})
+	m.verts.push(render.ColorVert3D {
+		px: c.x, py: c.y, pz: c.z, nx: n.x, ny: n.y, nz: n.z,
+		r: cc.r, g: cc.g, b: cc.b, a: cc.a, emissive: emissive, grid_freq: grid_freq,
+	})
+}
+
+pub fn render.ColorMesh.push_tri_flat(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	color: render.Color,
+	emissive: f32,
+) {
+	m.push_tri_flat_ex(a, b, c, color, color, color, emissive, 0.0f32)
+}
+
+pub fn render.ColorMesh.push_tri_grad(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	ca: render.Color,
+	cb: render.Color,
+	cc: render.Color,
+	emissive: f32,
+) {
+	m.push_tri_flat_ex(a, b, c, ca, cb, cc, emissive, 0.0f32)
+}
+
+pub fn render.ColorMesh.push_quad_flat_ex(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	d: spatial.Vec3,
+	ca: render.Color,
+	cb: render.Color,
+	cc: render.Color,
+	cd: render.Color,
+	emissive: f32,
+	grid_freq: f32,
+) {
+	m.push_tri_flat_ex(a, b, c, ca, cb, cc, emissive, grid_freq)
+	m.push_tri_flat_ex(a, c, d, ca, cc, cd, emissive, grid_freq)
+}
+
+pub fn render.ColorMesh.push_quad_flat(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	d: spatial.Vec3,
+	color: render.Color,
+	emissive: f32,
+) {
+	m.push_quad_flat_ex(a, b, c, d, color, color, color, color, emissive, 0.0f32)
+}
+
+pub fn render.ColorMesh.push_quad_grid(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	d: spatial.Vec3,
+	color: render.Color,
+	emissive: f32,
+	grid_freq: f32,
+) {
+	m.push_quad_flat_ex(a, b, c, d, color, color, color, color, emissive, grid_freq)
+}
+
+pub fn render.ColorMesh.push_quad_grad(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	d: spatial.Vec3,
+	c_ab: render.Color,
+	c_cd: render.Color,
+	emissive: f32,
+) {
+	m.push_quad_flat_ex(a, b, c, d, c_ab, c_ab, c_cd, c_cd, emissive, 0.0f32)
+}
+
+priv fn sky_rot_point(lx: f32, ly: f32, lz: f32, yaw: f32, pitch: f32, roll: f32) -> spatial.Vec3 {
+	let cr = std.f32.cos(roll); let sr = std.f32.sin(roll)
+	let x1 = lx * cr - ly * sr
+	let y1 = lx * sr + ly * cr
+	let z1 = lz
+	let cp = std.f32.cos(pitch); let sp = std.f32.sin(pitch)
+	let x2 = x1
+	let y2 = y1 * cp - z1 * sp
+	let z2 = y1 * sp + z1 * cp
+	let cy = std.f32.cos(yaw); let sy = std.f32.sin(yaw)
+	spatial.Vec3.new(x2 * cy + z2 * sy, y2, -x2 * sy + z2 * cy)
+}
+
+pub fn render.ColorMesh.push_box_rot_colored(
+	mut m: render.ColorMesh,
+	cx: f32, cy: f32, cz: f32,
+	sx: f32, sy: f32, sz: f32,
+	yaw: f32, pitch: f32, roll: f32,
+	color: render.Color,
+	emissive: f32,
+) {
+	let hx = sx * 0.5f32; let hy = sy * 0.5f32; let hz = sz * 0.5f32
+	let org = spatial.Vec3.new(cx, cy, cz)
+	let p000 = org.add(sky_rot_point(-hx, -hy, -hz, yaw, pitch, roll))
+	let p100 = org.add(sky_rot_point(hx, -hy, -hz, yaw, pitch, roll))
+	let p110 = org.add(sky_rot_point(hx, hy, -hz, yaw, pitch, roll))
+	let p010 = org.add(sky_rot_point(-hx, hy, -hz, yaw, pitch, roll))
+	let p001 = org.add(sky_rot_point(-hx, -hy, hz, yaw, pitch, roll))
+	let p101 = org.add(sky_rot_point(hx, -hy, hz, yaw, pitch, roll))
+	let p111 = org.add(sky_rot_point(hx, hy, hz, yaw, pitch, roll))
+	let p011 = org.add(sky_rot_point(-hx, hy, hz, yaw, pitch, roll))
+
+	// +Z front, -Z back, +X right, -X left, +Y top, -Y bottom
+	m.push_quad_flat(p001, p101, p111, p011, color, emissive)
+	m.push_quad_flat(p100, p000, p010, p110, color, emissive)
+	m.push_quad_flat(p101, p100, p110, p111, color, emissive)
+	m.push_quad_flat(p000, p001, p011, p010, color, emissive)
+	m.push_quad_flat(p011, p111, p110, p010, color, emissive)
+	m.push_quad_flat(p000, p100, p101, p001, color, emissive)
+}
+
+pub fn render.ColorMesh.push_box_colored(
+	mut m: render.ColorMesh,
+	cx: f32, cy: f32, cz: f32,
+	sx: f32, sy: f32, sz: f32,
+	yaw: f32,
+	color: render.Color,
+	emissive: f32,
+) {
+	m.push_box_rot_colored(cx, cy, cz, sx, sy, sz, yaw, 0.0f32, 0.0f32, color, emissive)
+}
+
+pub fn render.ColorMesh.push_prism_colored(
+	mut m: render.ColorMesh,
+	cx: f32, cy: f32, cz: f32,
+	rx_bot: f32, rz_bot: f32,
+	rx_top: f32, rz_top: f32,
+	h: f32,
+	yaw: f32,
+	sides: u32,
+	c_bot: render.Color,
+	c_top: render.Color,
+	emissive: f32,
+) {
+	let n = if sides < 3u32 { 3u32 } else { sides }
+	let tau = 6.2831853f32
+	let bot_c = spatial.Vec3.new(cx, cy, cz)
+	let top_c = spatial.Vec3.new(cx, cy + h, cz)
+	for i in 0..n {
+		let a0 = yaw + (i.to_f32() / n.to_f32()) * tau
+		let a1 = yaw + ((i + 1u32).to_f32() / n.to_f32()) * tau
+		let c0 = std.f32.cos(a0); let s0 = std.f32.sin(a0)
+		let c1 = std.f32.cos(a1); let s1 = std.f32.sin(a1)
+		let b0 = spatial.Vec3.new(cx + c0 * rx_bot, cy, cz + s0 * rz_bot)
+		let b1 = spatial.Vec3.new(cx + c1 * rx_bot, cy, cz + s1 * rz_bot)
+		let t0 = spatial.Vec3.new(cx + c0 * rx_top, cy + h, cz + s0 * rz_top)
+		let t1 = spatial.Vec3.new(cx + c1 * rx_top, cy + h, cz + s1 * rz_top)
+		m.push_quad_grad(b0, b1, t1, t0, c_bot, c_top, emissive)
+		m.push_tri_flat(top_c, t0, t1, c_top, emissive)
+		m.push_tri_flat(bot_c, b1, b0, c_bot, emissive)
+	}
+}
+
+pub fn render.ColorMesh.push_cylinder_colored(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	r_a: f32,
+	r_b: f32,
+	sides: u32,
+	c_a: render.Color,
+	c_b: render.Color,
+	emissive: f32,
+) {
+	let axis = b.sub(a)
+	let len = axis.len()
+	if len <= 0.0001f32 { return () }
+	let dir = axis.scale(1.0f32 / len)
+	let ref_up = if std.f32.abs(dir.y) < 0.92f32 {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	}
+	let u = dir.cross(ref_up).normalize()
+	let v = dir.cross(u).normalize()
+	let n = if sides < 3u32 { 3u32 } else { sides }
+	let tau = 6.2831853f32
+	for i in 0..n {
+		let ang0 = (i.to_f32() / n.to_f32()) * tau
+		let ang1 = ((i + 1u32).to_f32() / n.to_f32()) * tau
+		let d0 = u.scale(std.f32.cos(ang0)).add(v.scale(std.f32.sin(ang0)))
+		let d1 = u.scale(std.f32.cos(ang1)).add(v.scale(std.f32.sin(ang1)))
+		let p0 = a.add(d0.scale(r_a))
+		let p1 = a.add(d1.scale(r_a))
+		let q0 = b.add(d0.scale(r_b))
+		let q1 = b.add(d1.scale(r_b))
+		m.push_quad_grad(p0, p1, q1, q0, c_a, c_b, emissive)
+		if r_a > 0.001f32 { m.push_tri_flat(a, p1, p0, c_a, emissive) }
+		if r_b > 0.001f32 { m.push_tri_flat(b, q0, q1, c_b, emissive) }
+	}
+}
+
+pub fn render.ColorMesh.push_cone_colored(
+	mut m: render.ColorMesh,
+	cx: f32, cy: f32, cz: f32,
+	r: f32, h: f32,
+	sides: u32,
+	c_base: render.Color,
+	c_tip: render.Color,
+	emissive: f32,
+) {
+	let n = if sides < 3u32 { 3u32 } else { sides }
+	let tau = 6.2831853f32
+	let tip = spatial.Vec3.new(cx, cy + h, cz)
+	let bot = spatial.Vec3.new(cx, cy, cz)
+	for i in 0..n {
+		let a0 = (i.to_f32() / n.to_f32()) * tau
+		let a1 = ((i + 1u32).to_f32() / n.to_f32()) * tau
+		let p0 = spatial.Vec3.new(cx + std.f32.cos(a0) * r, cy, cz + std.f32.sin(a0) * r)
+		let p1 = spatial.Vec3.new(cx + std.f32.cos(a1) * r, cy, cz + std.f32.sin(a1) * r)
+		m.push_tri_grad(p0, p1, tip, c_base, c_base, c_tip, emissive)
+		m.push_tri_flat(bot, p1, p0, c_base, emissive)
+	}
+}
+
+priv fn sky_lerp_color(a: render.Color, b: render.Color, t: f32) -> render.Color {
+	let u = std.f32.clamp(t, 0.0f32, 1.0f32)
+	render.Color {
+		r: a.r + (b.r - a.r) * u,
+		g: a.g + (b.g - a.g) * u,
+		b: a.b + (b.b - a.b) * u,
+		a: a.a + (b.a - a.a) * u,
+	}
+}
+
+pub fn render.ColorMesh.push_sphere_colored(
+	mut m: render.ColorMesh,
+	cx: f32, cy: f32, cz: f32,
+	rx: f32, ry: f32, rz: f32,
+	rings: u32, segs: u32,
+	c_bot: render.Color,
+	c_top: render.Color,
+	emissive: f32,
+) {
+	let nr = if rings < 3u32 { 3u32 } else { rings }
+	let ns = if segs < 4u32 { 4u32 } else { segs }
+	let pi = 3.14159265f32
+	let tau = 6.2831853f32
+	for r_i in 0..nr {
+		let t0 = r_i.to_f32() / nr.to_f32()
+		let t1 = (r_i + 1u32).to_f32() / nr.to_f32()
+		let phi0 = -pi * 0.5f32 + t0 * pi
+		let phi1 = -pi * 0.5f32 + t1 * pi
+		let cp0 = std.f32.cos(phi0); let sp0 = std.f32.sin(phi0)
+		let cp1 = std.f32.cos(phi1); let sp1 = std.f32.sin(phi1)
+		let col0 = sky_lerp_color(c_bot, c_top, t0)
+		let col1 = sky_lerp_color(c_bot, c_top, t1)
+		for s_i in 0..ns {
+			let th0 = (s_i.to_f32() / ns.to_f32()) * tau
+			let th1 = ((s_i + 1u32).to_f32() / ns.to_f32()) * tau
+			let p00 = spatial.Vec3.new(cx + cp0 * std.f32.cos(th0) * rx, cy + sp0 * ry, cz + cp0 * std.f32.sin(th0) * rz)
+			let p10 = spatial.Vec3.new(cx + cp0 * std.f32.cos(th1) * rx, cy + sp0 * ry, cz + cp0 * std.f32.sin(th1) * rz)
+			let p01 = spatial.Vec3.new(cx + cp1 * std.f32.cos(th0) * rx, cy + sp1 * ry, cz + cp1 * std.f32.sin(th0) * rz)
+			let p11 = spatial.Vec3.new(cx + cp1 * std.f32.cos(th1) * rx, cy + sp1 * ry, cz + cp1 * std.f32.sin(th1) * rz)
+			if r_i == 0u32 {
+				m.push_tri_grad(p00, p11, p01, col0, col1, col1, emissive)
+			} else if r_i + 1u32 == nr {
+				m.push_tri_grad(p00, p10, p01, col0, col0, col1, emissive)
+			} else {
+				m.push_quad_grad(p00, p10, p11, p01, col0, col1, emissive)
+			}
+		}
+	}
+}
+
+pub fn render.ColorMesh.push_wire_edge(
+	mut m: render.ColorMesh,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	radius: f32,
+	color: render.Color,
+	emissive: f32,
+) {
+	m.push_cylinder_colored(a, b, radius, radius, 4u32, color, color, emissive)
+}
+
+pub fn render.ColorMesh.push_strip_colored(
+	mut m: render.ColorMesh,
+	ring_a: Vec<spatial.Vec3>,
+	ring_b: Vec<spatial.Vec3>,
+	c_a: render.Color,
+	c_b: render.Color,
+	emissive: f32,
+) {
+	let n = ring_a.len()
+	if n < 3u64 || ring_b.len() != n { return () }
+	for i in 0..n {
+		let j = (i + 1u64) % n
+		m.push_quad_grad(ring_a[i], ring_a[j], ring_b[j], ring_b[i], c_a, c_b, emissive)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// WGSL Shaders: Procedural Sky Dome + Stylized Vertex-Colored 3D
+// ---------------------------------------------------------------------------
+
+pub const render.SHADER_SKY_DOME_WGSL: str = r#"
+struct SkyUniforms {
+	cam_right_tanx: vec4<f32>,
+	cam_up_tany: vec4<f32>,
+	cam_fwd_night: vec4<f32>,
+	zenith_clock: vec4<f32>,
+	mid_density: vec4<f32>,
+	horizon_sun_sz: vec4<f32>,
+	sun_dir_pad: vec4<f32>,
+	sun_color_pad: vec4<f32>,
+	cloud_color_pad: vec4<f32>,
+	cloud_glow_pad: vec4<f32>,
+	aurora_color_pad: vec4<f32>,
+	fog_color_pad: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: SkyUniforms;
+
+struct SkyOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) ndc: vec2<f32>,
+}
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: SkyOut;
+	out.clip = vec4<f32>(p, 0.999, 1.0);
+	out.ndc = p;
+	return out;
+}
+
+fn sky_hash21(p: vec2<f32>) -> f32 {
+	var q = fract(p * vec2<f32>(123.34, 456.21));
+	q = q + dot(q, q + 45.32);
+	return fract(q.x * q.y);
+}
+
+fn sky_noise(p: vec2<f32>) -> f32 {
+	let i = floor(p);
+	let f = fract(p);
+	let s = f * f * (3.0 - 2.0 * f);
+	let a = sky_hash21(i);
+	let b = sky_hash21(i + vec2<f32>(1.0, 0.0));
+	let c = sky_hash21(i + vec2<f32>(0.0, 1.0));
+	let d = sky_hash21(i + vec2<f32>(1.0, 1.0));
+	return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn sky_fbm(p: vec2<f32>) -> f32 {
+	var v = 0.0;
+	var a = 0.54;
+	var st = p;
+	for (var i = 0; i < 4; i = i + 1) {
+		v = v + a * sky_noise(st);
+		st = st * 2.13 + vec2<f32>(17.1, 9.7);
+		a = a * 0.5;
+	}
+	return v;
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+	let ray = normalize(
+		u.cam_fwd_night.xyz
+		+ u.cam_right_tanx.xyz * (in.ndc.x * u.cam_right_tanx.w)
+		+ u.cam_up_tany.xyz * (in.ndc.y * u.cam_up_tany.w)
+	);
+	let h = max(0.0, ray.y);
+	let night = u.cam_fwd_night.w;
+	let clock = u.zenith_clock.w;
+
+	let horizon = u.horizon_sun_sz.rgb;
+	let mid = u.mid_density.rgb;
+	let zenith = u.zenith_clock.rgb;
+
+	var col = mix(horizon, mid, smoothstep(0.0, 0.34, h));
+	col = mix(col, zenith, smoothstep(0.16, 0.78, h));
+	if (ray.y < 0.0) {
+		col = mix(horizon, u.fog_color_pad.rgb, clamp(-ray.y * 4.5, 0.0, 1.0));
+	}
+
+	// Night stars and flowing aurora curtain when night_factor > 0
+	if (night > 0.01 && h > 0.01) {
+		let sp = ray.xz / (1.0 + h) * 150.0;
+		let cell = floor(sp);
+		let rnd = sky_hash21(cell);
+		let rnd2 = sky_hash21(cell + vec2<f32>(19.3, 7.1));
+		let star_d = length(fract(sp) - vec2<f32>(0.25 + 0.5 * rnd, 0.25 + 0.5 * rnd2));
+		let star = smoothstep(0.92, 0.995, rnd) * (1.0 - smoothstep(0.0, 0.14, star_d));
+		col = col + vec3<f32>(0.80, 0.90, 1.0) * night * star * smoothstep(0.05, 0.22, h);
+
+		// Sweeping luminous polar aurora ribbon across upper sky
+		let au = ray.x / (0.62 + abs(ray.z));
+		let fold = sin(au * 4.2 + clock * 0.15) * 0.09 + sin(au * 9.0 - clock * 0.09) * 0.04;
+		let ay = h - 0.32 - fold;
+		let curtain = smoothstep(-0.05, 0.04, ay) * exp(-5.8 * max(ay, 0.0));
+		let rays = 0.55 + 0.45 * sky_noise(vec2<f32>(au * 22.0 + fold * 4.0, clock * 0.1 + 3.0));
+		let aur_col = mix(u.aurora_color_pad.rgb, vec3<f32>(0.36, 0.22, 0.88), smoothstep(0.04, 0.24, ay));
+		col = col + aur_col * night * curtain * rays * 1.15;
+	}
+
+	// Sun disc + warm Mie atmospheric halo + subtle rays
+	let sun_dir = normalize(u.sun_dir_pad.xyz);
+	let sun_d = length(ray - sun_dir);
+	let sun_sz = u.horizon_sun_sz.w;
+	let day_vis = clamp(1.0 - night * 0.9, 0.0, 1.0);
+	let halo = (0.34 * exp(-sun_d * 3.4) + 0.58 * exp(-sun_d * 10.0)) * day_vis;
+	col = col + u.cloud_glow_pad.rgb * halo;
+
+	let disk = (1.0 - smoothstep(sun_sz * 0.95, sun_sz * 1.03, sun_d)) * day_vis;
+	col = mix(col, u.sun_color_pad.rgb, disk);
+
+	// Stylized painted cloud deck
+	let dens = u.mid_density.w;
+	if (h > 0.015 && dens > 0.01) {
+		let wind = vec2<f32>(0.045, 0.02) * clock;
+		let st = ray.xz / (h + 0.16) * 1.85 + wind;
+		let wisp = sky_noise(st * 2.2 - wind * 0.4);
+		let f = sky_fbm(st + vec2<f32>(wisp * 0.42, -wisp * 0.28));
+		let f_sun = sky_fbm(st - sun_dir.xz * 0.18);
+		let thresh = 0.62 - dens * 0.22;
+		let vol = smoothstep(0.015, 0.14, h) * smoothstep(thresh, thresh + 0.055, f);
+		let edge = 1.0 - smoothstep(thresh, thresh + 0.12, f);
+		let lit_t = smoothstep(-0.08, 0.24, f - f_sun + 0.12);
+		let shade_c = mix(mid, zenith, 0.35);
+		var c_col = mix(shade_c, u.cloud_color_pad.rgb, 0.28 + 0.72 * lit_t);
+		c_col = c_col + u.cloud_glow_pad.rgb * (edge * 0.35 + exp(-sun_d * 2.4) * 0.42) * day_vis;
+		let cloud_alpha = vol * (0.90 - 0.50 * night) * (1.0 - 0.58 * disk);
+		col = mix(col, c_col, clamp(cloud_alpha, 0.0, 1.0));
+	}
+
+	return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#
+
+pub const render.SHADER_COLOR_3D_WGSL: str = r#"
+struct Scene3DUniforms {
+	view_proj: mat4x4<f32>,
+	cam_eye_fog_start: vec4<f32>,
+	sun_dir_fog_end: vec4<f32>,
+	sun_light_pad: vec4<f32>,
+	amb_sky_pad: vec4<f32>,
+	amb_gnd_pad: vec4<f32>,
+	fog_color_pad: vec4<f32>,
+	horizon_clock: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> scene: Scene3DUniforms;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) color: vec4<f32>,
+	@location(3) mat: vec2<f32>,
+}
+struct VsOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) world_pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) color: vec4<f32>,
+	@location(3) mat: vec2<f32>,
+}
+
+@vertex
+fn vs_color3d(v: VsIn) -> VsOut {
+	var out: VsOut;
+	out.clip = scene.view_proj * vec4<f32>(v.pos, 1.0);
+	out.world_pos = v.pos;
+	out.normal = v.normal;
+	out.color = v.color;
+	out.mat = v.mat;
+	return out;
+}
+
+@fragment
+fn fs_color3d(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+	var n = normalize(in.normal);
+	if (!front) {
+		n = -n;
+	}
+	let l = normalize(scene.sun_dir_fog_end.xyz);
+	let to_eye = scene.cam_eye_fog_start.xyz - in.world_pos;
+	let dist = length(to_eye);
+	let v = to_eye / max(dist, 0.0001);
+
+	let hemi = mix(scene.amb_gnd_pad.rgb, scene.amb_sky_pad.rgb, n.y * 0.5 + 0.5);
+	let ndotl = max(dot(n, l), 0.0);
+	let wrap_diff = clamp(dot(n, l) * 0.55 + 0.45, 0.0, 1.0);
+	let diff = mix(wrap_diff, ndotl, 0.65);
+	let rim = pow(1.0 - max(dot(n, v), 0.0), 3.2) * 0.14;
+
+	var rgb = in.color.rgb * (hemi * 0.52 + scene.sun_light_pad.rgb * (0.12 + 0.78 * diff)) + scene.amb_sky_pad.rgb * rim;
+	let emissive = clamp(in.mat.x, 0.0, 2.0);
+	let em_t = clamp(emissive, 0.0, 1.0);
+	rgb = mix(rgb, in.color.rgb * (1.0 + max(emissive - 0.8, 0.0) * 0.35), em_t);
+
+	var alpha = in.color.a;
+	// Optional procedural triplanar holographic grid overlay when mat.y > 0.5
+	if (in.mat.y > 0.5) {
+		let freq = in.mat.y;
+		let an = abs(n);
+		var uv = in.world_pos.xy;
+		if (an.y > 0.6) {
+			uv = in.world_pos.xz;
+		} else if (an.x > an.z) {
+			uv = in.world_pos.zy;
+		}
+		let g = abs(fract(uv * freq + 0.5) - 0.5);
+		let line_x = 1.0 - smoothstep(0.015, 0.055, g.x);
+		let line_y = 1.0 - smoothstep(0.015, 0.055, g.y);
+		let grid = max(line_x, line_y);
+		let scan = 1.0 - smoothstep(0.0, 0.12, abs(fract(in.world_pos.y * 0.35 - scene.horizon_clock.w * 0.35) - 0.5));
+		alpha = clamp(alpha + grid * 0.42 + scan * 0.14, 0.0, 0.96);
+		rgb = in.color.rgb * (0.95 + grid * 0.45 + scan * 0.25);
+	}
+
+	// Smooth horizon distance fog (attenuated on strong emissive surfaces)
+	let f_start = scene.cam_eye_fog_start.w;
+	let f_end = max(scene.sun_dir_fog_end.w, f_start + 1.0);
+	let ft_raw = clamp((dist - f_start) / (f_end - f_start), 0.0, 1.0);
+	let ft = ft_raw * ft_raw * (3.0 - 2.0 * ft_raw) * (0.82 - em_t * 0.52);
+	let final_rgb = mix(min(rgb, vec3<f32>(1.0)), scene.fog_color_pad.rgb, clamp(ft, 0.0, 0.88));
+	return vec4<f32>(final_rgb, alpha);
+}
+"#
+
+// ---------------------------------------------------------------------------
+// Internal Packing, Sorting, and Texture Resolution Helpers
+// ---------------------------------------------------------------------------
+
+priv fn sky_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn sky_align_bpr(width: u32) -> u32 {
+	let raw = width * 4u32
+	((raw + 255u32) / 256u32) * 256u32
+}
+
+priv fn sky_strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
+	let row_bytes = width.to_u64() * 4u64
+	let out: Vec<u8> = Vec.with_capacity<u8>(row_bytes * height.to_u64())
+	for y in 0..height.to_u64() {
+		let base = y * bpr.to_u64()
+		for x in 0..row_bytes {
+			out.push(padded[base + x])
+		}
+	}
+	out
+}
+
+priv fn sky_resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> assets.TextureData {
+	if tex_id >= 100u32 {
+		let idx = (tex_id - 100u32).to_u64()
+		if idx < rw.custom_textures.len() {
+			return rw.custom_textures[idx].clone()
+		}
+	}
+	match tex_id {
+		0u32 => assets.gen_white_texture(),
+		1u32 => assets.gen_checker_texture(64u32, 64u32, 8u32),
+		2u32 => assets.gen_brick_texture(64u32, 64u32),
+		3u32 => assets.gen_neon_grid_texture(64u32, 64u32),
+		4u32 => assets.gen_planet_bands_texture(64u32, 64u32),
+		5u32 => assets.gen_radial_glow_texture(64u32, 64u32),
+		6u32 => assets.gen_font_atlas_texture(),
+		_ => assets.gen_white_texture(),
+	}
+}
+
+priv fn sky_pack_verts(verts: Vec<render.ColorVert3D>) -> Vec<u8> {
+	let out = std.bytes.Bytes.with_capacity(verts.len() * 48u64)
+	for i in 0..verts.len() {
+		let v = verts[i]
+		sky_push_f32_le(mut out, v.px); sky_push_f32_le(mut out, v.py); sky_push_f32_le(mut out, v.pz)
+		sky_push_f32_le(mut out, v.nx); sky_push_f32_le(mut out, v.ny); sky_push_f32_le(mut out, v.nz)
+		sky_push_f32_le(mut out, v.r); sky_push_f32_le(mut out, v.g); sky_push_f32_le(mut out, v.b); sky_push_f32_le(mut out, v.a)
+		sky_push_f32_le(mut out, v.emissive); sky_push_f32_le(mut out, v.grid_freq)
+	}
+	std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct SkyTriKey {
+	pub tri_idx: u64
+	pub dist_sq_bits: i64
+}
+
+/// Sorts triangles back-to-front relative to `eye` so overlapping translucent and additive
+/// surfaces blend in exact painter's order even when depth writes are enabled.
+priv fn sky_pack_verts_sorted(verts: Vec<render.ColorVert3D>, eye: spatial.Vec3) -> Vec<u8> {
+	let n_tris = verts.len() / 3u64
+	if n_tris <= 1u64 {
+		return sky_pack_verts(verts)
+	}
+	let keys: Vec<SkyTriKey> = Vec.with_capacity<SkyTriKey>(n_tris)
+	for ti in 0..n_tris {
+		let b = ti * 3u64
+		let v0 = verts[b]; let v1 = verts[b + 1u64]; let v2 = verts[b + 2u64]
+		let cx = (v0.px + v1.px + v2.px) * 0.3333333f32 - eye.x
+		let cy = (v0.py + v1.py + v2.py) * 0.3333333f32 - eye.y
+		let cz = (v0.pz + v1.pz + v2.pz) * 0.3333333f32 - eye.z
+		let d2 = cx * cx + cy * cy + cz * cz
+		keys.push(SkyTriKey { tri_idx: ti, dist_sq_bits: (d2 * 1000.0f32).to_i64() })
+	}
+	keys.sort_by { a, b =>
+		if a.dist_sq_bits > b.dist_sq_bits {
+			Ordering.Less
+		} else if a.dist_sq_bits < b.dist_sq_bits {
+			Ordering.Greater
+		} else {
+			Ordering.Equal
+		}
+	}
+	let out = std.bytes.Bytes.with_capacity(n_tris * 3u64 * 48u64)
+	for ki in 0..keys.len() {
+		let base = keys[ki].tri_idx * 3u64
+		for k in 0..3u64 {
+			let v = verts[base + k]
+			sky_push_f32_le(mut out, v.px); sky_push_f32_le(mut out, v.py); sky_push_f32_le(mut out, v.pz)
+			sky_push_f32_le(mut out, v.nx); sky_push_f32_le(mut out, v.ny); sky_push_f32_le(mut out, v.nz)
+			sky_push_f32_le(mut out, v.r); sky_push_f32_le(mut out, v.g); sky_push_f32_le(mut out, v.b); sky_push_f32_le(mut out, v.a)
+			sky_push_f32_le(mut out, v.emissive); sky_push_f32_le(mut out, v.grid_freq)
+		}
+	}
+	std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sky_pack_dome_uniforms(sky: render.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
+	let fwd = cam.target.sub(cam.eye).normalize()
+	let right = fwd.cross(cam.up).normalize()
+	let up = right.cross(fwd).normalize()
+	let half_fov = cam.fov_y_rad * 0.5f32
+	let tan_y = std.f32.sin(half_fov) / std.f32.cos(half_fov)
+	let tan_x = tan_y * aspect
+	let sun_d = spatial.Vec3.new(sky.sun_dir_x, sky.sun_dir_y, sky.sun_dir_z).normalize()
+
+	let u = std.bytes.Bytes.with_capacity(192u64)
+	sky_push_f32_le(mut u, right.x); sky_push_f32_le(mut u, right.y); sky_push_f32_le(mut u, right.z); sky_push_f32_le(mut u, tan_x)
+	sky_push_f32_le(mut u, up.x); sky_push_f32_le(mut u, up.y); sky_push_f32_le(mut u, up.z); sky_push_f32_le(mut u, tan_y)
+	sky_push_f32_le(mut u, fwd.x); sky_push_f32_le(mut u, fwd.y); sky_push_f32_le(mut u, fwd.z); sky_push_f32_le(mut u, sky.night_factor)
+	sky_push_f32_le(mut u, sky.zenith_r); sky_push_f32_le(mut u, sky.zenith_g); sky_push_f32_le(mut u, sky.zenith_b); sky_push_f32_le(mut u, sky.clock)
+	sky_push_f32_le(mut u, sky.mid_r); sky_push_f32_le(mut u, sky.mid_g); sky_push_f32_le(mut u, sky.mid_b); sky_push_f32_le(mut u, sky.cloud_density)
+	sky_push_f32_le(mut u, sky.horizon_r); sky_push_f32_le(mut u, sky.horizon_g); sky_push_f32_le(mut u, sky.horizon_b); sky_push_f32_le(mut u, sky.sun_size)
+	sky_push_f32_le(mut u, sun_d.x); sky_push_f32_le(mut u, sun_d.y); sky_push_f32_le(mut u, sun_d.z); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.sun_r); sky_push_f32_le(mut u, sky.sun_g); sky_push_f32_le(mut u, sky.sun_b); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.cloud_r); sky_push_f32_le(mut u, sky.cloud_g); sky_push_f32_le(mut u, sky.cloud_b); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.cloud_glow_r); sky_push_f32_le(mut u, sky.cloud_glow_g); sky_push_f32_le(mut u, sky.cloud_glow_b); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.aurora_r); sky_push_f32_le(mut u, sky.aurora_g); sky_push_f32_le(mut u, sky.aurora_b); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.fog_r); sky_push_f32_le(mut u, sky.fog_g); sky_push_f32_le(mut u, sky.fog_b); sky_push_f32_le(mut u, 0.0f32)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+priv fn sky_pack_3d_uniforms(sky: render.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
+	let vp = cam.view_proj(aspect)
+	let sun_d = spatial.Vec3.new(sky.sun_dir_x, sky.sun_dir_y, sky.sun_dir_z).normalize()
+	let u = std.bytes.Bytes.with_capacity(176u64)
+	vp.push_bytes_le(mut u)
+	sky_push_f32_le(mut u, cam.eye.x); sky_push_f32_le(mut u, cam.eye.y); sky_push_f32_le(mut u, cam.eye.z); sky_push_f32_le(mut u, sky.fog_start)
+	sky_push_f32_le(mut u, sun_d.x); sky_push_f32_le(mut u, sun_d.y); sky_push_f32_le(mut u, sun_d.z); sky_push_f32_le(mut u, sky.fog_end)
+	sky_push_f32_le(mut u, sky.sun_light_r); sky_push_f32_le(mut u, sky.sun_light_g); sky_push_f32_le(mut u, sky.sun_light_b); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.ambient_sky_r); sky_push_f32_le(mut u, sky.ambient_sky_g); sky_push_f32_le(mut u, sky.ambient_sky_b); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.ambient_ground_r); sky_push_f32_le(mut u, sky.ambient_ground_g); sky_push_f32_le(mut u, sky.ambient_ground_b); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.fog_r); sky_push_f32_le(mut u, sky.fog_g); sky_push_f32_le(mut u, sky.fog_b); sky_push_f32_le(mut u, 0.0f32)
+	sky_push_f32_le(mut u, sky.horizon_r); sky_push_f32_le(mut u, sky.horizon_g); sky_push_f32_le(mut u, sky.horizon_b); sky_push_f32_le(mut u, sky.clock)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+priv fn sky_encode_scene_into(
+	scene: render.SkyScene,
+	color_target: gpu_api.TargetRef,
+	color_fmt: gpu_api.TextureFormat,
+	width: u32,
+	height: u32,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
+
+	let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width, height: height, format: .Depth32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move depth_tex)
+
+	// Compile shaders
+	let sh_sky = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SKY_DOME_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_sky)
+	let sh_3d = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_COLOR_3D_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_3d)
+	let sh_hud = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_hud)
+
+	// Pipelines
+	let pipe_sky = gpu_api.Gpu.create_render_pipeline(
+		sh_sky, "vs_sky", "fs_sky",
+		gpu_api.RenderPipelineDesc {
+			color_format: color_fmt, depth_format: .None, cull_back: false, additive: false, vertex_layout: .None,
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_sky)
+
+	let vlayout_3d = gpu_api.VertexLayoutDesc {
+		stride: 48u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x3 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 12u32, format: .Float32x3 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 24u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 40u32, format: .Float32x2 },
+		],
+	}
+	let pipe_3d_alpha = gpu_api.Gpu.create_render_pipeline(
+		sh_3d, "vs_color3d", "fs_color3d",
+		gpu_api.RenderPipelineDesc {
+			color_format: color_fmt, depth_format: .Some(.Depth32Float), cull_back: false, additive: false, vertex_layout: .Some(vlayout_3d.clone()),
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_alpha)
+
+	let pipe_3d_add = gpu_api.Gpu.create_render_pipeline(
+		sh_3d, "vs_color3d", "fs_color3d",
+		gpu_api.RenderPipelineDesc {
+			color_format: color_fmt, depth_format: .Some(.Depth32Float), cull_back: false, additive: true, vertex_layout: .Some(vlayout_3d),
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_add)
+
+	let vlayout_2d = gpu_api.VertexLayoutDesc {
+		stride: 40u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
+		],
+	}
+	let pipe_hud_alpha = gpu_api.Gpu.create_render_pipeline(
+		sh_hud, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc {
+			color_format: color_fmt, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout_2d.clone()),
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_alpha)
+
+	let pipe_hud_add = gpu_api.Gpu.create_render_pipeline(
+		sh_hud, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc {
+			color_format: color_fmt, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout_2d),
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_add)
+
+	// Uniform buffers & bind groups
+	let u_sky_bytes = sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
+	let u_sky_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: u_sky_bytes.len(), usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move u_sky_buf)
+	gpu_api.Gpu.write_buffer(mut u_sky_buf, 0u64, u_sky_bytes.view_of())
+
+	let bgb_sky = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_sky, 0u32, u_sky_buf, 0u64, u_sky_bytes.len())
+	let bg_sky = gpu_api.Gpu.build_bind_group(move bgb_sky)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_sky)
+
+	let u_3d_bytes = sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
+	let u_3d_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: u_3d_bytes.len(), usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move u_3d_buf)
+	gpu_api.Gpu.write_buffer(mut u_3d_buf, 0u64, u_3d_bytes.view_of())
+
+	let bgb_3d = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_3d, 0u32, u_3d_buf, 0u64, u_3d_bytes.len())
+	let bg_3d = gpu_api.Gpu.build_bind_group(move bgb_3d)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_3d)
+
+	// Combine opaque + sorted translucent + sorted additive into one 3D vertex buffer
+	let op_bytes = sky_pack_verts(scene.opaque.verts)
+	let tr_bytes = sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
+	let ad_bytes = sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
+	let op_vcount = scene.opaque.verts.len().to_u32()
+	let tr_vcount = (scene.translucent.verts.len() / 3u64 * 3u64).to_u32()
+	let ad_vcount = (scene.additive.verts.len() / 3u64 * 3u64).to_u32()
+	let total_3d_bytes = op_bytes.len() + tr_bytes.len() + ad_bytes.len()
+	let vb3d_size = if total_3d_bytes > 0u64 { total_3d_bytes } else { 48u64 }
+
+	let vbuf_3d = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: vb3d_size, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move vbuf_3d)
+	if !op_bytes.is_empty() {
+		gpu_api.Gpu.write_buffer(mut vbuf_3d, 0u64, op_bytes.view_of())
+	}
+	if !tr_bytes.is_empty() {
+		gpu_api.Gpu.write_buffer(mut vbuf_3d, op_bytes.len(), tr_bytes.view_of())
+	}
+	if !ad_bytes.is_empty() {
+		gpu_api.Gpu.write_buffer(mut vbuf_3d, op_bytes.len() + tr_bytes.len(), ad_bytes.view_of())
+	}
+
+	// Pre-upload 2D HUD textures & vertex buffer BEFORE begin_encoder so all linear handles
+	// are guaranteed consumed on every error path.
+	let unique_ids: Vec<u32> = []
+	let cached_tex = Vec.new_linear<gpu_api.Texture>()
+	let cached_bg = Vec.new_linear<gpu_api.BindGroup>()
+	defer cached_bg.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	defer cached_tex.drain_with { move gt => gpu_api.Gpu.destroy_texture(move gt) }
+
+	let run_tex_slot: Vec<u64> = []
+	let run_additive: Vec<bool> = []
+	let run_first_v: Vec<u32> = []
+	let run_vcount: Vec<u32> = []
+
+	for i in 0..scene.hud.quads_2d.len() {
+		let q = scene.hud.quads_2d[i]
+		let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
+		let slot: u64 = unique_ids.len()
+		let found = for u in 0..unique_ids.len() {
+			if unique_ids[u] == tid { slot = u; break true }
+		} else {
+			false
+		}
+		if !found {
+			unique_ids.push(tid)
+			let td = sky_resolve_texture_data(scene.hud, tid)
+			let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: td.width, height: td.height, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+			})?
+			gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
+			gpu_api.Gpu.bind_sampler(mut bgb, 1u32, tid != render.TEX_FONT)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			cached_tex.push_linear(move gtex)
+			cached_bg.push_linear(move bg)
+		}
+		let n_runs = run_tex_slot.len()
+		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
+			run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
+		} else {
+			run_tex_slot.push(slot)
+			run_additive.push(q.additive)
+			run_first_v.push((i * 6u64).to_u32())
+			run_vcount.push(6u32)
+		}
+	}
+
+	let (vbytes_2d, _) = render.build_2d_vertex_bytes(scene.hud.quads_2d)
+	let vb2d_size = if vbytes_2d.len() > 0u64 { vbytes_2d.len() } else { 40u64 }
+	let vbuf_2d = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: vb2d_size, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move vbuf_2d)
+	if !vbytes_2d.is_empty() {
+		gpu_api.Gpu.write_buffer(mut vbuf_2d, 0u64, vbytes_2d.view_of())
+	}
+
+	// Pass 1: Procedural Sky Dome
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass_sky = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: color_target,
+			depth: .None,
+			load: .Clear,
+			store: .Store,
+			clear: gpu_api.ClearColor { r: scene.sky.horizon_r, g: scene.sky.horizon_g, b: scene.sky.horizon_b, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass_sky, pipe_sky)
+	gpu_api.Gpu.set_render_bind_group(mut pass_sky, 0u32, bg_sky)
+	gpu_api.Gpu.draw(mut pass_sky, 3u32, 1u32, 0u32, 0u32)
+	let enc2 = gpu_api.Gpu.end_render(move pass_sky)
+
+	// Pass 2 + 3: Single Depth-Tested 3D Pass (Opaque -> Sorted Translucent -> Sorted Additive)
+	let enc3 = if total_3d_bytes > 0u64 {
+		let pass_3d = gpu_api.Gpu.begin_render(
+			move enc2,
+			gpu_api.RenderPassDesc {
+				color: color_target,
+				depth: .Some(gpu_api.DepthAttachment { target: depth_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+				load: .Load,
+				store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.set_vertex_buffer(mut pass_3d, 0u32, vbuf_3d, 0u64, vb3d_size)
+		if op_vcount > 0u32 {
+			gpu_api.Gpu.set_render_pipeline(mut pass_3d, pipe_3d_alpha)
+			gpu_api.Gpu.set_render_bind_group(mut pass_3d, 0u32, bg_3d)
+			gpu_api.Gpu.draw(mut pass_3d, op_vcount, 1u32, 0u32, 0u32)
+		}
+		if tr_vcount > 0u32 {
+			gpu_api.Gpu.set_render_pipeline(mut pass_3d, pipe_3d_alpha)
+			gpu_api.Gpu.set_render_bind_group(mut pass_3d, 0u32, bg_3d)
+			gpu_api.Gpu.draw(mut pass_3d, tr_vcount, 1u32, op_vcount, 0u32)
+		}
+		if ad_vcount > 0u32 {
+			gpu_api.Gpu.set_render_pipeline(mut pass_3d, pipe_3d_add)
+			gpu_api.Gpu.set_render_bind_group(mut pass_3d, 0u32, bg_3d)
+			gpu_api.Gpu.draw(mut pass_3d, ad_vcount, 1u32, op_vcount + tr_vcount, 0u32)
+		}
+		gpu_api.Gpu.end_render(move pass_3d)
+	} else {
+		move enc2
+	}
+
+	// Pass 4: 2D HUD Overlay composited onto color_target with LoadOp.Load
+	let enc4 = if !run_tex_slot.is_empty() {
+		let pass_hud = gpu_api.Gpu.begin_render(
+			move enc3,
+			gpu_api.RenderPassDesc {
+				color: color_target,
+				depth: .None,
+				load: .Load,
+				store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.set_vertex_buffer(mut pass_hud, 0u32, vbuf_2d, 0u64, vb2d_size)
+		for r_i in 0..run_tex_slot.len() {
+			if run_additive[r_i] {
+				gpu_api.Gpu.set_render_pipeline(mut pass_hud, pipe_hud_add)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass_hud, pipe_hud_alpha)
+			}
+			let bg_ref = cached_bg[run_tex_slot[r_i]]
+			gpu_api.Gpu.set_render_bind_group(mut pass_hud, 0u32, bg_ref)
+			gpu_api.Gpu.draw(mut pass_hud, run_vcount[r_i], 1u32, run_first_v[r_i], 0u32)
+		}
+		gpu_api.Gpu.end_render(move pass_hud)
+	} else {
+		move enc3
+	}
+	let cmd = gpu_api.Gpu.finish(move enc4)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+/// Renders a complete 3D SkyScene (sky dome + opaque + translucent + additive + 2D HUD) offscreen to RGBA8.
+pub fn render.render_sky_scene_offscreen(scene: render.SkyScene, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bpr = sky_align_bpr(width)
+	let buf_size = bpr.to_u64() * height.to_u64()
+
+	let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width, height: height, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move color_tex)
+
+	let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: buf_size, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move readback)
+
+	sky_encode_scene_into(scene, color_tex.target(), .Rgba8Unorm, width, height)?
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	gpu_api.Gpu.copy_tex_to_buf(mut enc, color_tex, readback, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	let ticket = gpu_api.Gpu.request_readback(readback, 0u64, buf_size)?
+	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
+	for _ in 0..buf_size { padded.push(0u8) }
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
+	let _ = gpu_api.readback_finish(move poll)
+	sky_strip_row_padding(padded, width, height, bpr)
+}
+
+/// Renders a complete 3D SkyScene directly onto the live OS window swapchain surface.
+pub fn render.render_sky_scene_to_surface(scene: render.SkyScene, width: u32, height: u32) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let caps = gpu_api.Gpu.capabilities()
+	let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+	defer gpu_api.Gpu.present_swapchain_texture(move sc)
+	sky_encode_scene_into(scene, sc.target(), caps.swapchain_format, width, height)?
+}
+
+/// Renders a grid (`cols x rows`) of independent `SkyScene` panels into a single RGBA8 contact sheet
+/// with crisp 2-pixel borders between panels (useful for multi-viewport showcases and isolated fixtures).
+pub fn render.render_sky_grid_offscreen(
+	scenes: Vec<render.SkyScene>,
+	cols: u32,
+	rows: u32,
+	width: u32,
+	height: u32,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let c = if cols == 0u32 { 1u32 } else { cols }
+	let r = if rows == 0u32 { 1u32 } else { rows }
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	for _ in 0..(width.to_u64() * height.to_u64()) {
+		out.push(24u8); out.push(22u8); out.push(36u8); out.push(255u8)
+	}
+	let gap: u32 = 2u32
+	let cell_w = (width - gap * (c + 1u32)) / c
+	let cell_h = (height - gap * (r + 1u32)) / r
+	if cell_w == 0u32 || cell_h == 0u32 { return out }
+
+	for idx in 0..scenes.len() {
+		let col = (idx.to_u32()) % c
+		let row = (idx.to_u32()) / c
+		if row >= r { break }
+		let panel = render.render_sky_scene_offscreen(scenes[idx], cell_w, cell_h)?
+		let ox = gap + col * (cell_w + gap)
+		let oy = gap + row * (cell_h + gap)
+		for py in 0..cell_h {
+			let dst_row = ((oy + py).to_u64() * width.to_u64() + ox.to_u64()) * 4u64
+			let src_row = (py.to_u64() * cell_w.to_u64()) * 4u64
+			for px in 0..(cell_w.to_u64() * 4u64) {
+				out[dst_row + px] = panel[src_row + px]
+			}
+		}
+	}
+	out
+}

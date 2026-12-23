@@ -1,0 +1,383 @@
+namespace world_stream;
+
+/// 3D spatial world-partition cell coordinate with data layer and HLOD level.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct world_stream.CellCoord {
+	pub cx: i32
+	pub cy: i32
+	pub cz: i32
+	pub layer_id: u16 = 0u16
+	pub hlod_level: u8 = 0u8
+}
+
+/// Lifecycle state of a spatial partition cell.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub enum world_stream.CellState {
+	Unloaded
+	Hlod
+	Loaded
+}
+
+/// One-File-Per-Entity (OFPA) JSON-serializable entity record bound to a `CellCoord`.
+@derive(std.Eq, std.Show)
+pub struct world_stream.EntityRecord {
+	pub guid: str
+	pub cell: world_stream.CellCoord
+	pub rows: Vec<(str, str)>
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+priv struct world_stream.RowWire {
+	pub table_name: str
+	pub json_val: str
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+priv struct world_stream.EntityRecordWire {
+	pub guid: str
+	pub cell: world_stream.CellCoord
+	pub rows: Vec<world_stream.RowWire>
+}
+
+priv fn rows_to_wire(rows: Vec<(str, str)>) -> Vec<world_stream.RowWire> {
+	let out: Vec<world_stream.RowWire> = Vec.with_capacity<world_stream.RowWire>(rows.len())
+	for i in 0..rows.len() {
+		let (tname, jval) = rows[i]
+		out.push(world_stream.RowWire { table_name: tname.clone(), json_val: jval.clone() })
+	}
+	out
+}
+
+priv fn wire_to_rows(wire: Vec<world_stream.RowWire>) -> Vec<(str, str)> {
+	let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(wire.len())
+	for i in 0..wire.len() {
+		out.push((wire[i].table_name.clone(), wire[i].json_val.clone()))
+	}
+	out
+}
+
+impl std.Json for world_stream.EntityRecord {
+	fn to_json(x: world_stream.EntityRecord, mut out: [u8], mut at: u64) {
+		let w = world_stream.EntityRecordWire {
+			guid: x.guid.clone(),
+			cell: x.cell,
+			rows: rows_to_wire(x.rows),
+		}
+		std.Json.to_json(w, mut out, mut at)
+	}
+	fn from_json(bytes: [u8], mut at: u64) -> world_stream.EntityRecord fails { std.json.Bad } {
+		let w = std.Json.from_json<world_stream.EntityRecordWire>(bytes, mut at)?
+		world_stream.EntityRecord { guid: w.guid, cell: w.cell, rows: wire_to_rows(w.rows) }
+	}
+	fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> world_stream.EntityRecord fails { std.json.Bad } {
+		let w = std.Json.from_json_at<world_stream.EntityRecordWire>(bytes, mut at, depth)?
+		world_stream.EntityRecord { guid: w.guid, cell: w.cell, rows: wire_to_rows(w.rows) }
+	}
+	fn absent() -> world_stream.EntityRecord fails { std.json.Bad } {
+		let w = std.Json.absent<world_stream.EntityRecordWire>()?
+		world_stream.EntityRecord { guid: w.guid, cell: w.cell, rows: wire_to_rows(w.rows) }
+	}
+}
+
+impl bind.Pack for world_stream.EntityRecord {
+	fn pack(x: world_stream.EntityRecord, mut out: buf<u8>) {
+		let w = world_stream.EntityRecordWire {
+			guid: x.guid.clone(),
+			cell: x.cell,
+			rows: rows_to_wire(x.rows),
+		}
+		bind.Pack.pack(w, mut out)
+	}
+	fn unpack(bytes: [u8], mut r: bind.Reader) -> world_stream.EntityRecord fails { std.Malformed } {
+		let w = bind.Pack.unpack<world_stream.EntityRecordWire>(bytes, mut r)?
+		world_stream.EntityRecord { guid: w.guid, cell: w.cell, rows: wire_to_rows(w.rows) }
+	}
+}
+
+/// Streaming delta statistics returned by `world_stream.sync_cells`.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct world_stream.StreamStats {
+	pub spawned_entities: u64 = 0u64
+	pub despawned_entities: u64 = 0u64
+	pub loaded_cells: u64 = 0u64
+	pub hlod_cells: u64 = 0u64
+}
+
+/// Spatial world partition manager with 64-bit world coordinates, DataLayer bitmask filtering,
+/// HLOD fallback cells, and dynamic entity streaming via `ecs.Reflect`.
+pub struct world_stream.WorldPartition {
+	pub cell_size: f64
+	pub load_radius: i32
+	pub hlod_radius: i32
+	pub active_layers: u64
+	pub loaded_cells: Set<world_stream.CellCoord>
+	pub hlod_cells: Set<world_stream.CellCoord>
+	pub cell_entities: Map<world_stream.CellCoord, Vec<ecs.Entity>>
+	pub records: Map<world_stream.CellCoord, Vec<world_stream.EntityRecord>>
+}
+
+pub fn world_stream.WorldPartition.new(
+	cell_size: f64,
+	load_radius: i32,
+	hlod_radius: i32,
+	active_layers: u64,
+) -> world_stream.WorldPartition {
+	let cs = if cell_size > 0.001 { cell_size } else { 128.0 }
+	let lr = if load_radius < 0i32 { 0i32 } else { load_radius }
+	let hr = if hlod_radius < lr { lr } else { hlod_radius }
+	world_stream.WorldPartition {
+		cell_size: cs,
+		load_radius: lr,
+		hlod_radius: hr,
+		active_layers: active_layers,
+		loaded_cells: Set.new<world_stream.CellCoord>(),
+		hlod_cells: Set.new<world_stream.CellCoord>(),
+		cell_entities: Map.new<world_stream.CellCoord, Vec<ecs.Entity>>(),
+		records: Map.new<world_stream.CellCoord, Vec<world_stream.EntityRecord>>(),
+	}
+}
+
+priv fn floor_f64_i32(v: f64) -> i32 {
+	let i = v.to_i64()
+	let f = if v < i.to_f64() { i - 1i64 } else { i }
+	f.to_i32()
+}
+
+priv fn abs_i32(v: i32) -> i32 {
+	if v < 0i32 { -v } else { v }
+}
+
+priv fn max3_i32(a: i32, b: i32, c: i32) -> i32 {
+	let ab = if a > b { a } else { b }
+	if ab > c { ab } else { c }
+}
+
+/// Converts a 64-bit `spatial.WorldPos` into its exact `CellCoord` without f32 precision loss.
+pub fn world_stream.world_pos_to_cell(
+	pos: spatial.WorldPos,
+	cell_size: f64,
+	layer_id: u16,
+	hlod_level: u8,
+) -> world_stream.CellCoord {
+	let cs = if cell_size > 0.001 { cell_size } else { 128.0 }
+	world_stream.CellCoord {
+		cx: floor_f64_i32(pos.x / cs),
+		cy: floor_f64_i32(pos.y / cs),
+		cz: floor_f64_i32(pos.z / cs),
+		layer_id: layer_id,
+		hlod_level: hlod_level,
+	}
+}
+
+pub fn world_stream.base_cell(c: world_stream.CellCoord) -> world_stream.CellCoord {
+	world_stream.CellCoord {
+		cx: c.cx,
+		cy: c.cy,
+		cz: c.cz,
+		layer_id: c.layer_id,
+		hlod_level: 0u8,
+	}
+}
+
+pub fn world_stream.hlod_cell(c: world_stream.CellCoord) -> world_stream.CellCoord {
+	world_stream.CellCoord {
+		cx: c.cx,
+		cy: c.cy,
+		cz: c.cz,
+		layer_id: c.layer_id,
+		hlod_level: 1u8,
+	}
+}
+
+/// Computes a deterministic BLAKE3 content hash `assets.AssetId` for an OFPA `EntityRecord`.
+pub fn world_stream.record_asset_id(rec: world_stream.EntityRecord) -> assets.AssetId {
+	let json = std.json.encode(rec)
+	let bytes = std.bytes.of_str(json)
+	assets.AssetId.from_bytes(bytes.view_of())
+}
+
+pub fn world_stream.WorldPartition.register_record(
+	mut part: world_stream.WorldPartition,
+	move rec: world_stream.EntityRecord,
+) {
+	let key = rec.cell
+	let list = part.records.lookup(key) ?? Vec.new<world_stream.EntityRecord>()
+	list.push(move rec)
+	part.records.insert(key, move list)
+}
+
+pub fn world_stream.WorldPartition.cell_state(
+	part: world_stream.WorldPartition,
+	cell: world_stream.CellCoord,
+) -> world_stream.CellState {
+	let base = world_stream.base_cell(cell)
+	if part.loaded_cells.contains(base) {
+		world_stream.CellState.Loaded
+	} else if part.hlod_cells.contains(base) {
+		world_stream.CellState.Hlod
+	} else {
+		world_stream.CellState.Unloaded
+	}
+}
+
+pub fn world_stream.desired_cell_state(
+	cell: world_stream.CellCoord,
+	cell_size: f64,
+	load_radius: i32,
+	hlod_radius: i32,
+	active_layers: u64,
+	sources: [spatial.WorldPos],
+) -> world_stream.CellState {
+	if cell.layer_id >= 64u16 {
+		return world_stream.CellState.Unloaded
+	}
+	if ((active_layers >> cell.layer_id.to_u64()) & 1u64) == 0u64 {
+		return world_stream.CellState.Unloaded
+	}
+	if sources.len() == 0u64 {
+		return world_stream.CellState.Unloaded
+	}
+	let best_dist = 2147483647i32
+	for i in 0..sources.len() {
+		let sc = world_stream.world_pos_to_cell(sources[i], cell_size, cell.layer_id, 0u8)
+		let d = max3_i32(abs_i32(cell.cx - sc.cx), abs_i32(cell.cy - sc.cy), abs_i32(cell.cz - sc.cz))
+		if d < best_dist {
+			best_dist = d
+		}
+	}
+	if best_dist <= load_radius {
+		world_stream.CellState.Loaded
+	} else if best_dist <= hlod_radius {
+		world_stream.CellState.Hlod
+	} else {
+		world_stream.CellState.Unloaded
+	}
+}
+
+priv fn spawn_records<W: ecs.Reflect>(
+	mut w: W,
+	recs: Vec<world_stream.EntityRecord>,
+	tick: u64,
+) -> Vec<ecs.Entity> {
+	let spawned: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(recs.len())
+	for i in 0..recs.len() {
+		let e = ecs.Reflect.spawn_entity(mut w)
+		let rows = recs[i].rows
+		for r in 0..rows.len() {
+			let (tname, jval) = rows[r]
+			if ecs.find_table_by_name(w, tname) is .Some(tidx) {
+				let _ = ecs.Reflect.set_json(mut w, tidx, e, jval, tick)
+			}
+		}
+		spawned.push(e)
+	}
+	spawned
+}
+
+/// Applies a single atomic cell state transition (`Unloaded <-> Hlod <-> Loaded`),
+/// guaranteeing old entities are fully despawned before any new level entities spawn.
+pub fn world_stream.transition_cell<W: ecs.Reflect>(
+	mut part: world_stream.WorldPartition,
+	mut w: W,
+	cell: world_stream.CellCoord,
+	want: world_stream.CellState,
+	tick: u64,
+) -> (u64, u64) {
+	let base = world_stream.base_cell(cell)
+	let cur = part.cell_state(base)
+	if cur == want {
+		return (0u64, 0u64)
+	}
+
+	let despawned: u64 = 0u64
+	if part.cell_entities.remove(base) is .Some(old_ents) {
+		for i in 0..old_ents.len() {
+			if ecs.Reflect.despawn_entity(mut w, old_ents[i], tick) {
+				despawned += 1u64
+			}
+		}
+	}
+	let _ = part.loaded_cells.remove(base)
+	let _ = part.hlod_cells.remove(base)
+
+	let spawned_count: u64 = 0u64
+	match want {
+		world_stream.CellState.Loaded => {
+			let recs = part.records.lookup(base) ?? Vec.new<world_stream.EntityRecord>()
+			let ents = spawn_records(mut w, recs, tick)
+			spawned_count = ents.len()
+			if !ents.is_empty() {
+				part.cell_entities.insert(base, move ents)
+			}
+			let _ = part.loaded_cells.insert(base)
+		}
+		world_stream.CellState.Hlod => {
+			let hk = world_stream.hlod_cell(base)
+			let recs = part.records.lookup(hk) ?? Vec.new<world_stream.EntityRecord>()
+			let ents = spawn_records(mut w, recs, tick)
+			spawned_count = ents.len()
+			if !ents.is_empty() {
+				part.cell_entities.insert(base, move ents)
+			}
+			let _ = part.hlod_cells.insert(base)
+		}
+		world_stream.CellState.Unloaded => {}
+	}
+	(spawned_count, despawned)
+}
+
+/// Synchronizes all partition cells around `sources`, spawning incoming cells,
+/// transitioning distant cells to HLOD, and despawning far or inactive-layer cells.
+pub fn world_stream.sync_cells<W: ecs.Reflect>(
+	mut part: world_stream.WorldPartition,
+	mut w: W,
+	sources: [spatial.WorldPos],
+	tick: u64,
+) -> world_stream.StreamStats {
+	let candidates: Vec<world_stream.CellCoord> = []
+	let rkeys = part.records.keys_view()
+	for i in 0..rkeys.len() {
+		let b = world_stream.base_cell(rkeys[i])
+		if !candidates.contains(b) {
+			candidates.push(b)
+		}
+	}
+	let lkeys = part.loaded_cells.items_view()
+	for i in 0..lkeys.len() {
+		let b = world_stream.base_cell(lkeys[i])
+		if !candidates.contains(b) {
+			candidates.push(b)
+		}
+	}
+	let hkeys = part.hlod_cells.items_view()
+	for i in 0..hkeys.len() {
+		let b = world_stream.base_cell(hkeys[i])
+		if !candidates.contains(b) {
+			candidates.push(b)
+		}
+	}
+
+	let total_spawned: u64 = 0u64
+	let total_despawned: u64 = 0u64
+	for i in 0..candidates.len() {
+		let base = candidates[i]
+		let want = world_stream.desired_cell_state(
+			base,
+			part.cell_size,
+			part.load_radius,
+			part.hlod_radius,
+			part.active_layers,
+			sources,
+		)
+		let (sp, desp) = world_stream.transition_cell(mut part, mut w, base, want, tick)
+		total_spawned += sp
+		total_despawned += desp
+	}
+
+	world_stream.StreamStats {
+		spawned_entities: total_spawned,
+		despawned_entities: total_despawned,
+		loaded_cells: part.loaded_cells.len(),
+		hlod_cells: part.hlod_cells.len(),
+	}
+}

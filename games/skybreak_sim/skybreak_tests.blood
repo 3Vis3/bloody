@@ -1,0 +1,105 @@
+namespace skybreak_sim;
+
+// ---------------------------------------------------------------------------
+// Skybreak Deterministic Simulation & SkyComposite Gpu.Sim Unit Tests
+// ---------------------------------------------------------------------------
+
+test "all four islands and 6 isolated visual fixtures generate rich geometry" {
+	for isl in 0u32..4u32 {
+		let w = skybreak_sim.new_world(isl)
+		assert(w.match_state.len() == 1u64)
+		assert(w.match_state.island[0] == isl)
+		assert(w.runners.len() == 1u64)
+		let sc = skybreak_sim.extract_sky_scene(w)
+		assert(sc.opaque.tri_count() >= 150u64)
+	}
+	let panels = skybreak_sim.build_fixture_panels()
+	assert(panels.len() == 6u64)
+}
+
+test "quick-build placement, alloy deduction, rotation, and storm collapse" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+		let _ = skybreak_sim.spawn_bot(mut w, 130.0f32, 0.0f32, 1u64)
+		assert(w.match_state.alive_count[0] == 2u32)
+
+		let initial_builds = w.builds.len()
+		let initial_alloy = w.runners.alloy[0]
+		let f_place = input.InputFrame.empty(2u64)
+		f_place.set_action(skybreak_sim.ACT_PLACE)
+		f_place.set_action(skybreak_sim.ACT_ROTATE)
+		skybreak_sim.step_tick(mut w, f_place, skybreak_sim.STEP, 2u64)
+		assert(w.builds.len() == initial_builds + 1u64)
+		assert(w.runners.alloy[0] < initial_alloy)
+
+		let start_r = w.match_state.storm_r[0]
+		let bot_sh_before = w.runners.shield[1]
+		for t in 3u64..63u64 {
+			let f = input.InputFrame.empty(t)
+			skybreak_sim.step_tick(mut w, f, skybreak_sim.STEP, t)
+		}
+		assert(w.match_state.storm_r[0] < start_r)
+		assert(w.runners.shield[1] < bot_sh_before)
+	}
+}
+
+test "deterministic replay matches bit-for-bit across runs" {
+	let abox1 = audio_api.sim_state_new()
+	let abox2 = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox1)
+	defer audio_api.sim_state_drop(abox2)
+
+	let w1 = skybreak_sim.new_world(skybreak_sim.ISLAND_JADE_COAST)
+	let w2 = skybreak_sim.new_world(skybreak_sim.ISLAND_JADE_COAST)
+
+	provide { audio_api.Audio.Sim(abox1) } {
+		for t in 1u64..40u64 {
+			let f = input.InputFrame.empty(t)
+			f.axis_x = 0.6f32; f.axis_y = -0.8f32
+			if t == 5u64 { f.set_action(skybreak_sim.ACT_JUMP) }
+			if t == 18u64 { f.set_action(skybreak_sim.ACT_GLIDE) }
+			if t == 25u64 { f.set_action(skybreak_sim.ACT_INTERACT) }
+			skybreak_sim.step_tick(mut w1, f, skybreak_sim.STEP, t)
+		}
+	}
+	provide { audio_api.Audio.Sim(abox2) } {
+		for t in 1u64..40u64 {
+			let f = input.InputFrame.empty(t)
+			f.axis_x = 0.6f32; f.axis_y = -0.8f32
+			if t == 5u64 { f.set_action(skybreak_sim.ACT_JUMP) }
+			if t == 18u64 { f.set_action(skybreak_sim.ACT_GLIDE) }
+			if t == 25u64 { f.set_action(skybreak_sim.ACT_INTERACT) }
+			skybreak_sim.step_tick(mut w2, f, skybreak_sim.STEP, t)
+		}
+	}
+	assert(w1.runners.x[0] == w2.runners.x[0])
+	assert(w1.runners.y[0] == w2.runners.y[0])
+	assert(w1.runners.z[0] == w2.runners.z[0])
+	assert(w1.runners.scarf_phase[0] == w2.runners.scarf_phase[0])
+}
+
+test "render_sky_scene_offscreen runs cleanly on Gpu.Sim with zero errors" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	let ok = provide { gpu_api.Gpu.Sim(gbox) } {
+		try {
+			let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+			let sc = skybreak_sim.build_scene_quickbuild(w)
+			let rgba = render.render_sky_scene_offscreen(sc, 64u32, 36u32)?
+			assert(rgba.len() == 64u64 * 36u64 * 4u64)
+			let (draws, submits) = gpu_api.sim_stats(gbox)
+			assert(draws >= 3u64)
+			assert(submits >= 2u64)
+			assert(gpu_api.Gpu.poll_error().is_none())
+			true
+		} catch {
+			gpu_api.Error.InvalidHandle => false,
+			gpu_api.Error.BadState => false,
+			gpu_api.Error.SwapchainOutdated => false,
+			gpu_api.Error.DeviceError(_) => false,
+		}
+	}
+	assert(ok)
+}

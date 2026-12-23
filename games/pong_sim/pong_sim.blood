@@ -1,0 +1,511 @@
+namespace pong_sim;
+
+// Pong-specific components & world schema — lives entirely in the game package,
+// never encoded in core `pkg/*`.
+
+pub const pong_sim.COURT_HALF_W: f32 = 10.0f32
+pub const pong_sim.COURT_HALF_H: f32 = 6.0f32
+pub const pong_sim.PADDLE_X: f32 = 8.6f32
+pub const pong_sim.PADDLE_HALF_W: f32 = 0.3f32
+pub const pong_sim.PADDLE_HALF_H: f32 = 1.4f32
+pub const pong_sim.BALL_HALF: f32 = 0.35f32
+pub const pong_sim.PADDLE_SPEED: f32 = 9.0f32
+pub const pong_sim.WIN_SCORE: u32 = 5u32
+
+// Input action bits for Pong
+pub const pong_sim.ACT_P1_UP: u64 = 0u64
+pub const pong_sim.ACT_P1_DOWN: u64 = 1u64
+pub const pong_sim.ACT_P2_UP: u64 = 2u64
+pub const pong_sim.ACT_P2_DOWN: u64 = 3u64
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct pong_sim.Ball {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub vx: f32 = 9.0f32
+	pub vy: f32 = 4.5f32
+	pub radius: f32 = 0.35f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct pong_sim.Paddle {
+	pub side: u8 = 0u8 // 0 = left, 1 = right
+	pub x: f32 = -8.6f32
+	pub y: f32 = 0.0f32
+	pub half_w: f32 = 0.3f32
+	pub half_h: f32 = 1.4f32
+	pub speed: f32 = 9.0f32
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct pong_sim.MatchState {
+	pub score_left: u32 = 0u32
+	pub score_right: u32 = 0u32
+	pub rally_hits: u32 = 0u32
+	pub game_over: bool = false
+	pub winner: u8 = 0u8 // 0 = none, 1 = left, 2 = right
+	pub tick: u64 = 0u64
+}
+
+@derive(ecs.World)
+pub struct pong_sim.World {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=all")
+	pub balls: pong_sim.Ball.Columns
+	@ecs.World(policy: "replicate=owner")
+	pub paddles: ecs.Sparse<pong_sim.Paddle>
+	@ecs.World(policy: "replicate=all")
+	pub match_state: ecs.Dense<pong_sim.MatchState>
+	pub child_of: ecs.Relation<ecs.ChildOf>
+}
+
+pub fn pong_sim.default_action_map() -> input.ActionMap {
+	let m = input.ActionMap.new()
+	m.bind(input.KEY_W, pong_sim.ACT_P1_UP)
+	m.bind(input.KEY_S, pong_sim.ACT_P1_DOWN)
+	m.bind(input.KEY_UP, pong_sim.ACT_P2_UP)
+	m.bind(input.KEY_DOWN, pong_sim.ACT_P2_DOWN)
+	m
+}
+
+pub fn pong_sim.new_world() -> pong_sim.World {
+	let w = pong_sim.World {
+		entities: ecs.Entities.new(),
+		balls: pong_sim.Ball.Columns.with_capacity(4u64),
+		paddles: ecs.Sparse.new<pong_sim.Paddle>(),
+		match_state: ecs.Dense.new<pong_sim.MatchState>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+	}
+	let e_match = w.entities.spawn()
+	w.match_state.insert(e_match, pong_sim.MatchState {}, 0u64)
+
+	let e_ball = w.entities.spawn()
+	w.balls.insert(
+		e_ball,
+		pong_sim.Ball { x: 0.0f32, y: 0.0f32, vx: 9.0f32, vy: 4.5f32, radius: pong_sim.BALL_HALF },
+		0u64,
+	)
+
+	let e_left = w.entities.spawn()
+	w.paddles.insert(
+		e_left,
+		pong_sim.Paddle {
+			side: 0u8,
+			x: -pong_sim.PADDLE_X,
+			y: 0.0f32,
+			half_w: pong_sim.PADDLE_HALF_W,
+			half_h: pong_sim.PADDLE_HALF_H,
+			speed: pong_sim.PADDLE_SPEED,
+		},
+		0u64,
+	)
+
+	let e_right = w.entities.spawn()
+	w.paddles.insert(
+		e_right,
+		pong_sim.Paddle {
+			side: 1u8,
+			x: pong_sim.PADDLE_X,
+			y: 0.0f32,
+			half_w: pong_sim.PADDLE_HALF_W,
+			half_h: pong_sim.PADDLE_HALF_H,
+			speed: pong_sim.PADDLE_SPEED,
+		},
+		0u64,
+	)
+
+	let _ = w.child_of.add_acyclic(e_left, e_match, 0u64)
+	let _ = w.child_of.add_acyclic(e_right, e_match, 0u64)
+	let _ = w.child_of.add_acyclic(e_ball, e_match, 0u64)
+	w
+}
+
+/// Computes an AI-assisted input frame tracking the ball (for demos & automated stress tests).
+pub fn pong_sim.ai_input_for(w: pong_sim.World, tick: u64, control_left: bool, control_right: bool) -> input.InputFrame {
+	let f = input.InputFrame.empty(tick)
+	if w.balls.is_empty() {
+		return f
+	}
+	let by = w.balls.y[0]
+	for i in 0..w.paddles.len() {
+		let p = w.paddles.data[i]
+		let diff = by - p.y
+		if p.side == 0u8 && control_left {
+			if diff > 0.2f32 { f.set_action(pong_sim.ACT_P1_UP) }
+			else if diff < -0.2f32 { f.set_action(pong_sim.ACT_P1_DOWN) }
+		} else if p.side == 1u8 && control_right {
+			if diff > 0.2f32 { f.set_action(pong_sim.ACT_P2_UP) }
+			else if diff < -0.2f32 { f.set_action(pong_sim.ACT_P2_DOWN) }
+		}
+	}
+	f
+}
+
+/// Pure deterministic Pong simulation tick, shared identically by 2D, 3D, TUI, Wasm, and Headless modes.
+pub fn pong_sim.step_tick(
+	mut w: pong_sim.World,
+	frame: input.InputFrame,
+	dt: f32,
+	tick: u64,
+) needs { ecs.IntegrateKern, audio_api.Audio } {
+	if w.match_state.is_empty() {
+		return ()
+	}
+	let ms = w.match_state.data[0]
+	if ms.game_over {
+		return ()
+	}
+
+	let amap = pong_sim.default_action_map()
+	let bits = amap.resolve_actions(frame)
+
+	// 1. Move paddles from resolved InputFrame actions + axes
+	let max_py = pong_sim.COURT_HALF_H - pong_sim.PADDLE_HALF_H - 0.15f32
+	for i in 0..w.paddles.len() {
+		let p = w.paddles.data[i]
+		let dir = 0.0f32
+		if p.side == 0u8 {
+			if (bits & (1u64 << pong_sim.ACT_P1_UP)) != 0u64 { dir = dir + 1.0f32 }
+			if (bits & (1u64 << pong_sim.ACT_P1_DOWN)) != 0u64 { dir = dir - 1.0f32 }
+			if dir == 0.0f32 { dir = frame.axis_y }
+		} else {
+			if (bits & (1u64 << pong_sim.ACT_P2_UP)) != 0u64 { dir = dir + 1.0f32 }
+			if (bits & (1u64 << pong_sim.ACT_P2_DOWN)) != 0u64 { dir = dir - 1.0f32 }
+			if dir == 0.0f32 { dir = frame.axis2_y }
+		}
+		let ny = std.f32.clamp(p.y + dir * p.speed * dt, -max_py, max_py)
+		w.paddles.data[i].y = ny
+	}
+	w.paddles.mark_changed(tick)
+
+	// 2. Integrate ball columns through `ecs.IntegrateKern` (`Serial` or `Pool`)
+	let nb = w.balls.len()
+	if nb > 0u64 {
+		let vx = w.balls.vx.view_of()
+		let vy = w.balls.vy.view_of()
+		ecs.IntegrateKern.integrate_f32(mut w.balls.x.items.slice_mut(0u64, nb), vx, dt)
+		ecs.IntegrateKern.integrate_f32(mut w.balls.y.items.slice_mut(0u64, nb), vy, dt)
+	}
+
+	// 3. Wall bounces, paddle collisions, and scoring
+	for bi in 0..nb {
+		let r = w.balls.radius[bi]
+		let top = pong_sim.COURT_HALF_H - r
+		let bot = -pong_sim.COURT_HALF_H + r
+		if w.balls.y[bi] > top {
+			w.balls.y[bi] = top
+			if w.balls.vy[bi] > 0.0f32 {
+				w.balls.vy[bi] = -w.balls.vy[bi]
+				let _ = audio_api.Audio.play(audio_api.PlayDesc { sound: audio_api.SoundId { id: 1u32 }, freq_hz: 320.0f32, gain: 0.35f32, duration_sec: 0.04f32 })
+			}
+		} else if w.balls.y[bi] < bot {
+			w.balls.y[bi] = bot
+			if w.balls.vy[bi] < 0.0f32 {
+				w.balls.vy[bi] = -w.balls.vy[bi]
+				let _ = audio_api.Audio.play(audio_api.PlayDesc { sound: audio_api.SoundId { id: 1u32 }, freq_hz: 320.0f32, gain: 0.35f32, duration_sec: 0.04f32 })
+			}
+		}
+
+		let bx = w.balls.x[bi]
+		let by = w.balls.y[bi]
+		for pi in 0..w.paddles.len() {
+			let p = w.paddles.data[pi]
+			let dx = bx - p.x
+			let dy = by - p.y
+			let adx = if dx < 0.0f32 { -dx } else { dx }
+			let ady = if dy < 0.0f32 { -dy } else { dy }
+			if adx <= (p.half_w + r) && ady <= (p.half_h + r) {
+				let moving_toward = (p.side == 0u8 && w.balls.vx[bi] < 0.0f32) || (p.side == 1u8 && w.balls.vx[bi] > 0.0f32)
+				if moving_toward {
+					let next_vx = -w.balls.vx[bi] * 1.04f32
+					let clamped_vx = std.f32.clamp(next_vx, -18.0f32, 18.0f32)
+					w.balls.vx[bi] = clamped_vx
+					w.balls.vy[bi] = std.f32.clamp(w.balls.vy[bi] + (dy / p.half_h) * 3.2f32, -11.0f32, 11.0f32)
+					w.balls.x[bi] = if p.side == 0u8 { p.x + p.half_w + r + 0.02f32 } else { p.x - p.half_w - r - 0.02f32 }
+					ms.rally_hits += 1u32
+					let _ = audio_api.Audio.play(audio_api.PlayDesc {
+						sound: audio_api.SoundId { id: 2u32 },
+						freq_hz: 520.0f32 + ms.rally_hits.to_f32() * 18.0f32,
+						gain: 0.5f32,
+						duration_sec: 0.05f32,
+					})
+				}
+			}
+		}
+
+		// Scoring check
+		if w.balls.x[bi] < -pong_sim.COURT_HALF_W {
+			ms.score_right += 1u32
+			ms.rally_hits = 0u32
+			w.balls.x[bi] = 0.0f32
+			w.balls.y[bi] = 0.0f32
+			w.balls.vx[bi] = 9.0f32
+			w.balls.vy[bi] = 4.2f32
+			let _ = audio_api.Audio.play(audio_api.PlayDesc { sound: audio_api.SoundId { id: 3u32 }, freq_hz: 220.0f32, gain: 0.6f32, duration_sec: 0.12f32 })
+		} else if w.balls.x[bi] > pong_sim.COURT_HALF_W {
+			ms.score_left += 1u32
+			ms.rally_hits = 0u32
+			w.balls.x[bi] = 0.0f32
+			w.balls.y[bi] = 0.0f32
+			w.balls.vx[bi] = -9.0f32
+			w.balls.vy[bi] = -4.2f32
+			let _ = audio_api.Audio.play(audio_api.PlayDesc { sound: audio_api.SoundId { id: 3u32 }, freq_hz: 260.0f32, gain: 0.6f32, duration_sec: 0.12f32 })
+		}
+	}
+
+	ms.tick = tick
+	if ms.score_left >= pong_sim.WIN_SCORE {
+		ms.game_over = true
+		ms.winner = 1u8
+	} else if ms.score_right >= pong_sim.WIN_SCORE {
+		ms.game_over = true
+		ms.winner = 2u8
+	}
+	w.balls.mark_changed(tick)
+	w.match_state.data[0] = ms
+	w.match_state.mark_changed(tick)
+}
+
+// ---------------------------------------------------------------------------
+// Extraction 1: 2D RenderWorld (shared by 2D GPU, Wasm WebGPU, and TUI!)
+// ---------------------------------------------------------------------------
+
+pub fn pong_sim.extract_2d(w: pong_sim.World) -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.04f32, g: 0.06f32, b: 0.12f32, a: 1.0f32 }
+
+	let sx = 0.92f32 / pong_sim.COURT_HALF_W
+	let sy = 0.88f32 / pong_sim.COURT_HALF_H
+
+	// Top and bottom arena walls
+	let wall_col = render.Color.rgb(0.28f32, 0.36f32, 0.56f32)
+	rw.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.91f32, half_w: 0.94f32, half_h: 0.025f32, color: wall_col })
+	rw.push_quad(render.Quad2D { cx: 0.0f32, cy: -0.91f32, half_w: 0.94f32, half_h: 0.025f32, color: wall_col })
+
+	// Center dashed net
+	let net_col = render.Color.rgb(0.22f32, 0.28f32, 0.42f32)
+	for i in 0..9 {
+		let ny = -0.80f32 + i.to_f32() * 0.20f32
+		rw.push_quad(render.Quad2D { cx: 0.0f32, cy: ny, half_w: 0.012f32, half_h: 0.055f32, color: net_col })
+	}
+
+	// Score pips at the top
+	if !w.match_state.is_empty() {
+		let ms = w.match_state.data[0]
+		rw.hud_lines.push("BLOODY PONG  |  P1 ${ms.score_left} - ${ms.score_right} P2  |  rally=${ms.rally_hits}  tick=${ms.tick}")
+		for s in 0..ms.score_left {
+			rw.push_quad(render.Quad2D {
+				cx: -0.22f32 - s.to_f32() * 0.07f32,
+				cy: 0.80f32,
+				half_w: 0.02f32,
+				half_h: 0.035f32,
+				color: render.Color.rgb(0.15f32, 0.88f32, 0.95f32),
+			})
+		}
+		for s in 0..ms.score_right {
+			rw.push_quad(render.Quad2D {
+				cx: 0.22f32 + s.to_f32() * 0.07f32,
+				cy: 0.80f32,
+				half_w: 0.02f32,
+				half_h: 0.035f32,
+				color: render.Color.rgb(0.98f32, 0.28f32, 0.62f32),
+			})
+		}
+	}
+
+	// Paddles
+	for i in 0..w.paddles.len() {
+		let p = w.paddles.data[i]
+		let col = if p.side == 0u8 {
+			render.Color.rgb(0.15f32, 0.90f32, 0.98f32)
+		} else {
+			render.Color.rgb(0.98f32, 0.28f32, 0.62f32)
+		}
+		rw.push_quad(render.Quad2D {
+			cx: p.x * sx,
+			cy: p.y * sy,
+			half_w: p.half_w * sx,
+			half_h: p.half_h * sy,
+			color: col,
+		})
+	}
+
+	// Balls
+	for i in 0..w.balls.len() {
+		rw.push_quad(render.Quad2D {
+			cx: w.balls.x[i] * sx,
+			cy: w.balls.y[i] * sy,
+			half_w: w.balls.radius[i] * sx,
+			half_h: w.balls.radius[i] * sy,
+			color: render.Color.rgb(1.0f32, 0.92f32, 0.22f32),
+		})
+	}
+	rw
+}
+
+// ---------------------------------------------------------------------------
+// Extraction 2: 3D Lit RenderWorld over the EXACT SAME `pong_sim.World`!
+// ---------------------------------------------------------------------------
+
+pub fn pong_sim.extract_3d(w: pong_sim.World) -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.05f32, g: 0.07f32, b: 0.14f32, a: 1.0f32 }
+	rw.camera_3d.eye = spatial.Vec3.new(0.0f32, 13.5f32, 14.5f32)
+	rw.camera_3d.target = spatial.Vec3.new(0.0f32, 0.0f32, 0.5f32)
+	rw.camera_3d.fov_y_rad = 0.85f32
+	rw.light_dir = spatial.Vec3.new(0.35f32, 0.85f32, 0.45f32).normalize()
+	rw.ambient = 0.26f32
+
+	// 3D arena floor slab (world X = court X, world Z = -court Y)
+	rw.push_cube_3d(
+		spatial.Transform3D { px: 0.0, py: -0.35, pz: 0.0, sx: pong_sim.COURT_HALF_W * 2.1f32, sy: 0.4f32, sz: pong_sim.COURT_HALF_H * 2.1f32 },
+		render.Color.rgb(0.11f32, 0.16f32, 0.27f32),
+	)
+	// Back and front glowing arena rails
+	let rail_col = render.Color.rgb(0.32f32, 0.45f32, 0.72f32)
+	rw.push_cube_3d(
+		spatial.Transform3D { px: 0.0, py: 0.25, pz: (-pong_sim.COURT_HALF_H - 0.3f32).to_f64(), sx: pong_sim.COURT_HALF_W * 2.1f32, sy: 0.7f32, sz: 0.45f32 },
+		rail_col,
+	)
+	rw.push_cube_3d(
+		spatial.Transform3D { px: 0.0, py: 0.25, pz: (pong_sim.COURT_HALF_H + 0.3f32).to_f64(), sx: pong_sim.COURT_HALF_W * 2.1f32, sy: 0.7f32, sz: 0.45f32 },
+		rail_col,
+	)
+	// Center line blocks
+	for i in 0..7 {
+		let cz = -4.5 + i.to_f64() * 1.5
+		rw.push_cube_3d(
+			spatial.Transform3D { px: 0.0, py: -0.1, pz: cz, sx: 0.2f32, sy: 0.16f32, sz: 0.7f32 },
+			render.Color.rgb(0.45f32, 0.55f32, 0.75f32),
+		)
+	}
+
+	// Extruded 3D paddles
+	for i in 0..w.paddles.len() {
+		let p = w.paddles.data[i]
+		let col = if p.side == 0u8 {
+			render.Color.rgb(0.15f32, 0.90f32, 0.98f32)
+		} else {
+			render.Color.rgb(0.98f32, 0.28f32, 0.62f32)
+		}
+		rw.push_cube_3d(
+			spatial.Transform3D {
+				px: p.x.to_f64(),
+				py: 0.55,
+				pz: (-p.y).to_f64(),
+				sx: p.half_w * 2.4f32,
+				sy: 1.0f32,
+				sz: p.half_h * 2.0f32,
+			},
+			col,
+		)
+	}
+
+	// Floating spinning 3D ball
+	let spin = if !w.match_state.is_empty() { w.match_state.data[0].tick.to_f32() * 0.08f32 } else { 0.4f32 }
+	for i in 0..w.balls.len() {
+		let sz = w.balls.radius[i] * 2.3f32
+		rw.push_cube_3d(
+			spatial.Transform3D {
+				px: w.balls.x[i].to_f64(),
+				py: 0.6,
+				pz: (-w.balls.y[i]).to_f64(),
+				yaw: spin,
+				pitch: spin * 0.5f32,
+				sx: sz,
+				sy: sz,
+				sz: sz,
+			},
+			render.Color.rgb(1.0f32, 0.90f32, 0.18f32),
+		)
+	}
+	rw
+}
+
+// ---------------------------------------------------------------------------
+// Extraction 3: TUI renderer on top of 2D RenderWorld
+// ---------------------------------------------------------------------------
+
+pub fn pong_sim.render_tui(w: pong_sim.World, cols: u32, rows: u32, ansi_color: bool) -> str {
+	let rw2 = pong_sim.extract_2d(w)
+	render.render_tui_from_2d(rw2, cols, rows, ansi_color)
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 1 & 5 Tests: Agent-driven match, Serial/Deterministic/Pool parity, Editor
+// ---------------------------------------------------------------------------
+
+test "agent drives headless pong match from spawn to game over and Serial matches Pool bit-identically" {
+	let w_serial = pong_sim.new_world()
+	let w_det = w_serial.clone()
+	let w_pool = w_serial.clone()
+
+	let ab1 = audio_api.sim_state_new()
+	let ab2 = audio_api.sim_state_new()
+	let ab3 = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(ab1)
+	defer audio_api.sim_state_drop(ab2)
+	defer audio_api.sim_state_drop(ab3)
+
+	// Record an agent session driving P1 (AI) vs idle P2 so match reaches game_over deterministically
+	let session = agent.AgentSession.new()
+	let input_log = input.InputLog.new()
+	let ticks_run: u64 = 0u64
+
+	provide { ecs.IntegrateKern.Serial, audio_api.Audio.Sim(ab1) } {
+		let t: u64 = 1u64
+		while t <= 2000u64 && !w_serial.match_state.data[0].game_over {
+			let f = pong_sim.ai_input_for(w_serial, t, true, false)
+			// Inject via agent JSON-RPC for first 5 ticks to prove full RPC path
+			if t <= 5u64 {
+				let req = std.json.encode(agent.RpcRequest { id: t, method: "sim.input", params_json: std.json.encode(f) })
+				let out = agent.dispatch_rpc(mut session, mut w_serial, req, t)
+				assert(out.control.is_some())
+			}
+			input_log.record(f.clone())
+			pong_sim.step_tick(mut w_serial, f, 1.0f32 / 60.0f32, t)
+			ticks_run = t
+			t += 1u64
+		}
+	}
+
+	assert(w_serial.match_state.data[0].game_over)
+	assert(w_serial.match_state.data[0].winner == 1u8)
+	assert(w_serial.match_state.data[0].score_left == pong_sim.WIN_SCORE)
+	assert(audio_api.sim_total_played(ab1) > 0u64)
+
+	// Replay the exact recorded InputLog under Tasks.Deterministic + Pool and PoolTasks + Pool
+	provide { std.tasks.Tasks.Deterministic } {
+		provide { ecs.IntegrateKern.Pool, audio_api.Audio.Sim(ab2) } {
+			for t in 1..=ticks_run {
+				pong_sim.step_tick(mut w_det, input_log.frame_for_tick(t), 1.0f32 / 60.0f32, t)
+			}
+		}
+	}
+	provide { std.tasks.PoolTasks } {
+		provide { ecs.IntegrateKern.Pool, audio_api.Audio.Sim(ab3) } {
+			for t in 1..=ticks_run {
+				pong_sim.step_tick(mut w_pool, input_log.frame_for_tick(t), 1.0f32 / 60.0f32, t)
+			}
+		}
+	}
+
+	assert(w_serial == w_det)
+	assert(w_serial == w_pool)
+
+	// Verify TUI rendering over the 2D RenderWorld
+	let tui = pong_sim.render_tui(w_serial, 48u32, 16u32, false)
+	assert(tui.contains("BLOODY PONG"))
+	assert(tui.contains("P1 5 - 0 P2"))
+
+	// Verify editor attach + component edit + undo/redo + scene save on Pong world
+	let ed = editor.EditorController.new()
+	let ball_e = w_serial.balls.entities[0]
+	ed.selected = .Some(ball_e)
+	let orig_x = w_serial.balls.x[0]
+	assert(editor.edit_component(mut ed, mut w_serial, 0u64, ball_e, "{\"x\":3.5,\"y\":1.0,\"vx\":0.0,\"vy\":0.0,\"radius\":0.35}", 9999u64))
+	assert(w_serial.balls.x[0] == 3.5f32)
+	assert(editor.undo(mut ed, mut w_serial, 10000u64))
+	assert(w_serial.balls.x[0] == orig_x)
+}

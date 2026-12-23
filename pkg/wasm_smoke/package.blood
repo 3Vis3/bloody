@@ -1,0 +1,11 @@
+Package {
+	name: "wasm_smoke"
+	deps: [
+		Dep { name: "ecs" }
+	]
+	ffi: .Some {
+		value: Ffi {
+			symbols: ["tick_add"]
+		}
+	}
+}

@@ -1,0 +1,145 @@
+namespace swarm2d;
+
+// 2D Particle/Boids Swarm Benchmark Game:
+// Stress-tests `@derive(ecs.Columns)` with thousands of entities, parallel `ecs.IntegrateKern.Pool`
+// matching `Serial` bit-for-bit, `@budget(max_heap_allocs: 0)` serial ticks, and 2D Vulkan rendering.
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct swarm2d.Agent2D {
+	pub x: f32
+	pub y: f32
+	pub vx: f32
+	pub vy: f32
+	pub hue: f32
+}
+
+@derive(ecs.World)
+pub struct swarm2d.World {
+	pub entities: ecs.Entities
+	pub agents: swarm2d.Agent2D.Columns
+}
+
+pub fn swarm2d.new_world(count: u64, seed: u64) -> swarm2d.World {
+	let w = swarm2d.World {
+		entities: ecs.Entities.new(),
+		agents: swarm2d.Agent2D.Columns.with_capacity(count),
+	}
+	let rng = spatial.SeededRng.new(seed)
+	for i in 0..count {
+		let e = w.entities.spawn()
+		let ang = rng.range_f32(0.0f32, std.f32.TAU)
+		let rad = rng.range_f32(0.05f32, 0.85f32)
+		let spd = rng.range_f32(0.15f32, 0.55f32)
+		w.agents.insert(
+			e,
+			swarm2d.Agent2D {
+				x: std.f32.cos(ang) * rad,
+				y: std.f32.sin(ang) * rad,
+				vx: -std.f32.sin(ang) * spd,
+				vy: std.f32.cos(ang) * spd,
+				hue: (i % 360u64).to_f32() / 360.0f32,
+			},
+			0u64,
+		)
+	}
+	w
+}
+
+@budget(max_heap_allocs: 0)
+pub fn swarm2d.step_zero_alloc(mut agents: swarm2d.Agent2D.Columns, dt: f32, tick: u64) needs { ecs.IntegrateKern } {
+	let n = agents.x.len()
+	if n == 0u64 { return () }
+	let vx = agents.vx.view_of()
+	let vy = agents.vy.view_of()
+	ecs.IntegrateKern.integrate_f32(mut agents.x.items.slice_mut(0u64, n), vx, dt)
+	ecs.IntegrateKern.integrate_f32(mut agents.y.items.slice_mut(0u64, n), vy, dt)
+	for i in 0..n {
+		if agents.x[i] > 0.94f32 || agents.x[i] < -0.94f32 {
+			agents.vx[i] = -agents.vx[i]
+			agents.x[i] = std.f32.clamp(agents.x[i], -0.94f32, 0.94f32)
+		}
+		if agents.y[i] > 0.92f32 || agents.y[i] < -0.92f32 {
+			agents.vy[i] = -agents.vy[i]
+			agents.y[i] = std.f32.clamp(agents.y[i], -0.92f32, 0.92f32)
+		}
+	}
+	agents.mark_changed(tick)
+}
+
+pub fn swarm2d.extract_2d(w: swarm2d.World, max_quads: u64) -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.03f32, g: 0.03f32, b: 0.07f32, a: 1.0f32 }
+	let n = if w.agents.len() < max_quads { w.agents.len() } else { max_quads }
+	for i in 0..n {
+		let h = w.agents.hue[i]
+		let col = if h < 0.33f32 {
+			render.Color.rgb(0.18f32, 0.88f32, 0.96f32)
+		} else if h < 0.66f32 {
+			render.Color.rgb(0.98f32, 0.34f32, 0.64f32)
+		} else {
+			render.Color.rgb(1.0f32, 0.86f32, 0.24f32)
+		}
+		rw.push_quad(render.Quad2D {
+			cx: w.agents.x[i],
+			cy: w.agents.y[i],
+			half_w: 0.008f32,
+			half_h: 0.012f32,
+			color: col,
+		})
+	}
+	rw
+}
+
+pub fn swarm2d.main() -> u8 {
+	provide { std.sys.Host } {
+		provide { gpu_native.NativeShim } {
+			let args = std.os.args()
+			let out_path = if args.len() > 0u64 { args[0] } else { "/tmp/swarm2d.png" }
+			let w = swarm2d.new_world(2000u64, 1337u64)
+			provide { std.tasks.PoolTasks } {
+				provide { ecs.IntegrateKern.Pool } {
+					for t in 1..=60u64 {
+						swarm2d.step_zero_alloc(mut w.agents, 1.0f32 / 60.0f32, t)
+					}
+				}
+			}
+			let ok = try {
+				let dev = gpu_native.device_init(false)?
+				defer gpu_native.device_shutdown(dev)
+				provide { gpu_native.Gpu.Native(dev) } {
+					let rw = swarm2d.extract_2d(w, 2000u64)
+					let px = render.render_2d_offscreen(rw, 640u32, 360u32)?
+					let png = render.encode_png_rgba8(640u32, 360u32, px.view_of())
+					std.sys.Fs.write(out_path, png)?
+					std.sys.Stdio.write_out("rendered swarm2d -> ${out_path} (agents=${w.agents.len()}, wgpu_errors=${gpu_native.device_error_count(dev)})\n")?
+				}
+				true
+			} catch {
+				gpu_api.Error.InvalidHandle => false,
+				gpu_api.Error.BadState => false,
+				gpu_api.Error.SwapchainOutdated => false,
+				gpu_api.Error.DeviceError(_) => false,
+				std.sys.IoError { .. } => false,
+			}
+			if ok { 0u8 } else { 1u8 }
+		}
+	}
+}
+
+test "swarm2d 10000 agents zero-alloc serial matches parallel PoolTasks bit-identically" {
+	let w_s = swarm2d.new_world(10000u64, 77u64)
+	let w_p = w_s.clone()
+	provide { ecs.IntegrateKern.Serial } {
+		for t in 1..=10u64 {
+			swarm2d.step_zero_alloc(mut w_s.agents, 0.016f32, t)
+		}
+	}
+	provide { std.tasks.PoolTasks } {
+		provide { ecs.IntegrateKern.Pool } {
+			for t in 1..=10u64 {
+				swarm2d.step_zero_alloc(mut w_p.agents, 0.016f32, t)
+			}
+		}
+	}
+	assert(w_s == w_p)
+}

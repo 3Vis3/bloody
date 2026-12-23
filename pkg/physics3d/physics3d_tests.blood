@@ -1,0 +1,273 @@
+namespace physics3d;
+
+test "BvhTree3D over 200 boxes supports nearest raycast with normal, sphere_cast, and frustum culling" {
+	let es = ecs.Entities.new()
+	let entries = Vec.with_capacity<spatial.BvhEntry3D>(200u64)
+	let box_entities = Vec.with_capacity<ecs.Entity>(200u64)
+
+	// Place 200 1x1x1 boxes on a 10x4x5 3D lattice spaced 4 units apart.
+	for idx in 0..200u64 {
+		let e = es.spawn()
+		box_entities.push(e)
+		let gx = (idx % 10u64).to_f64()
+		let gy = ((idx / 10u64) % 4u64).to_f64()
+		let gz = (idx / 40u64).to_f64()
+		let center = spatial.WorldPos.new(gx * 4.0, gy * 4.0, gz * 4.0)
+		entries.push(spatial.BvhEntry3D {
+			entity: e,
+			bounds: spatial.Aabb3D.from_center(center, 0.5, 0.5, 0.5),
+		})
+	}
+
+	let bvh = physics3d.BvhTree3D.build(entries.view_of())
+	assert(bvh.len() == 200u64)
+	// Real hierarchical tree has many internal + leaf nodes, not a single flat node.
+	assert(bvh.node_count() > 100u64)
+
+	// AABB query around origin hits only box 0 at (0, 0, 0).
+	let near = bvh.query_aabb(spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, 0.0), 1.5, 1.5, 1.5))
+	assert(near.len() == 1u64 && near[0] == box_entities[0])
+
+	// Raycast along +X through row y=4, z=8 (gy=1, gz=2 -> idx = 2*40 + 1*10 + 0 = 90 at x=0, 91 at x=4, ...).
+	let origin = spatial.WorldPos.new(-5.0, 4.0, 8.0)
+	let .Some(hit) = bvh.raycast(origin, spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), 100.0) else {
+		assert(false)
+		return ()
+	}
+	assert(hit.entity == box_entities[90])
+	assert(std.f64.abs(hit.dist - 4.5) < 1e-6)
+	assert(std.f64.abs(hit.hit_pos.x - (-0.5)) < 1e-6)
+	assert(hit.normal.x == -1.0f32 && hit.normal.y == 0.0f32 && hit.normal.z == 0.0f32)
+
+	// Sphere cast slightly offset in Y (y = 4.75, misses thin ray to box 90 whose top is y = 4.5, but radius 0.5 hits it!).
+	let sc_origin = spatial.WorldPos.new(-5.0, 4.75, 8.0)
+	assert(bvh.raycast(sc_origin, spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), 100.0).is_none())
+	let .Some(shit) = bvh.sphere_cast(sc_origin, spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.5, 100.0) else {
+		assert(false)
+		return ()
+	}
+	assert(shit.entity == box_entities[90])
+	assert(shit.dist > 4.0 && shit.dist < 5.0)
+	assert(shit.normal.x < 0.0f32 && shit.normal.y > 0.0f32)
+
+	// Frustum query with 6 planes forming box x in [-1, 9], y in [-1, 5], z in [-1, 5]:
+	// gx in {0, 1, 2} (0, 4, 8) = 3; gy in {0, 1} (0, 4) = 2; gz in {0, 1} (0, 4) = 2 -> 12 boxes.
+	let planes: Vec<physics3d.Plane3D> = [
+		physics3d.Plane3D.new(1.0, 0.0, 0.0, 1.0),
+		physics3d.Plane3D.new(-1.0, 0.0, 0.0, 9.0),
+		physics3d.Plane3D.new(0.0, 1.0, 0.0, 1.0),
+		physics3d.Plane3D.new(0.0, -1.0, 0.0, 5.0),
+		physics3d.Plane3D.new(0.0, 0.0, 1.0, 1.0),
+		physics3d.Plane3D.new(0.0, 0.0, -1.0, 5.0),
+	]
+	let vis = bvh.query_frustum(planes.view_of())
+	assert(vis.len() == 12u64)
+}
+
+test "move_and_slide_3d proves floor landing, wall sliding, slope clamping, and automatic stair step-up" {
+	let es = ecs.Entities.new()
+	let cols = physics3d.Body3D.Columns.new()
+
+	// Ground slab: top at y = 0.0, x in [-20, 20], z in [-20, 20]
+	let e_floor = es.spawn()
+	cols.insert(e_floor, physics3d.Body3D {
+		px: 0.0, py: -0.5, pz: 0.0,
+		half_x: 20.0f32, half_y: 0.5f32, half_z: 20.0f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 0.0f32, is_static: true,
+	}, 0u64)
+
+	// Tall vertical wall at x = 3.0 (min_x = 2.5, max_x = 3.5, y in [0, 4], z in [-10, 10])
+	let e_wall = es.spawn()
+	cols.insert(e_wall, physics3d.Body3D {
+		px: 3.0, py: 2.0, pz: 0.0,
+		half_x: 0.5f32, half_y: 2.0f32, half_z: 10.0f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 0.0f32, is_static: true,
+	}, 0u64)
+
+	// Low stair step at z = 4.0 (z in [3.0, 6.0], y in [0.0, 0.25], x in [-4, 2])
+	let e_stair = es.spawn()
+	cols.insert(e_stair, physics3d.Body3D {
+		px: -1.0, py: 0.125, pz: 4.5,
+		half_x: 3.0f32, half_y: 0.125f32, half_z: 1.5f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 0.0f32, is_static: true,
+	}, 0u64)
+
+	// Steep spherical boulder obstacle at (-5, 0.5, 0) with radius 1.0 to test steep-slope clamping
+	let e_steep = es.spawn()
+	cols.insert(e_steep, physics3d.Body3D {
+		px: -5.0, py: 0.5, pz: 0.0,
+		radius: 1.0f32,
+		shape: physics3d.SHAPE_SPHERE, inv_mass: 0.0f32, is_static: true,
+	}, 0u64)
+
+	// Layer-filtered ghost wall on layer 2 at x = 1.0 (character mask_bits = 1 should pass right through it!)
+	let e_ghost = es.spawn()
+	cols.insert(e_ghost, physics3d.Body3D {
+		px: 1.0, py: 2.0, pz: 0.0,
+		half_x: 0.2f32, half_y: 2.0f32, half_z: 10.0f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 0.0f32, is_static: true,
+		layer_bits: 2u32, mask_bits: 2u32,
+	}, 0u64)
+
+	let bvh = physics3d.build_body_bvh(cols)
+
+	// 1. Floor landing: capsule (radius 0.4, half_height 0.5 -> bottom at py - 0.9) falls from py = 1.2
+	let ch = physics3d.Character3D {
+		px: 0.0, py: 1.2, pz: 0.0,
+		vx: 0.0f32, vy: -5.0f32, vz: 0.0f32,
+		radius: 0.4f32, half_height: 0.5f32,
+		step_height: 0.35f32, max_slope_cos: 0.70710678f32,
+		layer_bits: 1u32, mask_bits: 1u32,
+	}
+	let _ = physics3d.move_and_slide_3d(mut ch, cols, bvh, 0.1f32, 4u64)
+	assert(ch.on_floor)
+	assert(ch.floor_ny > 0.99f32)
+	assert(std.f64.abs(ch.py - 0.9) < 0.01)
+
+	// 2. Wall sliding + layer filtering: walk diagonally toward x=+3 wall with +Z velocity (passes ghost wall at x=1)
+	ch.px = 0.5
+	ch.py = 0.901
+	ch.pz = 0.0
+	ch.vx = 10.0f32
+	ch.vy = 0.0f32
+	ch.vz = 5.0f32
+	let _ = physics3d.move_and_slide_3d(mut ch, cols, bvh, 0.5f32, 4u64)
+	assert(ch.on_wall)
+	// Stopped near wall face x = 2.5 - radius(0.4) = 2.1, while sliding smoothly along +Z!
+	assert(ch.px > 1.9 && ch.px < 2.15)
+	assert(ch.pz > 2.0)
+
+	// 3. Automatic stair step-up: walk along +Z from z = 2.2 onto 0.25m high stair at z = 3.0
+	ch.px = -1.0
+	ch.py = 0.901
+	ch.pz = 2.2
+	ch.vx = 0.0f32
+	ch.vy = 0.0f32
+	ch.vz = 6.0f32
+	let step_hits = physics3d.move_and_slide_3d(mut ch, cols, bvh, 0.25f32, 4u64)
+	assert(ch.on_floor)
+	// Character stepped up onto top of stair (y = 0.25 + 0.9 = 1.15) and advanced past z = 3.0!
+	assert(ch.pz > 3.1)
+	assert(ch.py > 1.12 && ch.py < 1.18)
+	let saw_step = false
+	for i in 0..step_hits.len() {
+		if step_hits[i].stepped_up { saw_step = true }
+	}
+	assert(saw_step)
+
+	// 4. Steep slope clamping: push horizontally into sphere boulder at (-5, 0.5, 0) where contact normal has 0 < ny < max_slope_cos
+	ch.px = -3.4
+	ch.py = 0.95
+	ch.pz = 0.2
+	ch.vx = -4.0f32
+	ch.vy = 0.0f32
+	ch.vz = 0.0f32
+	let start_y = ch.py
+	let _ = physics3d.move_and_slide_3d(mut ch, cols, bvh, 0.2f32, 4u64)
+	assert(ch.on_wall)
+	assert(!ch.on_floor)
+	// Clamped: character slides around in +Z rather than climbing steeply up the boulder!
+	assert(ch.py <= start_y + 0.02)
+	assert(ch.pz > 0.2)
+}
+
+priv fn make_sim_bodies_3d(count: u64) -> physics3d.Body3D.Columns {
+	let es = ecs.Entities.new()
+	let cols = physics3d.Body3D.Columns.with_capacity(count)
+	let rng = spatial.SeededRng.new(1337u64)
+	for i in 0..count {
+		let e = es.spawn()
+		let sh = (i % 3u64).to_u32()
+		cols.insert(e, physics3d.Body3D {
+			px: rng.range_f32(-6.0f32, 6.0f32).to_f64(),
+			py: rng.range_f32(1.0f32, 10.0f32).to_f64(),
+			pz: rng.range_f32(-6.0f32, 6.0f32).to_f64(),
+			vx: rng.range_f32(-2.0f32, 2.0f32),
+			vy: rng.range_f32(-1.0f32, 1.0f32),
+			vz: rng.range_f32(-2.0f32, 2.0f32),
+			radius: 0.45f32,
+			half_x: 0.45f32,
+			half_y: 0.45f32,
+			half_z: 0.45f32,
+			shape: sh,
+			inv_mass: 1.0f32,
+			restitution: 0.35f32,
+			friction: 0.4f32,
+			gravity_scale: 1.0f32,
+			layer_bits: 1u32,
+			mask_bits: 1u32,
+			is_trigger: false,
+			is_static: false,
+		}, 0u64)
+	}
+	cols
+}
+
+test "Integrate3DKern Serial vs Pool bit-identical over 120 bodies x 60 ticks, plus layer mask and trigger sensors" {
+	let a = make_sim_bodies_3d(120u64)
+	let b = a.clone()
+	let dt = 1.0f32 / 60.0f32
+
+	provide { physics3d.Integrate3DKern.Serial } {
+		for t in 1..=60u64 {
+			physics3d.integrate_bodies_3d(mut a, 0.0f32, -9.81f32, 0.0f32, dt, t)
+			let _ = physics3d.resolve_contacts_3d(mut a, t)
+		}
+	}
+
+	provide { std.tasks.PoolTasks } {
+		provide { physics3d.Integrate3DKern.Pool } {
+			for t in 1..=60u64 {
+				physics3d.integrate_bodies_3d(mut b, 0.0f32, -9.81f32, 0.0f32, dt, t)
+				let _ = physics3d.resolve_contacts_3d(mut b, t)
+			}
+		}
+	}
+	assert(a == b)
+
+	// Layer-mask filtering and trigger sensor behavior (no impulse on triggers!)
+	let es = ecs.Entities.new()
+	let cols = physics3d.Body3D.Columns.new()
+	let e_dyn = es.spawn()
+	let e_trig = es.spawn()
+	let e_other_layer = es.spawn()
+	let e_solid = es.spawn()
+
+	// Dynamic sphere moving +X overlapping a trigger box and a non-matching-layer box.
+	cols.insert(e_dyn, physics3d.Body3D {
+		px: 0.0, py: 0.0, pz: 0.0, vx: 5.0f32, vy: 0.0f32, vz: 0.0f32,
+		radius: 0.5f32, shape: physics3d.SHAPE_SPHERE, inv_mass: 1.0f32,
+		layer_bits: 1u32, mask_bits: 1u32,
+	}, 0u64)
+	cols.insert(e_trig, physics3d.Body3D {
+		px: 0.2, py: 0.0, pz: 0.0,
+		half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 0.0f32, is_static: true, is_trigger: true,
+		layer_bits: 1u32, mask_bits: 1u32,
+	}, 0u64)
+	cols.insert(e_other_layer, physics3d.Body3D {
+		px: 0.1, py: 0.0, pz: 0.0,
+		half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 0.0f32, is_static: true, is_trigger: false,
+		layer_bits: 4u32, mask_bits: 4u32,
+	}, 0u64)
+
+	let c_trig = physics3d.resolve_contacts_3d(mut cols, 1u64)
+	assert(c_trig.len() == 1u64)
+	assert(c_trig[0].is_trigger)
+	assert((c_trig[0].a == e_dyn && c_trig[0].b == e_trig) || (c_trig[0].a == e_trig && c_trig[0].b == e_dyn))
+	// Trigger did not alter position or velocity of e_dyn, and layer-4 body was ignored!
+	assert(cols.px[0] == 0.0 && cols.vx[0] == 5.0f32)
+
+	// Now add a solid layer-1 body overlapping e_dyn and verify impulse + separation happen.
+	cols.insert(e_solid, physics3d.Body3D {
+		px: 0.7, py: 0.0, pz: 0.0,
+		half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+		shape: physics3d.SHAPE_BOX, inv_mass: 0.0f32, restitution: 0.5f32, is_static: true,
+		layer_bits: 1u32, mask_bits: 1u32,
+	}, 1u64)
+	let c_solid = physics3d.resolve_contacts_3d(mut cols, 2u64)
+	assert(c_solid.len() == 2u64)
+	assert(cols.px[0] < 0.0)
+	assert(cols.vx[0] < 0.0f32)
+}

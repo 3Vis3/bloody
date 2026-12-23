@@ -1,0 +1,64 @@
+namespace platform_wasm;
+
+pub extern service WasmBridgeC {
+	fn slot_get() -> u64 = "bloody_wasm_slot_get"
+	fn slot_set(v: u64) = "bloody_wasm_slot_set"
+	fn slice_ptr(bytes: [u8]) -> u32 = "bloody_wasm_slice_ptr"
+}
+
+pub fn platform_wasm.slot_get() -> u64 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.slot_get()
+}
+
+pub fn platform_wasm.slot_set(v: u64) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.slot_set(v)
+}
+
+pub fn platform_wasm.slice_ptr(bytes: [u8]) -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.slice_ptr(bytes)
+}
+
+pub fn platform_wasm.gpu_cmd_ptr(gpu_box: u64) -> u32 needs { platform_wasm.WasmBridgeC } {
+	let view_copy = std.hot.with_box<gpu_api.WasmGpuState, u32>(gpu_box) { st =>
+		platform_wasm.WasmBridgeC.slice_ptr(st.cmd_buf.view_of())
+	}
+	view_copy
+}
+
+pub fn platform_wasm.gpu_cmd_len(gpu_box: u64) -> u32 {
+	gpu_api.wasm_state_cmd_len(gpu_box)
+}
+
+test "platform_wasm slot and command buffer bridge" {
+	provide { platform_wasm.WasmBridgeC } {
+		let gbox = gpu_api.wasm_state_new()
+		platform_wasm.slot_set(gbox)
+		assert(platform_wasm.slot_get() == gbox)
+		gpu_api.wasm_state_begin_frame(gbox)
+		provide { gpu_api.Gpu.Wasm(gbox) } {
+			let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 32u32,
+				height: 32u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move tex)
+			let enc = gpu_api.Gpu.begin_encoder()
+			let pass = gpu_api.Gpu.begin_render(
+				move enc,
+				gpu_api.RenderPassDesc {
+					color: tex.target(),
+					clear: gpu_api.ClearColor { r: 0.1f32, g: 0.2f32, b: 0.3f32, a: 1.0f32 },
+				},
+			)
+			gpu_api.Gpu.draw(mut pass, 6u32, 1u32, 0u32, 0u32)
+			let enc2 = gpu_api.Gpu.end_render(move pass)
+			let cmd = gpu_api.Gpu.finish(move enc2)
+			let fence = gpu_api.Gpu.submit(move cmd)?
+			gpu_api.Gpu.release_fence(move fence)
+		}
+		assert(platform_wasm.gpu_cmd_len(gbox) > 0u32)
+		assert(platform_wasm.gpu_cmd_ptr(gbox) != 0u32)
+		gpu_api.wasm_state_drop(gbox)
+	}
+}

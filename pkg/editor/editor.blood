@@ -1,0 +1,433 @@
+namespace editor;
+
+/// Gizmo manipulation mode for the per-game editor built on `pkg/agent` transactions.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum editor.GizmoMode {
+	Select
+	Translate
+	Scale
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct editor.InspectorField {
+	pub table_idx: u64
+	pub table_name: str
+	pub json_value: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct editor.HierarchyRow {
+	pub entity: ecs.Entity
+	pub mask: ecs.Mask
+	pub table_count: u64
+}
+
+/// Per-game visual editor controller operating over any `W: ecs.Reflect` world.
+/// Every mutation executes as a `pkg/agent` transaction with full undo/redo and clean text scene diffs.
+pub struct editor.EditorController {
+	pub session: agent.AgentSession
+	pub selected: Option<ecs.Entity>
+	pub gizmo: editor.GizmoMode
+	pub viewport_width: u32
+	pub viewport_height: u32
+}
+
+pub fn editor.EditorController.new() -> editor.EditorController {
+	editor.EditorController {
+		session: agent.AgentSession.new(),
+		selected: .None,
+		gizmo: .Translate,
+		viewport_width: 640u32,
+		viewport_height: 360u32,
+	}
+}
+
+pub fn editor.list_hierarchy<W: ecs.Reflect>(w: W) -> Vec<editor.HierarchyRow> {
+	let ents = ecs.Reflect.live_entities(w)
+	let tcount = ecs.Reflect.table_count(w)
+	let out: Vec<editor.HierarchyRow> = []
+	for i in 0..ents.len() {
+		let e = ents[i]
+		let mask = ecs.Reflect.entity_mask(w, e)
+		let count: u64 = 0u64
+		for t in 0..tcount {
+			if mask.has(t) { count += 1u64 }
+		}
+		out.push(editor.HierarchyRow { entity: e, mask: mask, table_count: count })
+	}
+	out
+}
+
+pub fn editor.inspect_entity<W: ecs.Reflect>(w: W, e: ecs.Entity) -> Vec<editor.InspectorField> {
+	let out: Vec<editor.InspectorField> = []
+	let n = ecs.Reflect.table_count(w)
+	for i in 0..n {
+		if ecs.Reflect.get_json(w, i, e) is .Some(val) {
+			let tname = match ecs.Reflect.table_info(w, i) {
+				.Some(ti) => ti.name,
+				.None => "table_${i}",
+			}
+			out.push(editor.InspectorField { table_idx: i, table_name: tname, json_value: val })
+		}
+	}
+	out
+}
+
+pub fn editor.spawn_and_select<W: ecs.Reflect>(mut ed: editor.EditorController, mut w: W, tick: u64) -> Option<ecs.Entity> {
+	let res = agent.apply_transaction(mut ed.session, mut w, agent.Transaction.Spawn, tick)
+	if res.spawned is .Some(e) {
+		ed.selected = .Some(e)
+		.Some(e)
+	} else {
+		.None
+	}
+}
+
+pub fn editor.edit_component<W: ecs.Reflect>(
+	mut ed: editor.EditorController,
+	mut w: W,
+	table_idx: u64,
+	e: ecs.Entity,
+	new_json: str,
+	tick: u64,
+) -> bool {
+	let res = agent.apply_transaction(
+		mut ed.session,
+		mut w,
+		agent.Transaction.SetComponent { table_idx: table_idx, entity: e, json: new_json.clone() },
+		tick,
+	)
+	res.ok
+}
+
+/// Edits a component row by its declared world field name (immune to struct field reordering).
+pub fn editor.edit_component_by_name<W: ecs.Reflect>(
+	mut ed: editor.EditorController,
+	mut w: W,
+	table_name: str,
+	e: ecs.Entity,
+	new_json: str,
+	tick: u64,
+) -> bool {
+	editor.edit_component_by_name_result(mut ed, mut w, table_name, e, new_json, tick).ok
+}
+
+/// Same as `edit_component_by_name`, returning the full `agent.TxResult` diagnostic message on error.
+pub fn editor.edit_component_by_name_result<W: ecs.Reflect>(
+	mut ed: editor.EditorController,
+	mut w: W,
+	table_name: str,
+	e: ecs.Entity,
+	new_json: str,
+	tick: u64,
+) -> agent.TxResult {
+	agent.apply_transaction(
+		mut ed.session,
+		mut w,
+		agent.Transaction.SetComponentByName { table_name: table_name.clone(), entity: e, json: new_json.clone() },
+		tick,
+	)
+}
+
+/// Attaches a `(subject, object)` relation edge by table name through the undoable transaction log.
+pub fn editor.attach_relation<W: ecs.Reflect>(
+	mut ed: editor.EditorController,
+	mut w: W,
+	relation_table_name: str,
+	subject: ecs.Entity,
+	object: ecs.Entity,
+	tick: u64,
+) -> bool {
+	let obj_json = std.json.encode(object)
+	editor.edit_component_by_name(mut ed, mut w, relation_table_name, subject, obj_json, tick)
+}
+
+pub fn editor.despawn_selected<W: ecs.Reflect>(mut ed: editor.EditorController, mut w: W, tick: u64) -> bool {
+	let .Some(e) = ed.selected else { return false }
+	let res = agent.apply_transaction(mut ed.session, mut w, agent.Transaction.Despawn { entity: e }, tick)
+	if res.ok {
+		ed.selected = .None
+	}
+	res.ok
+}
+
+pub fn editor.undo<W: ecs.Reflect>(mut ed: editor.EditorController, mut w: W, tick: u64) -> bool {
+	agent.undo(mut ed.session, mut w, tick)
+}
+
+pub fn editor.redo<W: ecs.Reflect>(mut ed: editor.EditorController, mut w: W, tick: u64) -> bool {
+	agent.redo(mut ed.session, mut w, tick)
+}
+
+pub fn editor.export_scene<W: ecs.Reflect>(name: str, w: W) -> str {
+	assets.save_scene_json(name, w)
+}
+
+pub fn editor.import_scene<W: ecs.Reflect>(mut ed: editor.EditorController, mut w: W, scene_json: str, tick: u64) -> bool {
+	agent.apply_transaction(mut ed.session, mut w, agent.Transaction.LoadScene { scene_json: scene_json.clone() }, tick).ok
+}
+
+/// Renders a textual editor dashboard (hierarchy + inspector + TUI viewport preview) for terminal/agent workflows.
+pub fn editor.render_dashboard_text<W: ecs.Reflect>(ed: editor.EditorController, w: W, rw: render.RenderWorld) -> str {
+	let out = std.bytes.Bytes.new()
+	let schema = ecs.Reflect.world_schema(w)
+	out.push_str("=== BLOODY EDITOR: ${schema.name} (tx=${ed.session.tx_count}, undo=${ed.session.undo_stack.len()}, redo=${ed.session.redo_stack.len()}) ===\n")
+	let rows = editor.list_hierarchy(w)
+	out.push_str("Hierarchy (${rows.len()} entities):\n")
+	for i in 0..rows.len() {
+		let r = rows[i]
+		let mark = if ed.selected == .Some(r.entity) { "*" } else { " " }
+		out.push_str(" ${mark} e(${r.entity.index}:${r.entity.gen}) components=${r.table_count}\n")
+	}
+	if ed.selected is .Some(sel) {
+		let fields = editor.inspect_entity(w, sel)
+		out.push_str("Inspector e(${sel.index}:${sel.gen}):\n")
+		for i in 0..fields.len() {
+			out.push_str("  ${fields[i].table_name}: ${fields[i].json_value}\n")
+		}
+	}
+	out.push_str(render.render_tui_from_2d(rw, 48u32, 14u32, false))
+	try { out.to_str()? } catch { std.Malformed { .. } => "<editor-render-error>" }
+}
+
+priv fn gizmo_label(g: editor.GizmoMode) -> str {
+	match g {
+		.Select => "SELECT",
+		.Translate => "TRANSLATE",
+		.Scale => "SCALE",
+	}
+}
+
+priv fn truncate_ascii(s: str, max_len: u64) -> str {
+	if s.len() <= max_len { return s.clone() }
+	let cut = s.floor_char_boundary(max_len)
+	s[0u64..cut].clone()
+}
+
+/// Builds a full graphical GPU editor `RenderWorld` (top toolbar, left hierarchy panel,
+/// center live embedded viewport, bottom console bar, right component inspector) renderable
+/// directly to a live window swapchain (`render_2d_to_surface`) or offscreen PNG (`render_2d_offscreen`).
+pub fn editor.build_gui_render_world<W: ecs.Reflect>(
+	ed: editor.EditorController,
+	w: W,
+	game_rw: render.RenderWorld,
+) -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.06f32, g: 0.07f32, b: 0.10f32, a: 1.0f32 }
+
+	let bg_panel = render.Color.rgb(0.10f32, 0.12f32, 0.17f32)
+	let bg_header = render.Color.rgb(0.14f32, 0.17f32, 0.24f32)
+	let border_col = render.Color.rgb(0.24f32, 0.30f32, 0.42f32)
+	let accent = render.Color.rgb(0.98f32, 0.72f32, 0.24f32)
+	let text_hi = render.Color.rgb(0.95f32, 0.96f32, 0.99f32)
+	let text_dim = render.Color.rgb(0.65f32, 0.72f32, 0.84f32)
+
+	let schema = ecs.Reflect.world_schema(w)
+	let rows = editor.list_hierarchy(w)
+
+	// 1. Top Toolbar (y = 0.85..1.00)
+	rw.push_panel_2d(-1.00f32, 0.85f32, 2.00f32, 0.15f32, bg_header, border_col, 0.008f32)
+	rw.push_text_2d(-0.97f32, 0.955f32, 0.022f32, 0.048f32, "BLOODY EDITOR  WORLD:${truncate_ascii(schema.name, 16u64)}", accent)
+	rw.push_text_2d(0.05f32, 0.955f32, 0.019f32, 0.042f32, "ENT:${rows.len()} TX:${ed.session.tx_count} UNDO:${ed.session.undo_stack.len()} GIZMO:${gizmo_label(ed.gizmo)}", text_hi)
+
+	// Toolbar action buttons: SPAWN, UNDO, REDO
+	rw.push_panel_2d(-0.97f32, 0.862f32, 0.18f32, 0.045f32, render.Color.rgb(0.18f32, 0.38f32, 0.28f32), accent, 0.004f32)
+	rw.push_text_2d(-0.95f32, 0.896f32, 0.018f32, 0.034f32, "[+SPAWN]", text_hi)
+	rw.push_panel_2d(-0.77f32, 0.862f32, 0.16f32, 0.045f32, render.Color.rgb(0.24f32, 0.28f32, 0.40f32), border_col, 0.004f32)
+	rw.push_text_2d(-0.75f32, 0.896f32, 0.018f32, 0.034f32, "[UNDO]", text_hi)
+	rw.push_panel_2d(-0.59f32, 0.862f32, 0.16f32, 0.045f32, render.Color.rgb(0.24f32, 0.28f32, 0.40f32), border_col, 0.004f32)
+	rw.push_text_2d(-0.57f32, 0.896f32, 0.018f32, 0.034f32, "[REDO]", text_hi)
+
+	// 2. Left Hierarchy Panel (x = -1.00..-0.54, y = -1.00..0.84)
+	rw.push_panel_2d(-1.00f32, -1.00f32, 0.46f32, 1.84f32, bg_panel, border_col, 0.008f32)
+	rw.push_text_2d(-0.97f32, 0.80f32, 0.020f32, 0.044f32, "HIERARCHY (${rows.len()})", accent)
+	let max_rows = if rows.len() > 22u64 { 22u64 } else { rows.len() }
+	for i in 0..max_rows {
+		let r = rows[i]
+		let ry = 0.72f32 - i.to_f32() * 0.072f32
+		let is_sel = ed.selected == .Some(r.entity)
+		if is_sel {
+			rw.push_panel_2d(-0.985f32, ry - 0.056f32, 0.43f32, 0.066f32, render.Color.rgb(0.24f32, 0.36f32, 0.56f32), accent, 0.004f32)
+		}
+		let prefix = if is_sel { ">" } else { " " }
+		rw.push_text_2d(-0.97f32, ry, 0.017f32, 0.038f32, "${prefix}E(${r.entity.index}:${r.entity.gen}) C:${r.table_count}", if is_sel { text_hi } else { text_dim })
+	}
+
+	// 3. Center Live Embedded Viewport (x = -0.52..0.46, y = -0.76..0.84)
+	let vp_x0 = -0.52f32
+	let vp_y0 = -0.76f32
+	let vp_w = 0.98f32
+	let vp_h = 1.60f32
+	rw.push_panel_2d(vp_x0, vp_y0, vp_w, vp_h, render.Color.rgb(game_rw.clear_color.r, game_rw.clear_color.g, game_rw.clear_color.b), accent, 0.008f32)
+	let inner_x0 = vp_x0 + 0.015f32
+	let inner_y0 = vp_y0 + 0.015f32
+	let inner_w = vp_w - 0.03f32
+	let inner_h = vp_h - 0.08f32
+	let inner_cx = inner_x0 + inner_w * 0.5f32
+	let inner_cy = inner_y0 + inner_h * 0.5f32
+	// Embed live game quads (both axis-aligned and custom 4-corner isometric/sprite quads) into the viewport box
+	rw.custom_textures = game_rw.custom_textures.clone()
+	let sx_vp = inner_w * 0.5f32
+	let sy_vp = inner_h * 0.5f32
+	for i in 0..game_rw.quads_2d.len() {
+		let q = game_rw.quads_2d[i]
+		if q.custom_corners {
+			let n0x = std.f32.clamp(inner_cx + q.px0 * sx_vp, inner_x0, inner_x0 + inner_w)
+			let n0y = std.f32.clamp(inner_cy + q.py0 * sy_vp, inner_y0, inner_y0 + inner_h)
+			let n1x = std.f32.clamp(inner_cx + q.px1 * sx_vp, inner_x0, inner_x0 + inner_w)
+			let n1y = std.f32.clamp(inner_cy + q.py1 * sy_vp, inner_y0, inner_y0 + inner_h)
+			let n2x = std.f32.clamp(inner_cx + q.px2 * sx_vp, inner_x0, inner_x0 + inner_w)
+			let n2y = std.f32.clamp(inner_cy + q.py2 * sy_vp, inner_y0, inner_y0 + inner_h)
+			let n3x = std.f32.clamp(inner_cx + q.px3 * sx_vp, inner_x0, inner_x0 + inner_w)
+			let n3y = std.f32.clamp(inner_cy + q.py3 * sy_vp, inner_y0, inner_y0 + inner_h)
+			rw.quads_2d.push(render.Quad2D {
+				cx: inner_cx + q.cx * sx_vp, cy: inner_cy + q.cy * sy_vp,
+				half_w: 0.0f32, half_h: 0.0f32,
+				color: q.color, shape: q.shape, texture_id: q.texture_id,
+				u0: q.u0, v0: q.v0, u1: q.u1, v1: q.v1,
+				custom_corners: true,
+				px0: n0x, py0: n0y, px1: n1x, py1: n1y, px2: n2x, py2: n2y, px3: n3x, py3: n3y,
+				additive: q.additive,
+			})
+		} else {
+			let ncx = inner_cx + q.cx * sx_vp
+			let ncy = inner_cy + q.cy * sy_vp
+			let nhw = q.half_w * sx_vp
+			let nhh = q.half_h * sy_vp
+			if ncx + nhw >= inner_x0 && ncx - nhw <= inner_x0 + inner_w && ncy + nhh >= inner_y0 && ncy - nhh <= inner_y0 + inner_h {
+				rw.quads_2d.push(render.Quad2D {
+					cx: ncx, cy: ncy, half_w: nhw, half_h: nhh,
+					color: q.color, shape: q.shape, texture_id: q.texture_id,
+					u0: q.u0, v0: q.v0, u1: q.u1, v1: q.v1,
+					additive: q.additive,
+				})
+			}
+		}
+	}
+	rw.push_text_2d(vp_x0 + 0.02f32, 0.822f32, 0.017f32, 0.036f32, "LIVE VIEWPORT  QUADS:${game_rw.quads_2d.len()}  3D:${game_rw.draws_3d.len()}", accent)
+
+	// 4. Bottom Console / Status Bar (x = -0.52..0.46, y = -1.00..-0.78)
+	rw.push_panel_2d(-0.52f32, -1.00f32, 0.98f32, 0.22f32, bg_panel, border_col, 0.008f32)
+	rw.push_text_2d(-0.495f32, -0.81f32, 0.018f32, 0.038f32, "CONSOLE  AGENT RPC + UNDO STACK ACTIVE", accent)
+	let status_line = if !game_rw.hud_lines.is_empty() { truncate_ascii(game_rw.hud_lines[0], 48u64) } else { "READY. CLICK HIERARCHY OR TOOLBAR BUTTONS." }
+	rw.push_text_2d(-0.495f32, -0.89f32, 0.016f32, 0.036f32, status_line, text_dim)
+
+	// 5. Right Component Inspector (x = 0.48..1.00, y = -1.00..0.84)
+	rw.push_panel_2d(0.48f32, -1.00f32, 0.52f32, 1.84f32, bg_panel, border_col, 0.008f32)
+	rw.push_text_2d(0.505f32, 0.80f32, 0.020f32, 0.044f32, "INSPECTOR", accent)
+	if ed.selected is .Some(sel) {
+		rw.push_text_2d(0.505f32, 0.72f32, 0.018f32, 0.038f32, "ENTITY (${sel.index}:${sel.gen})", text_hi)
+		let fields = editor.inspect_entity(w, sel)
+		let iy = 0.62f32
+		for i in 0..fields.len() {
+			if iy < -0.88f32 { break }
+			let f = fields[i]
+			rw.push_panel_2d(0.495f32, iy - 0.30f32, 0.49f32, 0.34f32, bg_header, border_col, 0.004f32)
+			rw.push_text_2d(0.51f32, iy + 0.02f32, 0.017f32, 0.036f32, truncate_ascii(f.table_name, 24u64), accent)
+			let rem_off: u64 = 0u64
+			for line_idx in 0u64..5u64 {
+				if rem_off >= f.json_value.len() { break }
+				let end_raw = rem_off + 28u64
+				let end_off = if end_raw >= f.json_value.len() { f.json_value.len() } else { f.json_value.floor_char_boundary(end_raw) }
+				let seg = f.json_value[rem_off..end_off].clone()
+				rw.push_text_2d(0.51f32, iy - 0.038f32 - line_idx.to_f32() * 0.050f32, 0.015f32, 0.034f32, seg, if line_idx == 0u64 { text_hi } else { text_dim })
+				rem_off = end_off
+			}
+			iy = iy - 0.37f32
+		}
+	} else {
+		rw.push_text_2d(0.505f32, 0.70f32, 0.017f32, 0.036f32, "NO ENTITY SELECTED", text_dim)
+	}
+	rw
+}
+
+/// Processes a pointer click in NDC `[-1, 1]` against the GUI editor's toolbar and hierarchy panel.
+pub fn editor.handle_gui_click<W: ecs.Reflect>(
+	mut ed: editor.EditorController,
+	mut w: W,
+	click_x: f32,
+	click_y: f32,
+	tick: u64,
+) -> str {
+	// Toolbar buttons (y in 0.86..0.91)
+	if click_y >= 0.855f32 && click_y <= 0.915f32 {
+		if click_x >= -0.97f32 && click_x <= -0.79f32 {
+			let _ = editor.spawn_and_select(mut ed, mut w, tick)
+			return "spawn"
+		}
+		if click_x >= -0.77f32 && click_x <= -0.61f32 {
+			let _ = editor.undo(mut ed, mut w, tick)
+			return "undo"
+		}
+		if click_x >= -0.59f32 && click_x <= -0.43f32 {
+			let _ = editor.redo(mut ed, mut w, tick)
+			return "redo"
+		}
+	}
+	// Hierarchy rows (x in -1.0..-0.54)
+	if click_x >= -1.0f32 && click_x <= -0.54f32 && click_y <= 0.74f32 {
+		let rows = editor.list_hierarchy(w)
+		let idx_f = (0.74f32 - click_y) / 0.072f32
+		if idx_f >= 0.0f32 {
+			let idx = idx_f.to_u64()
+			if idx < rows.len() {
+				ed.selected = .Some(rows[idx].entity)
+				return "select"
+			}
+		}
+	}
+	"none"
+}
+
+// ---- Unit tests ----
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct EdPos { pub x: f32, pub y: f32 }
+
+@derive(ecs.World)
+priv struct EdTestWorld {
+	pub entities: ecs.Entities
+	pub positions: ecs.Sparse<EdPos>
+}
+
+test "editor executes all mutations as agent transactions with undo, redo, and text scene diff" {
+	let w = EdTestWorld { entities: ecs.Entities.new(), positions: ecs.Sparse.new<EdPos>() }
+	let ed = editor.EditorController.new()
+
+	let .Some(e) = editor.spawn_and_select(mut ed, mut w, 1u64) else { assert(false); return () }
+	assert(editor.edit_component(mut ed, mut w, 0u64, e, "{\"x\":12.5,\"y\":-3.0}", 2u64))
+	let fields = editor.inspect_entity(w, e)
+	assert(fields.len() == 1u64 && fields[0].table_name == "positions")
+
+	let scene_a = editor.export_scene("level1", w)
+	assert(editor.edit_component(mut ed, mut w, 0u64, e, "{\"x\":99.0,\"y\":4.0}", 3u64))
+	let scene_b = editor.export_scene("level1", w)
+	assert(scene_a != scene_b)
+
+	assert(editor.undo(mut ed, mut w, 4u64))
+	assert(w.positions.get_cloned(e) == .Some(EdPos { x: 12.5f32, y: -3.0f32 }))
+	assert(editor.redo(mut ed, mut w, 5u64))
+	assert(w.positions.get_cloned(e) == .Some(EdPos { x: 99.0f32, y: 4.0f32 }))
+
+	// Restore scene_a cleanly via LoadScene transaction
+	assert(editor.import_scene(mut ed, mut w, scene_a, 6u64))
+	assert(w.positions.get_cloned(e) == .Some(EdPos { x: 12.5f32, y: -3.0f32 }))
+
+	let dash = editor.render_dashboard_text(ed, w, render.RenderWorld.new())
+	assert(dash.contains("BLOODY EDITOR"))
+	assert(dash.contains("positions"))
+
+	// Graphical GPU editor window compositing & pointer click interaction
+	let game_rw = render.RenderWorld.new()
+	game_rw.hud_lines.push("TICK 12  SCORE 400")
+	game_rw.push_circle_2d(0.0f32, 0.0f32, 0.2f32, 0.2f32, render.Color.rgb(0.2f32, 0.9f32, 0.4f32))
+	let gui_rw = editor.build_gui_render_world(ed, w, game_rw)
+	assert(gui_rw.quads_2d.len() > 40u64)
+
+	let action = editor.handle_gui_click(mut ed, mut w, -0.88f32, 0.88f32, 7u64)
+	assert(action == "spawn")
+	assert(editor.list_hierarchy(w).len() == 2u64)
+	let act_undo = editor.handle_gui_click(mut ed, mut w, -0.68f32, 0.88f32, 8u64)
+	assert(act_undo == "undo")
+	assert(editor.list_hierarchy(w).len() == 1u64)
+}

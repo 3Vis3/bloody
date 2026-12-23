@@ -1,0 +1,180 @@
+namespace skybreak_native;
+
+// ---------------------------------------------------------------------------
+// Skybreak Native Runner (Live Vulkan 1280x720 3D Sky + Faceted + HUD Engine)
+// Modes:
+//   play              - Live X11/Wayland/Metal swapchain play + ALSA audio
+//   render-quickbuild - 1280x720 Duskfall Quick-Build Workshop PNG
+//   render-jadecoast  - 1280x720 Jade Coast PNG
+//   render-cindercrown- 1280x720 Cinder Crown Volcano & Sunbird PNG
+//   render-frostbell  - 1280x720 Frostbell Peaks Aurora & Lodges PNG
+//   render-fixtures   - 1280x720 6-Panel Isolated 1:1 Visual Parity Sheet PNG
+//   render-pbr-proof  - 800x450 GGX PBR + Directional Shadows + Multi-Light + ACES HDR PNG
+//   tui               - Framed ASCII/ANSI terminal preview
+// ---------------------------------------------------------------------------
+
+priv fn load_first_ttf(candidates: Vec<str>, pixel_size: u32, outline_px: u32) -> Option<render.FontAtlasData> needs { platform_native.FontShim } {
+	for i in 0..candidates.len() {
+		if platform_native.load_ttf_font_atlas(candidates[i], pixel_size, outline_px) is .Some(data) {
+			return .Some(data)
+		}
+	}
+	.None
+}
+
+priv fn load_skybreak_fonts() -> skybreak_sim.HudFontPack needs { platform_native.FontShim } {
+	let ui_fonts: Vec<str> = [
+		"/usr/share/fonts/rsms-inter-fonts/Inter-Black.ttf",
+		"/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
+		"/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+	]
+	let display_fonts: Vec<str> = [
+		"/usr/share/fonts/rsms-inter-fonts/Inter-BlackItalic.ttf",
+		"/usr/share/fonts/rsms-inter-fonts/Inter-BoldItalic.ttf",
+		"/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Italic.ttf",
+	]
+	skybreak_sim.HudFontPack {
+		ui_data: load_first_ttf(ui_fonts, 44u32, 0u32),
+		display_data: load_first_ttf(display_fonts, 46u32, 2u32),
+	}
+}
+
+pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
+	provide { std.sys.Host } {
+		provide { gpu_native.NativeShim } {
+			provide { platform_native.WindowShim } {
+				provide { platform_native.FontShim } {
+					provide { audio_native.AudioShim } {
+						let args = std.os.args()
+						let cmd = if args.len() > 0u64 { args[0] } else { "render-quickbuild" }
+						let default_out = if cmd == "render-pbr-proof" {
+							"/tmp/bloody-proofs/pbr_shadows_proof.png"
+						} else if cmd == "render-fixtures" {
+							"/tmp/bloody-proofs/skybreak_fixtures.png"
+						} else {
+							"/tmp/bloody-proofs/skybreak_quickbuild.png"
+						}
+						let out_path = if args.len() > 1u64 { args[1] } else { default_out }
+
+						let adev = audio_native.device_init(cmd == "play")
+						defer audio_native.device_shutdown(adev)
+
+						if cmd == "tui" {
+							provide { audio_native.Audio.Native(adev) } {
+								let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+								let rw = skybreak_sim.extract_2d_view(w)
+								let frame = render.render_tui_from_2d(rw, 78u32, 24u32, false)
+								std.sys.Stdio.write_out(frame)?
+							}
+							return 0u8
+						}
+
+						let dev = gpu_native.device_init(false)?
+						defer gpu_native.device_shutdown(dev)
+
+						if cmd == "render-pbr-proof" {
+							provide { gpu_native.Gpu.Native(dev) } {
+								let caps = gpu_api.Gpu.capabilities()
+								let cache = render.GpuCache.init()?
+								defer render.GpuCache.destroy(move cache)
+								let scene = render.build_pbr_showcase_scene()
+								let rgba = render.render_pbr_offscreen(cache, scene, 800u32, 450u32)?
+								let png = render.encode_png_rgba8(800u32, 450u32, rgba.view_of())
+								std.sys.Fs.write(out_path, png)?
+								let errs = gpu_native.device_error_count(dev)
+								std.sys.Stdio.write_out("skybreak_native: mode=render-pbr-proof backend=${caps.backend_name} wgpu_errors=${errs} draws=${scene.draws.len()} lights=${scene.lights.len()} png=${out_path} png_bytes=${png.len()}\n")?
+								if errs == 0u32 { return 0u8 } else { return 1u8 }
+							}
+						}
+
+						let font_pack = load_skybreak_fonts()
+
+						if cmd == "play" {
+							let win = platform_native.open_window(platform_native.WindowConfig {
+								title: "Skybreak - Bloody 3D Engine",
+								width: 1280u32,
+								height: 720u32,
+								headless: false,
+							})
+							defer platform_native.close_window(win)
+							let attached = match win.handle {
+								platform_native.RawWindowHandle.X11 { display, window, width, height } =>
+									gpu_native.attach_surface_x11(dev, display, window, width, height),
+								platform_native.RawWindowHandle.Wayland { display, surface, width, height } =>
+									gpu_native.attach_surface_wayland(dev, display, surface, width, height),
+								platform_native.RawWindowHandle.Metal { layer, width, height } =>
+									gpu_native.attach_surface_metal(dev, layer, width, height),
+								platform_native.RawWindowHandle.Headless { .. } => false,
+							}
+							provide { audio_native.Audio.Native(adev) } {
+								provide { gpu_native.Gpu.Native(dev) } {
+									let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+									if attached {
+										let tick: u64 = 1u64
+										while tick < 36000u64 {
+											let polled = platform_native.poll_input(win, tick)
+											if polled.should_close || polled.frame.is_key_down(input.KEY_ESC) { break }
+											if polled.frame.is_key_down(input.KEY_1) { w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL) }
+											if polled.frame.is_key_down(input.KEY_2) { w = skybreak_sim.new_world(skybreak_sim.ISLAND_JADE_COAST) }
+											if polled.frame.is_key_down(input.KEY_3) { w = skybreak_sim.new_world(skybreak_sim.ISLAND_CINDER_CROWN) }
+											skybreak_sim.step_tick(mut w, polled.frame, skybreak_sim.STEP, tick)
+											let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
+											render.render_sky_scene_to_surface(sc, 1280u32, 720u32)?
+											tick += 1u64
+										}
+										return 0u8
+									}
+									let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
+									let rgba = render.render_sky_scene_offscreen(sc, 1280u32, 720u32)?
+									let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
+									std.sys.Fs.write(out_path, png)?
+									let errs = gpu_native.device_error_count(dev)
+									std.sys.Stdio.write_out("skybreak play (headless fallback): wgpu_errors=${errs} png=${out_path} (${png.len()} bytes)\n")?
+									if errs == 0u32 { return 0u8 } else { return 1u8 }
+								}
+							}
+						}
+
+						provide { audio_native.Audio.Native(adev) } {
+							provide { gpu_native.Gpu.Native(dev) } {
+								let caps = gpu_api.Gpu.capabilities()
+								if cmd == "render-fixtures" {
+									let panels = skybreak_sim.build_fixture_panels_with_fonts(font_pack)
+									let rgba = render.render_sky_grid_offscreen(panels, 3u32, 2u32, 1280u32, 720u32)?
+									let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
+									std.sys.Fs.write(out_path, png)?
+									let errs = gpu_native.device_error_count(dev)
+									std.sys.Stdio.write_out("skybreak_native: mode=render-fixtures backend=${caps.backend_name} wgpu_errors=${errs} panels=${panels.len()} png=${out_path} png_bytes=${png.len()}\n")?
+									if errs == 0u32 { return 0u8 } else { return 1u8 }
+								}
+
+								let isl = if cmd == "render-jadecoast" {
+									skybreak_sim.ISLAND_JADE_COAST
+								} else if cmd == "render-cindercrown" {
+									skybreak_sim.ISLAND_CINDER_CROWN
+								} else if cmd == "render-frostbell" {
+									skybreak_sim.ISLAND_FROSTBELL
+								} else {
+									skybreak_sim.ISLAND_DUSKFALL
+								}
+								let w = skybreak_sim.new_world(isl)
+								let has_ttf = font_pack.ui_data.is_some() && font_pack.display_data.is_some()
+								let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
+								let op_tris = sc.opaque.tri_count()
+								let tr_tris = sc.translucent.tri_count()
+								let ad_tris = sc.additive.tri_count()
+								let hud_q = sc.hud.quads_2d.len()
+								let rgba = render.render_sky_scene_offscreen(sc, 1280u32, 720u32)?
+								let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
+								std.sys.Fs.write(out_path, png)?
+								let errs = gpu_native.device_error_count(dev)
+								std.sys.Stdio.write_out("skybreak_native: mode=${cmd} ttf=${has_ttf} backend=${caps.backend_name} wgpu_errors=${errs} opaque_tris=${op_tris} translucent_tris=${tr_tris} additive_tris=${ad_tris} hud_quads=${hud_q} png=${out_path} png_bytes=${png.len()}\n")?
+								if errs == 0u32 { 0u8 } else { 1u8 }
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

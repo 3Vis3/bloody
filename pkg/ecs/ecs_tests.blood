@@ -1,0 +1,579 @@
+namespace ecs;
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct ecs.TestBall {
+	pub x: f32
+	pub y: f32
+	pub vx: f32
+	pub vy: f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct ecs.TestPaddle {
+	pub side: u8
+	pub y: f32
+	pub speed: f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct ecs.ActorMotion {
+	pub px: f32
+	pub py: f32
+	pub pz: f32
+	pub vx: f32
+	pub vy: f32
+	pub vz: f32
+}
+
+@derive(ecs.World)
+pub struct ecs.TestPongWorld {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=owner")
+	pub balls: ecs.TestBall.Columns
+	pub paddles: ecs.Sparse<ecs.TestPaddle>
+	pub child_of: ecs.Relation<ecs.ChildOf>
+}
+
+@derive(ecs.World)
+pub struct ecs.TestMassWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub actors: ecs.ActorMotion.Columns
+}
+
+priv fn make_test_pong_world() -> ecs.TestPongWorld {
+	ecs.TestPongWorld {
+		entities: ecs.Entities.new(),
+		balls: ecs.TestBall.Columns.new(),
+		paddles: ecs.Sparse.new<ecs.TestPaddle>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+	}
+}
+
+test "canonical float eq normalizes NaN and signed zero" {
+	let nan = 0.0f32 / 0.0f32
+	let a = ecs.TestPaddle { side: 1u8, y: nan, speed: -0.0f32 }
+	let b = ecs.TestPaddle { side: 1u8, y: nan, speed: 0.0f32 }
+	assert(a == b)
+	let c = ecs.TestPaddle { side: 1u8, y: 1.5f32, speed: 0.0f32 }
+	assert(a != c)
+}
+
+test "world derive reflect schema despawn mask snapshot and pack" {
+	let w = make_test_pong_world()
+	let e_ball = ecs.Reflect.spawn_entity(mut w)
+	let e_pad = ecs.Reflect.spawn_entity(mut w)
+	w.balls.insert(e_ball, ecs.TestBall { x: 1.0f32, y: 2.0f32, vx: 3.0f32, vy: -4.0f32 }, 1u64)
+	w.paddles.insert(e_pad, ecs.TestPaddle { side: 0u8, y: 5.0f32, speed: 8.0f32 }, 2u64)
+	assert(w.child_of.add_acyclic(e_ball, e_pad, 3u64))
+
+	// Static and live schema
+	let static_s = ecs.TestPongWorld.schema()
+	assert(static_s.tables.len() == 3u64)
+	assert(static_s.tables[0].name == "balls")
+	assert(static_s.tables[0].policy == "replicate=owner")
+
+	let live_s = ecs.Reflect.world_schema(w)
+	assert(live_s.tables[0].storage == "columns")
+	assert(live_s.tables[0].row_count == 1u64)
+	assert(live_s.tables[1].storage == "sparse")
+	assert(live_s.tables[1].row_count == 1u64)
+	assert(live_s.tables[2].storage == "relation")
+	assert(live_s.tables[2].row_count == 1u64)
+
+	// Bitmasks
+	let mb = ecs.TestPongWorld.mask(w, e_ball)
+	assert(mb.has(0u64))
+	assert(!mb.has(1u64))
+	assert(mb.has(2u64))
+
+	// JSON reflect get/set
+	let .Some(bjson) = ecs.Reflect.get_json(w, 0u64, e_ball) else {
+		assert(false)
+		return ()
+	}
+	assert(bjson.contains("\"vx\":3"))
+	assert(ecs.Reflect.set_json(mut w, 0u64, e_ball, "{\"x\":9.0,\"y\":8.0,\"vx\":1.0,\"vy\":2.0}", 4u64))
+	let .Some(bval) = w.balls.get(e_ball) else {
+		assert(false)
+		return ()
+	}
+	assert(bval.x == 9.0f32 && bval.y == 8.0f32)
+	assert(ecs.Reflect.table_epoch(w, 0u64) == 4u64)
+
+	// Chunk hash changes when data changes
+	let h1 = ecs.Reflect.table_chunk_hash(w, 0u64, 0u64)
+	w.balls.x[0] = 10.0f32
+	let h2 = ecs.Reflect.table_chunk_hash(w, 0u64, 0u64)
+	assert(h1 != h2)
+
+	// Snapshot + restore JSON
+	let snap = ecs.Reflect.snapshot_json(w)
+	let w2 = make_test_pong_world()
+	assert(ecs.Reflect.restore_json(mut w2, snap, 5u64))
+	assert(w == w2)
+
+	// Pack + unpack binary table
+	let packed = ecs.Reflect.pack_table(w, 0u64)
+	let w3 = make_test_pong_world()
+	assert(ecs.Reflect.unpack_table(mut w3, 0u64, packed.view_of(), 6u64))
+	assert(w.balls == w3.balls)
+
+	// Despawn cleans every table and relation
+	assert(ecs.TestPongWorld.despawn(mut w, e_ball, 7u64))
+	assert(!ecs.Reflect.is_entity_alive(w, e_ball))
+	assert(w.balls.is_empty())
+	assert(w.child_of.is_empty())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_balls_zero_alloc(mut balls: ecs.TestBall.Columns, dt: f32) needs { ecs.IntegrateKern } {
+	let vx = balls.vx.view_of()
+	let vy = balls.vy.view_of()
+	ecs.IntegrateKern.integrate_f32(mut balls.x.items.slice_mut(0u64, balls.x.len()), vx, dt)
+	ecs.IntegrateKern.integrate_f32(mut balls.y.items.slice_mut(0u64, balls.y.len()), vy, dt)
+	balls.mark_changed(1u64)
+}
+
+test "serial tick passes zero heap alloc budget" {
+	let balls = ecs.TestBall.Columns.with_capacity(64u64)
+	let es = ecs.Entities.new()
+	for i in 0..64 {
+		let e = es.spawn()
+		let fi = i.to_f32()
+		balls.insert(e, ecs.TestBall { x: fi, y: fi * 2.0f32, vx: 4.0f32, vy: -2.0f32 }, 0u64)
+	}
+	provide { ecs.IntegrateKern.Serial } {
+		tick_balls_zero_alloc(mut balls, 0.5f32)
+	}
+	assert(balls.x[0] == 2.0f32)
+	assert(balls.y[0] == -1.0f32)
+	assert(balls.x[63] == 65.0f32)
+	assert(balls.y[63] == 125.0f32)
+}
+
+priv fn step_motion_world(mut w: ecs.TestMassWorld, dt: f32, tick: u64) needs { ecs.IntegrateKern } {
+	let n = w.actors.px.len()
+	let vx = w.actors.vx.view_of()
+	let vy = w.actors.vy.view_of()
+	let vz = w.actors.vz.view_of()
+	ecs.IntegrateKern.integrate_f32(mut w.actors.px.items.slice_mut(0u64, n), vx, dt)
+	ecs.IntegrateKern.integrate_f32(mut w.actors.py.items.slice_mut(0u64, n), vy, dt)
+	ecs.IntegrateKern.integrate_f32(mut w.actors.pz.items.slice_mut(0u64, n), vz, dt)
+	w.actors.mark_changed(tick)
+}
+
+test "100000 entity columnar archetype matches across serial deterministic and pool" {
+	let count: u64 = 100000u64
+	let w_serial = ecs.TestMassWorld {
+		entities: ecs.Entities.new(),
+		actors: ecs.ActorMotion.Columns.with_capacity(count),
+	}
+	for i in 0..count {
+		let e = w_serial.entities.spawn()
+		let f = (i % 1024u64).to_f32()
+		w_serial.actors.insert(
+			e,
+			ecs.ActorMotion {
+				px: f,
+				py: f * 0.5f32,
+				pz: -f,
+				vx: 1.25f32,
+				vy: -0.75f32,
+				vz: 0.5f32,
+			},
+			0u64,
+		)
+	}
+	let w_det = w_serial.clone()
+	let w_pool = w_serial.clone()
+
+	provide { ecs.IntegrateKern.Serial } {
+		step_motion_world(mut w_serial, 0.016f32, 1u64)
+	}
+	provide { std.tasks.Tasks.Deterministic } {
+		provide { ecs.IntegrateKern.Pool } {
+			step_motion_world(mut w_det, 0.016f32, 1u64)
+		}
+	}
+	provide { std.tasks.PoolTasks } {
+		provide { ecs.IntegrateKern.Pool } {
+			step_motion_world(mut w_pool, 0.016f32, 1u64)
+		}
+	}
+	assert(w_serial == w_det)
+	assert(w_serial == w_pool)
+	assert(w_serial.actors.len() == count)
+}
+
+// ---- Finite model checks with verify.spec ----
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SlotAction {
+	Spawn
+	DespawnSlot(u32)
+}
+
+@derive(std.Eq, std.Hash)
+priv struct SlotModelState {
+	pub es: ecs.Entities
+	pub stale: Vec<ecs.Entity>
+}
+
+@derive(Copy)
+priv struct SlotModel {
+	pub max_slots: u64
+}
+
+impl verify.Model<SlotModelState, SlotAction> for SlotModel {
+	fn init(_m: SlotModel, mut out: Vec<SlotModelState>) {
+		out.push(SlotModelState { es: ecs.Entities.new(), stale: [] })
+	}
+	fn actions(m: SlotModel, s: SlotModelState, mut out: Vec<SlotAction>) {
+		let max_gen_hit = false
+		for i in 0..s.es.gens.len() {
+			if s.es.gens[i] >= 3u32 {
+				max_gen_hit = true
+			}
+		}
+		if !max_gen_hit && (s.es.gens.len() < m.max_slots || !s.es.free.is_empty()) {
+			out.push(SlotAction.Spawn)
+		}
+		if !max_gen_hit {
+			for i in 0..s.es.gens.len() {
+				if s.es.alive[i] {
+					out.push(SlotAction.DespawnSlot(i.to_u32()))
+				}
+			}
+		}
+	}
+	fn step(_m: SlotModel, s: SlotModelState, a: SlotAction) -> Option<SlotModelState> {
+		let next = s.clone()
+		match a {
+			SlotAction.Spawn => {
+				let _ = next.es.spawn()
+				.Some(next)
+			}
+			SlotAction.DespawnSlot(idx) => {
+				let i = idx.to_u64()
+				if i >= next.es.gens.len() || !next.es.alive[i] {
+					return .None
+				}
+				let old_e = ecs.Entity { index: idx, gen: next.es.gens[i] }
+				if next.es.despawn(old_e) {
+					if next.stale.len() < 4u64 && !next.stale.contains(old_e) {
+						next.stale.push(old_e)
+					}
+					.Some(next)
+				} else {
+					.None
+				}
+			}
+		}
+	}
+	fn check(_m: SlotModel, s: SlotModelState, mut broken: Vec<verify.FailureId>) {
+		let live_actual: u64 = 0u64
+		for i in 0..s.es.alive.len() {
+			if s.es.alive[i] {
+				live_actual += 1u64
+			}
+		}
+		if live_actual != s.es.live_count {
+			broken.push(verify.FailureId.invariant("entity_slots", verify.FailureKind.Custom("live_count_mismatch")))
+		}
+		for i in 0..s.stale.len() {
+			if s.es.is_alive(s.stale[i]) {
+				broken.push(verify.FailureId.invariant("entity_slots", verify.FailureKind.Custom("stale_handle_alive")))
+			}
+		}
+	}
+}
+
+test "verify.spec proves generational entity slot invariants" {
+	let _ = verify.spec<SlotModel, SlotModelState, SlotAction>(SlotModel { max_slots: 2u64 }).explore(verify.ExploreOptions {
+		name: "entity_slots",
+		max_states: .Some(5000u64),
+		max_depth: .None,
+		deadlock: false,
+	})
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum RelAction {
+	Link(u32, u32)
+	Unlink(u32, u32)
+	RemoveEntity(u32)
+}
+
+@derive(std.Eq, std.Hash)
+priv struct RelModelState {
+	pub pairs: Vec<ecs.RelationPair>
+}
+
+@derive(Copy)
+priv struct ChildOfModel {
+	pub n: u32
+}
+
+priv fn make_ent(idx: u32) -> ecs.Entity {
+	ecs.Entity { index: idx, gen: 1u32 }
+}
+
+impl verify.Model<RelModelState, RelAction> for ChildOfModel {
+	fn init(_m: ChildOfModel, mut out: Vec<RelModelState>) {
+		out.push(RelModelState { pairs: [] })
+	}
+	fn actions(m: ChildOfModel, _s: RelModelState, mut out: Vec<RelAction>) {
+		for a in 0..m.n {
+			for b in 0..m.n {
+				out.push(RelAction.Link(a, b))
+				out.push(RelAction.Unlink(a, b))
+			}
+			out.push(RelAction.RemoveEntity(a))
+		}
+	}
+	fn step(_m: ChildOfModel, s: RelModelState, a: RelAction) -> Option<RelModelState> {
+		let rel = ecs.Relation<ecs.ChildOf> { pairs: s.pairs.clone(), epoch: 0u64 }
+		let changed = match a {
+			RelAction.Link(u, v) => rel.add_acyclic(make_ent(u), make_ent(v), 1u64),
+			RelAction.Unlink(u, v) => rel.remove(make_ent(u), make_ent(v), 1u64),
+			RelAction.RemoveEntity(u) => rel.remove_all_for(make_ent(u), 1u64),
+		}
+		if changed {
+			.Some(RelModelState { pairs: rel.pairs })
+		} else {
+			.None
+		}
+	}
+	fn check(m: ChildOfModel, s: RelModelState, mut broken: Vec<verify.FailureId>) {
+		let rel = ecs.Relation<ecs.ChildOf> { pairs: s.pairs.clone(), epoch: 0u64 }
+		// Check acyclicity: no entity can reach itself through directed edges
+		for i in 0..m.n {
+			let start = make_ent(i)
+			let objs = rel.objects_of(start)
+			for j in 0..objs.len() {
+				if rel.would_cycle(objs[j], start) {
+					// would_cycle(x, y) checks if y reaches x; wait: check if objs[j] reaches start
+				}
+			}
+			// Direct BFS from start's outgoing neighbors to see if start is reachable
+			let stack = rel.objects_of(start)
+			let visited: Vec<ecs.Entity> = []
+			while !stack.is_empty() {
+				let cur = stack.pop() catch { std.NotFound { .. } => ecs.ENTITY_INVALID }
+				if cur == start {
+					broken.push(verify.FailureId.invariant("child_of", verify.FailureKind.Custom("cycle_detected")))
+					return ()
+				}
+				if !visited.contains(cur) {
+					visited.push(cur)
+					let nexts = rel.objects_of(cur)
+					for k in 0..nexts.len() {
+						stack.push(nexts[k])
+					}
+				}
+			}
+		}
+	}
+}
+
+test "verify.spec proves ChildOf relation acyclicity" {
+	let _ = verify.spec<ChildOfModel, RelModelState, RelAction>(ChildOfModel { n: 3u32 }).explore(verify.ExploreOptions {
+		name: "child_of_acyclic",
+		max_states: .Some(5000u64),
+		max_depth: .None,
+		deadlock: false,
+	})
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct ecs.TestHitEvent {
+	pub attacker: u32
+	pub target: u32
+	pub damage: f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct ecs.TestGameConfig {
+	pub gravity: f32 = -9.8f32
+	pub score: u64 = 0u64
+	pub paused: bool = false
+}
+
+@derive(ecs.World)
+pub struct ecs.TestResourceWorld {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub balls: ecs.TestBall.Columns
+	pub child_of: ecs.Relation<ecs.ChildOf>
+	@ecs.World(kind: "resource", policy: "replicate=all")
+	pub config: ecs.TestGameConfig
+	@ecs.World(kind: "resource")
+	pub hits: ecs.EventQueue<ecs.TestHitEvent>
+}
+
+priv fn make_test_resource_world() -> ecs.TestResourceWorld {
+	ecs.TestResourceWorld {
+		entities: ecs.Entities.new(),
+		balls: ecs.TestBall.Columns.new(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		config: ecs.TestGameConfig { gravity: -9.8f32, score: 0u64, paused: false },
+		hits: ecs.EventQueue.new<ecs.TestHitEvent>(),
+	}
+}
+
+test "indexed Relation O(1) lookups, remove_entity, and collect_descendants recursive despawn" {
+	let w = make_test_resource_world()
+	let root = ecs.Reflect.spawn_entity(mut w)
+	let child_a = ecs.Reflect.spawn_entity(mut w)
+	let child_b = ecs.Reflect.spawn_entity(mut w)
+	let grand_a1 = ecs.Reflect.spawn_entity(mut w)
+	let unrelated = ecs.Reflect.spawn_entity(mut w)
+
+	w.balls.insert(root, ecs.TestBall { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.balls.insert(child_a, ecs.TestBall { x: 1.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.balls.insert(child_b, ecs.TestBall { x: 2.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.balls.insert(grand_a1, ecs.TestBall { x: 3.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.balls.insert(unrelated, ecs.TestBall { x: 9.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+
+	assert(w.child_of.add_acyclic(child_a, root, 1u64))
+	assert(w.child_of.add_acyclic(child_b, root, 1u64))
+	assert(w.child_of.add_acyclic(grand_a1, child_a, 1u64))
+	assert(!w.child_of.add_acyclic(root, grand_a1, 1u64))
+
+	// Verify O(1) secondary indices stay synced
+	assert(w.child_of.indexed_count == 3u64)
+	assert(w.child_of.has(child_a, root))
+	assert(w.child_of.has_entity(child_a))
+	assert(!w.child_of.has_entity(root))
+	assert(w.child_of.involves(root))
+	assert(!w.child_of.involves(unrelated))
+	let children = w.child_of.subjects_of(root)
+	assert(children.len() == 2u64 && children.contains(child_a) && children.contains(child_b))
+	let parents = w.child_of.objects_of(grand_a1)
+	assert(parents.len() == 1u64 && parents[0] == child_a)
+
+	// Collect full subtree and despawn recursively
+	let subtree = w.child_of.collect_descendants(root)
+	assert(subtree.len() == 4u64)
+	assert(subtree[0] == root)
+	assert(subtree.contains(child_a) && subtree.contains(child_b) && subtree.contains(grand_a1))
+	assert(!subtree.contains(unrelated))
+
+	let removed = ecs.despawn_list(mut w, subtree.view_of(), 2u64)
+	assert(removed == 4u64)
+	assert(!ecs.Reflect.is_entity_alive(w, root))
+	assert(!ecs.Reflect.is_entity_alive(w, grand_a1))
+	assert(ecs.Reflect.is_entity_alive(w, unrelated))
+	assert(w.balls.len() == 1u64)
+	assert(w.child_of.is_empty())
+
+	// Also verify collect_descendants terminates cleanly even on a cyclic raw relation
+	let cyc = ecs.Relation.new<ecs.Targeting>()
+	let e0 = ecs.Entity { index: 10u32, gen: 1u32 }
+	let e1 = ecs.Entity { index: 11u32, gen: 1u32 }
+	assert(cyc.add(e0, e1, 1u64))
+	assert(cyc.add(e1, e0, 1u64))
+	let cyc_desc = cyc.collect_descendants(e0)
+	assert(cyc_desc.len() == 2u64)
+	assert(cyc.remove_entity(e0, 2u64))
+	assert(cyc.is_empty())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn swap_events_zero_alloc(mut q: ecs.EventQueue<ecs.TestHitEvent>) {
+	q.swap_buffers()
+	q.send(ecs.TestHitEvent { attacker: 1u32, target: 2u32, damage: 15.0f32 })
+	q.swap_buffers()
+}
+
+test "EventQueue double-buffers across ticks, preserves capacity, and roundtrips JSON" {
+	let q = ecs.EventQueue.with_capacity<ecs.TestHitEvent>(8u64)
+	assert(q.is_empty())
+	assert(q.read().len() == 0u64)
+
+	// Tick 1: events sent go into next, not yet visible in curr
+	q.send(ecs.TestHitEvent { attacker: 1u32, target: 2u32, damage: 12.5f32 })
+	q.send(ecs.TestHitEvent { attacker: 3u32, target: 4u32, damage: 25.0f32 })
+	assert(q.curr_len() == 0u64 && q.next_len() == 2u64)
+
+	// Swap into Tick 2: events become readable, next is empty
+	q.swap_buffers()
+	assert(q.curr_len() == 2u64 && q.next_len() == 0u64)
+	let view = q.read()
+	assert(view.len() == 2u64 && view[0].attacker == 1u32 && view[1].damage == 25.0f32)
+
+	// JSON roundtrip preserves both curr and next
+	q.send(ecs.TestHitEvent { attacker: 5u32, target: 6u32, damage: 7.0f32 })
+	let enc = std.json.encode(q)
+	let dec = std.json.decode<ecs.EventQueue<ecs.TestHitEvent>>(enc)?
+	assert(dec == q)
+
+	// Steady-state swap + send within capacity performs zero heap allocations
+	swap_events_zero_alloc(mut q)
+	assert(q.curr_len() == 1u64 && q.read()[0].damage == 15.0f32)
+
+	// Next swap drains events
+	q.swap_buffers()
+	assert(q.curr_len() == 0u64 && q.is_empty())
+	q.clear()
+	assert(q.is_empty())
+}
+
+test "World derive supports kind=resource singletons across schema, Reflect, despawn, mask, and JSON snapshot" {
+	let w = make_test_resource_world()
+	let e = ecs.Reflect.spawn_entity(mut w)
+	w.balls.insert(e, ecs.TestBall { x: 4.0f32, y: 5.0f32, vx: 1.0f32, vy: -1.0f32 }, 1u64)
+	w.config = ecs.TestGameConfig { gravity: -20.0f32, score: 420u64, paused: true }
+	w.hits.send(ecs.TestHitEvent { attacker: 1u32, target: 2u32, damage: 9.5f32 })
+	w.hits.swap_buffers()
+
+	// Static and live schema include resource entries with storage == "resource"
+	let ss = ecs.TestResourceWorld.schema()
+	assert(ss.tables.len() == 4u64)
+	assert(ss.tables[2].name == "config" && ss.tables[2].storage == "resource" && ss.tables[2].policy == "replicate=all")
+	assert(ss.tables[3].name == "hits" && ss.tables[3].storage == "resource")
+
+	let ls = ecs.Reflect.world_schema(w)
+	assert(ls.tables[2].storage == "resource" && ls.tables[2].row_count == 1u64)
+	assert(ls.tables[3].storage == "resource" && ls.tables[3].row_count == 1u64)
+
+	// Entity mask skips resources
+	let m = ecs.TestResourceWorld.mask(w, e)
+	assert(m.has(0u64))
+	assert(!m.has(2u64))
+	assert(!m.has(3u64))
+
+	// Reflect JSON & binary pack on resource field
+	let .Some(cfg_json) = ecs.Reflect.get_json(w, 2u64, ecs.ENTITY_INVALID) else {
+		assert(false)
+		return ()
+	}
+	assert(cfg_json.contains("420"))
+	let h1 = ecs.Reflect.table_chunk_hash(w, 2u64, 0u64)
+	assert(ecs.Reflect.set_json(mut w, 2u64, ecs.ENTITY_INVALID, "{\"gravity\":-15.0,\"score\":999,\"paused\":false}", 2u64))
+	assert(w.config.score == 999u64 && !w.config.paused)
+	let h2 = ecs.Reflect.table_chunk_hash(w, 2u64, 0u64)
+	assert(h1 != h2)
+
+	// Full world JSON snapshot & restore roundtrips both tables and singleton resources
+	let snap = ecs.Reflect.snapshot_json(w)
+	let w2 = make_test_resource_world()
+	assert(ecs.Reflect.restore_json(mut w2, snap, 3u64))
+	assert(w == w2)
+	assert(w2.config.score == 999u64)
+	assert(w2.hits.read().len() == 1u64 && w2.hits.read()[0].damage == 9.5f32)
+
+	// Pack/unpack resource table via Reflect
+	let packed_cfg = ecs.Reflect.pack_table(w, 2u64)
+	let w3 = make_test_resource_world()
+	assert(ecs.Reflect.unpack_table(mut w3, 2u64, packed_cfg.view_of(), 4u64))
+	assert(w3.config == w.config)
+
+	// Despawn skips resources (config and hits stay intact)
+	assert(ecs.TestResourceWorld.despawn(mut w, e, 5u64))
+	assert(w.balls.is_empty())
+	assert(w.config.score == 999u64)
+	assert(w.hits.curr_len() == 1u64)
+}

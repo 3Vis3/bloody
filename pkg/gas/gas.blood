@@ -1,0 +1,435 @@
+namespace gas;
+
+// Attribute modifier operations
+pub const gas.OP_ADD: u32 = 0u32
+pub const gas.OP_MUL: u32 = 1u32
+pub const gas.OP_OVERRIDE: u32 = 2u32
+
+// Ability lifecycle phases
+pub const gas.PHASE_IDLE: u32 = 0u32
+pub const gas.PHASE_WINDUP: u32 = 1u32
+pub const gas.PHASE_ACTIVE: u32 = 2u32
+pub const gas.PHASE_RECOVERY: u32 = 3u32
+
+// Sentinel indicating no granted tag
+pub const gas.TAG_NONE: u32 = 0u32
+
+/// 256-bit hierarchical gameplay tag bitset supporting O(1) ancestor queries.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct gas.TagSet {
+	pub w0: u64 = 0u64
+	pub w1: u64 = 0u64
+	pub w2: u64 = 0u64
+	pub w3: u64 = 0u64
+}
+
+pub fn gas.TagSet.empty() -> gas.TagSet {
+	gas.TagSet { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+}
+
+pub fn gas.TagSet.is_empty(ts: gas.TagSet) -> bool {
+	ts.w0 == 0u64 && ts.w1 == 0u64 && ts.w2 == 0u64 && ts.w3 == 0u64
+}
+
+pub fn gas.TagSet.set_bit(mut ts: gas.TagSet, bit: u32) {
+	let b = bit.to_u64()
+	if b < 64u64 {
+		ts.w0 = ts.w0 | (1u64 << b)
+	} else if b < 128u64 {
+		ts.w1 = ts.w1 | (1u64 << (b - 64u64))
+	} else if b < 192u64 {
+		ts.w2 = ts.w2 | (1u64 << (b - 128u64))
+	} else if b < 256u64 {
+		ts.w3 = ts.w3 | (1u64 << (b - 192u64))
+	}
+}
+
+pub fn gas.TagSet.clear_bit(mut ts: gas.TagSet, bit: u32) {
+	let b = bit.to_u64()
+	if b < 64u64 {
+		ts.w0 = ts.w0 & ((1u64 << b) ^ std.u64.MAX)
+	} else if b < 128u64 {
+		ts.w1 = ts.w1 & ((1u64 << (b - 64u64)) ^ std.u64.MAX)
+	} else if b < 192u64 {
+		ts.w2 = ts.w2 & ((1u64 << (b - 128u64)) ^ std.u64.MAX)
+	} else if b < 256u64 {
+		ts.w3 = ts.w3 & ((1u64 << (b - 192u64)) ^ std.u64.MAX)
+	}
+}
+
+pub fn gas.TagSet.has_bit(ts: gas.TagSet, bit: u32) -> bool {
+	let b = bit.to_u64()
+	if b < 64u64 {
+		(ts.w0 & (1u64 << b)) != 0u64
+	} else if b < 128u64 {
+		(ts.w1 & (1u64 << (b - 64u64))) != 0u64
+	} else if b < 192u64 {
+		(ts.w2 & (1u64 << (b - 128u64))) != 0u64
+	} else if b < 256u64 {
+		(ts.w3 & (1u64 << (b - 192u64))) != 0u64
+	} else {
+		false
+	}
+}
+
+pub fn gas.TagSet.has_id(ts: gas.TagSet, tag_id: u32) -> bool {
+	if tag_id == gas.TAG_NONE {
+		false
+	} else {
+		ts.has_bit(tag_id - 1u32)
+	}
+}
+
+pub fn gas.TagSet.union_with(a: gas.TagSet, b: gas.TagSet) -> gas.TagSet {
+	gas.TagSet {
+		w0: a.w0 | b.w0,
+		w1: a.w1 | b.w1,
+		w2: a.w2 | b.w2,
+		w3: a.w3 | b.w3,
+	}
+}
+
+pub fn gas.TagSet.has_all(ts: gas.TagSet, req: gas.TagSet) -> bool {
+	(ts.w0 & req.w0) == req.w0
+		&& (ts.w1 & req.w1) == req.w1
+		&& (ts.w2 & req.w2) == req.w2
+		&& (ts.w3 & req.w3) == req.w3
+}
+
+pub fn gas.TagSet.has_any(ts: gas.TagSet, mask: gas.TagSet) -> bool {
+	(ts.w0 & mask.w0) != 0u64
+		|| (ts.w1 & mask.w1) != 0u64
+		|| (ts.w2 & mask.w2) != 0u64
+		|| (ts.w3 & mask.w3) != 0u64
+}
+
+/// Compiles dot-delimited hierarchical tags (e.g. `"State.Stunned.Electric"`) into dense 1-based `u32` IDs
+/// with precomputed ancestor-closure bitmasks.
+pub struct gas.TagRegistry {
+	pub names: Vec<str>
+	pub parents: Vec<u32>
+	pub closure_masks: Vec<gas.TagSet>
+	pub by_name: Map<str, u32>
+}
+
+pub fn gas.TagRegistry.new() -> gas.TagRegistry {
+	gas.TagRegistry {
+		names: [],
+		parents: [],
+		closure_masks: [],
+		by_name: Map.new<str, u32>(),
+	}
+}
+
+priv fn register_single_tag(mut reg: gas.TagRegistry, full_name: str, parent_id: u32) -> u32 {
+	if reg.by_name.lookup(full_name) is .Some(existing) {
+		return existing
+	}
+	let id = (reg.names.len() + 1u64).to_u32()
+	let mask = if parent_id != gas.TAG_NONE {
+		reg.mask_of_id(parent_id)
+	} else {
+		gas.TagSet.empty()
+	}
+	mask.set_bit(id - 1u32)
+	reg.names.push(full_name.clone())
+	reg.parents.push(parent_id)
+	reg.closure_masks.push(mask)
+	reg.by_name.insert(full_name.clone(), id)
+	id
+}
+
+/// Registers a dot-delimited tag and all of its parent prefixes, returning its dense `u32` tag ID.
+pub fn gas.TagRegistry.register(mut reg: gas.TagRegistry, name: str) -> u32 {
+	if name.is_empty() {
+		return gas.TAG_NONE
+	}
+	if reg.by_name.lookup(name) is .Some(existing) {
+		return existing
+	}
+	let parts = name.split(".")
+	let cur = ""
+	let parent_id = gas.TAG_NONE
+	for i in 0..parts.len() {
+		if i > 0u64 {
+			cur.push(".")
+		}
+		cur.push(parts[i])
+		parent_id = register_single_tag(mut reg, cur, parent_id)
+	}
+	parent_id
+}
+
+pub fn gas.TagRegistry.id_of(reg: gas.TagRegistry, name: str) -> Option<u32> {
+	reg.by_name.lookup(name)
+}
+
+pub fn gas.TagRegistry.parent_of(reg: gas.TagRegistry, tag_id: u32) -> u32 {
+	if tag_id == gas.TAG_NONE {
+		return gas.TAG_NONE
+	}
+	let idx = (tag_id - 1u32).to_u64()
+	if idx < reg.parents.len() {
+		reg.parents[idx]
+	} else {
+		gas.TAG_NONE
+	}
+}
+
+pub fn gas.TagRegistry.mask_of_id(reg: gas.TagRegistry, tag_id: u32) -> gas.TagSet {
+	if tag_id == gas.TAG_NONE {
+		return gas.TagSet.empty()
+	}
+	let idx = (tag_id - 1u32).to_u64()
+	if idx < reg.closure_masks.len() {
+		reg.closure_masks[idx]
+	} else {
+		gas.TagSet.empty()
+	}
+}
+
+pub fn gas.TagRegistry.add_tag_id(reg: gas.TagRegistry, mut set: gas.TagSet, tag_id: u32) {
+	let closure = reg.mask_of_id(tag_id)
+	set = set.union_with(closure)
+}
+
+pub fn gas.TagRegistry.add_tag(reg: gas.TagRegistry, mut set: gas.TagSet, name: str) -> bool {
+	let .Some(id) = reg.id_of(name) else {
+		return false
+	}
+	reg.add_tag_id(mut set, id)
+	true
+}
+
+pub fn gas.TagRegistry.has_tag(reg: gas.TagRegistry, set: gas.TagSet, name: str) -> bool {
+	let .Some(id) = reg.id_of(name) else {
+		return false
+	}
+	set.has_id(id)
+}
+
+/// Columnar gameplay attribute with base value, computed current value, and clamping bounds.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct gas.Attribute {
+	pub attr_id: u32 = 0u32
+	pub base: f32 = 0.0f32
+	pub current: f32 = 0.0f32
+	pub min_val: f32 = 0.0f32
+	pub max_val: f32 = 1000000.0f32
+}
+
+/// Active gameplay effect modifying an entity's attribute, optionally granting a hierarchical tag
+/// and carrying a client prediction key for deterministic rollback.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct gas.ActiveEffect {
+	pub target: ecs.Entity
+	pub attr_id: u32
+	pub op: u32 = 0u32
+	pub magnitude: f32 = 0.0f32
+	pub remaining_s: f32 = 0.0f32
+	pub grants_tag: u32 = 0u32
+	pub prediction_key: u64 = 0u64
+	pub stacks: u32 = 1u32
+}
+
+/// Columnar ability execution slot tracking phase, phase timer, cooldown, and prediction key.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct gas.AbilitySlot {
+	pub ability_id: u32 = 0u32
+	pub phase: u32 = 0u32
+	pub phase_t: f32 = 0.0f32
+	pub cooldown_t: f32 = 0.0f32
+	pub prediction_key: u64 = 0u64
+}
+
+/// Static timing and tag-gating configuration for a gameplay ability.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct gas.AbilitySpec {
+	pub ability_id: u32
+	pub windup_s: f32 = 0.1f32
+	pub active_s: f32 = 0.1f32
+	pub recovery_s: f32 = 0.1f32
+	pub cooldown_s: f32 = 1.0f32
+	pub required_tags: gas.TagSet = gas.TagSet { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+	pub blocked_tags: gas.TagSet = gas.TagSet { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+}
+
+/// Attempts to activate an ability slot if idle, off cooldown, and passing tag requirements/blocks.
+pub fn gas.try_activate_ability(
+	mut slots: gas.AbilitySlot.Columns,
+	e: ecs.Entity,
+	spec: gas.AbilitySpec,
+	actor_tags: gas.TagSet,
+	prediction_key: u64,
+	tick: u64,
+) -> bool {
+	let .Some(row) = slots.row_of(e) else {
+		return false
+	}
+	if slots.phase[row] != gas.PHASE_IDLE || slots.cooldown_t[row] > 0.0f32 {
+		return false
+	}
+	if !actor_tags.has_all(spec.required_tags) {
+		return false
+	}
+	if actor_tags.has_any(spec.blocked_tags) {
+		return false
+	}
+	slots.ability_id[row] = spec.ability_id
+	slots.phase[row] = if spec.windup_s > 0.0f32 { gas.PHASE_WINDUP } else { gas.PHASE_ACTIVE }
+	slots.phase_t[row] = if spec.windup_s > 0.0f32 { spec.windup_s } else { spec.active_s }
+	slots.cooldown_t[row] = spec.cooldown_s
+	slots.prediction_key[row] = prediction_key
+	slots.mark_changed(tick)
+	true
+}
+
+/// Advances ability slot phase timers (`WINDUP -> ACTIVE -> RECOVERY -> IDLE`) and cooldowns.
+pub fn gas.step_ability_slot(
+	mut slots: gas.AbilitySlot.Columns,
+	e: ecs.Entity,
+	spec: gas.AbilitySpec,
+	dt: f32,
+	tick: u64,
+) -> u32 {
+	let .Some(row) = slots.row_of(e) else {
+		return gas.PHASE_IDLE
+	}
+	if slots.cooldown_t[row] > 0.0f32 {
+		let nc = slots.cooldown_t[row] - dt
+		slots.cooldown_t[row] = if nc > 0.0f32 { nc } else { 0.0f32 }
+	}
+	let phase = slots.phase[row]
+	if phase != gas.PHASE_IDLE {
+		let rem = slots.phase_t[row] - dt
+		if rem > 0.0f32 {
+			slots.phase_t[row] = rem
+		} else if phase == gas.PHASE_WINDUP {
+			slots.phase[row] = gas.PHASE_ACTIVE
+			slots.phase_t[row] = spec.active_s
+		} else if phase == gas.PHASE_ACTIVE {
+			slots.phase[row] = gas.PHASE_RECOVERY
+			slots.phase_t[row] = spec.recovery_s
+		} else {
+			slots.phase[row] = gas.PHASE_IDLE
+			slots.phase_t[row] = 0.0f32
+			slots.prediction_key[row] = 0u64
+		}
+	}
+	slots.mark_changed(tick)
+	slots.phase[row]
+}
+
+/// Deterministically advances effect durations, expires elapsed effects, rebuilds entity tag sets,
+/// and recomputes clamped `Attribute.current` values (`(base + add) * mul`, or last `override`).
+pub fn gas.step_effects_and_recompute(
+	mut attrs: gas.Attribute.Columns,
+	mut effects: Vec<gas.ActiveEffect>,
+	reg: gas.TagRegistry,
+	mut entity_tags: Map<ecs.Entity, gas.TagSet>,
+	dt: f32,
+	tick: u64,
+) {
+	// 1. Tick durations and compact surviving effects in deterministic order
+	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
+	for i in 0..effects.len() {
+		let ef = effects[i]
+		if ef.remaining_s < 0.0f32 {
+			kept.push(ef)
+		} else {
+			let next_rem = ef.remaining_s - dt
+			if next_rem > 0.0f32 {
+				kept.push(gas.ActiveEffect {
+					target: ef.target,
+					attr_id: ef.attr_id,
+					op: ef.op,
+					magnitude: ef.magnitude,
+					remaining_s: next_rem,
+					grants_tag: ef.grants_tag,
+					prediction_key: ef.prediction_key,
+					stacks: ef.stacks,
+				})
+			}
+		}
+	}
+	effects = move kept
+
+	// 2. Rebuild dynamic granted tag sets per entity with full parent-tag inheritance
+	entity_tags = Map.new<ecs.Entity, gas.TagSet>()
+	for i in 0..effects.len() {
+		let ef = effects[i]
+		if ef.grants_tag != gas.TAG_NONE {
+			let ts = entity_tags.lookup(ef.target) ?? gas.TagSet.empty()
+			reg.add_tag_id(mut ts, ef.grants_tag)
+			entity_tags.insert(ef.target, ts)
+		}
+	}
+
+	// 3. Recompute each attribute row deterministically
+	for row in 0..attrs.len() {
+		let e = attrs.entities[row]
+		let aid = attrs.attr_id[row]
+		let add_sum = 0.0f32
+		let mul_prod = 1.0f32
+		let has_override = false
+		let override_val = 0.0f32
+
+		for j in 0..effects.len() {
+			let ef = effects[j]
+			if ef.target == e && ef.attr_id == aid {
+				let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
+				if ef.op == gas.OP_ADD {
+					add_sum = add_sum + ef.magnitude * stacks.to_f32()
+				} else if ef.op == gas.OP_MUL {
+					for _ in 0..stacks {
+						mul_prod = mul_prod * ef.magnitude
+					}
+				} else if ef.op == gas.OP_OVERRIDE {
+					has_override = true
+					override_val = ef.magnitude
+				}
+			}
+		}
+
+		let raw = if has_override {
+			override_val
+		} else {
+			(attrs.base[row] + add_sum) * mul_prod
+		}
+		attrs.current[row] = std.f32.clamp(raw, attrs.min_val[row], attrs.max_val[row])
+	}
+	attrs.mark_changed(tick)
+}
+
+/// Removes all active effects tagged with `key`, returning the number of rolled-back effects.
+pub fn gas.rollback_prediction_key(mut effects: Vec<gas.ActiveEffect>, key: u64) -> u64 {
+	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
+	let removed: u64 = 0u64
+	for i in 0..effects.len() {
+		if effects[i].prediction_key == key {
+			removed += 1u64
+		} else {
+			kept.push(effects[i])
+		}
+	}
+	effects = move kept
+	removed
+}
+
+/// Resets any ability slot carrying `key` back to `PHASE_IDLE`, returning the count rolled back.
+pub fn gas.rollback_ability_prediction(mut slots: gas.AbilitySlot.Columns, key: u64, tick: u64) -> u64 {
+	let removed: u64 = 0u64
+	for i in 0..slots.len() {
+		if slots.prediction_key[i] == key {
+			slots.phase[i] = gas.PHASE_IDLE
+			slots.phase_t[i] = 0.0f32
+			slots.cooldown_t[i] = 0.0f32
+			slots.prediction_key[i] = 0u64
+			removed += 1u64
+		}
+	}
+	if removed > 0u64 {
+		slots.mark_changed(tick)
+	}
+	removed
+}

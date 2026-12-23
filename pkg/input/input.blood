@@ -1,0 +1,166 @@
+namespace input;
+
+// Standard key codes matching ASCII/HID conventions for native, Wasm, and TUI.
+pub const input.KEY_NONE: u16 = 0u16
+pub const input.KEY_W: u16 = 87u16
+pub const input.KEY_S: u16 = 83u16
+pub const input.KEY_A: u16 = 65u16
+pub const input.KEY_D: u16 = 68u16
+pub const input.KEY_UP: u16 = 265u16
+pub const input.KEY_DOWN: u16 = 264u16
+pub const input.KEY_LEFT: u16 = 263u16
+pub const input.KEY_RIGHT: u16 = 262u16
+pub const input.KEY_SPACE: u16 = 32u16
+pub const input.KEY_ENTER: u16 = 13u16
+pub const input.KEY_ESC: u16 = 27u16
+pub const input.KEY_Q: u16 = 81u16
+pub const input.KEY_R: u16 = 82u16
+pub const input.KEY_1: u16 = 49u16
+pub const input.KEY_2: u16 = 50u16
+pub const input.KEY_3: u16 = 51u16
+
+/// Deterministic per-tick input snapshot recorded in traces and injected by agents.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct input.InputFrame {
+	pub tick: u64 = 0u64
+	pub keys_down: Vec<u16> = []
+	pub action_bits: u64 = 0u64
+	pub axis_x: f32 = 0.0f32
+	pub axis_y: f32 = 0.0f32
+	pub axis2_x: f32 = 0.0f32
+	pub axis2_y: f32 = 0.0f32
+	pub pointer_x: f32 = 0.0f32
+	pub pointer_y: f32 = 0.0f32
+	pub pointer_buttons: u8 = 0u8
+}
+
+pub fn input.InputFrame.empty(tick: u64) -> input.InputFrame {
+	input.InputFrame {
+		tick: tick,
+		keys_down: [],
+		action_bits: 0u64,
+		axis_x: 0.0f32,
+		axis_y: 0.0f32,
+		axis2_x: 0.0f32,
+		axis2_y: 0.0f32,
+		pointer_x: 0.0f32,
+		pointer_y: 0.0f32,
+		pointer_buttons: 0u8,
+	}
+}
+
+pub fn input.InputFrame.press_key(mut f: input.InputFrame, key: u16) {
+	if !f.keys_down.contains(key) {
+		f.keys_down.push(key)
+	}
+}
+
+pub fn input.InputFrame.release_key(mut f: input.InputFrame, key: u16) {
+	let i: u64 = 0
+	while i < f.keys_down.len() {
+		if f.keys_down[i] == key {
+			ecs.vec_swap_remove_drop(mut f.keys_down, i)
+		} else {
+			i += 1
+		}
+	}
+}
+
+pub fn input.InputFrame.is_key_down(f: input.InputFrame, key: u16) -> bool {
+	f.keys_down.contains(key)
+}
+
+pub fn input.InputFrame.set_action(mut f: input.InputFrame, bit: u64) {
+	if bit < 64u64 {
+		f.action_bits = f.action_bits | (1u64 << bit)
+	}
+}
+
+pub fn input.InputFrame.has_action(f: input.InputFrame, bit: u64) -> bool {
+	if bit >= 64u64 {
+		return false
+	}
+	(f.action_bits & (1u64 << bit)) != 0u64
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct input.ActionBinding {
+	pub key: u16
+	pub action_bit: u64
+}
+
+/// Maps physical keys to logical game action bits without encoding game rules in the engine.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct input.ActionMap {
+	pub bindings: Vec<input.ActionBinding> = []
+}
+
+pub fn input.ActionMap.new() -> input.ActionMap {
+	input.ActionMap { bindings: [] }
+}
+
+pub fn input.ActionMap.bind(mut m: input.ActionMap, key: u16, action_bit: u64) {
+	m.bindings.push(input.ActionBinding { key: key, action_bit: action_bit })
+}
+
+pub fn input.ActionMap.resolve_actions(m: input.ActionMap, f: input.InputFrame) -> u64 {
+	let bits = f.action_bits
+	for i in 0..m.bindings.len() {
+		let b = m.bindings[i]
+		if b.action_bit < 64u64 && f.keys_down.contains(b.key) {
+			bits = bits | (1u64 << b.action_bit)
+		}
+	}
+	bits
+}
+
+/// Deterministic input stream for trace recording, headless playback, and rollback.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct input.InputLog {
+	pub frames: Vec<input.InputFrame> = []
+}
+
+pub fn input.InputLog.new() -> input.InputLog {
+	input.InputLog { frames: [] }
+}
+
+pub fn input.InputLog.record(mut log: input.InputLog, frame: input.InputFrame) {
+	for i in 0..log.frames.len() {
+		if log.frames[i].tick == frame.tick {
+			log.frames[i] = frame.clone()
+			return ()
+		}
+	}
+	log.frames.push(frame.clone())
+}
+
+pub fn input.InputLog.frame_for_tick(log: input.InputLog, tick: u64) -> input.InputFrame {
+	for i in 0..log.frames.len() {
+		if log.frames[i].tick == tick {
+			return log.frames[i].clone()
+		}
+	}
+	input.InputFrame.empty(tick)
+}
+
+test "input frame action map and deterministic log roundtrip" {
+	let map = input.ActionMap.new()
+	map.bind(input.KEY_W, 0u64)
+	map.bind(input.KEY_S, 1u64)
+
+	let f = input.InputFrame.empty(10u64)
+	f.press_key(input.KEY_W)
+	f.axis_y = 1.0f32
+	assert(f.is_key_down(input.KEY_W))
+	let bits = map.resolve_actions(f)
+	assert((bits & 1u64) == 1u64)
+	assert((bits & 2u64) == 0u64)
+
+	let log = input.InputLog.new()
+	log.record(f)
+	let enc = std.json.encode(log)
+	let dec = std.json.decode<input.InputLog>(enc)?
+	assert(dec == log)
+	assert(dec.frame_for_tick(10u64).is_key_down(input.KEY_W))
+	assert(!dec.frame_for_tick(11u64).is_key_down(input.KEY_W))
+}

@@ -1,0 +1,25 @@
+namespace ecs;
+
+pub service IntegrateKern {
+	fn integrate_f32(mut dst: [f32], vel: [f32], dt: f32)
+}
+
+pub fn ecs.integrate_chunk_f32(mut dst: [f32], vel: [f32], base: u64, dt: f32) {
+	for i in 0..dst.len() {
+		dst[i] = dst[i] + vel[base + i] * dt
+	}
+}
+
+pub layer IntegrateKern.Serial: IntegrateKern {
+	fn integrate_f32(mut dst: [f32], vel: [f32], dt: f32) {
+		ecs.integrate_chunk_f32(mut dst, vel, 0, dt)
+	}
+}
+
+pub layer IntegrateKern.Pool: IntegrateKern needs { std.tasks.Tasks } {
+	fn integrate_f32(mut dst: [f32], vel: [f32], dt: f32) {
+		std.tasks.par_for_chunks_mut(mut dst, 256) { idx, mut chunk =>
+			ecs.integrate_chunk_f32(mut chunk, vel, idx * 256, dt)
+		}
+	}
+}

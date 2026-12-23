@@ -1,0 +1,228 @@
+namespace arena3d;
+
+// 3D Large-World MMO & Hierarchy Stress Game:
+// Places an orbital arena 100,000 km (1e8 meters) from origin using 64-bit WorldPos,
+// attaches rotating satellite cubes via `ecs.Relation<ecs.ChildOf>`, extracts camera-relative f32 matrices,
+// renders a lit depth-tested 3D frame on Vulkan, and verifies 2-zone spatial-interest replication.
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct arena3d.Body3D {
+	pub px: f64
+	pub py: f64
+	pub pz: f64
+	pub yaw: f32
+	pub pitch: f32
+	pub scale: f32
+	pub cr: f32
+	pub cg: f32
+	pub cb: f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct arena3d.Orbit {
+	pub radius: f64
+	pub speed: f32
+	pub phase: f32
+	pub height: f64
+}
+
+@derive(ecs.World)
+pub struct arena3d.World {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub bodies: arena3d.Body3D.Columns
+	pub orbits: ecs.Sparse<arena3d.Orbit>
+	pub child_of: ecs.Relation<ecs.ChildOf>
+}
+
+pub const arena3d.DEEP_SPACE_ORIGIN_X: f64 = 100_000_000.0
+pub const arena3d.DEEP_SPACE_ORIGIN_Z: f64 = -50_000_000.0
+
+pub fn arena3d.new_world() -> arena3d.World {
+	let w = arena3d.World {
+		entities: ecs.Entities.new(),
+		bodies: arena3d.Body3D.Columns.with_capacity(32u64),
+		orbits: ecs.Sparse.new<arena3d.Orbit>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+	}
+
+	// Central station core at 100,000 km from origin
+	let core = w.entities.spawn()
+	w.bodies.insert(
+		core,
+		arena3d.Body3D {
+			px: arena3d.DEEP_SPACE_ORIGIN_X,
+			py: 0.0,
+			pz: arena3d.DEEP_SPACE_ORIGIN_Z,
+			yaw: 0.35f32,
+			pitch: 0.15f32,
+			scale: 2.2f32,
+			cr: 0.25f32,
+			cg: 0.72f32,
+			cb: 0.96f32,
+		},
+		0u64,
+	)
+
+	// 8 orbiting satellite drones linked via ChildOf
+	for i in 0..8 {
+		let sat = w.entities.spawn()
+		let angle = (i.to_f32() / 8.0f32) * std.f32.TAU
+		let radius = if (i & 1) == 0 { 4.0 } else { 11.5 }
+		let h = if (i & 1) == 0 { 0.8 } else { -0.6 }
+		w.bodies.insert(
+			sat,
+			arena3d.Body3D {
+				px: arena3d.DEEP_SPACE_ORIGIN_X + radius * std.f32.cos(angle).to_f64(),
+				py: h,
+				pz: arena3d.DEEP_SPACE_ORIGIN_Z + radius * std.f32.sin(angle).to_f64(),
+				yaw: angle,
+				pitch: 0.25f32,
+				scale: if (i & 1) == 0 { 0.95f32 } else { 0.72f32 },
+				cr: if (i & 1) == 0 { 0.98f32 } else { 0.95f32 },
+				cg: if (i & 1) == 0 { 0.48f32 } else { 0.85f32 },
+				cb: if (i & 1) == 0 { 0.16f32 } else { 0.20f32 },
+			},
+			0u64,
+		)
+		w.orbits.insert(sat, arena3d.Orbit { radius: radius, speed: if (i & 1) == 0 { 0.9f32 } else { -0.6f32 }, phase: angle, height: h }, 0u64)
+		let _ = w.child_of.add_acyclic(sat, core, 0u64)
+	}
+	w
+}
+
+pub fn arena3d.step(mut w: arena3d.World, dt: f32, tick: u64) {
+	// Rotate core and advance child satellites relative to their ChildOf parent's 64-bit WorldPos
+	if w.bodies.len() > 0u64 {
+		w.bodies.yaw[0] = w.bodies.yaw[0] + 0.4f32 * dt
+	}
+	for i in 0..w.orbits.len() {
+		let sat_e = w.orbits.entities[i]
+		let orb = w.orbits.data[i]
+		let next_phase = orb.phase + orb.speed * dt
+		w.orbits.data[i].phase = next_phase
+		let parents = w.child_of.objects_of(sat_e)
+		if !parents.is_empty() {
+			if w.bodies.row_of(parents[0]) is .Some(prow) {
+				if w.bodies.row_of(sat_e) is .Some(srow) {
+					w.bodies.px[srow] = w.bodies.px[prow] + orb.radius * std.f32.cos(next_phase).to_f64()
+					w.bodies.py[srow] = w.bodies.py[prow] + orb.height
+					w.bodies.pz[srow] = w.bodies.pz[prow] + orb.radius * std.f32.sin(next_phase).to_f64()
+					w.bodies.yaw[srow] = next_phase * 1.5f32
+				}
+			}
+		}
+	}
+	w.bodies.mark_changed(tick)
+	w.orbits.mark_changed(tick)
+}
+
+pub fn arena3d.extract_3d(w: arena3d.World) -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.02f32, g: 0.03f32, b: 0.08f32, a: 1.0f32 }
+	// Camera origin sits at 100,000 km so camera-relative f32 extraction has zero float precision loss!
+	rw.camera_3d.origin = spatial.WorldPos.new(arena3d.DEEP_SPACE_ORIGIN_X, 0.0, arena3d.DEEP_SPACE_ORIGIN_Z)
+	rw.camera_3d.eye = spatial.Vec3.new(0.0f32, 7.5f32, 13.5f32)
+	rw.camera_3d.target = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	rw.camera_3d.fov_y_rad = 0.85f32
+	rw.light_dir = spatial.Vec3.new(0.55f32, 0.8f32, 0.35f32).normalize()
+	rw.ambient = 0.22f32
+
+	// Arena floor ring marker under the station
+	rw.push_cube_3d(
+		spatial.Transform3D {
+			px: arena3d.DEEP_SPACE_ORIGIN_X,
+			py: -2.2,
+			pz: arena3d.DEEP_SPACE_ORIGIN_Z,
+			sx: 14.0f32,
+			sy: 0.25f32,
+			sz: 14.0f32,
+		},
+		render.Color.rgb(0.08f32, 0.12f32, 0.22f32),
+	)
+
+	for i in 0..w.bodies.len() {
+		let s = w.bodies.scale[i]
+		rw.push_cube_3d(
+			spatial.Transform3D {
+				px: w.bodies.px[i],
+				py: w.bodies.py[i],
+				pz: w.bodies.pz[i],
+				yaw: w.bodies.yaw[i],
+				pitch: w.bodies.pitch[i],
+				sx: s,
+				sy: s,
+				sz: s,
+			},
+			render.Color.rgb(w.bodies.cr[i], w.bodies.cg[i], w.bodies.cb[i]),
+		)
+	}
+	rw
+}
+
+pub fn arena3d.main() -> u8 {
+	provide { std.sys.Host } {
+		provide { gpu_native.NativeShim } {
+			let args = std.os.args()
+			let out_path = if args.len() > 0u64 { args[0] } else { "/tmp/arena3d.png" }
+			let w = arena3d.new_world()
+			for t in 1..=45u64 {
+				arena3d.step(mut w, 1.0f32 / 60.0f32, t)
+			}
+			let ok = try {
+				let dev = gpu_native.device_init(false)?
+				defer gpu_native.device_shutdown(dev)
+				provide { gpu_native.Gpu.Native(dev) } {
+					let rw = arena3d.extract_3d(w)
+					let px = render.render_3d_offscreen(rw, 640u32, 360u32)?
+					let png = render.encode_png_rgba8(640u32, 360u32, px.view_of())
+					std.sys.Fs.write(out_path, png)?
+					std.sys.Stdio.write_out("rendered arena3d (origin=1e8m) -> ${out_path} (bodies=${w.bodies.len()}, wgpu_errors=${gpu_native.device_error_count(dev)})\n")?
+				}
+				true
+			} catch {
+				gpu_api.Error.InvalidHandle => false,
+				gpu_api.Error.BadState => false,
+				gpu_api.Error.SwapchainOutdated => false,
+				gpu_api.Error.DeviceError(_) => false,
+				std.sys.IoError { .. } => false,
+			}
+			if ok { 0u8 } else { 1u8 }
+		}
+	}
+}
+
+test "arena3d preserves 64-bit WorldPos hierarchy and replicates via multi-zone server" {
+	let w = arena3d.new_world()
+	for t in 1..=30u64 {
+		arena3d.step(mut w, 1.0f32 / 60.0f32, t)
+	}
+	let bvh = spatial.Bvh3D.new()
+	for i in 0..w.bodies.len() {
+		let pos = spatial.WorldPos.new(w.bodies.px[i], w.bodies.py[i], w.bodies.pz[i])
+		bvh.insert(w.bodies.entities[i], spatial.Aabb3D.from_center(pos, 1.0, 1.0, 1.0))
+	}
+	let near = net.query_interest_radius(bvh, spatial.WorldPos.new(arena3d.DEEP_SPACE_ORIGIN_X, 0.0, arena3d.DEEP_SPACE_ORIGIN_Z), 5.0)
+	// Core + 4 inner satellites within 5m radius at 100,000 km from origin
+	assert(near.len() == 5u64)
+
+	let srv = server_native.MultiZoneServer.new<arena3d.World>()
+	let _ = srv.add_zone("deep_space_alpha", w.clone())
+	let tbox = net.sim_transport_new()
+	let client = arena3d.World {
+		entities: ecs.Entities.new(),
+		bodies: arena3d.Body3D.Columns.new(),
+		orbits: ecs.Sparse.new<arena3d.Orbit>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+	}
+	provide { net.Transport.Sim(tbox) } {
+		let sent = server_native.replicate_zone_to_peer(mut srv, 0u64, 1u64)
+		assert(sent > 0u64)
+		let .Some(pkt) = net.Transport.recv() else { assert(false); return () }
+		let .Some(raw) = net.ws_decode_binary_frame(pkt.payload.view_of()) else { assert(false); return () }
+		let .Some(delta) = ecs.unpack_value<net.WorldDelta>(raw.view_of()) else { assert(false); return () }
+		assert(net.apply_world_delta(mut client, delta))
+	}
+	net.sim_transport_drop(tbox)
+	assert(client.bodies.len() == 9u64)
+}

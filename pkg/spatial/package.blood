@@ -1,0 +1,7 @@
+Package {
+	name: "spatial"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+	]
+}

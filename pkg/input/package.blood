@@ -1,0 +1,7 @@
+Package {
+	name: "input"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+	]
+}

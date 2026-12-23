@@ -1,0 +1,150 @@
+namespace input;
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+	std.f32.abs(a - b) <= eps
+}
+
+test "HidKeys 256-key bitset set, clear, and edge-triggered press and release" {
+	let prev = input.HidKeys.empty()
+	prev.set(0u8)
+	prev.set(input.HID_W)
+	prev.set(127u8)
+	prev.set(225u8)
+	assert(prev.is_set(0u8) && prev.is_set(input.HID_W) && prev.is_set(127u8) && prev.is_set(225u8))
+	assert(!prev.is_set(64u8) && !prev.is_set(255u8))
+
+	let curr = prev
+	curr.clear(input.HID_W)
+	curr.clear(127u8)
+	curr.set(64u8)
+	curr.set(192u8)
+	curr.set(255u8)
+
+	let pressed = curr.pressed_since(prev)
+	assert(pressed.is_set(64u8) && pressed.is_set(192u8) && pressed.is_set(255u8))
+	assert(!pressed.is_set(0u8) && !pressed.is_set(225u8) && !pressed.is_set(input.HID_W))
+
+	let released = curr.released_since(prev)
+	assert(released.is_set(input.HID_W) && released.is_set(127u8))
+	assert(!released.is_set(0u8) && !released.is_set(64u8) && !released.is_set(255u8))
+
+	// JSON roundtrip
+	let enc = std.json.encode(curr)
+	let dec = std.json.decode<input.HidKeys>(enc)?
+	assert(dec == curr)
+}
+
+test "GamepadState deadzone and Composite2D resolution across contexts" {
+	let scheme = input.ActionScheme.new("Gameplay")
+	scheme.add_context(input.ActionContext {
+		name: "Gameplay",
+		digital: [
+			input.DigitalBinding { action: "Jump", action_bit: 0u64, hid_key: input.HID_SPACE, alt_hid_key: 0u8, pad_button: input.PAD_SOUTH },
+			input.DigitalBinding { action: "Dash", action_bit: 1u64, hid_key: input.HID_LSHIFT, alt_hid_key: 0u8, pad_button: input.PAD_WEST },
+		],
+		axes_2d: [
+			input.Composite2D {
+				name: "Move",
+				up_key: input.HID_W,
+				down_key: input.HID_S,
+				left_key: input.HID_A,
+				right_key: input.HID_D,
+				alt_up_key: input.HID_UP,
+				alt_down_key: input.HID_DOWN,
+				alt_left_key: input.HID_LEFT,
+				alt_right_key: input.HID_RIGHT,
+				pad_stick: input.STICK_LEFT,
+				deadzone: 0.2f32,
+				normalize: true,
+			},
+		],
+	})
+	scheme.add_context(input.ActionContext {
+		name: "UI",
+		digital: [
+			input.DigitalBinding { action: "Confirm", action_bit: 0u64, hid_key: input.HID_ENTER, alt_hid_key: 0u8, pad_button: input.PAD_SOUTH },
+		],
+		axes_2d: [],
+	})
+
+	let empty_ov: Vec<input.RebindOverride> = []
+
+	// Stick inside deadzone produces (0, 0); outside deadzone rescales smoothly
+	let pad = input.GamepadState { connected: true, buttons: 0u32, lx: 0.1f32, ly: -0.1f32, rx: 0.0f32, ry: 0.0f32, lt: 0.0f32, rt: 0.0f32 }
+	let r0 = input.resolve_scheme(scheme, empty_ov.view_of(), input.HidKeys.empty(), input.HidKeys.empty(), pad)
+	let (mx0, my0) = r0.axis_2d("Move")
+	assert(approx_eq(mx0, 0.0f32, 0.0001f32) && approx_eq(my0, 0.0f32, 0.0001f32))
+
+	// Stick at (0.6, 0.0) with 0.2 deadzone -> (0.6 - 0.2) / 0.8 = 0.5
+	pad.lx = 0.6f32
+	pad.ly = 0.0f32
+	pad.set_button(input.PAD_SOUTH)
+	let r1 = input.resolve_scheme(scheme, empty_ov.view_of(), input.HidKeys.empty(), input.HidKeys.empty(), pad)
+	let (mx1, my1) = r1.axis_2d("Move")
+	assert(approx_eq(mx1, 0.5f32, 0.001f32) && approx_eq(my1, 0.0f32, 0.001f32))
+	assert(r1.is_held(0u64))
+
+	// Diagonal WASD normalized to unit length
+	let prev = input.HidKeys.empty()
+	let curr = input.HidKeys.empty()
+	curr.set(input.HID_W)
+	curr.set(input.HID_D)
+	curr.set(input.HID_SPACE)
+	let r2 = input.resolve_scheme(scheme, empty_ov.view_of(), curr, prev, input.GamepadState.disconnected())
+	let (mx2, my2) = r2.axis_2d("Move")
+	assert(approx_eq(mx2, 0.70710678f32, 0.001f32) && approx_eq(my2, 0.70710678f32, 0.001f32))
+	assert(r2.is_held(0u64) && r2.just_pressed(0u64) && !r2.just_released(0u64))
+
+	// Switching context to "UI" stops Gameplay SPACE binding from firing Confirm
+	scheme.set_context("UI")
+	let r_ui = input.resolve_scheme(scheme, empty_ov.view_of(), curr, prev, input.GamepadState.disconnected())
+	assert(!r_ui.is_held(0u64))
+	curr.set(input.HID_ENTER)
+	let r_ui2 = input.resolve_scheme(scheme, empty_ov.view_of(), curr, prev, input.GamepadState.disconnected())
+	assert(r_ui2.is_held(0u64) && r_ui2.just_pressed(0u64))
+}
+
+test "ActionScheme JSON rebinding overrides apply cleanly to digital and Composite2D bindings" {
+	let scheme = input.ActionScheme.new("Gameplay")
+	scheme.add_context(input.ActionContext {
+		name: "Gameplay",
+		digital: [
+			input.DigitalBinding { action: "Jump", action_bit: 0u64, hid_key: input.HID_SPACE, alt_hid_key: 0u8, pad_button: input.PAD_SOUTH },
+		],
+		axes_2d: [
+			input.Composite2D {
+				name: "Move",
+				up_key: input.HID_W,
+				down_key: input.HID_S,
+				left_key: input.HID_A,
+				right_key: input.HID_D,
+				alt_up_key: 0u8,
+				alt_down_key: 0u8,
+				alt_left_key: 0u8,
+				alt_right_key: 0u8,
+				pad_stick: input.STICK_NONE,
+				deadzone: 0.15f32,
+				normalize: true,
+			},
+		],
+	})
+
+	let overrides: Vec<input.RebindOverride> = [
+		input.RebindOverride { context: "Gameplay", action: "Jump", composite_slot: "", hid_key: .Some(input.HID_K), pad_button: .None },
+		input.RebindOverride { context: "Gameplay", action: "Move", composite_slot: "up", hid_key: .Some(input.HID_I), pad_button: .None },
+	]
+	let json = std.json.encode(overrides)
+	let restored = std.json.decode<Vec<input.RebindOverride>>(json)?
+	assert(restored == overrides)
+
+	let prev = input.HidKeys.empty()
+	prev.set(input.HID_K)
+	let curr = input.HidKeys.empty()
+	curr.set(input.HID_SPACE) // old Jump key should no longer trigger
+	curr.set(input.HID_I)     // rebound up key should produce y = +1
+
+	let res = input.resolve_scheme(scheme, restored.view_of(), curr, prev, input.GamepadState.disconnected())
+	assert(!res.is_held(0u64) && res.just_released(0u64))
+	let (mx, my) = res.axis_2d("Move")
+	assert(approx_eq(mx, 0.0f32, 0.001f32) && approx_eq(my, 1.0f32, 0.001f32))
+}

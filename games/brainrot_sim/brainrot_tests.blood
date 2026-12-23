@@ -1,0 +1,199 @@
+namespace brainrot_sim;
+
+// ---------------------------------------------------------------------------
+// Comprehensive E2E test suite for Brainrot Inferno on Blood & Bloody
+// ---------------------------------------------------------------------------
+
+test "all 6 utensils, 3-hit combos, boomerang Rotella recall, Cucchiaio heal, and Coltello dash CDR" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		for weapon_id in 0u32..6u32 {
+			let w = brainrot_sim.new_world()
+			let _ = brainrot_sim.spawn_hero(mut w, 0u32, weapon_id, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+			brainrot_sim.setup_stage(mut w, 1u32, false, 1u64)
+			// Place a dummy enemy right in front of the hero
+			w.enemies.x[0] = w.heroes.x[0]
+			w.enemies.y[0] = w.heroes.y[0] - 90.0f32
+			w.heroes.hp[0] = 60.0f32
+			w.heroes.dash_cd[0] = 1.0f32
+			w.heroes.angle[0] = -1.5708f32
+
+			let hp_before = w.enemies.hp[0]
+			let count_before = w.enemies.len()
+			// Execute full 3-hit combo
+			for hit in 1u32..=3u32 {
+				w.heroes.attack_cd[0] = 0.0f32
+				brainrot_sim.perform_attack(mut w, 0u64, hit.to_u64() * 10u64)
+				assert(w.heroes.combo[0] == hit)
+			}
+			// Step 40 ticks so projectiles/boomerang travel and return
+			for t in 0u64..45u64 {
+				brainrot_sim.step_tick(mut w, [], brainrot_sim.STEP, 100u64 + t)
+			}
+			if weapon_id == brainrot_sim.UTENSIL_CUCCHIAIO {
+				assert(w.heroes.hp[0] > 60.0f32) // 3rd hit heal
+			}
+			if weapon_id == brainrot_sim.UTENSIL_COLTELLO {
+				assert(w.heroes.dash_cd[0] < 0.65f32) // 3rd hit reduces dash CD
+			}
+			let dealt = w.enemies.len() < count_before || w.enemies.hp[0] < hp_before
+			assert(dealt)
+		}
+	}
+}
+
+test "all 6 signature boss rituals hit tests distinguish danger zones from safe lanes" {
+	// 0: Corona di spine (angle 0 at t=0 -> horizontal arm hits (+200, 0), misses (0, +200))
+	assert(brainrot_sim.ritual_hits_point(0i32, 0.01f32, 768.0f32, 544.0f32, 0.0f32, 544.0f32, 968.0f32, 544.0f32))
+	assert(!brainrot_sim.ritual_hits_point(0i32, 0.01f32, 768.0f32, 544.0f32, 0.0f32, 544.0f32, 768.0f32, 744.0f32))
+
+	// 1: Medusa Alta marea (sweeping wall at t=dur/2 => front=768, cyan safe gap at y=390)
+	let mid1 = brainrot_sim.ritual_duration(1i32) * 0.5f32
+	assert(brainrot_sim.ritual_hits_point(1i32, mid1, 768.0f32, 544.0f32, 0.0f32, 390.0f32, 768.0f32, 700.0f32))
+	assert(!brainrot_sim.ritual_hits_point(1i32, mid1, 768.0f32, 544.0f32, 0.0f32, 390.0f32, 768.0f32, 390.0f32))
+
+	// 2: Vesuvio Caldera (expanding ring at t=1.0 -> radius = 92 + 333 = 425)
+	assert(brainrot_sim.ritual_hits_point(2i32, 1.0f32, 768.0f32, 544.0f32, 0.0f32, 544.0f32, 768.0f32 + 425.0f32, 544.0f32))
+	assert(!brainrot_sim.ritual_hits_point(2i32, 1.0f32, 768.0f32, 544.0f32, 0.0f32, 544.0f32, 768.0f32, 544.0f32))
+
+	// 3: Dazio Doppia imposta (wave 0 at t=0.2, stamp 0 at (+226, 0))
+	assert(brainrot_sim.ritual_hits_point(3i32, 0.2f32, 768.0f32, 544.0f32, 0.0f32, 544.0f32, 768.0f32 + 226.0f32, 544.0f32))
+	assert(!brainrot_sim.ritual_hits_point(3i32, 0.2f32, 768.0f32, 544.0f32, 0.0f32, 544.0f32, 768.0f32, 544.0f32))
+
+	// 4: Astice Chele della laguna (safe vertical lane at x=768)
+	assert(brainrot_sim.ritual_hits_point(4i32, 2.075f32, 768.0f32, 544.0f32, 0.0f32, 768.0f32, 400.0f32, 544.0f32))
+	assert(!brainrot_sim.ritual_hits_point(4i32, 2.075f32, 768.0f32, 544.0f32, 0.0f32, 768.0f32, 768.0f32, 544.0f32))
+
+	// 5: Cannolotto Girarrosto (arm 0 fireball j=1 at angle 0.097, dist 116)
+	let bx = 768.0f32 + std.f32.cos(0.097f32) * 116.0f32
+	let by = 544.0f32 + std.f32.sin(0.097f32) * 116.0f32
+	assert(brainrot_sim.ritual_hits_point(5i32, 0.0f32, 768.0f32, 544.0f32, 0.0f32, 544.0f32, bx, by))
+	assert(!brainrot_sim.ritual_hits_point(5i32, 0.0f32, 768.0f32, 544.0f32, 0.0f32, 544.0f32, 768.0f32, 544.0f32))
+}
+
+test "4-player co-op revive circle, Synchronized Double Espresso, Perfect Dodge, Cornetto save, and Double Rite" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = brainrot_sim.new_world()
+		let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_FORCHETTA, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_CORNETTO, 2u32, 2u32, 2u32, 0u64)
+		let _ = brainrot_sim.spawn_hero(mut w, 1u32, brainrot_sim.UTENSIL_CUCCHIAIO, brainrot_sim.PACT_SATURNITA, brainrot_sim.BREAKFAST_GRANITA, 1u32, 1u32, 1u32, 0u64)
+		let _ = brainrot_sim.spawn_hero(mut w, 2u32, brainrot_sim.UTENSIL_CAVATAPPI, brainrot_sim.PACT_CROCODILO, brainrot_sim.BREAKFAST_PEPERONCINO, 1u32, 1u32, 1u32, 0u64)
+		let _ = brainrot_sim.spawn_hero(mut w, 3u32, brainrot_sim.UTENSIL_SAC_A_POCHE, brainrot_sim.PACT_TUNG, brainrot_sim.BREAKFAST_NONE, 0u32, 0u32, 0u32, 0u64)
+
+		// Setup Roma Guardian (stage 6) with 2 red stamps to arm Double Rite
+		brainrot_sim.setup_stage(mut w, 6u32, true, 1u64)
+		w.run.red_stamps[0] = 2u32
+
+		// Test Perfect Dodge ("Schivata!": -2.0s Espresso CD)
+		w.heroes.special_cd[0] = 5.0f32
+		w.heroes.dash_t[0] = 0.10f32
+		let _ = brainrot_sim.damage_hero(mut w, 0u64, 25.0f32, 2u64)
+		assert(w.heroes.special_cd[0] == 3.0f32 && w.run.perfect_dodge_count[0] == 1u32)
+
+		// Test Cornetto di Ada death save (leaves 25 HP)
+		w.heroes.dash_t[0] = 0.0f32
+		w.heroes.immune_t[0] = 0.0f32
+		w.heroes.hp[0] = 10.0f32
+		let _ = brainrot_sim.damage_hero(mut w, 0u64, 50.0f32, 3u64)
+		assert(!w.heroes.dead[0] && w.heroes.hp[0] == 25.0f32 && w.heroes.cornetto_used[0])
+
+		// Test Synchronized Double Espresso beam between hero 0 and hero 1
+		w.heroes.x[0] = 560.0f32; w.heroes.y[0] = 544.0f32
+		w.heroes.x[1] = 980.0f32; w.heroes.y[1] = 544.0f32
+		w.heroes.hp[0] = 50.0f32; w.heroes.hp[1] = 50.0f32
+		w.enemies.x[0] = 768.0f32; w.enemies.y[0] = 544.0f32
+		brainrot_sim.perform_espresso(mut w, 0u64, 4u64)
+		brainrot_sim.perform_espresso(mut w, 1u64, 5u64)
+		assert(w.run.double_espresso_count[0] == 1u32)
+		assert(w.heroes.hp[0] == 54.0f32 && w.heroes.hp[1] == 54.0f32)
+
+		// Test Co-op Revive Circle (hero 2 downed, hero 3 stands beside them for ~1.7s)
+		w.heroes.dead[2] = true; w.heroes.hp[2] = 0.0f32
+		w.heroes.x[2] = 480.0f32; w.heroes.y[2] = 720.0f32
+		w.heroes.x[3] = 500.0f32; w.heroes.y[3] = 720.0f32
+		for t in 0u64..115u64 {
+			brainrot_sim.step_tick(mut w, [], brainrot_sim.STEP, 20u64 + t)
+		}
+		assert(!w.heroes.dead[2] && w.heroes.rescues[2] == 1u32)
+
+		// Verify Guardian Phase 2 Ritual triggers cleanly and Double Rite arms at <28% HP
+		w.enemies.hp[0] = w.enemies.max_hp[0] * 0.63f32
+		let _ = brainrot_sim.damage_enemy(mut w, 0u64, 0u64, 150.0f32, true, false, 0.0f32, 200u64)
+		assert(w.enemies.phase2[0] && w.run.ritual_kind[0] == brainrot_sim.RITUAL_CORONA)
+		w.run.ritual_kind[0] = brainrot_sim.RITUAL_NONE
+		w.enemies.hp[0] = w.enemies.max_hp[0] * 0.25f32
+		let _ = brainrot_sim.damage_enemy(mut w, 0u64, 0u64, 20.0f32, true, false, 0.0f32, 201u64)
+		assert(w.enemies.double_rite_done[0] && w.run.ritual_borrowed[0] && w.run.ritual_kind[0] == brainrot_sim.RITUAL_DOPPIA_IMPOSTA)
+	}
+}
+
+priv fn make_det_world() -> brainrot_sim.InfernoWorld {
+	let w = brainrot_sim.new_world()
+	let _ = brainrot_sim.spawn_hero(mut w, 0u32, brainrot_sim.UTENSIL_CAVATAPPI, brainrot_sim.PACT_SATURNITA, brainrot_sim.BREAKFAST_GRANITA, 2u32, 2u32, 1u32, 0u64)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_STORM)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_FROST)
+	brainrot_sim.grant_boon(mut w, 0u64, brainrot_sim.BOON_HEAL)
+	brainrot_sim.setup_stage(mut w, 7u32, false, 1u64)
+	w
+}
+
+test "deterministic 60 Hz replay, live TCP socket replication, and graphical GPU editor compositing" {
+	let wa = make_det_world()
+	let wb = make_det_world()
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		for t in 1u64..=180u64 {
+			let f = input.InputFrame.empty(t)
+			f.axis_x = if (t % 60u64) < 30u64 { 0.8f32 } else { -0.5f32 }
+			f.axis_y = 0.4f32
+			f.set_action(brainrot_sim.ACT_ATTACK)
+			if t == 30u64 { f.set_action(brainrot_sim.ACT_DASH) }
+			if t == 60u64 { f.set_action(brainrot_sim.ACT_ESPRESSO) }
+			brainrot_sim.step_tick(mut wa, [f.clone()], brainrot_sim.STEP, t)
+			brainrot_sim.step_tick(mut wb, [f], brainrot_sim.STEP, t)
+		}
+	}
+	assert(wa == wb)
+
+	// Replicate InfernoWorld over live OS TCP loopback socket via server_native.Transport.TcpPeer
+	provide { std.sys.Net.Live } {
+		let (listener, port) = server_native.tcp_listen_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move listener)
+		let cli_fd = server_native.tcp_connect_loopback(port)?
+		defer std.sys.Net.close_quiet(move cli_fd)
+		let srv_fd = std.sys.Net.accept(listener)?
+		defer std.sys.Net.close_quiet(move srv_fd)
+
+		let srv = server_native.MultiZoneServer.new<brainrot_sim.InfernoWorld>()
+		let _ = srv.add_zone("venezia_coop", wa.clone())
+		provide { server_native.Transport.TcpPeer(1u64, srv_fd) } {
+			let sent = server_native.replicate_zone_to_peer(mut srv, 0u64, 1u64)
+			assert(sent > 200u64)
+		}
+		let replica = brainrot_sim.new_world()
+		provide { server_native.Transport.TcpPeer(1u64, cli_fd) } {
+			let .Some(pkt) = net.Transport.recv() else { assert(false); return () }
+			let .Some(raw) = net.ws_decode_binary_frame(pkt.payload.view_of()) else { assert(false); return () }
+			let .Some(delta) = ecs.unpack_value<net.WorldDelta>(raw.view_of()) else { assert(false); return () }
+			assert(net.apply_world_delta(mut replica, delta))
+		}
+		assert(replica.heroes.len() == wa.heroes.len())
+		assert(replica.run.stage[0] == 7u32)
+	}
+
+	// Verify graphical GPU editor + isometric render on Gpu.Sim
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let game_rw = brainrot_sim.extract_isometric_2d(wa)
+		assert(game_rw.quads_2d.len() > 80u64)
+		let ed = editor.EditorController.new()
+		ed.selected = .Some(wa.heroes.entities[0])
+		let gui_rw = editor.build_gui_render_world(ed, wa, game_rw)
+		let rgba = render.render_2d_offscreen(gui_rw, 64u32, 36u32)?
+		assert(rgba.len() == 64u64 * 36u64 * 4u64)
+	}
+}

@@ -1,0 +1,10 @@
+Package {
+	name: "camera"
+	caps: []
+	test_caps: [.Scheduler]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "render" }
+	]
+}

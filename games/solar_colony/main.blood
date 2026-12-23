@@ -1,0 +1,39 @@
+namespace solar_colony;
+
+/// Native entry: initializes the live wgpu-native device (Vulkan on this Linux
+/// host), simulates 90 ticks of moon orbits, builds the render world, sets the
+/// deferred `camera_3d.origin` AFTER all meshes are pushed, renders 800x450
+/// offscreen, and writes the PNG to `args[0]`. Exits non-zero on wgpu errors.
+pub fn solar_colony.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
+	provide { std.sys.Host } {
+		provide { gpu_native.NativeShim } {
+			let args = std.os.args()
+			let out_path = if args.len() > 0u64 { args[0] } else { "solar_colony_3d.png" }
+
+			let dev = gpu_native.device_init(false)?
+			defer gpu_native.device_shutdown(dev)
+
+			provide { gpu_native.Gpu.Native(dev) } {
+				let caps = gpu_api.Gpu.capabilities()
+
+				let w = solar_colony.new_world()
+				solar_colony.populate_world(mut w, 0u64)
+				for i in 0..90u64 {
+					solar_colony.step_simulation(mut w, i + 1u64)
+				}
+
+				let rw = solar_colony.build_render_world(w, 90u64)
+				// Deferred origin: set ONLY NOW, after every mesh has been pushed.
+				rw.camera_3d.origin = solar_colony.colony_origin()
+
+				let rgba = render.render_3d_offscreen(rw, 800u32, 450u32)?
+				let png = render.encode_png_rgba8(800u32, 450u32, rgba.view_of())
+				std.sys.Fs.write(out_path, png)?
+
+				let errs = gpu_native.device_error_count(dev)
+				std.sys.Stdio.write_out("solar_colony: backend=${caps.backend_name} wgpu_errors=${errs} draws=${rw.draws_3d.len()} png=${out_path} png_bytes=${png.len()}\n")?
+				if errs == 0u32 { 0u8 } else { 1u8 }
+			}
+		}
+	}
+}

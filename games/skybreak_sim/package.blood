@@ -1,0 +1,14 @@
+Package {
+	name: "skybreak_sim"
+	caps: []
+	test_caps: [.Scheduler]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "input" }
+		Dep { name: "audio_api" }
+		Dep { name: "gpu_api" }
+		Dep { name: "render" }
+		Dep { name: "assets" }
+	]
+}

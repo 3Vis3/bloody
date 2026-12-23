@@ -1,0 +1,9 @@
+Package {
+	name: "diagnostics"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "render" }
+	]
+}

@@ -1,0 +1,15 @@
+Package {
+	name: "swarm2d"
+	entry: "swarm2d.main"
+	test_caps: [.Scheduler]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "gpu_api" }
+		Dep { name: "gpu_native", allow_ffi: true }
+		Dep { name: "render" }
+	]
+	ffi: Ffi {
+		symbols: ["bgn_*"]
+	}
+}

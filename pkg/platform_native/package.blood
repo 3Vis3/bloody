@@ -1,0 +1,21 @@
+Package {
+	name: "platform_native"
+	deps: [
+		Dep { name: "assets" }
+		Dep { name: "input" }
+		Dep { name: "render" }
+	]
+	ffi: Ffi {
+		symbols: ["bpn_*", "bpn_font_*"]
+		linux: Link {
+			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra", "-I/usr/include/freetype2"]
+			libs: ["X11", "png16", "dl"]
+		}
+		macos: Link {
+			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+			libs: ["png"]
+		}
+	}
+}

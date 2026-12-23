@@ -1,0 +1,366 @@
+namespace solar_colony;
+
+// ---------------------------------------------------------------------------
+// Components
+// ---------------------------------------------------------------------------
+
+/// 64-bit world position component. `px`/`py`/`pz` are f64 so the colony keeps
+/// millimeter precision even millions of kilometers away from the world origin.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct solar_colony.WorldPos {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+}
+
+/// Keplerian-style orbit parameters for moons circling the ringed gas giant.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct solar_colony.Orbit {
+	pub radius: f32 = 1.0f32
+	pub angle: f32 = 0.0f32
+	pub speed: f32 = 0.0f32
+	pub tilt: f32 = 0.0f32
+	pub cx: f64 = 0.0
+	pub cy: f64 = 0.0
+	pub cz: f64 = 0.0
+}
+
+/// Visual body: which mesh + texture + tint + transform scale to draw.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct solar_colony.Body {
+	pub mesh_id: u32 = 0u32
+	pub texture_id: u32 = 0u32
+	pub r: f32 = 1.0f32
+	pub g: f32 = 1.0f32
+	pub b: f32 = 1.0f32
+	pub sx: f32 = 1.0f32
+	pub sy: f32 = 1.0f32
+	pub sz: f32 = 1.0f32
+	pub yaw: f32 = 0.0f32
+	pub pitch: f32 = 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// World
+// ---------------------------------------------------------------------------
+
+@derive(ecs.World)
+pub struct solar_colony.SolarWorld {
+	pub entities: ecs.Entities
+	pub positions: solar_colony.WorldPos.Columns
+	pub orbits: solar_colony.Orbit.Columns
+	pub bodies: solar_colony.Body.Columns
+	pub child_of: ecs.Relation<ecs.ChildOf>
+}
+
+pub fn solar_colony.new_world() -> solar_colony.SolarWorld {
+	solar_colony.SolarWorld {
+		entities: ecs.Entities.new(),
+		positions: solar_colony.WorldPos.Columns.new(),
+		orbits: solar_colony.Orbit.Columns.new(),
+		bodies: solar_colony.Body.Columns.new(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+	}
+}
+
+/// The colony sits 1000 km away from the world origin on both X and Z so the
+/// 64-bit `WorldPos` -> camera-relative f32 path is genuinely exercised.
+pub fn solar_colony.colony_origin() -> spatial.WorldPos {
+	spatial.WorldPos.new(1000000.0, 0.0, 1000000.0)
+}
+
+// ---------------------------------------------------------------------------
+// Simulation
+// ---------------------------------------------------------------------------
+
+priv fn solar_colony.spawn_body(mut w: solar_colony.SolarWorld, pos: solar_colony.WorldPos, body: solar_colony.Body, tick: u64) -> ecs.Entity {
+	let e = w.entities.spawn()
+	w.positions.insert(e, pos, tick)
+	w.bodies.insert(e, body, tick)
+	e
+}
+
+priv fn solar_colony.orbit_pos(cx: f64, cy: f64, cz: f64, radius: f32, angle: f32, tilt: f32) -> solar_colony.WorldPos {
+	solar_colony.WorldPos {
+		px: cx + (radius * std.f32.cos(angle)).to_f64(),
+		py: cy + (radius * std.f32.sin(angle) * tilt).to_f64(),
+		pz: cz + (radius * std.f32.sin(angle)).to_f64(),
+	}
+}
+
+/// Advances every `Orbit` component one step and rewrites the entity's `WorldPos`.
+pub fn solar_colony.step_simulation(mut w: solar_colony.SolarWorld, tick: u64) {
+	let ents = ecs.Reflect.live_entities(w)
+	for i in 0..ents.len() {
+		let e = ents[i]
+		let orb_opt = w.orbits.get(e)
+		if orb_opt is .Some(orb) {
+			let new_angle = orb.angle + orb.speed
+			let next = solar_colony.Orbit {
+				radius: orb.radius,
+				angle: new_angle,
+				speed: orb.speed,
+				tilt: orb.tilt,
+				cx: orb.cx,
+				cy: orb.cy,
+				cz: orb.cz,
+			}
+			w.orbits.insert(e, next, tick)
+			let pos = solar_colony.orbit_pos(orb.cx, orb.cy, orb.cz, orb.radius, new_angle, orb.tilt)
+			w.positions.insert(e, pos, tick)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Scene population
+// ---------------------------------------------------------------------------
+
+/// Builds the full Solar Colony scene: neon terrain, banded gas giant with a
+/// tilted ring and three orbiting moons, plus a surface outpost of brick
+/// habitats, checker silos, rocket spires, solar arrays and crystal outcrops.
+/// Moons are `ChildOf` the gas giant; buildings/rockets are `ChildOf` the outpost.
+pub fn solar_colony.populate_world(mut w: solar_colony.SolarWorld, tick: u64) {
+	let o = solar_colony.colony_origin()
+	let ox = o.x
+	let oy = o.y
+	let oz = o.z
+
+	// Undulating terrain floor: MESH_TERRAIN + TEX_NEON_GRID
+	let _terrain = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox, py: oy - 2.5, pz: oz - 4.0 }, solar_colony.Body {
+		mesh_id: render.MESH_TERRAIN,
+		texture_id: render.TEX_NEON_GRID,
+		r: 0.45f32,
+		g: 0.6f32,
+		b: 0.85f32,
+		sx: 3.0f32,
+		sy: 1.0f32,
+		sz: 3.0f32,
+	}, tick)
+
+	// Banded gas giant: MESH_SPHERE + TEX_PLANET_BANDS
+	let giant = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox - 16.0, py: oy + 10.0, pz: oz - 42.0 }, solar_colony.Body {
+		mesh_id: render.MESH_SPHERE,
+		texture_id: render.TEX_PLANET_BANDS,
+		r: 1.0f32,
+		g: 0.95f32,
+		b: 0.88f32,
+		sx: 17.0f32,
+		sy: 17.0f32,
+		sz: 17.0f32,
+	}, tick)
+
+	// Tilted planetary ring: MESH_TORUS + TEX_CHECKER (ChildOf the giant)
+	let ring = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox - 16.0, py: oy + 10.0, pz: oz - 42.0 }, solar_colony.Body {
+		mesh_id: render.MESH_TORUS,
+		texture_id: render.TEX_CHECKER,
+		r: 0.85f32,
+		g: 0.75f32,
+		b: 0.55f32,
+		sx: 12.0f32,
+		sy: 12.0f32,
+		sz: 12.0f32,
+		pitch: 0.38f32,
+	}, tick)
+	let _ = w.child_of.add(ring, giant, tick)
+
+	// Three orbiting moons (ChildOf the gas giant)
+	let moon_a = solar_colony.spawn_body(mut w, solar_colony.orbit_pos(ox - 16.0, oy + 10.0, oz - 42.0, 13.0f32, 0.0f32, 0.15f32), solar_colony.Body {
+		mesh_id: render.MESH_SPHERE,
+		texture_id: render.TEX_WHITE,
+		r: 0.88f32,
+		g: 0.88f32,
+		b: 0.94f32,
+		sx: 2.0f32,
+		sy: 2.0f32,
+		sz: 2.0f32,
+	}, tick)
+	w.orbits.insert(moon_a, solar_colony.Orbit { radius: 13.0f32, angle: 0.0f32, speed: 0.010f32, tilt: 0.15f32, cx: ox - 16.0, cy: oy + 10.0, cz: oz - 42.0 }, tick)
+	let _ = w.child_of.add(moon_a, giant, tick)
+
+	let moon_b = solar_colony.spawn_body(mut w, solar_colony.orbit_pos(ox - 16.0, oy + 10.0, oz - 42.0, 16.5f32, 2.6f32, -0.10f32), solar_colony.Body {
+		mesh_id: render.MESH_SPHERE,
+		texture_id: render.TEX_CHECKER,
+		r: 0.95f32,
+		g: 0.82f32,
+		b: 0.66f32,
+		sx: 1.5f32,
+		sy: 1.5f32,
+		sz: 1.5f32,
+	}, tick)
+	w.orbits.insert(moon_b, solar_colony.Orbit { radius: 16.5f32, angle: 2.6f32, speed: -0.007f32, tilt: -0.10f32, cx: ox - 16.0, cy: oy + 10.0, cz: oz - 42.0 }, tick)
+	let _ = w.child_of.add(moon_b, giant, tick)
+
+	let moon_c = solar_colony.spawn_body(mut w, solar_colony.orbit_pos(ox - 16.0, oy + 10.0, oz - 42.0, 20.0f32, 5.5f32, 0.22f32), solar_colony.Body {
+		mesh_id: render.MESH_SPHERE,
+		texture_id: render.TEX_WHITE,
+		r: 0.68f32,
+		g: 0.85f32,
+		b: 1.0f32,
+		sx: 1.1f32,
+		sy: 1.1f32,
+		sz: 1.1f32,
+	}, tick)
+	w.orbits.insert(moon_c, solar_colony.Orbit { radius: 20.0f32, angle: 5.5f32, speed: 0.005f32, tilt: 0.22f32, cx: ox - 16.0, cy: oy + 10.0, cz: oz - 42.0 }, tick)
+	let _ = w.child_of.add(moon_c, giant, tick)
+
+	// Distant sun: MESH_SPHERE + TEX_WHITE, warm bright tint
+	let _sun = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 14.0, py: oy + 16.0, pz: oz - 55.0 }, solar_colony.Body {
+		mesh_id: render.MESH_SPHERE,
+		texture_id: render.TEX_WHITE,
+		r: 1.0f32,
+		g: 0.92f32,
+		b: 0.65f32,
+		sx: 9.0f32,
+		sy: 9.0f32,
+		sz: 9.0f32,
+	}, tick)
+
+	// Colony outpost anchor on the terrain
+	let outpost = w.entities.spawn()
+	w.positions.insert(outpost, solar_colony.WorldPos { px: ox + 4.0, py: oy - 1.0, pz: oz + 2.0 }, tick)
+
+	// Brick habitats: MESH_CUBE + TEX_BRICK (ChildOf the outpost)
+	let hab_a = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 2.0, py: oy - 1.2, pz: oz }, solar_colony.Body {
+		mesh_id: render.MESH_CUBE,
+		texture_id: render.TEX_BRICK,
+		r: 1.0f32,
+		g: 0.92f32,
+		b: 0.88f32,
+		sx: 2.2f32,
+		sy: 1.6f32,
+		sz: 2.2f32,
+		yaw: 0.3f32,
+	}, tick)
+	let _ = w.child_of.add(hab_a, outpost, tick)
+
+	let hab_b = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 5.5, py: oy - 1.2, pz: oz + 1.5 }, solar_colony.Body {
+		mesh_id: render.MESH_CUBE,
+		texture_id: render.TEX_BRICK,
+		r: 0.95f32,
+		g: 0.85f32,
+		b: 0.8f32,
+		sx: 1.8f32,
+		sy: 1.3f32,
+		sz: 1.8f32,
+		yaw: -0.2f32,
+	}, tick)
+	let _ = w.child_of.add(hab_b, outpost, tick)
+
+	let hab_c = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 3.5, py: oy - 1.1, pz: oz + 4.0 }, solar_colony.Body {
+		mesh_id: render.MESH_CUBE,
+		texture_id: render.TEX_BRICK,
+		r: 1.0f32,
+		g: 0.9f32,
+		b: 0.85f32,
+		sx: 2.6f32,
+		sy: 1.8f32,
+		sz: 2.0f32,
+		yaw: 0.15f32,
+	}, tick)
+	let _ = w.child_of.add(hab_c, outpost, tick)
+
+	// Cylindrical silos: MESH_CYLINDER + TEX_CHECKER (ChildOf the outpost)
+	let silo_a = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 8.0, py: oy - 0.5, pz: oz - 1.0 }, solar_colony.Body {
+		mesh_id: render.MESH_CYLINDER,
+		texture_id: render.TEX_CHECKER,
+		r: 0.9f32,
+		g: 0.9f32,
+		b: 0.95f32,
+		sx: 1.2f32,
+		sy: 3.0f32,
+		sz: 1.2f32,
+	}, tick)
+	let _ = w.child_of.add(silo_a, outpost, tick)
+
+	let silo_b = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 9.5, py: oy - 0.5, pz: oz + 1.0 }, solar_colony.Body {
+		mesh_id: render.MESH_CYLINDER,
+		texture_id: render.TEX_CHECKER,
+		r: 0.85f32,
+		g: 0.88f32,
+		b: 0.92f32,
+		sx: 1.0f32,
+		sy: 2.4f32,
+		sz: 1.0f32,
+	}, tick)
+	let _ = w.child_of.add(silo_b, outpost, tick)
+
+	// Rocket spires: MESH_CONE + TEX_WHITE (ChildOf the outpost)
+	let rocket_a = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox, py: oy + 0.5, pz: oz - 2.5 }, solar_colony.Body {
+		mesh_id: render.MESH_CONE,
+		texture_id: render.TEX_WHITE,
+		r: 0.95f32,
+		g: 0.95f32,
+		b: 1.0f32,
+		sx: 1.0f32,
+		sy: 4.0f32,
+		sz: 1.0f32,
+	}, tick)
+	let _ = w.child_of.add(rocket_a, outpost, tick)
+
+	let rocket_b = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 6.5, py: oy + 0.8, pz: oz - 3.5 }, solar_colony.Body {
+		mesh_id: render.MESH_CONE,
+		texture_id: render.TEX_WHITE,
+		r: 1.0f32,
+		g: 0.6f32,
+		b: 0.55f32,
+		sx: 0.8f32,
+		sy: 5.0f32,
+		sz: 0.8f32,
+	}, tick)
+	let _ = w.child_of.add(rocket_b, outpost, tick)
+
+	// Solar panel arrays: MESH_CUBE + custom-registered solar stripe texture
+	let panel_a = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 2.0, py: oy - 0.2, pz: oz + 2.6 }, solar_colony.Body {
+		mesh_id: render.MESH_CUBE,
+		texture_id: solar_colony.TEX_SOLAR_SENTINEL,
+		r: 1.0f32,
+		g: 1.0f32,
+		b: 1.0f32,
+		sx: 2.4f32,
+		sy: 0.08f32,
+		sz: 1.4f32,
+		pitch: -0.5f32,
+	}, tick)
+	let _ = w.child_of.add(panel_a, outpost, tick)
+
+	let panel_b = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 5.0, py: oy - 0.2, pz: oz + 3.4 }, solar_colony.Body {
+		mesh_id: render.MESH_CUBE,
+		texture_id: solar_colony.TEX_SOLAR_SENTINEL,
+		r: 0.9f32,
+		g: 0.95f32,
+		b: 1.0f32,
+		sx: 2.0f32,
+		sy: 0.08f32,
+		sz: 1.2f32,
+		yaw: 0.4f32,
+		pitch: -0.5f32,
+	}, tick)
+	let _ = w.child_of.add(panel_b, outpost, tick)
+
+	// Custom-registered crystal mesh outcrops (ChildOf the outpost)
+	let cryst_a = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox - 1.5, py: oy - 0.4, pz: oz + 1.0 }, solar_colony.Body {
+		mesh_id: solar_colony.MESH_CRYSTAL_SENTINEL,
+		texture_id: render.TEX_RADIAL_GLOW,
+		r: 0.4f32,
+		g: 0.95f32,
+		b: 1.0f32,
+		sx: 2.2f32,
+		sy: 2.2f32,
+		sz: 2.2f32,
+	}, tick)
+	let _ = w.child_of.add(cryst_a, outpost, tick)
+
+	let cryst_b = solar_colony.spawn_body(mut w, solar_colony.WorldPos { px: ox + 7.0, py: oy - 0.5, pz: oz + 4.5 }, solar_colony.Body {
+		mesh_id: solar_colony.MESH_CRYSTAL_SENTINEL,
+		texture_id: solar_colony.TEX_SOLAR_SENTINEL,
+		r: 0.85f32,
+		g: 0.6f32,
+		b: 1.0f32,
+		sx: 1.6f32,
+		sy: 1.6f32,
+		sz: 1.6f32,
+		yaw: 0.8f32,
+	}, tick)
+	let _ = w.child_of.add(cryst_b, outpost, tick)
+}

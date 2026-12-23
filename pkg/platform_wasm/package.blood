@@ -1,0 +1,18 @@
+Package {
+	name: "platform_wasm"
+	deps: [
+		Dep { name: "gpu_api" }
+	]
+	ffi: .Some {
+		value: Ffi {
+			symbols: [
+				"bloody_wasm_slot_get",
+				"bloody_wasm_slot_set",
+				"bloody_wasm_slice_ptr",
+			]
+			common: Link {
+				c_sources: ["c/bridge.c"]
+			}
+		}
+	}
+}

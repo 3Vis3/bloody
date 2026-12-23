@@ -1,0 +1,131 @@
+namespace pong_wasm;
+
+pub struct pong_wasm.WasmPongApp {
+	pub world: pong_sim.World
+	pub gpu_box: u64
+	pub audio_box: u64
+	pub tick: u64
+	pub queued_actions: u64
+}
+
+@export("init")
+pub fn pong_wasm.init() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		if platform_wasm.slot_get() != 0u64 {
+			return 1u32
+		}
+		let app = pong_wasm.WasmPongApp {
+			world: pong_sim.new_world(),
+			gpu_box: gpu_api.wasm_state_new(),
+			audio_box: audio_api.sim_state_new(),
+			tick: 0u64,
+			queued_actions: 0u64,
+		}
+		let app_box = std.hot.box_new<pong_wasm.WasmPongApp>(move app)
+		platform_wasm.slot_set(app_box)
+		1u32
+	}
+}
+
+@export("push_input")
+pub fn pong_wasm.push_input(action_bits: u64) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let app_box = platform_wasm.slot_get()
+		if app_box == 0u64 { return 0u32 }
+		std.hot.with_box_mut<pong_wasm.WasmPongApp, u32>(app_box) { mut app =>
+			app.queued_actions = action_bits
+			1u32
+		}
+	}
+}
+
+@export("step_frame")
+pub fn pong_wasm.step_frame() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let app_box = platform_wasm.slot_get()
+		if app_box == 0u64 { return 0u32 }
+		std.hot.with_box_mut<pong_wasm.WasmPongApp, u32>(app_box) { mut app =>
+			app.tick += 1u64
+			let tick = app.tick
+			let f = if app.queued_actions == 0u64 {
+				pong_sim.ai_input_for(app.world, tick, true, true)
+			} else {
+				let fr = input.InputFrame.empty(tick)
+				fr.action_bits = app.queued_actions
+				fr
+			}
+			let abox = app.audio_box
+			let gbox = app.gpu_box
+			provide { ecs.IntegrateKern.Serial, audio_api.Audio.Sim(abox) } {
+				pong_sim.step_tick(mut app.world, f, 1.0f32 / 60.0f32, tick)
+			}
+			gpu_api.wasm_state_begin_frame(gbox)
+			let rw = pong_sim.extract_2d(app.world)
+			let ok = provide { gpu_api.Gpu.Wasm(gbox) } {
+				try {
+					render.render_2d_swapchain(rw)?
+					true
+				} catch {
+					gpu_api.Error.InvalidHandle => false,
+					gpu_api.Error.BadState => false,
+					gpu_api.Error.SwapchainOutdated => false,
+					gpu_api.Error.DeviceError(_) => false,
+				}
+			}
+			if ok { tick.to_u32() } else { 0u32 }
+		}
+	}
+}
+
+@export("cmd_ptr")
+pub fn pong_wasm.cmd_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let app_box = platform_wasm.slot_get()
+		if app_box == 0u64 { return 0u32 }
+		let gbox = std.hot.with_box<pong_wasm.WasmPongApp, u64>(app_box) { app => app.gpu_box }
+		platform_wasm.gpu_cmd_ptr(gbox)
+	}
+}
+
+@export("cmd_len")
+pub fn pong_wasm.cmd_len() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let app_box = platform_wasm.slot_get()
+		if app_box == 0u64 { return 0u32 }
+		let gbox = std.hot.with_box<pong_wasm.WasmPongApp, u64>(app_box) { app => app.gpu_box }
+		platform_wasm.gpu_cmd_len(gbox)
+	}
+}
+
+@export("score_left")
+pub fn pong_wasm.score_left() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let app_box = platform_wasm.slot_get()
+		if app_box == 0u64 { return 0u32 }
+		std.hot.with_box<pong_wasm.WasmPongApp, u32>(app_box) { app =>
+			if app.world.match_state.is_empty() { 0u32 } else { app.world.match_state.data[0].score_left }
+		}
+	}
+}
+
+@export("score_right")
+pub fn pong_wasm.score_right() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let app_box = platform_wasm.slot_get()
+		if app_box == 0u64 { return 0u32 }
+		std.hot.with_box<pong_wasm.WasmPongApp, u32>(app_box) { app =>
+			if app.world.match_state.is_empty() { 0u32 } else { app.world.match_state.data[0].score_right }
+		}
+	}
+}
+
+@export("ball_x_milli")
+pub fn pong_wasm.ball_x_milli() -> i32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let app_box = platform_wasm.slot_get()
+		if app_box == 0u64 { return 0i32 }
+		std.hot.with_box<pong_wasm.WasmPongApp, i32>(app_box) { app =>
+			if app.world.balls.is_empty() { 0i32 } else { (app.world.balls.x[0] * 1000.0f32).to_i32() }
+		}
+	}
+}

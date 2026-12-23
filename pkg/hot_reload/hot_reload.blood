@@ -1,0 +1,168 @@
+namespace hot_reload;
+
+// ---------------------------------------------------------------------------
+// 1. Pluggable FileWatcher Service (Null for Wasm/Headless, Mock for Tests)
+// ---------------------------------------------------------------------------
+
+pub service FileWatcher {
+	fn poll_changed() -> Vec<str>
+}
+
+/// No-op watcher for Wasm and headless production builds.
+pub layer FileWatcher.Null: FileWatcher {
+	fn poll_changed() -> Vec<str> {
+		[]
+	}
+}
+
+pub struct hot_reload.MockWatcherState {
+	pub pending: Vec<str>
+}
+
+pub fn hot_reload.mock_watcher_new() -> u64 {
+	std.hot.box_new<hot_reload.MockWatcherState>(hot_reload.MockWatcherState { pending: [] })
+}
+
+pub fn hot_reload.mock_watcher_push(box_id: u64, path: str) {
+	let _ = std.hot.with_box_mut<hot_reload.MockWatcherState, u64>(box_id) { mut st =>
+		if !st.pending.contains(path) {
+			st.pending.push(path.clone())
+		}
+		st.pending.len()
+	}
+}
+
+pub fn hot_reload.mock_watcher_drop(box_id: u64) {
+	std.hot.box_drop<hot_reload.MockWatcherState>(box_id)
+}
+
+/// Deterministic in-memory file watcher layer for automated hot-reload testing.
+pub layer FileWatcher.Mock(box_id: u64): FileWatcher {
+	fn poll_changed() -> Vec<str> {
+		std.hot.with_box_mut<hot_reload.MockWatcherState, Vec<str>>(box_id) { mut st =>
+			std.mem.take(mut st.pending)
+		}
+	}
+}
+
+/// Polls changed file paths from `FileWatcher` and returns only paths present in `tracked_paths`.
+pub fn hot_reload.poll_tracked_changes(tracked_paths: [str]) -> Vec<str> needs { hot_reload.FileWatcher } {
+	let changed = hot_reload.FileWatcher.poll_changed()
+	let out: Vec<str> = []
+	for i in 0..changed.len() {
+		let p = changed[i].clone()
+		let matched = false
+		for j in 0..tracked_paths.len() {
+			if tracked_paths[j] == p {
+				matched = true
+			}
+		}
+		if matched && !out.contains(p) {
+			out.push(p)
+		}
+	}
+	out
+}
+
+/// Polls changed asset names from `FileWatcher` and hot-replaces matching entries in `assets.DataAssetStore<T>`.
+pub fn hot_reload.reload_changed_assets<T>(
+	mut store: assets.DataAssetStore<T>,
+	loader: (str) -> Option<(assets.AssetId, T)>,
+) -> u64 needs { hot_reload.FileWatcher } {
+	let changed = hot_reload.FileWatcher.poll_changed()
+	let replaced: u64 = 0u64
+	for i in 0..changed.len() {
+		let name = changed[i].clone()
+		if store.id_of_name(name).is_some() {
+			if loader(name) is .Some(pair) {
+				let (new_id, new_val) = pair
+				if store.hot_replace(name, new_id, move new_val) {
+					replaced += 1u64
+				}
+			}
+		}
+	}
+	replaced
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live Code / World Reload Session with ABI Fast-Path & JSON Migration
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum hot_reload.ReloadOutcome {
+	Direct
+	Migrated
+	Failed
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct hot_reload.ReloadSession {
+	pub current_abi_hash: u64
+	pub generation: u32 = 0u32
+	pub reloads_direct: u32 = 0u32
+	pub reloads_migrated: u32 = 0u32
+	pub reloads_failed: u32 = 0u32
+}
+
+pub fn hot_reload.ReloadSession.new(initial_abi_hash: u64) -> hot_reload.ReloadSession {
+	hot_reload.ReloadSession {
+		current_abi_hash: initial_abi_hash,
+		generation: 0u32,
+		reloads_direct: 0u32,
+		reloads_migrated: 0u32,
+		reloads_failed: 0u32,
+	}
+}
+
+/// Computes a deterministic 64-bit schema ABI hash from a world's `ecs.Reflect` schema.
+pub fn hot_reload.schema_abi_hash<W: ecs.Reflect>(w: W) -> u64 {
+	let schema = ecs.Reflect.world_schema(w)
+	let buf = std.bytes.Bytes.new()
+	buf.push_str(schema.name)
+	buf.push_byte(0u8)
+	for i in 0..schema.tables.len() {
+		let t = schema.tables[i]
+		buf.push_str(t.name)
+		buf.push_byte(58u8)
+		buf.push_str(t.storage)
+		buf.push_byte(58u8)
+		buf.push_str(t.policy)
+		buf.push_byte(10u8)
+	}
+	let d = std.hash.blake3(buf.view_of())
+	d[0].to_u64()
+		| (d[1].to_u64() << 8u64)
+		| (d[2].to_u64() << 16u64)
+		| (d[3].to_u64() << 24u64)
+		| (d[4].to_u64() << 32u64)
+		| (d[5].to_u64() << 40u64)
+		| (d[6].to_u64() << 48u64)
+		| (d[7].to_u64() << 56u64)
+}
+
+/// Applies a hot reload step to world `w`.
+/// Takes the zero-copy fast path (`.Direct`) when `new_abi_hash == sess.current_abi_hash`,
+/// or migrates world state via `ecs.Reflect.restore_json` (`.Migrated`) when layout hash changes.
+pub fn hot_reload.apply_reload<W: ecs.Reflect>(
+	mut sess: hot_reload.ReloadSession,
+	mut w: W,
+	new_abi_hash: u64,
+	snapshot_json: str,
+) -> hot_reload.ReloadOutcome {
+	if new_abi_hash == sess.current_abi_hash {
+		sess.generation += 1u32
+		sess.reloads_direct += 1u32
+		return hot_reload.ReloadOutcome.Direct
+	}
+	let next_tick = sess.generation.to_u64() + 1u64
+	if ecs.Reflect.restore_json(mut w, snapshot_json, next_tick) {
+		sess.current_abi_hash = new_abi_hash
+		sess.generation += 1u32
+		sess.reloads_migrated += 1u32
+		hot_reload.ReloadOutcome.Migrated
+	} else {
+		sess.reloads_failed += 1u32
+		hot_reload.ReloadOutcome.Failed
+	}
+}

@@ -1,0 +1,112 @@
+namespace diagnostics;
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct diagnostics.DiagActor {
+	pub x: f32
+	pub y: f32
+	pub hp: u32
+}
+
+@derive(ecs.World)
+pub struct diagnostics.DiagWorld {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub actors: diagnostics.DiagActor.Columns
+}
+
+priv fn make_diag_world() -> diagnostics.DiagWorld {
+	diagnostics.DiagWorld {
+		entities: ecs.Entities.new(),
+		actors: diagnostics.DiagActor.Columns.new(),
+	}
+}
+
+test "profiler ring buffer tracks avg and p95 frame times across wraparound" {
+	let prof = diagnostics.Profiler.new(20u64)
+	// Push 25 frames so first 5 are evicted by ring wraparound; window holds ticks 6..25
+	// Values in window: 1000..1900 (19 frames) plus 1 spike of 9500
+	for i in 1u64..=24u64 {
+		prof.record_frame(diagnostics.FrameMetrics {
+			tick: i,
+			frame_us: 1000u64 + (i % 10u64) * 100u64,
+			draw_batches: 3u32,
+			total_instances: 64u32,
+			total_triangles: 1200u64,
+			entity_count: 32u64,
+			table_count: 2u64,
+			est_bytes: 4096u64,
+		})
+	}
+	prof.record_frame(diagnostics.FrameMetrics {
+		tick: 25u64,
+		frame_us: 9500u64,
+		draw_batches: 4u32,
+		total_instances: 80u32,
+		total_triangles: 1600u64,
+		entity_count: 32u64,
+		table_count: 2u64,
+		est_bytes: 4096u64,
+	})
+	prof.record_scope("physics_step", 420u64, 25u64)
+
+	assert(prof.frame_count() == 20u64)
+	assert(prof.total_frames == 25u64)
+	assert(prof.max_frame_us() == 9500u64)
+	let avg = prof.avg_frame_us()
+	assert(avg > 1500.0 && avg < 2500.0)
+	let p95 = prof.p95_frame_us()
+	assert(p95 == 9500u64)
+	let .Some(latest) = prof.latest_frame() else {
+		assert(false)
+		return ()
+	}
+	assert(latest.tick == 25u64 && latest.frame_us == 9500u64)
+	assert(prof.scopes.len() == 1u64 && prof.scopes[0].name == "physics_step")
+}
+
+test "profiler inspect_world_memory reports live entities, tables, and byte footprint" {
+	let w = make_diag_world()
+	for i in 0..10u32 {
+		let e = ecs.Reflect.spawn_entity(mut w)
+		w.actors.insert(e, diagnostics.DiagActor { x: i.to_f32(), y: 2.0f32, hp: 100u32 }, 1u64)
+	}
+	let rep = diagnostics.Profiler.inspect_world_memory(w)
+	assert(rep.entity_count == 10u64)
+	assert(rep.table_count == 1u64)
+	assert(rep.tables.len() == 1u64)
+	assert(rep.tables[0].name == "actors" && rep.tables[0].row_count == 10u64)
+	assert(rep.est_bytes > 200u64)
+}
+
+test "debug gizmos emit glowing wireframe triangles into render.ColorMesh" {
+	let mesh = render.ColorMesh.new()
+	let giz = diagnostics.DebugGizmos.with_style(0.04f32, 1.6f32)
+	let green = render.Color.rgb(0.2f32, 1.0f32, 0.4f32)
+	let cyan = render.Color.rgb(0.1f32, 0.9f32, 1.0f32)
+
+	giz.draw_line(mut mesh, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), spatial.Vec3.new(2.0f32, 0.0f32, 0.0f32), green)
+	assert(giz.segments_drawn == 1u64)
+	let tris_after_line = mesh.tri_count()
+	assert(tris_after_line > 0u64)
+
+	giz.draw_aabb(
+		mut mesh,
+		spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 1.0, 0.0), 1.0, 1.0, 1.0),
+		spatial.WorldPos.new(0.0, 0.0, 0.0),
+		cyan,
+	)
+	assert(giz.segments_drawn == 13u64)
+
+	giz.draw_sphere(mut mesh, spatial.Vec3.new(3.0f32, 1.0f32, 0.0f32), 1.5f32, 12u32, green)
+	assert(giz.segments_drawn == 49u64)
+
+	giz.draw_axes(mut mesh, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), 2.0f32)
+	assert(giz.segments_drawn == 52u64)
+
+	giz.draw_ray(mut mesh, spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32), spatial.Vec3.new(1.0f32, 0.0f32, 1.0f32), 3.0f32, cyan)
+	assert(giz.segments_drawn == 55u64)
+
+	giz.draw_frustum(mut mesh, render.Camera3D.default(), 1.777f32, green)
+	assert(giz.segments_drawn == 67u64)
+	assert(mesh.tri_count() == giz.segments_drawn * tris_after_line)
+}

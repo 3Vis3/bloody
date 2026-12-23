@@ -1,0 +1,515 @@
+namespace physics2d;
+
+// 2D collider primitive kinds.
+pub const physics2d.SHAPE2D_AABB: u32 = 0u32
+pub const physics2d.SHAPE2D_CIRCLE: u32 = 1u32
+pub const physics2d.SHAPE2D_CAPSULE: u32 = 2u32
+
+/// Static or trigger 2D collider stored in Structure-of-Arrays columns.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct physics2d.Collider2D {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub half_w: f32 = 0.5f32
+	pub half_h: f32 = 0.5f32
+	pub radius: f32 = 0.5f32
+	pub shape: u32 = 0u32
+	pub layer_bits: u32 = 1u32
+	pub mask_bits: u32 = 1u32
+	pub one_way: bool = false
+	pub is_trigger: bool = false
+}
+
+/// Kinematic 2D character body supporting Godot-style `move_and_slide_2d` (Y-up coordinate system).
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct physics2d.Character2D {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub half_w: f32 = 0.5f32
+	pub half_h: f32 = 0.5f32
+	pub snap_dist: f32 = 0.05f32
+	pub max_slope_cos: f32 = 0.70710678f32
+	pub layer_bits: u32 = 1u32
+	pub mask_bits: u32 = 1u32
+	pub on_floor: bool = false
+	pub on_wall: bool = false
+	pub on_ceiling: bool = false
+	pub floor_nx: f32 = 0.0f32
+	pub floor_ny: f32 = 0.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics2d.SlideHit2D {
+	pub collider: ecs.Entity
+	pub nx: f32
+	pub ny: f32
+	pub toi: f32
+	pub is_trigger: bool
+}
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct physics2d.SlideResult2D {
+	pub character: physics2d.Character2D
+	pub hits: Vec<physics2d.SlideHit2D>
+	pub triggers: Vec<ecs.Entity>
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics2d.RaycastHit2D {
+	pub entity: ecs.Entity
+	pub dist: f32
+	pub nx: f32
+	pub ny: f32
+}
+
+@derive(Copy)
+priv struct SweepHit {
+	pub hit: bool
+	pub toi: f32
+	pub nx: f32
+	pub ny: f32
+}
+
+priv fn no_sweep_hit() -> SweepHit {
+	SweepHit { hit: false, toi: std.f32.INFINITY, nx: 0.0f32, ny: 0.0f32 }
+}
+
+/// Ray `(ox, oy) + t * (dx, dy)` for `t in [0, max_t]` against axis-aligned box `[cx-hx, cx+hx] x [cy-hy, cy+hy]`.
+priv fn ray_vs_aabb(
+	ox: f32,
+	oy: f32,
+	dx: f32,
+	dy: f32,
+	max_t: f32,
+	cx: f32,
+	cy: f32,
+	hx: f32,
+	hy: f32,
+	allow_overlap: bool,
+) -> SweepHit {
+	let min_x = cx - hx
+	let max_x = cx + hx
+	let min_y = cy - hy
+	let max_y = cy + hy
+
+	let tx_min = -1000000000.0f32
+	let tx_max = 1000000000.0f32
+	if std.f32.abs(dx) < 0.0000001f32 {
+		if ox < min_x || ox > max_x {
+			return no_sweep_hit()
+		}
+	} else {
+		let inv_x = 1.0f32 / dx
+		let t1 = (min_x - ox) * inv_x
+		let t2 = (max_x - ox) * inv_x
+		if t1 < t2 {
+			tx_min = t1
+			tx_max = t2
+		} else {
+			tx_min = t2
+			tx_max = t1
+		}
+	}
+
+	let ty_min = -1000000000.0f32
+	let ty_max = 1000000000.0f32
+	if std.f32.abs(dy) < 0.0000001f32 {
+		if oy < min_y || oy > max_y {
+			return no_sweep_hit()
+		}
+	} else {
+		let inv_y = 1.0f32 / dy
+		let t1 = (min_y - oy) * inv_y
+		let t2 = (max_y - oy) * inv_y
+		if t1 < t2 {
+			ty_min = t1
+			ty_max = t2
+		} else {
+			ty_min = t2
+			ty_max = t1
+		}
+	}
+
+	let t_enter = if tx_min > ty_min { tx_min } else { ty_min }
+	let t_exit = if tx_max < ty_max { tx_max } else { ty_max }
+	if t_enter > t_exit || t_exit < 0.0f32 || t_enter > max_t {
+		return no_sweep_hit()
+	}
+
+	if t_enter < 0.0f32 {
+		let rel_x = ox - cx
+		let rel_y = oy - cy
+		let pen_x = hx - std.f32.abs(rel_x)
+		let pen_y = hy - std.f32.abs(rel_y)
+		let nx = 0.0f32
+		let ny = 0.0f32
+		if pen_x < pen_y {
+			nx = if rel_x < 0.0f32 { -1.0f32 } else { 1.0f32 }
+		} else {
+			ny = if rel_y < 0.0f32 { -1.0f32 } else { 1.0f32 }
+		}
+		if allow_overlap || (dx * nx + dy * ny) < 0.0f32 {
+			return SweepHit { hit: true, toi: 0.0f32, nx: nx, ny: ny }
+		}
+		return no_sweep_hit()
+	}
+
+	let nx = 0.0f32
+	let ny = 0.0f32
+	if tx_min > ty_min {
+		nx = if dx > 0.0f32 { -1.0f32 } else { 1.0f32 }
+	} else {
+		ny = if dy > 0.0f32 { -1.0f32 } else { 1.0f32 }
+	}
+	SweepHit { hit: true, toi: t_enter, nx: nx, ny: ny }
+}
+
+/// Ray `(ox, oy) + t * (dx, dy)` for `t in [0, max_t]` against circle `(cx, cy, r)`.
+priv fn ray_vs_circle(
+	ox: f32,
+	oy: f32,
+	dx: f32,
+	dy: f32,
+	max_t: f32,
+	cx: f32,
+	cy: f32,
+	r: f32,
+	allow_overlap: bool,
+) -> SweepHit {
+	let mx = ox - cx
+	let my = oy - cy
+	let a = dx * dx + dy * dy
+	let c = mx * mx + my * my - r * r
+	if c <= 0.0f32 {
+		let d = std.f32.sqrt(mx * mx + my * my)
+		let (nx, ny) = if d > 0.000001f32 { (mx / d, my / d) } else { (0.0f32, 1.0f32) }
+		if allow_overlap || (dx * nx + dy * ny) < 0.0f32 {
+			return SweepHit { hit: true, toi: 0.0f32, nx: nx, ny: ny }
+		}
+		return no_sweep_hit()
+	}
+	if a < 0.000000001f32 {
+		return no_sweep_hit()
+	}
+	let b = mx * dx + my * dy
+	if b > 0.0f32 {
+		return no_sweep_hit()
+	}
+	let disc = b * b - a * c
+	if disc < 0.0f32 {
+		return no_sweep_hit()
+	}
+	let t = (-b - std.f32.sqrt(disc)) / a
+	if t < 0.0f32 || t > max_t {
+		return no_sweep_hit()
+	}
+	let hx = ox + dx * t - cx
+	let hy = oy + dy * t - cy
+	let hlen = std.f32.sqrt(hx * hx + hy * hy)
+	let (nx, ny) = if hlen > 0.000001f32 { (hx / hlen, hy / hlen) } else { (0.0f32, 1.0f32) }
+	SweepHit { hit: true, toi: t, nx: nx, ny: ny }
+}
+
+/// Swept Minkowski AABB vs rounded box (sum of AABB `(chw, chh)` and circle/capsule `(thw, thh, r)`).
+priv fn sweep_aabb_vs_rounded_box(
+	ox: f32,
+	oy: f32,
+	dx: f32,
+	dy: f32,
+	cx: f32,
+	cy: f32,
+	inner_hx: f32,
+	inner_hy: f32,
+	r: f32,
+	allow_overlap: bool,
+) -> SweepHit {
+	let best = no_sweep_hit()
+	let h1 = ray_vs_aabb(ox, oy, dx, dy, 1.0f32, cx, cy, inner_hx + r, inner_hy, allow_overlap)
+	if h1.hit && h1.toi < best.toi {
+		best = h1
+	}
+	let h2 = ray_vs_aabb(ox, oy, dx, dy, 1.0f32, cx, cy, inner_hx, inner_hy + r, allow_overlap)
+	if h2.hit && h2.toi < best.toi {
+		best = h2
+	}
+	let corners_x: [f32; 4] = [cx - inner_hx, cx + inner_hx, cx - inner_hx, cx + inner_hx]
+	let corners_y: [f32; 4] = [cy - inner_hy, cy - inner_hy, cy + inner_hy, cy + inner_hy]
+	for k in 0..4u64 {
+		let hc = ray_vs_circle(ox, oy, dx, dy, 1.0f32, corners_x[k], corners_y[k], r, allow_overlap)
+		if hc.hit && hc.toi < best.toi {
+			best = hc
+		}
+	}
+	best
+}
+
+priv fn collider_top_y(colliders: physics2d.Collider2D.Columns, i: u64) -> f32 {
+	let shape = colliders.shape[i]
+	if shape == physics2d.SHAPE2D_CIRCLE {
+		colliders.y[i] + colliders.radius[i]
+	} else if shape == physics2d.SHAPE2D_CAPSULE {
+		let hh = colliders.half_h[i]
+		let r = colliders.radius[i]
+		colliders.y[i] + (if hh > r { hh } else { r })
+	} else {
+		colliders.y[i] + colliders.half_h[i]
+	}
+}
+
+priv fn sweep_char_vs_collider(
+	ch: physics2d.Character2D,
+	dx: f32,
+	dy: f32,
+	colliders: physics2d.Collider2D.Columns,
+	i: u64,
+	allow_overlap: bool,
+) -> SweepHit {
+	let shape = colliders.shape[i]
+	let tx = colliders.x[i]
+	let ty = colliders.y[i]
+	if shape == physics2d.SHAPE2D_CIRCLE {
+		sweep_aabb_vs_rounded_box(ch.x, ch.y, dx, dy, tx, ty, ch.half_w, ch.half_h, colliders.radius[i], allow_overlap)
+	} else if shape == physics2d.SHAPE2D_CAPSULE {
+		let r = colliders.radius[i]
+		let seg_h = if colliders.half_h[i] > r { colliders.half_h[i] - r } else { 0.0f32 }
+		sweep_aabb_vs_rounded_box(ch.x, ch.y, dx, dy, tx, ty, ch.half_w, ch.half_h + seg_h, r, allow_overlap)
+	} else {
+		ray_vs_aabb(
+			ch.x,
+			ch.y,
+			dx,
+			dy,
+			1.0f32,
+			tx,
+			ty,
+			colliders.half_w[i] + ch.half_w,
+			colliders.half_h[i] + ch.half_h,
+			allow_overlap,
+		)
+	}
+}
+
+/// Iterative swept Minkowski character controller with floor/wall/ceiling classification,
+/// one-way platforms, layer/mask filtering, and non-blocking trigger contacts.
+pub fn physics2d.move_and_slide_2d(
+	ch: physics2d.Character2D,
+	colliders: physics2d.Collider2D.Columns,
+	dt: f32,
+	max_slides: u32,
+	drop_through_one_way: bool,
+) -> physics2d.SlideResult2D {
+	let was_on_floor = ch.on_floor
+	let cur = ch
+	cur.on_floor = false
+	cur.on_wall = false
+	cur.on_ceiling = false
+	cur.floor_nx = 0.0f32
+	cur.floor_ny = 0.0f32
+
+	let hits: Vec<physics2d.SlideHit2D> = []
+	let triggers: Vec<ecs.Entity> = []
+	let rem_dx = cur.vx * dt
+	let rem_dy = cur.vy * dt
+	let limit = if max_slides == 0u32 { 1u32 } else { max_slides }
+	let n = colliders.len()
+	let slide: u32 = 0u32
+
+	while slide < limit {
+		let best = no_sweep_hit()
+		let best_ent = ecs.ENTITY_INVALID
+		for i in 0..n {
+			if colliders.is_trigger[i] {
+				continue
+			}
+			if (cur.mask_bits & colliders.layer_bits[i]) == 0u32 {
+				continue
+			}
+			if colliders.one_way[i] {
+				if drop_through_one_way || rem_dy >= 0.0f32 {
+					continue
+				}
+				let char_bottom = cur.y - cur.half_h
+				let plat_top = collider_top_y(colliders, i)
+				if char_bottom < plat_top - 0.01f32 {
+					continue
+				}
+			}
+			let h = sweep_char_vs_collider(cur, rem_dx, rem_dy, colliders, i, false)
+			if h.hit {
+				if colliders.one_way[i] && h.ny < cur.max_slope_cos {
+					continue
+				}
+				if h.toi < best.toi {
+					best = h
+					best_ent = colliders.entities[i]
+				}
+			}
+		}
+
+		// Collect trigger contacts swept along the actual travel segment of this iteration.
+		let move_t = if best.hit { best.toi } else { 1.0f32 }
+		let seg_dx = rem_dx * move_t
+		let seg_dy = rem_dy * move_t
+		for i in 0..n {
+			if !colliders.is_trigger[i] {
+				continue
+			}
+			if (cur.mask_bits & colliders.layer_bits[i]) == 0u32 {
+				continue
+			}
+			let th = sweep_char_vs_collider(cur, seg_dx, seg_dy, colliders, i, true)
+			if th.hit {
+				let tent = colliders.entities[i]
+				if !triggers.contains(tent) {
+					triggers.push(tent)
+					hits.push(physics2d.SlideHit2D {
+						collider: tent,
+						nx: th.nx,
+						ny: th.ny,
+						toi: th.toi * move_t,
+						is_trigger: true,
+					})
+				}
+			}
+		}
+
+		if !best.hit {
+			cur.x = cur.x + rem_dx
+			cur.y = cur.y + rem_dy
+			break
+		}
+
+		let safe_t = if best.toi > 0.0001f32 { best.toi - 0.0001f32 } else { 0.0f32 }
+		cur.x = cur.x + rem_dx * safe_t
+		cur.y = cur.y + rem_dy * safe_t
+
+		if best.ny >= cur.max_slope_cos {
+			cur.on_floor = true
+			cur.floor_nx = best.nx
+			cur.floor_ny = best.ny
+		} else if best.ny <= -cur.max_slope_cos {
+			cur.on_ceiling = true
+		} else {
+			cur.on_wall = true
+		}
+
+		hits.push(physics2d.SlideHit2D {
+			collider: best_ent,
+			nx: best.nx,
+			ny: best.ny,
+			toi: best.toi,
+			is_trigger: false,
+		})
+
+		let rem_frac = 1.0f32 - safe_t
+		let rdx = rem_dx * rem_frac
+		let rdy = rem_dy * rem_frac
+		let dot_r = rdx * best.nx + rdy * best.ny
+		if dot_r < 0.0f32 {
+			rem_dx = rdx - best.nx * dot_r
+			rem_dy = rdy - best.ny * dot_r
+		} else {
+			rem_dx = rdx
+			rem_dy = rdy
+		}
+
+		let dot_v = cur.vx * best.nx + cur.vy * best.ny
+		if dot_v < 0.0f32 {
+			cur.vx = cur.vx - best.nx * dot_v
+			cur.vy = cur.vy - best.ny * dot_v
+		}
+
+		if rem_dx * rem_dx + rem_dy * rem_dy < 0.00000001f32 {
+			break
+		}
+		slide += 1u32
+	}
+
+	// Optional floor snap when walking across gentle slopes/steps while staying grounded.
+	if was_on_floor && !cur.on_floor && cur.snap_dist > 0.0f32 && cur.vy <= 0.0f32 {
+		let best_snap = no_sweep_hit()
+		for i in 0..n {
+			if colliders.is_trigger[i] {
+				continue
+			}
+			if (cur.mask_bits & colliders.layer_bits[i]) == 0u32 {
+				continue
+			}
+			if colliders.one_way[i] && drop_through_one_way {
+				continue
+			}
+			let h = sweep_char_vs_collider(cur, 0.0f32, -cur.snap_dist, colliders, i, false)
+			if h.hit && h.ny >= cur.max_slope_cos && h.toi < best_snap.toi {
+				best_snap = h
+			}
+		}
+		if best_snap.hit {
+			let safe_t = if best_snap.toi > 0.0001f32 { best_snap.toi - 0.0001f32 } else { 0.0f32 }
+			cur.y = cur.y - cur.snap_dist * safe_t
+			cur.on_floor = true
+			cur.floor_nx = best_snap.nx
+			cur.floor_ny = best_snap.ny
+		}
+	}
+
+	physics2d.SlideResult2D { character: cur, hits: hits, triggers: triggers }
+}
+
+/// Casts a 2D ray from `(ox, oy)` along `(dx, dy)` up to `max_dist`, returning the nearest matching hit.
+pub fn physics2d.raycast_2d(
+	ox: f32,
+	oy: f32,
+	dx: f32,
+	dy: f32,
+	max_dist: f32,
+	mask_bits: u32,
+	include_triggers: bool,
+	colliders: physics2d.Collider2D.Columns,
+) -> Option<physics2d.RaycastHit2D> {
+	let dlen = std.f32.sqrt(dx * dx + dy * dy)
+	if dlen <= 0.000001f32 || max_dist <= 0.0f32 {
+		return .None
+	}
+	let ux = dx / dlen
+	let uy = dy / dlen
+	let best_dist = max_dist + 1.0f32
+	let best_hit: Option<physics2d.RaycastHit2D> = .None
+	let n = colliders.len()
+	for i in 0..n {
+		if !include_triggers && colliders.is_trigger[i] {
+			continue
+		}
+		if (mask_bits & colliders.layer_bits[i]) == 0u32 {
+			continue
+		}
+		let shape = colliders.shape[i]
+		let h = if shape == physics2d.SHAPE2D_CIRCLE {
+			ray_vs_circle(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i], colliders.radius[i], true)
+		} else if shape == physics2d.SHAPE2D_CAPSULE {
+			let r = colliders.radius[i]
+			let seg_h = if colliders.half_h[i] > r { colliders.half_h[i] - r } else { 0.0f32 }
+			let mid = ray_vs_aabb(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i], r, seg_h, true)
+			let top = ray_vs_circle(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i] + seg_h, r, true)
+			let bot = ray_vs_circle(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i] - seg_h, r, true)
+			let b = no_sweep_hit()
+			if mid.hit && mid.toi < b.toi { b = mid }
+			if top.hit && top.toi < b.toi { b = top }
+			if bot.hit && bot.toi < b.toi { b = bot }
+			b
+		} else {
+			ray_vs_aabb(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i], colliders.half_w[i], colliders.half_h[i], true)
+		}
+		if h.hit && h.toi < best_dist {
+			best_dist = h.toi
+			best_hit = .Some(physics2d.RaycastHit2D {
+				entity: colliders.entities[i],
+				dist: h.toi,
+				nx: h.nx,
+				ny: h.ny,
+			})
+		}
+	}
+	best_hit
+}

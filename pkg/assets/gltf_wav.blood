@@ -1,0 +1,812 @@
+namespace assets;
+
+// ---------------------------------------------------------------------------
+// 1. Pure-Blood WAV/PCM Audio Clip Data, Decoder & Encoder
+// ---------------------------------------------------------------------------
+
+/// Decoded interleaved PCM audio samples normalized to `[-1.0, 1.0]`.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct assets.AudioClipData {
+	pub sample_rate: u32
+	pub channels: u16
+	pub samples: Vec<f32>
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+	data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+	data[off].to_u32()
+		| (data[off + 1u64].to_u32() << 8u32)
+		| (data[off + 2u64].to_u32() << 16u32)
+		| (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_f32_le(data: [u8], off: u64) -> f32 {
+	std.f32.from_bits(read_u32_le(data, off))
+}
+
+priv fn fourcc_eq(data: [u8], off: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+	if off + 4u64 > data.len() {
+		return false
+	}
+	data[off] == b0 && data[off + 1u64] == b1 && data[off + 2u64] == b2 && data[off + 3u64] == b3
+}
+
+/// Decodes RIFF/WAVE PCM (8-bit unsigned, 16-bit signed LE, 32-bit IEEE float; mono or stereo+)
+/// into normalized `f32` samples while skipping unknown chunks (`LIST`, `JUNK`, `fact`, etc.).
+pub fn assets.decode_wav_pcm(data: [u8]) -> Option<assets.AudioClipData> {
+	if data.len() < 12u64 {
+		return .None
+	}
+	// "RIFF" .. "WAVE"
+	if !fourcc_eq(data, 0u64, 82u8, 73u8, 70u8, 70u8) || !fourcc_eq(data, 8u64, 87u8, 65u8, 86u8, 69u8) {
+		return .None
+	}
+
+	let has_fmt = false
+	let has_data = false
+	let audio_format: u16 = 0u16
+	let channels: u16 = 0u16
+	let sample_rate: u32 = 0u32
+	let bits_per_sample: u16 = 0u16
+	let data_off: u64 = 0u64
+	let data_len: u64 = 0u64
+
+	let off: u64 = 12u64
+	while off + 8u64 <= data.len() {
+		let chunk_size = read_u32_le(data, off + 4u64).to_u64()
+		let body_off = off + 8u64
+		if body_off + chunk_size > data.len() {
+			return .None
+		}
+		if fourcc_eq(data, off, 102u8, 109u8, 116u8, 32u8) {
+			// "fmt "
+			if chunk_size < 16u64 {
+				return .None
+			}
+			let fmt_tag = read_u16_le(data, body_off)
+			channels = read_u16_le(data, body_off + 2u64)
+			sample_rate = read_u32_le(data, body_off + 4u64)
+			bits_per_sample = read_u16_le(data, body_off + 14u64)
+			if fmt_tag == 65534u16 && chunk_size >= 40u64 {
+				// WAVE_FORMAT_EXTENSIBLE: first 2 bytes of SubFormat GUID carry format tag
+				audio_format = read_u16_le(data, body_off + 24u64)
+			} else {
+				audio_format = fmt_tag
+			}
+			has_fmt = true
+		} else if fourcc_eq(data, off, 100u8, 97u8, 116u8, 97u8) {
+			// "data"
+			data_off = body_off
+			data_len = chunk_size
+			has_data = true
+		}
+		let padded = chunk_size + (chunk_size & 1u64)
+		off = body_off + padded
+	}
+
+	if !has_fmt || !has_data || channels == 0u16 || sample_rate == 0u32 {
+		return .None
+	}
+
+	if audio_format == 1u16 && bits_per_sample == 8u16 {
+		let samples: Vec<f32> = Vec.with_capacity<f32>(data_len)
+		for i in 0..data_len {
+			let b = data[data_off + i].to_f32()
+			samples.push((b - 128.0f32) / 128.0f32)
+		}
+		return .Some(assets.AudioClipData {
+			sample_rate: sample_rate,
+			channels: channels,
+			samples: samples,
+		})
+	}
+
+	if audio_format == 1u16 && bits_per_sample == 16u16 {
+		let count = data_len / 2u64
+		let samples: Vec<f32> = Vec.with_capacity<f32>(count)
+		for i in 0..count {
+			let u = read_u16_le(data, data_off + i * 2u64).to_i32()
+			let signed_v = if u >= 32768i32 { u - 65536i32 } else { u }
+			samples.push(signed_v.to_f32() / 32768.0f32)
+		}
+		return .Some(assets.AudioClipData {
+			sample_rate: sample_rate,
+			channels: channels,
+			samples: samples,
+		})
+	}
+
+	if audio_format == 3u16 && bits_per_sample == 32u16 {
+		let count = data_len / 4u64
+		let samples: Vec<f32> = Vec.with_capacity<f32>(count)
+		for i in 0..count {
+			samples.push(read_f32_le(data, data_off + i * 4u64))
+		}
+		return .Some(assets.AudioClipData {
+			sample_rate: sample_rate,
+			channels: channels,
+			samples: samples,
+		})
+	}
+
+	.None
+}
+
+/// Encodes `AudioClipData` into a standard RIFF/WAVE 16-bit signed LE PCM byte stream.
+pub fn assets.encode_wav_pcm16(clip: assets.AudioClipData) -> Vec<u8> {
+	let ch = if clip.channels == 0u16 { 1u16 } else { clip.channels }
+	let sr = if clip.sample_rate == 0u32 { 44100u32 } else { clip.sample_rate }
+	let data_bytes = (clip.samples.len() * 2u64).to_u32()
+	let block_align = ch * 2u16
+	let byte_rate = sr * block_align.to_u32()
+	let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+
+	out.push_str("RIFF")
+	out.push_u32_le(36u32 + data_bytes)
+	out.push_str("WAVE")
+	out.push_str("fmt ")
+	out.push_u32_le(16u32)
+	out.push_u16_le(1u16)
+	out.push_u16_le(ch)
+	out.push_u32_le(sr)
+	out.push_u32_le(byte_rate)
+	out.push_u16_le(block_align)
+	out.push_u16_le(16u16)
+	out.push_str("data")
+	out.push_u32_le(data_bytes)
+
+	for i in 0..clip.samples.len() {
+		let clamped = std.f32.clamp(clip.samples[i], -1.0f32, 1.0f32)
+		let scaled = std.f32.round(clamped * 32767.0f32).to_i32()
+		let bits = if scaled < 0i32 { (scaled + 65536i32).to_u16() } else { scaled.to_u16() }
+		out.push_u16_le(bits)
+	}
+	std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `AudioClipData` into a RIFF/WAVE 32-bit IEEE float PCM byte stream.
+pub fn assets.encode_wav_f32(clip: assets.AudioClipData) -> Vec<u8> {
+	let ch = if clip.channels == 0u16 { 1u16 } else { clip.channels }
+	let sr = if clip.sample_rate == 0u32 { 44100u32 } else { clip.sample_rate }
+	let data_bytes = (clip.samples.len() * 4u64).to_u32()
+	let block_align = ch * 4u16
+	let byte_rate = sr * block_align.to_u32()
+	let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+
+	out.push_str("RIFF")
+	out.push_u32_le(36u32 + data_bytes)
+	out.push_str("WAVE")
+	out.push_str("fmt ")
+	out.push_u32_le(16u32)
+	out.push_u16_le(3u16)
+	out.push_u16_le(ch)
+	out.push_u32_le(sr)
+	out.push_u32_le(byte_rate)
+	out.push_u16_le(block_align)
+	out.push_u16_le(32u16)
+	out.push_str("data")
+	out.push_u32_le(data_bytes)
+
+	for i in 0..clip.samples.len() {
+		out.push_u32_le(std.f32.to_bits(clip.samples[i]))
+	}
+	std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure-Blood Binary glTF 2.0 (.glb) 3D Mesh Loader & Minimal Encoder
+// ---------------------------------------------------------------------------
+
+priv const GLB_MAGIC: u32 = 0x46546C67u32
+priv const GLB_CHUNK_JSON: u32 = 0x4E4F534Au32
+priv const GLB_CHUNK_BIN: u32 = 0x004E4942u32
+
+priv const GLTF_COMP_UNSIGNED_BYTE: u32 = 5121u32
+priv const GLTF_COMP_UNSIGNED_SHORT: u32 = 5123u32
+priv const GLTF_COMP_UNSIGNED_INT: u32 = 5125u32
+priv const GLTF_COMP_FLOAT: u32 = 5126u32
+
+@derive(Copy, std.Eq, std.Show)
+priv struct GlbBufferView {
+	pub byte_offset: u64
+	pub byte_length: u64
+	pub byte_stride: u64
+}
+
+@derive(std.Eq, std.Show)
+priv struct GlbAccessor {
+	pub buffer_view: Option<u64>
+	pub byte_offset: u64
+	pub component_type: u32
+	pub count: u64
+	pub acc_type: str
+}
+
+priv fn parse_buffer_views(root: std.json.Cursor) -> Vec<GlbBufferView> fails { std.json.Bad } {
+	let out: Vec<GlbBufferView> = []
+	let .Some(arr) = root.opt_field("bufferViews")? else {
+		return out
+	}
+	let cur = arr
+	while cur.next_elem()? is .Some(item) {
+		let off = item.u64_or("byteOffset", 0u64)?
+		let len = item.u64_or("byteLength", 0u64)?
+		let stride = item.u64_or("byteStride", 0u64)?
+		out.push(GlbBufferView { byte_offset: off, byte_length: len, byte_stride: stride })
+	}
+	out
+}
+
+priv fn parse_accessors(root: std.json.Cursor) -> Vec<GlbAccessor> fails { std.json.Bad } {
+	let out: Vec<GlbAccessor> = []
+	let .Some(arr) = root.opt_field("accessors")? else {
+		return out
+	}
+	let cur = arr
+	while cur.next_elem()? is .Some(item) {
+		let bv = item.opt_u64("bufferView")?
+		let off = item.u64_or("byteOffset", 0u64)?
+		let ctype = item.u64_or("componentType", 0u64)?.to_u32()
+		let count = item.u64_or("count", 0u64)?
+		let atype = item.str_or("type", "")?
+		out.push(GlbAccessor {
+			buffer_view: bv,
+			byte_offset: off,
+			component_type: ctype,
+			count: count,
+			acc_type: atype,
+		})
+	}
+	out
+}
+
+priv fn read_vec3_accessor(
+	bin: [u8],
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<Vec<spatial.Vec3>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	if acc.component_type != GLTF_COMP_FLOAT || acc.acc_type != "VEC3" {
+		return .None
+	}
+	let .Some(bv_idx) = acc.buffer_view else {
+		return .None
+	}
+	if bv_idx >= bvs.len() {
+		return .None
+	}
+	let bv = bvs[bv_idx]
+	let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { 12u64 }
+	if stride < 12u64 {
+		return .None
+	}
+	let base = bv.byte_offset + acc.byte_offset
+	if acc.count > 0u64 {
+		let last_end = base + (acc.count - 1u64) * stride + 12u64
+		if last_end > bin.len() || last_end > bv.byte_offset + bv.byte_length {
+			return .None
+		}
+	}
+	let out: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(acc.count)
+	for i in 0..acc.count {
+		let o = base + i * stride
+		out.push(spatial.Vec3.new(
+			read_f32_le(bin, o),
+			read_f32_le(bin, o + 4u64),
+			read_f32_le(bin, o + 8u64),
+		))
+	}
+	.Some(out)
+}
+
+priv fn read_vec2_accessor(
+	bin: [u8],
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<Vec<spatial.Vec2>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	if acc.component_type != GLTF_COMP_FLOAT || acc.acc_type != "VEC2" {
+		return .None
+	}
+	let .Some(bv_idx) = acc.buffer_view else {
+		return .None
+	}
+	if bv_idx >= bvs.len() {
+		return .None
+	}
+	let bv = bvs[bv_idx]
+	let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { 8u64 }
+	if stride < 8u64 {
+		return .None
+	}
+	let base = bv.byte_offset + acc.byte_offset
+	if acc.count > 0u64 {
+		let last_end = base + (acc.count - 1u64) * stride + 8u64
+		if last_end > bin.len() || last_end > bv.byte_offset + bv.byte_length {
+			return .None
+		}
+	}
+	let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(acc.count)
+	for i in 0..acc.count {
+		let o = base + i * stride
+		out.push(spatial.Vec2.new(read_f32_le(bin, o), read_f32_le(bin, o + 4u64)))
+	}
+	.Some(out)
+}
+
+priv fn read_index_accessor(
+	bin: [u8],
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<Vec<u32>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	let elem_bytes: u64 = match acc.component_type {
+		5121u32 => 1u64,
+		5123u32 => 2u64,
+		5125u32 => 4u64,
+		_ => return .None,
+	}
+	let .Some(bv_idx) = acc.buffer_view else {
+		return .None
+	}
+	if bv_idx >= bvs.len() {
+		return .None
+	}
+	let bv = bvs[bv_idx]
+	let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { elem_bytes }
+	if stride < elem_bytes {
+		return .None
+	}
+	let base = bv.byte_offset + acc.byte_offset
+	if acc.count > 0u64 {
+		let last_end = base + (acc.count - 1u64) * stride + elem_bytes
+		if last_end > bin.len() || last_end > bv.byte_offset + bv.byte_length {
+			return .None
+		}
+	}
+	let out: Vec<u32> = Vec.with_capacity<u32>(acc.count)
+	for i in 0..acc.count {
+		let o = base + i * stride
+		let idx_val: u32 = match acc.component_type {
+			5121u32 => bin[o].to_u32(),
+			5123u32 => read_u16_le(bin, o).to_u32(),
+			5125u32 => read_u32_le(bin, o),
+			_ => 0u32,
+		}
+		out.push(idx_val)
+	}
+	.Some(out)
+}
+
+priv fn compute_flat_normals(positions: Vec<spatial.Vec3>, indices: Vec<u32>) -> Vec<spatial.Vec3> {
+	let vcount = positions.len()
+	let acc_nx: Vec<f32> = Vec.with_capacity<f32>(vcount)
+	let acc_ny: Vec<f32> = Vec.with_capacity<f32>(vcount)
+	let acc_nz: Vec<f32> = Vec.with_capacity<f32>(vcount)
+	for _ in 0..vcount {
+		acc_nx.push(0.0f32)
+		acc_ny.push(0.0f32)
+		acc_nz.push(0.0f32)
+	}
+	let tri_count = indices.len() / 3u64
+	for t in 0..tri_count {
+		let i0 = indices[t * 3u64].to_u64()
+		let i1 = indices[t * 3u64 + 1u64].to_u64()
+		let i2 = indices[t * 3u64 + 2u64].to_u64()
+		if i0 < vcount && i1 < vcount && i2 < vcount {
+			let e1 = positions[i1].sub(positions[i0])
+			let e2 = positions[i2].sub(positions[i0])
+			let n = e1.cross(e2).normalize()
+			acc_nx[i0] = acc_nx[i0] + n.x
+			acc_ny[i0] = acc_ny[i0] + n.y
+			acc_nz[i0] = acc_nz[i0] + n.z
+			acc_nx[i1] = acc_nx[i1] + n.x
+			acc_ny[i1] = acc_ny[i1] + n.y
+			acc_nz[i1] = acc_nz[i1] + n.z
+			acc_nx[i2] = acc_nx[i2] + n.x
+			acc_ny[i2] = acc_ny[i2] + n.y
+			acc_nz[i2] = acc_nz[i2] + n.z
+		}
+	}
+	let normals: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(vcount)
+	for i in 0..vcount {
+		let v = spatial.Vec3.new(acc_nx[i], acc_ny[i], acc_nz[i])
+		if v.len() <= 0.000001f32 {
+			normals.push(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+		} else {
+			normals.push(v.normalize())
+		}
+	}
+	normals
+}
+
+priv fn decode_glb_inner(json_bytes: [u8], bin_bytes: [u8]) -> Option<Vec<assets.MeshData>> fails { std.json.Bad } {
+	let root = std.json.Cursor.new(json_bytes)
+	let bvs = parse_buffer_views(root)?
+	let accs = parse_accessors(root)?
+	let .Some(meshes_arr) = root.opt_field("meshes")? else {
+		return .None
+	}
+	let out: Vec<assets.MeshData> = []
+	let mcur = meshes_arr
+	while mcur.next_elem()? is .Some(mesh_obj) {
+		let .Some(prims_arr) = mesh_obj.opt_field("primitives")? else {
+			continue
+		}
+		let pcur = prims_arr
+		while pcur.next_elem()? is .Some(prim_obj) {
+			let .Some(attrs) = prim_obj.opt_field("attributes")? else {
+				return .None
+			}
+			let .Some(pos_idx) = attrs.opt_u64("POSITION")? else {
+				return .None
+			}
+			let .Some(positions) = read_vec3_accessor(bin_bytes, bvs, accs, pos_idx) else {
+				return .None
+			}
+			let vcount = positions.len()
+
+			let indices: Vec<u32> = if prim_obj.opt_u64("indices")? is .Some(idx_acc) {
+				let .Some(loaded_idx) = read_index_accessor(bin_bytes, bvs, accs, idx_acc) else {
+					return .None
+				}
+				loaded_idx
+			} else {
+				let seq: Vec<u32> = Vec.with_capacity<u32>(vcount)
+				for i in 0..vcount {
+					seq.push(i.to_u32())
+				}
+				seq
+			}
+
+			let normals: Vec<spatial.Vec3> = if attrs.opt_u64("NORMAL")? is .Some(norm_idx) {
+				let .Some(loaded_n) = read_vec3_accessor(bin_bytes, bvs, accs, norm_idx) else {
+					return .None
+				}
+				if loaded_n.len() != vcount {
+					return .None
+				}
+				loaded_n
+			} else {
+				compute_flat_normals(positions, indices)
+			}
+
+			let uvs: Vec<spatial.Vec2> = if attrs.opt_u64("TEXCOORD_0")? is .Some(uv_idx) {
+				let .Some(loaded_uv) = read_vec2_accessor(bin_bytes, bvs, accs, uv_idx) else {
+					return .None
+				}
+				if loaded_uv.len() != vcount {
+					return .None
+				}
+				loaded_uv
+			} else {
+				let zeros: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(vcount)
+				for _ in 0..vcount {
+					zeros.push(spatial.Vec2.new(0.0f32, 0.0f32))
+				}
+				zeros
+			}
+
+			let verts: Vec<assets.Vertex3D> = Vec.with_capacity<assets.Vertex3D>(vcount)
+			for i in 0..vcount {
+				let p = positions[i]
+				let n = normals[i]
+				let uv = uvs[i]
+				verts.push(assets.Vertex3D {
+					px: p.x, py: p.y, pz: p.z,
+					nx: n.x, ny: n.y, nz: n.z,
+					u: uv.x, v: uv.y,
+				})
+			}
+			out.push(assets.MeshData { vertices: verts, indices: indices })
+		}
+	}
+	if out.is_empty() {
+		.None
+	} else {
+		.Some(out)
+	}
+}
+
+/// Parses a binary glTF 2.0 (`.glb`) container and resolves mesh primitives into `assets.MeshData`.
+/// Auto-computes flat normals when `NORMAL` is omitted.
+pub fn assets.decode_glb_meshes(data: [u8]) -> Option<Vec<assets.MeshData>> {
+	if data.len() < 12u64 {
+		return .None
+	}
+	let magic = read_u32_le(data, 0u64)
+	let version = read_u32_le(data, 4u64)
+	let total_len = read_u32_le(data, 8u64).to_u64()
+	if magic != GLB_MAGIC || version != 2u32 || total_len < 12u64 || total_len > data.len() {
+		return .None
+	}
+
+	let has_json = false
+	let json_start: u64 = 0u64
+	let json_end: u64 = 0u64
+	let has_bin = false
+	let bin_start: u64 = 0u64
+	let bin_end: u64 = 0u64
+
+	let off: u64 = 12u64
+	while off + 8u64 <= total_len {
+		let chunk_len = read_u32_le(data, off).to_u64()
+		let chunk_type = read_u32_le(data, off + 4u64)
+		let body = off + 8u64
+		if body + chunk_len > total_len {
+			return .None
+		}
+		if chunk_type == GLB_CHUNK_JSON && !has_json {
+			json_start = body
+			json_end = body + chunk_len
+			has_json = true
+		} else if chunk_type == GLB_CHUNK_BIN && !has_bin {
+			bin_start = body
+			bin_end = body + chunk_len
+			has_bin = true
+		}
+		off = body + chunk_len
+	}
+
+	if !has_json {
+		return .None
+	}
+
+	let json_vec: Vec<u8> = Vec.with_capacity<u8>(json_end - json_start)
+	for i in json_start..json_end {
+		json_vec.push(data[i])
+	}
+	let bin_vec: Vec<u8> = if has_bin {
+		let bv = Vec.with_capacity<u8>(bin_end - bin_start)
+		for i in bin_start..bin_end {
+			bv.push(data[i])
+		}
+		bv
+	} else {
+		[]
+	}
+
+	try {
+		decode_glb_inner(json_vec.view_of(), bin_vec.view_of())?
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+/// Encodes a single `assets.MeshData` into a valid self-contained binary glTF 2.0 (`.glb`) payload.
+pub fn assets.encode_minimal_glb(mesh: assets.MeshData) -> Vec<u8> {
+	let vcount = mesh.vertices.len()
+	let icount = mesh.indices.len()
+	let pos_len = vcount * 12u64
+	let norm_len = vcount * 12u64
+	let uv_len = vcount * 8u64
+	let idx_len = icount * 4u64
+	let pos_off: u64 = 0u64
+	let norm_off = pos_off + pos_len
+	let uv_off = norm_off + norm_len
+	let idx_off = uv_off + uv_len
+
+	let bin = std.bytes.Bytes.with_capacity(idx_off + idx_len + 4u64)
+	for i in 0..vcount {
+		let v = mesh.vertices[i]
+		bin.push_u32_le(std.f32.to_bits(v.px))
+		bin.push_u32_le(std.f32.to_bits(v.py))
+		bin.push_u32_le(std.f32.to_bits(v.pz))
+	}
+	for i in 0..vcount {
+		let v = mesh.vertices[i]
+		bin.push_u32_le(std.f32.to_bits(v.nx))
+		bin.push_u32_le(std.f32.to_bits(v.ny))
+		bin.push_u32_le(std.f32.to_bits(v.nz))
+	}
+	for i in 0..vcount {
+		let v = mesh.vertices[i]
+		bin.push_u32_le(std.f32.to_bits(v.u))
+		bin.push_u32_le(std.f32.to_bits(v.v))
+	}
+	for i in 0..icount {
+		bin.push_u32_le(mesh.indices[i])
+	}
+	while (bin.len() % 4u64) != 0u64 {
+		bin.push_byte(0u8)
+	}
+	let bin_len = bin.len()
+
+	let json = "{\"asset\":{\"version\":\"2.0\"},"
+	json.push("\"buffers\":[{\"byteLength\":${bin_len}}],")
+	json.push("\"bufferViews\":[")
+	json.push("{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len},\"target\":34962},")
+	json.push("{\"buffer\":0,\"byteOffset\":${norm_off},\"byteLength\":${norm_len},\"target\":34962},")
+	json.push("{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len},\"target\":34962},")
+	json.push("{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len},\"target\":34963}")
+	json.push("],\"accessors\":[")
+	json.push("{\"bufferView\":0,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC3\"},")
+	json.push("{\"bufferView\":1,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC3\"},")
+	json.push("{\"bufferView\":2,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC2\"},")
+	json.push("{\"bufferView\":3,\"componentType\":5125,\"count\":${icount},\"type\":\"SCALAR\"}")
+	json.push("],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],")
+	json.push("\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}")
+
+	let json_buf = std.bytes.Bytes.with_capacity(json.len() + 4u64)
+	json_buf.push_str(json)
+	while (json_buf.len() % 4u64) != 0u64 {
+		json_buf.push_byte(32u8)
+	}
+	let json_len = json_buf.len()
+	let total_len = (12u64 + 8u64 + json_len + 8u64 + bin_len).to_u32()
+
+	let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+	out.push_u32_le(GLB_MAGIC)
+	out.push_u32_le(2u32)
+	out.push_u32_le(total_len)
+	out.push_u32_le(json_len.to_u32())
+	out.push_u32_le(GLB_CHUNK_JSON)
+	out.push_bytes(json_buf.view_of())
+	out.push_u32_le(bin_len.to_u32())
+	out.push_u32_le(GLB_CHUNK_BIN)
+	out.push_bytes(bin.view_of())
+	std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. DataAssetStore<T>: Typed Data Asset Catalog Keyed by AssetId & Name
+// ---------------------------------------------------------------------------
+
+/// Typed data asset table keyed by both content `AssetId` and logical name, with live hot replace.
+pub struct assets.DataAssetStore<T> {
+	pub items: Vec<Option<T>>
+	pub ids: Vec<assets.AssetId>
+	pub names: Vec<str>
+	pub generations: Vec<u32>
+	pub by_id: Map<assets.AssetId, u32>
+	pub by_name: Map<str, u32>
+}
+
+pub fn assets.DataAssetStore.new<T>() -> assets.DataAssetStore<T> {
+	assets.DataAssetStore {
+		items: [],
+		ids: [],
+		names: [],
+		generations: [],
+		by_id: Map.new<assets.AssetId, u32>(),
+		by_name: Map.new<str, u32>(),
+	}
+}
+
+pub fn assets.DataAssetStore.len<T>(store: assets.DataAssetStore<T>) -> u64 {
+	store.by_name.len()
+}
+
+pub fn assets.DataAssetStore.insert_named<T>(
+	mut store: assets.DataAssetStore<T>,
+	name: str,
+	id: assets.AssetId,
+	move asset: T,
+) -> assets.AssetId {
+	if store.by_name.lookup(name) is .Some(idx) {
+		let i = idx.to_u64()
+		let old_id = store.ids[i]
+		if old_id != id {
+			let _ = store.by_id.remove(old_id)
+			store.ids[i] = id
+			store.by_id.insert(id, idx)
+		}
+		store.items[i] = .Some(move asset)
+		store.generations[i] = store.generations[i] + 1u32
+		return id
+	}
+	if store.by_id.lookup(id) is .Some(idx) {
+		let i = idx.to_u64()
+		let old_name = store.names[i].clone()
+		if old_name != name {
+			let _ = store.by_name.remove(old_name)
+			store.names[i] = name.clone()
+			store.by_name.insert(name.clone(), idx)
+		}
+		store.items[i] = .Some(move asset)
+		store.generations[i] = store.generations[i] + 1u32
+		return id
+	}
+	let idx = store.items.len().to_u32()
+	store.items.push(.Some(move asset))
+	store.ids.push(id)
+	store.names.push(name.clone())
+	store.generations.push(1u32)
+	store.by_id.insert(id, idx)
+	store.by_name.insert(name.clone(), idx)
+	id
+}
+
+pub fn assets.DataAssetStore.get_by_name<T: std.Clone>(store: assets.DataAssetStore<T>, name: str) -> Option<T> {
+	let .Some(idx) = store.by_name.lookup(name) else {
+		return .None
+	}
+	let i = idx.to_u64()
+	if i >= store.items.len() {
+		return .None
+	}
+	if store.items[i] is .Some(v) {
+		.Some(v.clone())
+	} else {
+		.None
+	}
+}
+
+pub fn assets.DataAssetStore.get_by_id<T: std.Clone>(store: assets.DataAssetStore<T>, id: assets.AssetId) -> Option<T> {
+	let .Some(idx) = store.by_id.lookup(id) else {
+		return .None
+	}
+	let i = idx.to_u64()
+	if i >= store.items.len() {
+		return .None
+	}
+	if store.items[i] is .Some(v) {
+		.Some(v.clone())
+	} else {
+		.None
+	}
+}
+
+pub fn assets.DataAssetStore.id_of_name<T>(store: assets.DataAssetStore<T>, name: str) -> Option<assets.AssetId> {
+	let .Some(idx) = store.by_name.lookup(name) else {
+		return .None
+	}
+	let i = idx.to_u64()
+	if i >= store.ids.len() {
+		.None
+	} else {
+		.Some(store.ids[i])
+	}
+}
+
+pub fn assets.DataAssetStore.generation_of_name<T>(store: assets.DataAssetStore<T>, name: str) -> u32 {
+	let .Some(idx) = store.by_name.lookup(name) else {
+		return 0u32
+	}
+	let i = idx.to_u64()
+	if i >= store.generations.len() {
+		0u32
+	} else {
+		store.generations[i]
+	}
+}
+
+/// Replaces an existing named data asset in place, re-indexing its `AssetId` and incrementing its generation.
+pub fn assets.DataAssetStore.hot_replace<T>(
+	mut store: assets.DataAssetStore<T>,
+	name: str,
+	new_id: assets.AssetId,
+	move asset: T,
+) -> bool {
+	let .Some(idx) = store.by_name.lookup(name) else {
+		return false
+	}
+	let i = idx.to_u64()
+	if i >= store.items.len() {
+		return false
+	}
+	let old_id = store.ids[i]
+	if old_id != new_id {
+		let _ = store.by_id.remove(old_id)
+		store.ids[i] = new_id
+		store.by_id.insert(new_id, idx)
+	}
+	store.items[i] = .Some(move asset)
+	store.generations[i] = store.generations[i] + 1u32
+	true
+}

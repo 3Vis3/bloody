@@ -1,0 +1,11 @@
+Package {
+	name: "tilemap"
+	caps: []
+	test_caps: [.Scheduler]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "physics2d" }
+		Dep { name: "render" }
+	]
+}

@@ -1,0 +1,1758 @@
+namespace render;
+
+// Built-in 3D mesh IDs (automatically materialized on demand)
+pub const render.MESH_CUBE: u32 = 0u32
+pub const render.MESH_SPHERE: u32 = 1u32
+pub const render.MESH_CYLINDER: u32 = 2u32
+pub const render.MESH_CONE: u32 = 3u32
+pub const render.MESH_TORUS: u32 = 4u32
+pub const render.MESH_TERRAIN: u32 = 5u32
+
+// Built-in procedural RGBA8 texture IDs
+pub const render.TEX_WHITE: u32 = 0u32
+pub const render.TEX_CHECKER: u32 = 1u32
+pub const render.TEX_BRICK: u32 = 2u32
+pub const render.TEX_NEON_GRID: u32 = 3u32
+pub const render.TEX_PLANET_BANDS: u32 = 4u32
+pub const render.TEX_RADIAL_GLOW: u32 = 5u32
+pub const render.TEX_FONT: u32 = 6u32
+
+// Built-in 2D shape modes for `Quad2D.shape`
+pub const render.SHAPE_RECT: u32 = 0u32
+pub const render.SHAPE_CIRCLE: u32 = 1u32
+pub const render.SHAPE_RING: u32 = 2u32
+pub const render.SHAPE_DIAMOND: u32 = 3u32
+pub const render.SHAPE_TEXTURED: u32 = 4u32
+pub const render.SHAPE_DASHED_RING: u32 = 5u32
+
+// ---------------------------------------------------------------------------
+// 1. Data-only RenderGraph planner (zero dyn Trait, zero stored closures)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub enum render.GraphError {
+	CycleDetected(str)
+	UnknownResource(str)
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct render.TransientTexture {
+	pub id: u32
+	pub name: str
+	pub width: u32
+	pub height: u32
+	pub format: gpu_api.TextureFormat
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct render.PassNode {
+	pub id: u32
+	pub name: str
+	pub reads: Vec<u32>
+	pub writes: Vec<u32>
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct render.ResourceLifetime {
+	pub resource_id: u32
+	pub first_step: u64
+	pub last_step: u64
+	pub alias_slot: u32
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct render.PlannedGraph {
+	pub pass_order: Vec<u32>
+	pub lifetimes: Vec<render.ResourceLifetime>
+	pub alias_slot_count: u32
+}
+
+pub struct render.RenderGraph {
+	pub resources: Vec<render.TransientTexture>
+	pub passes: Vec<render.PassNode>
+}
+
+pub fn render.RenderGraph.new() -> render.RenderGraph {
+	render.RenderGraph { resources: [], passes: [] }
+}
+
+pub fn render.RenderGraph.add_texture(mut g: render.RenderGraph, name: str, width: u32, height: u32, format: gpu_api.TextureFormat) -> u32 {
+	let id = g.resources.len().to_u32()
+	g.resources.push(render.TransientTexture {
+		id: id,
+		name: name.clone(),
+		width: width,
+		height: height,
+		format: format,
+	})
+	id
+}
+
+pub fn render.RenderGraph.add_pass(mut g: render.RenderGraph, name: str, reads: Vec<u32>, writes: Vec<u32>) -> u32 {
+	let id = g.passes.len().to_u32()
+	g.passes.push(render.PassNode {
+		id: id,
+		name: name.clone(),
+		reads: reads.clone(),
+		writes: writes.clone(),
+	})
+	id
+}
+
+pub fn render.RenderGraph.plan(g: render.RenderGraph) -> render.PlannedGraph fails { render.GraphError } {
+	let res_count = g.resources.len().to_u32()
+	for i in 0..g.passes.len() {
+		let p = g.passes[i]
+		for r in 0..p.reads.len() {
+			if p.reads[r] >= res_count {
+				fail render.GraphError.UnknownResource("pass ${p.name} reads unknown resource")
+			}
+		}
+		for w in 0..p.writes.len() {
+			if p.writes[w] >= res_count {
+				fail render.GraphError.UnknownResource("pass ${p.name} writes unknown resource")
+			}
+		}
+	}
+
+	let order: Vec<u32> = []
+	let remaining: Vec<u32> = []
+	for i in 0..g.passes.len() {
+		remaining.push(g.passes[i].id)
+	}
+	while !remaining.is_empty() {
+		let progressed = false
+		let idx: u64 = 0u64
+		while idx < remaining.len() {
+			let pid = remaining[idx]
+			let p = g.passes[pid.to_u64()]
+			let ready = true
+			for r in 0..p.reads.len() {
+				let res_id = p.reads[r]
+				for other_i in 0..remaining.len() {
+					let oid = remaining[other_i]
+					if oid != pid && g.passes[oid.to_u64()].writes.contains(res_id) {
+						ready = false
+					}
+				}
+			}
+			if ready {
+				order.push(pid)
+				ecs.vec_swap_remove_drop(mut remaining, idx)
+				progressed = true
+			} else {
+				idx += 1u64
+			}
+		}
+		if !progressed {
+			fail render.GraphError.CycleDetected("render graph pass dependency cycle")
+		}
+	}
+
+	let lifetimes: Vec<render.ResourceLifetime> = []
+	let slot_ends: Vec<u64> = []
+	for r_idx in 0..g.resources.len() {
+		let rid = g.resources[r_idx].id
+		let found = false
+		let first_step: u64 = 0u64
+		let last_step: u64 = 0u64
+		for step in 0..order.len() {
+			let p = g.passes[order[step].to_u64()]
+			if p.reads.contains(rid) || p.writes.contains(rid) {
+				if !found {
+					first_step = step
+					last_step = step
+					found = true
+				} else {
+					last_step = step
+				}
+			}
+		}
+		if found {
+			let assigned: Option<u32> = .None
+			for s in 0..slot_ends.len() {
+				if slot_ends[s] < first_step && assigned.is_none() {
+					slot_ends[s] = last_step
+					assigned = .Some(s.to_u32())
+				}
+			}
+			let slot = match assigned {
+				.Some(s) => s,
+				.None => {
+					let ns = slot_ends.len().to_u32()
+					slot_ends.push(last_step)
+					ns
+				}
+			}
+			lifetimes.push(render.ResourceLifetime {
+				resource_id: rid,
+				first_step: first_step,
+				last_step: last_step,
+				alias_slot: slot,
+			})
+		}
+	}
+
+	render.PlannedGraph {
+		pass_order: order,
+		lifetimes: lifetimes,
+		alias_slot_count: slot_ends.len().to_u32(),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 2. Game-agnostic RenderWorld (2D shapes/sprites, 3D instanced meshes/textures)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct render.Color {
+	pub r: f32
+	pub g: f32
+	pub b: f32
+	pub a: f32 = 1.0f32
+}
+
+pub fn render.Color.rgb(r: f32, g: f32, b: f32) -> render.Color {
+	render.Color { r: r, g: g, b: b, a: 1.0f32 }
+}
+
+pub fn render.Color.rgba(r: f32, g: f32, b: f32, a: f32) -> render.Color {
+	render.Color { r: r, g: g, b: b, a: a }
+}
+
+/// 2D quad/circle/ring/diamond/textured sprite or arbitrary 4-corner polygon in NDC `[-1, 1]`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct render.Quad2D {
+	pub cx: f32 = 0.0f32
+	pub cy: f32 = 0.0f32
+	pub half_w: f32 = 0.0f32
+	pub half_h: f32 = 0.0f32
+	pub color: render.Color
+	pub shape: u32 = 0u32
+	pub texture_id: u32 = 0u32
+	pub u0: f32 = 0.0f32
+	pub v0: f32 = 0.0f32
+	pub u1: f32 = 1.0f32
+	pub v1: f32 = 1.0f32
+	pub custom_corners: bool = false
+	pub px0: f32 = 0.0f32
+	pub py0: f32 = 0.0f32
+	pub px1: f32 = 0.0f32
+	pub py1: f32 = 0.0f32
+	pub px2: f32 = 0.0f32
+	pub py2: f32 = 0.0f32
+	pub px3: f32 = 0.0f32
+	pub py3: f32 = 0.0f32
+	pub additive: bool = false
+	pub shape_param: f32 = 0.0f32
+}
+
+/// Deferred 3D mesh draw item: stores 64-bit `Transform3D` and resolves camera-relative
+/// `Mat4` at render time so `camera_3d.origin` can be set in any order.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.MeshDraw3D {
+	pub transform: spatial.Transform3D
+	pub mesh_id: u32 = 0u32
+	pub texture_id: u32 = 0u32
+	pub color: render.Color
+	pub specular: f32 = 0.35f32
+	pub shininess: f32 = 24.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct render.Camera3D {
+	pub origin: spatial.WorldPos
+	pub eye: spatial.Vec3
+	pub target: spatial.Vec3
+	pub up: spatial.Vec3
+	pub fov_y_rad: f32
+	pub z_near: f32
+	pub z_far: f32
+}
+
+pub fn render.Camera3D.default() -> render.Camera3D {
+	render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 3.0f32, 6.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32,
+		z_near: 0.1f32,
+		z_far: 250.0f32,
+	}
+}
+
+pub fn render.Camera3D.view_proj(cam: render.Camera3D, aspect: f32) -> spatial.Mat4 {
+	let view = spatial.Mat4.look_at_rh(cam.eye, cam.target, cam.up)
+	let proj = spatial.Mat4.perspective_rh_zo(cam.fov_y_rad, aspect, cam.z_near, cam.z_far)
+	proj.mul(view)
+}
+
+/// Auto-frames any 3D bounding box at an angled elevation so scenes are immediately visible.
+pub fn render.Camera3D.frame_bounds(bounds: spatial.Aabb3D, yaw: f32, elevation: f32) -> render.Camera3D {
+	let cx = (bounds.min_x + bounds.max_x) * 0.5
+	let cy = (bounds.min_y + bounds.max_y) * 0.5
+	let cz = (bounds.min_z + bounds.max_z) * 0.5
+	let ex = (bounds.max_x - bounds.min_x) * 0.5
+	let ey = (bounds.max_y - bounds.min_y) * 0.5
+	let ez = (bounds.max_z - bounds.min_z) * 0.5
+	let radius = std.f32.sqrt((ex * ex + ey * ey + ez * ez).to_f32())
+	let dist = if radius < 1.0f32 { 4.0f32 } else { radius * 2.2f32 }
+	let cy_e = std.f32.cos(elevation)
+	let eye = spatial.Vec3.new(
+		std.f32.sin(yaw) * cy_e * dist,
+		std.f32.sin(elevation) * dist,
+		std.f32.cos(yaw) * cy_e * dist,
+	)
+	render.Camera3D {
+		origin: spatial.WorldPos.new(cx, cy, cz),
+		eye: eye,
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.85f32,
+		z_near: 0.1f32,
+		z_far: dist * 8.0f32 + 50.0f32,
+	}
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct render.RenderStats {
+	pub draw_batches: u32
+	pub total_instances: u32
+	pub total_triangles: u64
+}
+
+/// Computes GPU instancing batch counts and total triangle budget for `rw.draws_3d`.
+pub fn render.compute_3d_stats(rw: render.RenderWorld) -> render.RenderStats {
+	let keys: Vec<render.BatchKey3D> = []
+	let tris: u64 = 0u64
+	for i in 0..rw.draws_3d.len() {
+		let d = rw.draws_3d[i]
+		let k = render.BatchKey3D { mesh_id: d.mesh_id, texture_id: d.texture_id }
+		if !keys.contains(k) {
+			keys.push(k)
+		}
+		let mesh = resolve_mesh_data(rw, d.mesh_id)
+		tris += mesh.indices.len() / 3u64
+	}
+	render.RenderStats {
+		draw_batches: keys.len().to_u32(),
+		total_instances: rw.draws_3d.len().to_u32(),
+		total_triangles: tris,
+	}
+}
+
+pub struct render.RenderWorld {
+	pub clear_color: gpu_api.ClearColor
+	pub quads_2d: Vec<render.Quad2D>
+	pub draws_3d: Vec<render.MeshDraw3D>
+	pub custom_meshes: Vec<assets.MeshData>
+	pub custom_textures: Vec<assets.TextureData>
+	pub camera_3d: render.Camera3D
+	pub light_dir: spatial.Vec3
+	pub ambient: f32
+	pub hud_lines: Vec<str>
+}
+
+pub fn render.RenderWorld.new() -> render.RenderWorld {
+	render.RenderWorld {
+		clear_color: gpu_api.ClearColor { r: 0.04f32, g: 0.06f32, b: 0.12f32, a: 1.0f32 },
+		quads_2d: [],
+		draws_3d: [],
+		custom_meshes: [],
+		custom_textures: [],
+		camera_3d: render.Camera3D.default(),
+		light_dir: spatial.Vec3.new(0.45f32, 0.8f32, 0.55f32).normalize(),
+		ambient: 0.22f32,
+		hud_lines: [],
+	}
+}
+
+pub fn render.RenderWorld.clear(mut rw: render.RenderWorld) {
+	rw.quads_2d.clear()
+	rw.draws_3d.clear()
+	rw.hud_lines.clear()
+}
+
+pub fn render.RenderWorld.register_mesh(mut rw: render.RenderWorld, move mesh: assets.MeshData) -> u32 {
+	let id = 100u32 + rw.custom_meshes.len().to_u32()
+	rw.custom_meshes.push(move mesh)
+	id
+}
+
+pub fn render.RenderWorld.register_texture(mut rw: render.RenderWorld, move tex: assets.TextureData) -> u32 {
+	let id = 100u32 + rw.custom_textures.len().to_u32()
+	rw.custom_textures.push(move tex)
+	id
+}
+
+pub fn render.RenderWorld.push_quad(mut rw: render.RenderWorld, q: render.Quad2D) {
+	rw.quads_2d.push(q)
+}
+
+pub fn render.RenderWorld.push_circle_2d(mut rw: render.RenderWorld, cx: f32, cy: f32, rx: f32, ry: f32, color: render.Color) {
+	rw.quads_2d.push(render.Quad2D { cx: cx, cy: cy, half_w: rx, half_h: ry, color: color, shape: render.SHAPE_CIRCLE, texture_id: render.TEX_WHITE })
+}
+
+pub fn render.RenderWorld.push_ring_2d(mut rw: render.RenderWorld, cx: f32, cy: f32, rx: f32, ry: f32, color: render.Color) {
+	rw.quads_2d.push(render.Quad2D { cx: cx, cy: cy, half_w: rx, half_h: ry, color: color, shape: render.SHAPE_RING, texture_id: render.TEX_WHITE })
+}
+
+/// Pushes an anti-aliased SDF ring with explicit normalized thickness (`thickness` in `0.02..0.45`, e.g., `stroke_px / radius_px`).
+pub fn render.RenderWorld.push_ring_thick_2d(mut rw: render.RenderWorld, cx: f32, cy: f32, rx: f32, ry: f32, thickness: f32, color: render.Color) {
+	rw.quads_2d.push(render.Quad2D { cx: cx, cy: cy, half_w: rx, half_h: ry, color: color, shape: render.SHAPE_RING, texture_id: render.TEX_WHITE, shape_param: thickness })
+}
+
+/// Pushes an anti-aliased dashed SDF ring with explicit normalized thickness (`thickness` in `0.02..0.45`).
+pub fn render.RenderWorld.push_dashed_ring_2d(mut rw: render.RenderWorld, cx: f32, cy: f32, rx: f32, ry: f32, thickness: f32, color: render.Color) {
+	rw.quads_2d.push(render.Quad2D { cx: cx, cy: cy, half_w: rx, half_h: ry, color: color, shape: render.SHAPE_DASHED_RING, texture_id: render.TEX_WHITE, shape_param: thickness })
+}
+
+/// Pushes a solid triangle (encoded as a 4-corner quad with p3 == p2) for spikes, arrowheads, and crests.
+pub fn render.RenderWorld.push_tri_2d(
+	mut rw: render.RenderWorld,
+	x0: f32, y0: f32,
+	x1: f32, y1: f32,
+	x2: f32, y2: f32,
+	color: render.Color,
+	additive: bool,
+) {
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x2, y2, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, additive)
+}
+
+pub fn render.RenderWorld.push_diamond_2d(mut rw: render.RenderWorld, cx: f32, cy: f32, rx: f32, ry: f32, color: render.Color) {
+	rw.quads_2d.push(render.Quad2D { cx: cx, cy: cy, half_w: rx, half_h: ry, color: color, shape: render.SHAPE_DIAMOND, texture_id: render.TEX_WHITE })
+}
+
+pub fn render.RenderWorld.push_sprite_2d(mut rw: render.RenderWorld, cx: f32, cy: f32, half_w: f32, half_h: f32, texture_id: u32, tint: render.Color) {
+	rw.quads_2d.push(render.Quad2D { cx: cx, cy: cy, half_w: half_w, half_h: half_h, color: tint, shape: render.SHAPE_TEXTURED, texture_id: texture_id })
+}
+
+pub fn render.RenderWorld.push_sprite_uv_2d(
+	mut rw: render.RenderWorld,
+	cx: f32,
+	cy: f32,
+	half_w: f32,
+	half_h: f32,
+	texture_id: u32,
+	u0: f32,
+	v0: f32,
+	u1: f32,
+	v1: f32,
+	tint: render.Color,
+) {
+	rw.quads_2d.push(render.Quad2D {
+		cx: cx, cy: cy, half_w: half_w, half_h: half_h, color: tint,
+		shape: render.SHAPE_TEXTURED, texture_id: texture_id,
+		u0: u0, v0: v0, u1: u1, v1: v1,
+	})
+}
+
+/// Pushes an arbitrary 4-corner textured quad (top-left p0, top-right p1, bottom-right p2, bottom-left p3)
+/// for isometric floor tiles, sheared vertical cliff walls, beams, and rotated sprites.
+pub fn render.RenderWorld.push_poly_2d(
+	mut rw: render.RenderWorld,
+	x0: f32, y0: f32,
+	x1: f32, y1: f32,
+	x2: f32, y2: f32,
+	x3: f32, y3: f32,
+	texture_id: u32,
+	u0: f32, v0: f32, u1: f32, v1: f32,
+	tint: render.Color,
+	additive: bool,
+) {
+	let sh = if texture_id == render.TEX_WHITE { render.SHAPE_RECT } else { render.SHAPE_TEXTURED }
+	rw.quads_2d.push(render.Quad2D {
+		cx: (x0 + x1 + x2 + x3) * 0.25f32,
+		cy: (y0 + y1 + y2 + y3) * 0.25f32,
+		half_w: 0.0f32, half_h: 0.0f32,
+		color: tint,
+		shape: sh,
+		texture_id: texture_id,
+		u0: u0, v0: v0, u1: u1, v1: v1,
+		custom_corners: true,
+		px0: x0, py0: y0,
+		px1: x1, py1: y1,
+		px2: x2, py2: y2,
+		px3: x3, py3: y3,
+		additive: additive,
+	})
+}
+
+/// Pushes a rotated sprite quad centered at `(cx, cy)` with aspect compensation `aspect = width / height`.
+pub fn render.RenderWorld.push_rotated_sprite_2d(
+	mut rw: render.RenderWorld,
+	cx: f32, cy: f32,
+	half_w: f32, half_h: f32,
+	angle_rad: f32,
+	aspect: f32,
+	texture_id: u32,
+	u0: f32, v0: f32, u1: f32, v1: f32,
+	tint: render.Color,
+	additive: bool,
+) {
+	let c = std.f32.cos(angle_rad)
+	let s = std.f32.sin(angle_rad)
+	let inv_a = if aspect > 0.01f32 { 1.0f32 / aspect } else { 1.0f32 }
+	// Rotate in isotropic screen space then map back to NDC
+	let rwx = half_w * aspect
+	let rwy = half_h
+	let rx0 = (-rwx * c - rwy * s) * inv_a; let ry0 = -rwx * s + rwy * c
+	let rx1 = (rwx * c - rwy * s) * inv_a;  let ry1 = rwx * s + rwy * c
+	let rx2 = (rwx * c + rwy * s) * inv_a;  let ry2 = rwx * s - rwy * c
+	let rx3 = (-rwx * c + rwy * s) * inv_a; let ry3 = -rwx * s - rwy * c
+	rw.push_poly_2d(
+		cx + rx0, cy + ry0,
+		cx + rx1, cy + ry1,
+		cx + rx2, cy + ry2,
+		cx + rx3, cy + ry3,
+		texture_id, u0, v0, u1, v1, tint, additive,
+	)
+}
+
+/// Pushes a bordered UI panel rectangle in NDC coordinates (`x0`, `y0` = bottom-left, `w`, `h` = full width/height).
+pub fn render.RenderWorld.push_panel_2d(
+	mut rw: render.RenderWorld,
+	x0: f32,
+	y0: f32,
+	w: f32,
+	h: f32,
+	bg: render.Color,
+	border: render.Color,
+	border_px_ndc: f32,
+) {
+	let cx = x0 + w * 0.5f32
+	let cy = y0 + h * 0.5f32
+	rw.quads_2d.push(render.Quad2D { cx: cx, cy: cy, half_w: w * 0.5f32, half_h: h * 0.5f32, color: border })
+	let iw = if w > border_px_ndc * 2.0f32 { w - border_px_ndc * 2.0f32 } else { 0.001f32 }
+	let ih = if h > border_px_ndc * 2.0f32 { h - border_px_ndc * 2.0f32 } else { 0.001f32 }
+	rw.quads_2d.push(render.Quad2D { cx: cx, cy: cy, half_w: iw * 0.5f32, half_h: ih * 0.5f32, color: bg })
+}
+
+/// Pushes a horizontal progress/health bar in NDC (`x0`, `y0` = bottom-left, `ratio` in `[0, 1]`).
+pub fn render.RenderWorld.push_bar_2d(
+	mut rw: render.RenderWorld,
+	x0: f32,
+	y0: f32,
+	w: f32,
+	h: f32,
+	ratio: f32,
+	fill: render.Color,
+	bg: render.Color,
+) {
+	let r = std.f32.clamp(ratio, 0.0f32, 1.0f32)
+	rw.quads_2d.push(render.Quad2D { cx: x0 + w * 0.5f32, cy: y0 + h * 0.5f32, half_w: w * 0.5f32, half_h: h * 0.5f32, color: bg })
+	let fw = w * r
+	if fw > 0.001f32 {
+		rw.quads_2d.push(render.Quad2D { cx: x0 + fw * 0.5f32, cy: y0 + h * 0.5f32, half_w: fw * 0.5f32, half_h: h * 0.5f32, color: fill })
+	}
+}
+
+/// Draws crisp GPU bitmap text using the built-in `TEX_FONT` 128x48 atlas (1 quad per character).
+/// `(x_left, y_top)` is the top-left corner of the first character in NDC `[-1, 1]`.
+pub fn render.RenderWorld.push_text_2d(
+	mut rw: render.RenderWorld,
+	x_left: f32,
+	y_top: f32,
+	char_w: f32,
+	char_h: f32,
+	text: str,
+	color: render.Color,
+) {
+	let cx = x_left
+	let cy = y_top
+	for i in 0..text.len() {
+		let b = text.byte(i)
+		if b == 10u8 {
+			cx = x_left
+			cy = cy - char_h * 1.25f32
+		} else if b >= 33u8 && b < 128u8 {
+			let idx = (b - 32u8).to_u32()
+			let col = (idx % 16u32).to_f32()
+			let row = (idx / 16u32).to_f32()
+			let u0 = col / 16.0f32
+			let u1 = (col + 1.0f32) / 16.0f32
+			let v0 = row / 6.0f32
+			let v1 = (row + 1.0f32) / 6.0f32
+			rw.push_sprite_uv_2d(
+				cx + char_w * 0.5f32,
+				cy - char_h * 0.5f32,
+				char_w * 0.5f32,
+				char_h * 0.5f32,
+				render.TEX_FONT,
+				u0, v0, u1, v1,
+				color,
+			)
+			cx = cx + char_w
+		} else {
+			cx = cx + char_w
+		}
+	}
+}
+
+pub fn render.RenderWorld.push_mesh_3d(mut rw: render.RenderWorld, t: spatial.Transform3D, mesh_id: u32, texture_id: u32, color: render.Color) {
+	rw.draws_3d.push(render.MeshDraw3D { transform: t, mesh_id: mesh_id, texture_id: texture_id, color: color, specular: 0.35f32, shininess: 24.0f32 })
+}
+
+pub fn render.RenderWorld.push_cube_3d(mut rw: render.RenderWorld, t: spatial.Transform3D, color: render.Color) {
+	rw.push_mesh_3d(t, render.MESH_CUBE, render.TEX_WHITE, color)
+}
+
+pub fn render.RenderWorld.push_sphere_3d(mut rw: render.RenderWorld, t: spatial.Transform3D, texture_id: u32, color: render.Color) {
+	rw.push_mesh_3d(t, render.MESH_SPHERE, texture_id, color)
+}
+
+pub fn render.RenderWorld.push_cylinder_3d(mut rw: render.RenderWorld, t: spatial.Transform3D, texture_id: u32, color: render.Color) {
+	rw.push_mesh_3d(t, render.MESH_CYLINDER, texture_id, color)
+}
+
+pub fn render.RenderWorld.push_cone_3d(mut rw: render.RenderWorld, t: spatial.Transform3D, texture_id: u32, color: render.Color) {
+	rw.push_mesh_3d(t, render.MESH_CONE, texture_id, color)
+}
+
+pub fn render.RenderWorld.push_torus_3d(mut rw: render.RenderWorld, t: spatial.Transform3D, texture_id: u32, color: render.Color) {
+	rw.push_mesh_3d(t, render.MESH_TORUS, texture_id, color)
+}
+
+pub fn render.RenderWorld.push_terrain_3d(mut rw: render.RenderWorld, t: spatial.Transform3D, texture_id: u32, color: render.Color) {
+	rw.push_mesh_3d(t, render.MESH_TERRAIN, texture_id, color)
+}
+
+priv fn resolve_mesh_data(rw: render.RenderWorld, mesh_id: u32) -> assets.MeshData {
+	if mesh_id >= 100u32 {
+		let idx = (mesh_id - 100u32).to_u64()
+		if idx < rw.custom_meshes.len() {
+			return rw.custom_meshes[idx].clone()
+		}
+	}
+	match mesh_id {
+		0u32 => assets.gen_cube_mesh(),
+		1u32 => assets.gen_uv_sphere_mesh(16u32, 24u32),
+		2u32 => assets.gen_cylinder_mesh(20u32),
+		3u32 => assets.gen_cone_mesh(18u32),
+		4u32 => assets.gen_torus_mesh(28u32, 12u32, 0.72f32, 0.16f32),
+		5u32 => assets.gen_terrain_mesh(24u32, 24u32, 16.0f32, 16.0f32, 0.7f32),
+		_ => assets.gen_cube_mesh(),
+	}
+}
+
+priv fn resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> assets.TextureData {
+	if tex_id >= 100u32 {
+		let idx = (tex_id - 100u32).to_u64()
+		if idx < rw.custom_textures.len() {
+			return rw.custom_textures[idx].clone()
+		}
+	}
+	match tex_id {
+		0u32 => assets.gen_white_texture(),
+		1u32 => assets.gen_checker_texture(64u32, 64u32, 8u32),
+		2u32 => assets.gen_brick_texture(64u32, 64u32),
+		3u32 => assets.gen_neon_grid_texture(64u32, 64u32),
+		4u32 => assets.gen_planet_bands_texture(64u32, 64u32),
+		5u32 => assets.gen_radial_glow_texture(64u32, 64u32),
+		6u32 => assets.gen_font_atlas_texture(),
+		_ => assets.gen_white_texture(),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 3. WGSL Shaders: Textured/SDF 2D + GPU-Instanced Textured Blinn-Phong 3D
+// ---------------------------------------------------------------------------
+
+pub const render.SHADER_2D_WGSL: str = r#"
+@group(0) @binding(0) var sprite_tex: texture_2d<f32>;
+@group(0) @binding(1) var sprite_samp: sampler;
+
+struct VsIn {
+	@location(0) pos: vec2<f32>,
+	@location(1) uv: vec2<f32>,
+	@location(2) color: vec4<f32>,
+	@location(3) shape_flags: vec2<f32>,
+}
+struct VsOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+	@location(1) color: vec4<f32>,
+	@location(2) shape: f32,
+	@location(3) param: f32,
+}
+@vertex
+fn vs_2d(v: VsIn) -> VsOut {
+	var out: VsOut;
+	out.clip = vec4<f32>(v.pos, 0.0, 1.0);
+	out.uv = v.uv;
+	out.color = v.color;
+	out.shape = v.shape_flags.x;
+	out.param = v.shape_flags.y;
+	return out;
+}
+@fragment
+fn fs_2d(in: VsOut) -> @location(0) vec4<f32> {
+	let texel = textureSample(sprite_tex, sprite_samp, in.uv);
+	let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+	let r = length(p);
+	var alpha = in.color.a;
+	if (in.shape > 0.5 && in.shape < 1.5) {
+		// Anti-aliased SDF Circle
+		let mask = 1.0 - smoothstep(0.92, 1.0, r);
+		if (mask <= 0.01) { discard; }
+		alpha = alpha * mask;
+		return vec4<f32>(in.color.rgb, alpha);
+	} else if (in.shape >= 1.5 && in.shape < 2.5) {
+		// Anti-aliased SDF Ring with configurable normalized thickness (`param`, default 0.34)
+		let th = select(in.param, 0.34, in.param <= 0.001);
+		let inner_r = clamp(0.96 - th, 0.05, 0.94);
+		let aa = min(0.04, th * 0.35);
+		let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
+		let inner = smoothstep(inner_r - aa, inner_r + aa, r);
+		let mask = outer * inner;
+		if (mask <= 0.01) { discard; }
+		alpha = alpha * mask;
+		return vec4<f32>(in.color.rgb, alpha);
+	} else if (in.shape >= 2.5 && in.shape < 3.5) {
+		// Anti-aliased SDF Diamond
+		let d = abs(p.x) + abs(p.y);
+		let mask = 1.0 - smoothstep(0.92, 1.0, d);
+		if (mask <= 0.01) { discard; }
+		alpha = alpha * mask;
+		return vec4<f32>(in.color.rgb, alpha);
+	} else if (in.shape >= 4.5 && in.shape < 5.5) {
+		// Anti-aliased Dashed SDF Ring (14 crisp dashes around the circumference)
+		let th = select(in.param, 0.06, in.param <= 0.001);
+		let inner_r = clamp(0.96 - th, 0.05, 0.94);
+		let aa = min(0.04, th * 0.35);
+		let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
+		let inner = smoothstep(inner_r - aa, inner_r + aa, r);
+		let ang = atan2(p.y, p.x);
+		let dash = step(0.0, sin(ang * 14.0));
+		let mask = outer * inner * dash;
+		if (mask <= 0.01) { discard; }
+		alpha = alpha * mask;
+		return vec4<f32>(in.color.rgb, alpha);
+	} else if (in.shape >= 3.5 && in.shape < 4.5) {
+		// Sampled RGBA8 texture tinted by vertex color
+		let c = texel * in.color;
+		if (c.a <= 0.01) { discard; }
+		return c;
+	}
+	return vec4<f32>(in.color.rgb * texel.rgb, alpha * texel.a);
+}
+"#
+
+pub const render.SHADER_3D_INSTANCED_WGSL: str = r#"
+struct FrameUniforms {
+	view_proj: mat4x4<f32>,
+	light_dir_amb: vec4<f32>,
+	camera_eye_fog: vec4<f32>,
+	fog_color: vec4<f32>,
+}
+struct InstanceData {
+	model: mat4x4<f32>,
+	color: vec4<f32>,
+	mat_params: vec4<f32>, // x = specular, y = shininess
+}
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(0) @binding(1) var<storage, read> instances: array<InstanceData>;
+@group(0) @binding(2) var albedo_tex: texture_2d<f32>;
+@group(0) @binding(3) var albedo_samp: sampler;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+struct VsOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) world_pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+	@location(3) color: vec4<f32>,
+	@location(4) spec_shine: vec2<f32>,
+}
+@vertex
+fn vs_3d(v: VsIn, @builtin(instance_index) inst_id: u32) -> VsOut {
+	let inst = instances[inst_id];
+	let wp = inst.model * vec4<f32>(v.pos, 1.0);
+	let wn = (inst.model * vec4<f32>(v.normal, 0.0)).xyz;
+	var out: VsOut;
+	out.clip = frame.view_proj * wp;
+	out.world_pos = wp.xyz;
+	out.normal = wn;
+	out.uv = v.uv;
+	out.color = inst.color;
+	out.spec_shine = inst.mat_params.xy;
+	return out;
+}
+@fragment
+fn fs_3d(in: VsOut) -> @location(0) vec4<f32> {
+	let texel = textureSample(albedo_tex, albedo_samp, in.uv);
+	let base = in.color.rgb * texel.rgb;
+	let n = normalize(in.normal);
+	let l = normalize(frame.light_dir_amb.xyz);
+	let v = normalize(frame.camera_eye_fog.xyz - in.world_pos);
+	let h = normalize(l + v);
+
+	let amb = frame.light_dir_amb.w;
+	let hemi = mix(0.65, 1.05, n.y * 0.5 + 0.5);
+	let diff = max(dot(n, l), 0.0);
+	let spec = pow(max(dot(n, h), 0.0), max(in.spec_shine.y, 4.0)) * in.spec_shine.x;
+	let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.18;
+
+	let lit = base * (amb * hemi + diff * 0.80) + vec3<f32>(spec + fresnel);
+	let dist = length(frame.camera_eye_fog.xyz - in.world_pos);
+	let fog_t = clamp((dist - 28.0) / 110.0, 0.0, 0.65);
+	let final_rgb = mix(min(lit, vec3<f32>(1.0)), frame.fog_color.rgb, fog_t);
+	return vec4<f32>(final_rgb, in.color.a * texel.a);
+}
+"#
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn push_vert_2d(mut out: std.bytes.Bytes, x: f32, y: f32, u: f32, v: f32, c: render.Color, shape: u32, param: f32) {
+	push_f32_le(mut out, x)
+	push_f32_le(mut out, y)
+	push_f32_le(mut out, u)
+	push_f32_le(mut out, v)
+	push_f32_le(mut out, c.r)
+	push_f32_le(mut out, c.g)
+	push_f32_le(mut out, c.b)
+	push_f32_le(mut out, c.a)
+	push_f32_le(mut out, shape.to_f32())
+	push_f32_le(mut out, param)
+}
+
+pub fn render.build_2d_vertex_bytes(quads: Vec<render.Quad2D>) -> (Vec<u8>, u32) {
+	let out = std.bytes.Bytes.with_capacity(quads.len() * 6u64 * 40u64)
+	for i in 0..quads.len() {
+		let q = quads[i]
+		if q.custom_corners {
+			// p0=TL(u0,v0), p1=TR(u1,v0), p2=BR(u1,v1), p3=BL(u0,v1)
+			push_vert_2d(mut out, q.px3, q.py3, q.u0, q.v1, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, q.px2, q.py2, q.u1, q.v1, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, q.px1, q.py1, q.u1, q.v0, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, q.px3, q.py3, q.u0, q.v1, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, q.px1, q.py1, q.u1, q.v0, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, q.px0, q.py0, q.u0, q.v0, q.color, q.shape, q.shape_param)
+		} else {
+			let x0 = q.cx - q.half_w
+			let x1 = q.cx + q.half_w
+			let y0 = q.cy - q.half_h
+			let y1 = q.cy + q.half_h
+			push_vert_2d(mut out, x0, y0, q.u0, q.v1, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, x1, y0, q.u1, q.v1, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, x1, y1, q.u1, q.v0, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, x0, y0, q.u0, q.v1, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, x1, y1, q.u1, q.v0, q.color, q.shape, q.shape_param)
+			push_vert_2d(mut out, x0, y1, q.u0, q.v0, q.color, q.shape, q.shape_param)
+		}
+	}
+	let vcount = (quads.len() * 6u64).to_u32()
+	(std.bytes.Bytes.into_vec(move out), vcount)
+}
+
+priv fn pack_mesh_buffers(mesh: assets.MeshData) -> (Vec<u8>, Vec<u8>) {
+	let vb = std.bytes.Bytes.with_capacity(mesh.vertices.len() * 32u64)
+	for i in 0..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		push_f32_le(mut vb, v.px); push_f32_le(mut vb, v.py); push_f32_le(mut vb, v.pz)
+		push_f32_le(mut vb, v.nx); push_f32_le(mut vb, v.ny); push_f32_le(mut vb, v.nz)
+		push_f32_le(mut vb, v.u); push_f32_le(mut vb, v.v)
+	}
+	let ib = std.bytes.Bytes.with_capacity(mesh.indices.len() * 4u64)
+	for i in 0..mesh.indices.len() {
+		ib.push_u32_le(mesh.indices[i])
+	}
+	(std.bytes.Bytes.into_vec(move vb), std.bytes.Bytes.into_vec(move ib))
+}
+
+priv fn align_bpr(width: u32) -> u32 {
+	let raw = width * 4u32
+	((raw + 255u32) / 256u32) * 256u32
+}
+
+priv fn strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
+	let row_bytes = width.to_u64() * 4u64
+	let out: Vec<u8> = Vec.with_capacity<u8>(row_bytes * height.to_u64())
+	for y in 0..height.to_u64() {
+		let base = y * bpr.to_u64()
+		for x in 0..row_bytes {
+			out.push(padded[base + x])
+		}
+	}
+	out
+}
+
+/// Renders `rw.quads_2d` (rects, SDF circles/rings/diamonds, textured sprites, rotated/isometric polygons,
+/// and additive glows) in a SINGLE render pass with per-frame GPU texture caching!
+pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bpr = align_bpr(width)
+	let buf_size = bpr.to_u64() * height.to_u64()
+
+	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width, height: height, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move tex)
+
+	let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: buf_size, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move readback)
+
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh)
+
+	let vlayout = gpu_api.VertexLayoutDesc {
+		stride: 40u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
+		],
+	}
+	let pipe_alpha = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: .Rgba8Unorm, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout.clone()) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_alpha)
+
+	let pipe_add = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: .Rgba8Unorm, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_add)
+
+	if rw.quads_2d.is_empty() {
+		let enc = gpu_api.Gpu.begin_encoder()
+		let pass = gpu_api.Gpu.begin_render(move enc, gpu_api.RenderPassDesc { color: tex.target(), clear: rw.clear_color })
+		let enc2 = gpu_api.Gpu.end_render(move pass)
+		gpu_api.Gpu.copy_tex_to_buf(mut enc2, tex, readback, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+	} else {
+		// 1. Pre-upload every unique texture_id ONCE for the whole frame
+		let unique_ids: Vec<u32> = []
+		let cached_tex = Vec.new_linear<gpu_api.Texture>()
+		let cached_bg = Vec.new_linear<gpu_api.BindGroup>()
+		defer cached_bg.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+		defer cached_tex.drain_with { move gt => gpu_api.Gpu.destroy_texture(move gt) }
+
+		// 2. Group contiguous runs of identical (texture_id, additive) while preserving exact painter's order
+		let run_tex_slot: Vec<u64> = []
+		let run_additive: Vec<bool> = []
+		let run_first_v: Vec<u32> = []
+		let run_vcount: Vec<u32> = []
+
+		for i in 0..rw.quads_2d.len() {
+			let q = rw.quads_2d[i]
+			let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
+			let slot: u64 = unique_ids.len()
+			let found = false
+			for u in 0..unique_ids.len() {
+				if unique_ids[u] == tid { slot = u; found = true; break }
+			}
+			if !found {
+				unique_ids.push(tid)
+				let td = resolve_texture_data(rw, tid)
+				let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: td.width, height: td.height, format: .Rgba8Unorm,
+					usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
+				let bgb = gpu_api.Gpu.begin_bind_group()
+				gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
+				gpu_api.Gpu.bind_sampler(mut bgb, 1u32, true)
+				let bg = gpu_api.Gpu.build_bind_group(move bgb)
+				cached_tex.push_linear(move gtex)
+				cached_bg.push_linear(move bg)
+			}
+			let n_runs = run_tex_slot.len()
+			if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
+				run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
+			} else {
+				run_tex_slot.push(slot)
+				run_additive.push(q.additive)
+				run_first_v.push((i * 6u64).to_u32())
+				run_vcount.push(6u32)
+			}
+		}
+
+		// 3. Upload ONE combined vertex buffer and execute ALL draw runs in ONE single render pass!
+		let (vbytes, _) = render.build_2d_vertex_bytes(rw.quads_2d)
+		let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_buffer(move vbuf)
+		gpu_api.Gpu.write_buffer(mut vbuf, 0u64, vbytes.view_of())
+
+		let enc = gpu_api.Gpu.begin_encoder()
+		let pass = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc { color: tex.target(), depth: .None, load: .Clear, store: .Store, clear: rw.clear_color },
+		)
+		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, vbytes.len())
+		for r_i in 0..run_tex_slot.len() {
+			if run_additive[r_i] {
+				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+			}
+			let bg_ref = cached_bg[run_tex_slot[r_i]]
+			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg_ref)
+			gpu_api.Gpu.draw(mut pass, run_vcount[r_i], 1u32, run_first_v[r_i], 0u32)
+		}
+		let enc2 = gpu_api.Gpu.end_render(move pass)
+		gpu_api.Gpu.copy_tex_to_buf(mut enc2, tex, readback, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+	}
+
+	let ticket = gpu_api.Gpu.request_readback(readback, 0u64, buf_size)?
+	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
+	for _ in 0..buf_size { padded.push(0u8) }
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
+	let _ = gpu_api.readback_finish(move poll)
+	strip_row_padding(padded, width, height, bpr)
+}
+
+/// Renders `rw.quads_2d` directly onto the active OS window swapchain surface in a single cached-texture pass.
+pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let caps = gpu_api.Gpu.capabilities()
+	let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+	defer gpu_api.Gpu.present_swapchain_texture(move sc)
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh)
+
+	let vlayout = gpu_api.VertexLayoutDesc {
+		stride: 40u32,
+		attrs: [
+			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
+			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
+			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
+		],
+	}
+	let pipe_alpha = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout.clone()) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_alpha)
+	let pipe_add = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_2d", "fs_2d",
+		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout) },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_add)
+
+	if rw.quads_2d.is_empty() {
+		let enc = gpu_api.Gpu.begin_encoder()
+		let pass = gpu_api.Gpu.begin_render(move enc, gpu_api.RenderPassDesc { color: sc.target(), clear: rw.clear_color })
+		let enc2 = gpu_api.Gpu.end_render(move pass)
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+		return ()
+	}
+
+	let unique_ids: Vec<u32> = []
+	let cached_tex = Vec.new_linear<gpu_api.Texture>()
+	let cached_bg = Vec.new_linear<gpu_api.BindGroup>()
+	defer cached_bg.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	defer cached_tex.drain_with { move gt => gpu_api.Gpu.destroy_texture(move gt) }
+
+	let run_tex_slot: Vec<u64> = []
+	let run_additive: Vec<bool> = []
+	let run_first_v: Vec<u32> = []
+	let run_vcount: Vec<u32> = []
+
+	for i in 0..rw.quads_2d.len() {
+		let q = rw.quads_2d[i]
+		let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
+		let slot: u64 = unique_ids.len()
+		let found = false
+		for u in 0..unique_ids.len() {
+			if unique_ids[u] == tid { slot = u; found = true; break }
+		}
+		if !found {
+			unique_ids.push(tid)
+			let td = resolve_texture_data(rw, tid)
+			let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: td.width, height: td.height, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+			})?
+			gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
+			gpu_api.Gpu.bind_sampler(mut bgb, 1u32, tid != render.TEX_FONT)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			cached_tex.push_linear(move gtex)
+			cached_bg.push_linear(move bg)
+		}
+		let n_runs = run_tex_slot.len()
+		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
+			run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
+		} else {
+			run_tex_slot.push(slot)
+			run_additive.push(q.additive)
+			run_first_v.push((i * 6u64).to_u32())
+			run_vcount.push(6u32)
+		}
+	}
+
+	let (vbytes, _) = render.build_2d_vertex_bytes(rw.quads_2d)
+	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move vbuf)
+	gpu_api.Gpu.write_buffer(mut vbuf, 0u64, vbytes.view_of())
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc { color: sc.target(), depth: .None, load: .Clear, store: .Store, clear: rw.clear_color },
+	)
+	gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, vbytes.len())
+	for r_i in 0..run_tex_slot.len() {
+		if run_additive[r_i] {
+			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
+		}
+		let bg_ref = cached_bg[run_tex_slot[r_i]]
+		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg_ref)
+		gpu_api.Gpu.draw(mut pass, run_vcount[r_i], 1u32, run_first_v[r_i], 0u32)
+	}
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct render.BatchKey3D {
+	pub mesh_id: u32
+	pub texture_id: u32
+}
+
+/// GPU-instanced, textured, Blinn-Phong + Fresnel + fog depth-tested 3D renderer.
+/// Uploads each unique mesh & texture once and draws all matching instances in one `draw_indexed` call!
+pub fn render.render_3d_offscreen(rw: render.RenderWorld, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bpr = align_bpr(width)
+	let buf_size = bpr.to_u64() * height.to_u64()
+
+	let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width, height: height, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move color_tex)
+
+	let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width, height: height, format: .Depth32Float,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move depth_tex)
+
+	let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: buf_size, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move readback)
+
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_3D_INSTANCED_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh)
+
+	let pipe = gpu_api.Gpu.create_render_pipeline(
+		sh, "vs_3d", "fs_3d",
+		gpu_api.RenderPipelineDesc {
+			color_format: .Rgba8Unorm,
+			depth_format: .Some(.Depth32Float),
+			cull_back: false,
+			vertex_layout: .Some(gpu_api.VertexLayoutDesc {
+				stride: 32u32,
+				attrs: [
+					gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x3 },
+					gpu_api.VertexAttrDesc { location: 1u32, offset: 12u32, format: .Float32x3 },
+					gpu_api.VertexAttrDesc { location: 2u32, offset: 24u32, format: .Float32x2 },
+				],
+			}),
+		},
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe)
+
+	// FrameUniforms: view_proj (64B) + light_dir_amb (16B) + camera_eye_fog (16B) + fog_color (16B) = 112 bytes
+	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
+	let vp = rw.camera_3d.view_proj(aspect)
+	let ubytes = std.bytes.Bytes.with_capacity(112u64)
+	vp.push_bytes_le(mut ubytes)
+	push_f32_le(mut ubytes, rw.light_dir.x); push_f32_le(mut ubytes, rw.light_dir.y); push_f32_le(mut ubytes, rw.light_dir.z); push_f32_le(mut ubytes, rw.ambient)
+	push_f32_le(mut ubytes, rw.camera_3d.eye.x); push_f32_le(mut ubytes, rw.camera_3d.eye.y); push_f32_le(mut ubytes, rw.camera_3d.eye.z); push_f32_le(mut ubytes, 1.0f32)
+	push_f32_le(mut ubytes, rw.clear_color.r); push_f32_le(mut ubytes, rw.clear_color.g); push_f32_le(mut ubytes, rw.clear_color.b); push_f32_le(mut ubytes, 1.0f32)
+
+	let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 112u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move ubuf)
+	gpu_api.Gpu.write_buffer(mut ubuf, 0u64, ubytes.view_of())
+
+	// Group instances by (mesh_id, texture_id) for GPU instancing
+	let batch_keys: Vec<render.BatchKey3D> = []
+	let batch_items: Vec<Vec<render.MeshDraw3D>> = []
+	for i in 0..rw.draws_3d.len() {
+		let d = rw.draws_3d[i]
+		let k = render.BatchKey3D { mesh_id: d.mesh_id, texture_id: d.texture_id }
+		let found_idx: Option<u64> = .None
+		for bi in 0..batch_keys.len() {
+			if batch_keys[bi] == k { found_idx = .Some(bi) }
+		}
+		match found_idx {
+			.Some(bi) => batch_items[bi].push(d),
+			.None => {
+				batch_keys.push(k)
+				batch_items.push([d])
+			}
+		}
+	}
+
+	if batch_keys.is_empty() {
+		let enc = gpu_api.Gpu.begin_encoder()
+		let pass = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color: color_tex.target(),
+				depth: .Some(gpu_api.DepthAttachment { target: depth_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+				load: .Clear, store: .Store, clear: rw.clear_color,
+			},
+		)
+		let enc2 = gpu_api.Gpu.end_render(move pass)
+		gpu_api.Gpu.copy_tex_to_buf(mut enc2, color_tex, readback, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+	} else {
+		for bi in 0..batch_keys.len() {
+			let key = batch_keys[bi]
+			let items = batch_items[bi]
+			let mesh = resolve_mesh_data(rw, key.mesh_id)
+			let idx_count = mesh.indices.len().to_u32()
+			let (vbytes, ibytes) = pack_mesh_buffers(mesh)
+
+			let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
+			defer gpu_api.Gpu.destroy_buffer(move vbuf)
+			gpu_api.Gpu.write_buffer(mut vbuf, 0u64, vbytes.view_of())
+
+			let ibuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
+			defer gpu_api.Gpu.destroy_buffer(move ibuf)
+			gpu_api.Gpu.write_buffer(mut ibuf, 0u64, ibytes.view_of())
+
+			// Pack storage buffer of InstanceData (96 bytes each: Mat4 64B + color 16B + mat_params 16B)
+			let inst_bytes = std.bytes.Bytes.with_capacity(items.len() * 96u64)
+			for ii in 0..items.len() {
+				let d = items[ii]
+				let model = d.transform.model_matrix_relative(rw.camera_3d.origin)
+				model.push_bytes_le(mut inst_bytes)
+				push_f32_le(mut inst_bytes, d.color.r); push_f32_le(mut inst_bytes, d.color.g); push_f32_le(mut inst_bytes, d.color.b); push_f32_le(mut inst_bytes, d.color.a)
+				push_f32_le(mut inst_bytes, d.specular); push_f32_le(mut inst_bytes, d.shininess); push_f32_le(mut inst_bytes, 0.0f32); push_f32_le(mut inst_bytes, 0.0f32)
+			}
+			let sbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: inst_bytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+			defer gpu_api.Gpu.destroy_buffer(move sbuf)
+			gpu_api.Gpu.write_buffer(mut sbuf, 0u64, inst_bytes.view_of())
+
+			let td = resolve_texture_data(rw, key.texture_id)
+			let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: td.width, height: td.height, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move gtex)
+			gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
+
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubuf, 0u64, 112u64)
+			gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbuf, 0u64, inst_bytes.len())
+			gpu_api.Gpu.bind_texture(mut bgb, 2u32, gtex)
+			gpu_api.Gpu.bind_sampler(mut bgb, 3u32, true)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+			let load_op = if bi == 0u64 { gpu_api.LoadOp.Clear } else { gpu_api.LoadOp.Load }
+			let enc = gpu_api.Gpu.begin_encoder()
+			let pass = gpu_api.Gpu.begin_render(
+				move enc,
+				gpu_api.RenderPassDesc {
+					color: color_tex.target(),
+					depth: .Some(gpu_api.DepthAttachment { target: depth_tex.target(), load: load_op, store: .Store, clear: 1.0f32 }),
+					load: load_op,
+					store: .Store,
+					clear: rw.clear_color,
+				},
+			)
+			gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
+			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg)
+			gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, vbytes.len())
+			gpu_api.Gpu.set_index_buffer(mut pass, ibuf, .Uint32, 0u64, ibytes.len())
+			gpu_api.Gpu.draw_indexed(mut pass, idx_count, items.len().to_u32(), 0u32, 0i32, 0u32)
+			let enc2 = gpu_api.Gpu.end_render(move pass)
+			if bi + 1u64 == batch_keys.len() {
+				gpu_api.Gpu.copy_tex_to_buf(mut enc2, color_tex, readback, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
+			}
+			let cmd = gpu_api.Gpu.finish(move enc2)
+			let fence = gpu_api.Gpu.submit(move cmd)?
+			gpu_api.Gpu.release_fence(move fence)
+		}
+	}
+
+	let ticket = gpu_api.Gpu.request_readback(readback, 0u64, buf_size)?
+	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
+	for _ in 0..buf_size { padded.push(0u8) }
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
+	let _ = gpu_api.readback_finish(move poll)
+	strip_row_padding(padded, width, height, bpr)
+}
+
+/// Renders 2D quads directly into a swapchain texture (used by `Gpu.Wasm` pull-ABI and windowed hosts).
+pub fn render.render_2d_swapchain(rw: render.RenderWorld) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let tex = gpu_api.Gpu.acquire_swapchain_texture()?
+	defer gpu_api.Gpu.present_swapchain_texture(move tex)
+	let (vbytes, vcount) = render.build_2d_vertex_bytes(rw.quads_2d)
+	let vb_size = if vbytes.len() > 0u64 { vbytes.len() } else { 40u64 }
+	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: vb_size, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move vbuf)
+	if vcount > 0u32 {
+		gpu_api.Gpu.write_buffer(mut vbuf, 0u64, vbytes.view_of())
+	}
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc { color: tex.target(), depth: .None, load: .Clear, store: .Store, clear: rw.clear_color },
+	)
+	if vcount > 0u32 {
+		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, vbytes.len())
+		gpu_api.Gpu.draw(mut pass, vcount, 1u32, 0u32, 0u32)
+	}
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+// ---------------------------------------------------------------------------
+// 4. TUI / ASCII renderers (2D shapes, projected 3D objects, and RGBA shader)
+// ---------------------------------------------------------------------------
+
+priv fn luma_glyph(luma: u8) -> u8 {
+	if luma < 26u8 { 32u8 }
+	else if luma < 52u8 { 46u8 }
+	else if luma < 78u8 { 58u8 }
+	else if luma < 104u8 { 45u8 }
+	else if luma < 130u8 { 61u8 }
+	else if luma < 156u8 { 43u8 }
+	else if luma < 182u8 { 42u8 }
+	else if luma < 208u8 { 35u8 }
+	else if luma < 234u8 { 37u8 }
+	else { 64u8 }
+}
+
+pub fn render.render_tui_from_rgba(rgba: [u8], width: u32, height: u32, cols: u32, rows: u32, ansi_color: bool) -> str {
+	let out = std.bytes.Bytes.with_capacity((cols.to_u64() + 4u64) * (rows.to_u64() + 4u64))
+	out.push_byte(43u8)
+	for _ in 0..cols { out.push_byte(45u8) }
+	out.push_byte(43u8)
+	out.push_byte(10u8)
+
+	for ry in 0..rows {
+		out.push_byte(124u8)
+		let py = ((ry.to_u64() * height.to_u64()) / rows.to_u64()).to_u32()
+		for rx in 0..cols {
+			let px = ((rx.to_u64() * width.to_u64()) / cols.to_u64()).to_u32()
+			let off = (py.to_u64() * width.to_u64() + px.to_u64()) * 4u64
+			let r = if off + 3u64 < rgba.len() { rgba[off] } else { 0u8 }
+			let g = if off + 3u64 < rgba.len() { rgba[off + 1u64] } else { 0u8 }
+			let b = if off + 3u64 < rgba.len() { rgba[off + 2u64] } else { 0u8 }
+			let luma = ((r.to_u32() * 77u32 + g.to_u32() * 150u32 + b.to_u32() * 29u32) >> 8u32).to_u8()
+			let ch = luma_glyph(luma)
+			if ansi_color && ch != 32u8 {
+				out.push_str("\x1b[38;2;${r};${g};${b}m")
+				out.push_byte(ch)
+				out.push_str("\x1b[0m")
+			} else {
+				out.push_byte(ch)
+			}
+		}
+		out.push_byte(124u8)
+		out.push_byte(10u8)
+	}
+
+	out.push_byte(43u8)
+	for _ in 0..cols { out.push_byte(45u8) }
+	out.push_byte(43u8)
+	out.push_byte(10u8)
+	try { out.to_str()? } catch { std.Malformed { .. } => "<tui-encode-error>" }
+}
+
+/// Projects 2D quads OR 3D objects into a framed TUI ASCII view so both 2D and 3D editor dashboards work.
+pub fn render.render_tui_from_2d(rw: render.RenderWorld, cols: u32, rows: u32, ansi_color: bool) -> str {
+	let w = if cols == 0u32 { 60u32 } else { cols }
+	let h = if rows == 0u32 { 20u32 } else { rows }
+	let rgba: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+	let br = (std.f32.clamp(rw.clear_color.r, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+	let bg = (std.f32.clamp(rw.clear_color.g, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+	let bb = (std.f32.clamp(rw.clear_color.b, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+	for _ in 0..(w.to_u64() * h.to_u64()) {
+		rgba.push(br); rgba.push(bg); rgba.push(bb); rgba.push(255u8)
+	}
+
+	if !rw.quads_2d.is_empty() {
+		for qi in 0..rw.quads_2d.len() {
+			let q = rw.quads_2d[qi]
+			let qr = (std.f32.clamp(q.color.r, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+			let qg = (std.f32.clamp(q.color.g, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+			let qb = (std.f32.clamp(q.color.b, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+			let min_x = q.cx - q.half_w; let max_x = q.cx + q.half_w
+			let min_y = q.cy - q.half_h; let max_y = q.cy + q.half_h
+			for ry in 0..h {
+				let ndc_y = 1.0f32 - ((ry.to_f32() + 0.5f32) / h.to_f32()) * 2.0f32
+				if ndc_y >= min_y && ndc_y <= max_y {
+					for rx in 0..w {
+						let ndc_x = ((rx.to_f32() + 0.5f32) / w.to_f32()) * 2.0f32 - 1.0f32
+						if ndc_x >= min_x && ndc_x <= max_x {
+							let off = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+							rgba[off] = qr; rgba[off + 1u64] = qg; rgba[off + 2u64] = qb; rgba[off + 3u64] = 255u8
+						}
+					}
+				}
+			}
+		}
+	} else if !rw.draws_3d.is_empty() {
+		// Software perspective projection for 3D TUI previews (fixes blank 3D editor viewport!)
+		let aspect = (w.to_f32() * 0.5f32) / h.to_f32()
+		let vp = rw.camera_3d.view_proj(aspect)
+		for di in 0..rw.draws_3d.len() {
+			let d = rw.draws_3d[di]
+			let rel = d.transform.world_pos().to_camera_relative(rw.camera_3d.origin)
+			let clip = vp.mul_vec4(spatial.Vec4 { x: rel.x, y: rel.y, z: rel.z, w: 1.0f32 })
+			if clip.w > 0.1f32 {
+				let ndc_x = clip.x / clip.w
+				let ndc_y = clip.y / clip.w
+				let rad_x = std.f32.clamp((d.transform.sx * 0.9f32) / clip.w, 0.04f32, 0.45f32)
+				let rad_y = std.f32.clamp((d.transform.sy * 0.9f32) / clip.w, 0.05f32, 0.45f32)
+				let qr = (std.f32.clamp(d.color.r, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+				let qg = (std.f32.clamp(d.color.g, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+				let qb = (std.f32.clamp(d.color.b, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+				for ry in 0..h {
+					let py = 1.0f32 - ((ry.to_f32() + 0.5f32) / h.to_f32()) * 2.0f32
+					if py >= ndc_y - rad_y && py <= ndc_y + rad_y {
+						for rx in 0..w {
+							let px = ((rx.to_f32() + 0.5f32) / w.to_f32()) * 2.0f32 - 1.0f32
+							if px >= ndc_x - rad_x && px <= ndc_x + rad_x {
+								let off = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+								rgba[off] = qr; rgba[off + 1u64] = qg; rgba[off + 2u64] = qb; rgba[off + 3u64] = 255u8
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	let frame = render.render_tui_from_rgba(rgba.view_of(), w, h, w, h, ansi_color)
+	let out = std.bytes.Bytes.new()
+	for i in 0..rw.hud_lines.len() {
+		out.push_str(rw.hud_lines[i])
+		out.push_byte(10u8)
+	}
+	out.push_str(frame)
+	try { out.to_str()? } catch { std.Malformed { .. } => "<tui-encode-error>" }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pure-Blood DEFLATE PNG encoder (Filter Sub + RFC 1951 Fixed-Huffman LZ77)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn png_crc32(data: [u8]) -> u32 {
+	let crc: u32 = 0xFFFF_FFFFu32
+	for i in 0..data.len() {
+		crc = crc ^ data[i].to_u32()
+		for _ in 0..8 {
+			if (crc & 1u32) != 0u32 {
+				crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+			} else {
+				crc = crc >> 1u32
+			}
+		}
+	}
+	crc ^ 0xFFFF_FFFFu32
+}
+
+@overflow(wrap)
+priv fn png_adler32(data: [u8]) -> u32 {
+	let s1: u32 = 1u32
+	let s2: u32 = 0u32
+	for i in 0..data.len() {
+		s1 = (s1 + data[i].to_u32()) % 65521u32
+		s2 = (s2 + s1) % 65521u32
+	}
+	(s2 << 16u32) | s1
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+	out.push_u32_be(payload.len().to_u32())
+	let crc_buf = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+	crc_buf.push_bytes(tag)
+	crc_buf.push_bytes(payload)
+	out.push_bytes(crc_buf.view_of())
+	out.push_u32_be(png_crc32(crc_buf.view_of()))
+}
+
+priv struct DeflateWriter {
+	pub out: std.bytes.Bytes
+	pub acc: u64
+	pub nbits: u32
+}
+
+priv fn dw_write(mut dw: DeflateWriter, val: u32, n: u32) {
+	dw.acc = dw.acc | (val.to_u64() << dw.nbits.to_u64())
+	dw.nbits += n
+	while dw.nbits >= 8u32 {
+		dw.out.push_byte((dw.acc & 255u64).to_u8())
+		dw.acc = dw.acc >> 8u64
+		dw.nbits -= 8u32
+	}
+}
+
+priv fn rev_bits(v: u32, n: u32) -> u32 {
+	let r: u32 = 0u32
+	let x = v
+	for _ in 0..n {
+		r = (r << 1u32) | (x & 1u32)
+		x = x >> 1u32
+	}
+	r
+}
+
+priv fn dw_lit(mut dw: DeflateWriter, sym: u32) {
+	if sym <= 143u32 {
+		dw_write(mut dw, rev_bits(48u32 + sym, 8u32), 8u32)
+	} else {
+		dw_write(mut dw, rev_bits(400u32 + (sym - 144u32), 9u32), 9u32)
+	}
+}
+
+priv fn dw_len_sym(mut dw: DeflateWriter, sym: u32) {
+	if sym <= 279u32 {
+		dw_write(mut dw, rev_bits(sym - 256u32, 7u32), 7u32)
+	} else {
+		dw_write(mut dw, rev_bits(192u32 + (sym - 280u32), 8u32), 8u32)
+	}
+}
+
+priv fn dw_match(mut dw: DeflateWriter, mlen: u32, dist: u32) {
+	if mlen <= 10u32 {
+		dw_len_sym(mut dw, 257u32 + (mlen - 3u32))
+	} else if mlen <= 18u32 {
+		let d = mlen - 11u32
+		dw_len_sym(mut dw, 265u32 + (d >> 1u32))
+		dw_write(mut dw, d & 1u32, 1u32)
+	} else if mlen <= 34u32 {
+		let d = mlen - 19u32
+		dw_len_sym(mut dw, 269u32 + (d >> 2u32))
+		dw_write(mut dw, d & 3u32, 2u32)
+	} else if mlen <= 66u32 {
+		let d = mlen - 35u32
+		dw_len_sym(mut dw, 273u32 + (d >> 3u32))
+		dw_write(mut dw, d & 7u32, 3u32)
+	} else if mlen <= 130u32 {
+		let d = mlen - 67u32
+		dw_len_sym(mut dw, 277u32 + (d >> 4u32))
+		dw_write(mut dw, d & 15u32, 4u32)
+	} else if mlen <= 257u32 {
+		let d = mlen - 131u32
+		dw_len_sym(mut dw, 281u32 + (d >> 5u32))
+		dw_write(mut dw, d & 31u32, 5u32)
+	} else {
+		dw_len_sym(mut dw, 285u32)
+	}
+
+	if dist <= 4u32 {
+		dw_write(mut dw, rev_bits(dist - 1u32, 5u32), 5u32)
+	} else {
+		let dm = dist - 1u32
+		let msb: u32 = 2u32
+		let tmp = dm >> 3u32
+		while tmp > 0u32 {
+			msb += 1u32
+			tmp = tmp >> 1u32
+		}
+		let eb = msb - 1u32
+		let dcode = (eb + 1u32) * 2u32 + ((dm >> eb) & 1u32)
+		let extra = dm & ((1u32 << eb) - 1u32)
+		dw_write(mut dw, rev_bits(dcode, 5u32), 5u32)
+		dw_write(mut dw, extra, eb)
+	}
+}
+
+priv fn match_len_at(data: [u8], pos: u64, cand: u64, max_l: u64) -> u64 {
+	let l: u64 = 0u64
+	while l < max_l && data[cand + l] == data[pos + l] {
+		l += 1u64
+	}
+	l
+}
+
+/// Compresses `raw` using pure-Blood RFC 1950 zlib + RFC 1951 fixed-Huffman LZ77 DEFLATE.
+pub fn render.zlib_compress_deflate(raw: [u8]) -> Vec<u8> {
+	let total = raw.len()
+	let dw = DeflateWriter { out: std.bytes.Bytes.with_capacity(total / 3u64 + 64u64), acc: 0u64, nbits: 0u32 }
+	// Zlib header (CM=8, CINFO=7, FLEVEL=0, FCHECK valid: 0x7801 % 31 == 0)
+	dw.out.push_byte(0x78u8)
+	dw.out.push_byte(0x01u8)
+	// DEFLATE header: BFINAL=1 (1 bit) + BTYPE=01 fixed Huffman (2 bits) => 0b011 = 3
+	dw_write(mut dw, 3u32, 3u32)
+
+	let head: Vec<i64> = Vec.with_capacity<i64>(4096u64)
+	for _ in 0..4096u64 { head.push(-1i64) }
+
+	let pos: u64 = 0u64
+	while pos < total {
+		let best_len: u64 = 0u64
+		let best_dist: u64 = 0u64
+		let rem = total - pos
+		if rem >= 3u64 {
+			let max_l = if rem > 258u64 { 258u64 } else { rem }
+			let b0 = raw[pos].to_u64()
+			let b1 = raw[pos + 1u64].to_u64()
+			let b2 = raw[pos + 2u64].to_u64()
+			let h = ((b0 << 5u64) ^ (b1 << 2u64) ^ b2) & 4095u64
+			let prev = head[h]
+			head[h] = pos.to_i64()
+
+			// Fast distance-1 RLE check (huge win after PNG Sub filter)
+			if pos >= 1u64 && raw[pos - 1u64] == raw[pos] {
+				let l1 = match_len_at(raw, pos, pos - 1u64, max_l)
+				if l1 > best_len { best_len = l1; best_dist = 1u64 }
+			}
+			// Fast distance-4 pixel repeat check
+			if best_len < 64u64 && pos >= 4u64 && raw[pos - 4u64] == raw[pos] {
+				let l4 = match_len_at(raw, pos, pos - 4u64, max_l)
+				if l4 > best_len { best_len = l4; best_dist = 4u64 }
+			}
+			// Hash-chain candidate within 32 KB window
+			if best_len < 64u64 && prev >= 0i64 {
+				let cand = prev.to_u64()
+				let dist = pos - cand
+				if dist >= 1u64 && dist <= 32768u64 {
+					let lh = match_len_at(raw, pos, cand, max_l)
+					if lh > best_len { best_len = lh; best_dist = dist }
+				}
+			}
+		}
+
+		if best_len >= 3u64 {
+			dw_match(mut dw, best_len.to_u32(), best_dist.to_u32())
+			pos += best_len
+		} else {
+			dw_lit(mut dw, raw[pos].to_u32())
+			pos += 1u64
+		}
+	}
+
+	// End-of-block symbol 256 (7 zero bits)
+	dw_write(mut dw, 0u32, 7u32)
+	if dw.nbits > 0u32 {
+		dw.out.push_byte((dw.acc & 255u64).to_u8())
+	}
+	dw.out.push_u32_be(png_adler32(raw))
+	std.bytes.Bytes.into_vec(move dw.out)
+}
+
+@overflow(wrap)
+pub fn render.encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+	let out = std.bytes.Bytes.new()
+	out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+
+	let ihdr = std.bytes.Bytes.with_capacity(13u64)
+	ihdr.push_u32_be(width); ihdr.push_u32_be(height)
+	ihdr.push_byte(8u8); ihdr.push_byte(6u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8)
+	push_png_chunk(mut out, "IHDR", ihdr.view_of())
+
+	// PNG Filter Type 1 (Sub): turns flat/smooth RGBA spans into zero-delta runs before DEFLATE.
+	let row_bytes = width.to_u64() * 4u64
+	let raw = std.bytes.Bytes.with_capacity(height.to_u64() * (1u64 + row_bytes))
+	for y in 0..height.to_u64() {
+		raw.push_byte(1u8)
+		let start = y * row_bytes
+		for x in 0..row_bytes {
+			let cur = rgba[start + x]
+			let left = if x >= 4u64 { rgba[start + x - 4u64] } else { 0u8 }
+			raw.push_byte(cur - left)
+		}
+	}
+
+	let compressed = render.zlib_compress_deflate(raw.view_of())
+	push_png_chunk(mut out, "IDAT", compressed.view_of())
+
+	let empty: [u8] = []
+	push_png_chunk(mut out, "IEND", empty)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "render graph plans topological order and aliases non-overlapping transient textures" {
+	let g = render.RenderGraph.new()
+	let t_shadow = g.add_texture("shadow", 1024u32, 1024u32, .Depth32Float)
+	let t_hdr = g.add_texture("hdr", 800u32, 600u32, .Rgba8Unorm)
+	let t_bloom = g.add_texture("bloom", 800u32, 600u32, .Rgba8Unorm)
+
+	let p_tonemap = g.add_pass("tonemap", [t_hdr, t_bloom], [])
+	let p_lighting = g.add_pass("lighting", [t_shadow], [t_hdr])
+	let p_shadow = g.add_pass("shadow", [], [t_shadow])
+	let p_bloom = g.add_pass("bloom", [t_hdr], [t_bloom])
+
+	let plan = g.plan()?
+	assert(plan.pass_order.len() == 4u64)
+	assert(plan.pass_order[0] == p_shadow)
+	assert(plan.pass_order[1] == p_lighting)
+	assert(plan.pass_order[2] == p_bloom)
+	assert(plan.pass_order[3] == p_tonemap)
+	assert(plan.alias_slot_count == 2u32)
+}
+
+test "render 2d SDF/textured and GPU-instanced multi-shape 3d run cleanly on Gpu.Sim" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let rw2 = render.RenderWorld.new()
+		rw2.push_circle_2d(0.0f32, 0.0f32, 0.3f32, 0.3f32, render.Color.rgb(0.2f32, 0.9f32, 0.4f32))
+		rw2.push_sprite_2d(0.4f32, 0.2f32, 0.2f32, 0.2f32, render.TEX_NEON_GRID, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		let px2 = render.render_2d_offscreen(rw2, 32u32, 32u32)?
+		assert(px2.len() == 32u64 * 32u64 * 4u64)
+
+		let rw3 = render.RenderWorld.new()
+		// Deliberately push shapes BEFORE updating camera_3d.origin to prove order independence!
+		rw3.push_sphere_3d(spatial.Transform3D { px: 1000.0, py: 0.0, pz: 0.0, sx: 1.5f32, sy: 1.5f32, sz: 1.5f32 }, render.TEX_PLANET_BANDS, render.Color.rgb(1.0f32, 0.9f32, 0.8f32))
+		rw3.push_torus_3d(spatial.Transform3D { px: 1000.0, py: 0.0, pz: 0.0, sx: 2.4f32, sy: 2.4f32, sz: 2.4f32 }, render.TEX_CHECKER, render.Color.rgb(0.8f32, 0.7f32, 0.5f32))
+		rw3.camera_3d.origin = spatial.WorldPos.new(1000.0, 0.0, 0.0)
+		let px3 = render.render_3d_offscreen(rw3, 32u32, 32u32)?
+		assert(px3.len() == 32u64 * 32u64 * 4u64)
+		let tui3 = render.render_tui_from_2d(rw3, 32u32, 12u32, false)
+		assert(tui3.contains("#") || tui3.contains("%") || tui3.contains("*") || tui3.contains("@"))
+
+		let stats = render.compute_3d_stats(rw3)
+		assert(stats.draw_batches == 2u32 && stats.total_instances == 2u32 && stats.total_triangles > 100u64)
+
+		let framed = render.Camera3D.frame_bounds(
+			spatial.Aabb3D.from_center(spatial.WorldPos.new(500.0, 10.0, -250.0), 12.0, 6.0, 12.0),
+			0.6f32,
+			0.45f32,
+		)
+		assert(framed.origin.x == 500.0 && framed.origin.y == 10.0 && framed.origin.z == -250.0)
+		assert(framed.eye.y > 0.0f32 && framed.z_far > 50.0f32)
+	}
+}

@@ -1,0 +1,14 @@
+Package {
+	name: "solar_colony"
+	entry: "solar_colony.main"
+	caps: [.Fs, .Stdio, .Env]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "assets" }
+		Dep { name: "render" }
+		Dep { name: "editor" }
+		Dep { name: "gpu_api" }
+		Dep { name: "gpu_native", allow_ffi: true }
+	]
+}

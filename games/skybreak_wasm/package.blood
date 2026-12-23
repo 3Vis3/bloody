@@ -1,0 +1,15 @@
+Package {
+	name: "skybreak_wasm"
+	deps: [
+		Dep { name: "skybreak_sim" }
+		Dep { name: "ecs" }
+		Dep { name: "input" }
+		Dep { name: "audio_api" }
+		Dep { name: "gpu_api" }
+		Dep { name: "render" }
+		Dep { name: "platform_wasm", allow_ffi: true }
+	]
+	ffi: Ffi {
+		symbols: ["init", "step_frame", "cmd_ptr", "cmd_len", "island_num", "build_count", "bpw_*"]
+	}
+}

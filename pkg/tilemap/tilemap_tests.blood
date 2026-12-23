@@ -1,0 +1,97 @@
+namespace tilemap;
+
+priv fn make_autotile_set() -> tilemap.TileSet {
+	// Tile 0 = empty, tiles 1..=16 correspond to 4-bit cardinal masks 0..=15 (tile_id = mask + 1)
+	let solid: Vec<bool> = [false]
+	let lut: Vec<u32> = []
+	for m in 0u32..16u32 {
+		lut.push(m + 1u32)
+		solid.push(true)
+	}
+	tilemap.TileSet {
+		tile_size: 32.0f32,
+		atlas_cols: 4u32,
+		atlas_rows: 4u32,
+		tex_id: 1u32,
+		solid_flags: solid,
+		autotile_lut: lut,
+	}
+}
+
+test "tilemap 4-bit autotile selects exact corners, edges, and center across chunk boundaries" {
+	let tset = make_autotile_set()
+	let layer = tilemap.Layer.new()
+
+	// Paint a 3x3 solid block straddling the x=15/16 and y=-1/0 chunk boundaries:
+	// x in [15, 17], y in [-1, 1] -> touches 4 chunks: (0,-1), (1,-1), (0,0), (1,0)
+	layer.fill_rect(15i32, -1i32, 17i32, 1i32, 1u32, 1u64)
+	assert(layer.chunks.len() == 4u64)
+
+	tilemap.autotile_rect(mut layer, tset, 15i32, -1i32, 17i32, 1i32, 1u32)
+
+	// Center (16, 0): has N, E, S, W => mask = 15 => tile 16
+	assert(layer.get_tile(16i32, 0i32) == 16u32)
+	// Bottom-left corner (15, -1): has N(1) + E(2) = 3 => tile 4
+	assert(layer.get_tile(15i32, -1i32) == 4u32)
+	// Bottom-right corner (17, -1): has N(1) + W(8) = 9 => tile 10
+	assert(layer.get_tile(17i32, -1i32) == 10u32)
+	// Top-left corner (15, 1): has E(2) + S(4) = 6 => tile 7
+	assert(layer.get_tile(15i32, 1i32) == 7u32)
+	// Top-right corner (17, 1): has S(4) + W(8) = 12 => tile 13
+	assert(layer.get_tile(17i32, 1i32) == 13u32)
+	// Top edge (16, 1): has E(2) + S(4) + W(8) = 14 => tile 15
+	assert(layer.get_tile(16i32, 1i32) == 15u32)
+	// Bottom edge (16, -1): has N(1) + E(2) + W(8) = 11 => tile 12
+	assert(layer.get_tile(16i32, -1i32) == 12u32)
+	// Left edge (15, 0): has N(1) + E(2) + S(4) = 7 => tile 8
+	assert(layer.get_tile(15i32, 0i32) == 8u32)
+	// Right edge (17, 0): has N(1) + S(4) + W(8) = 13 => tile 14
+	assert(layer.get_tile(17i32, 0i32) == 14u32)
+}
+
+test "tilemap bake_chunk_colliders merges 4x2 solid block into 1 collider and L-shape into 2" {
+	let tset = make_autotile_set()
+	let layer = tilemap.Layer.new()
+
+	// 4x2 solid block at tiles [2..=5] x [3..=4] in chunk (0, 0)
+	layer.fill_rect(2i32, 3i32, 5i32, 4i32, 1u32, 1u64)
+	let cols = tilemap.bake_chunk_colliders(layer, tset, 0i32, 0i32)
+	assert(cols.len() == 1u64)
+	assert(cols[0].min_x == 64.0f32 && cols[0].min_y == 96.0f32)
+	assert(cols[0].max_x == 192.0f32 && cols[0].max_y == 160.0f32)
+
+	let body = cols[0].to_static_body()
+	assert(body.inv_mass == 0.0f32 && body.x == 128.0f32 && body.y == 128.0f32)
+	assert(body.half_w == 64.0f32 && body.half_h == 32.0f32)
+
+	// Add a 2x2 protrusion on top ([2..=3] x [5..=6]) creating an L-shape => 2 merged colliders
+	layer.fill_rect(2i32, 5i32, 3i32, 6i32, 1u32, 2u64)
+	let l_cols = tilemap.bake_chunk_colliders(layer, tset, 0i32, 0i32)
+	assert(l_cols.len() == 2u64)
+}
+
+test "tilemap Camera2D frustum culling extracts only visible chunks and tiles" {
+	let tset = make_autotile_set()
+	let layer = tilemap.Layer.new()
+
+	// Chunk (0, 0): 3 visible tiles near origin (world x in [0, 96], y in [0, 32])
+	layer.set_tile(0i32, 0i32, 1u32, 1u64)
+	layer.set_tile(1i32, 0i32, 2u32, 1u64)
+	layer.set_tile(2i32, 0i32, 3u32, 1u64)
+
+	// Far-away chunk (20, 20): 16 tiles well outside camera frustum
+	layer.fill_rect(320i32, 320i32, 323i32, 323i32, 5u32, 1u64)
+	// Negative far-away chunk (-10, -10): 4 tiles outside frustum
+	layer.fill_rect(-160i32, -160i32, -159i32, -159i32, 6u32, 1u64)
+
+	let cam = tilemap.Camera2D.new(48.0f32, 16.0f32, 1.0f32, 0.0f32, 320.0f32, 240.0f32)
+	let (nx, ny) = cam.world_to_ndc(48.0f32, 16.0f32)
+	assert(nx == 0.0f32 && ny == 0.0f32)
+
+	let rw = render.RenderWorld.new()
+	tilemap.extract_visible_tiles(layer, tset, cam, mut rw)
+	assert(rw.quads_2d.len() == 3u64)
+	assert(rw.quads_2d[0].texture_id == 1u32)
+	assert(rw.quads_2d[0].u0 == 0.0f32 && rw.quads_2d[0].u1 == 0.25f32)
+	assert(rw.quads_2d[1].u0 == 0.25f32 && rw.quads_2d[1].u1 == 0.5f32)
+}

@@ -1,0 +1,130 @@
+namespace solar_colony;
+
+// ---------------------------------------------------------------------------
+// Custom registered assets
+// ---------------------------------------------------------------------------
+
+/// Sentinel `Body.mesh_id` resolved to the custom-registered crystal mesh at
+/// render-world build time (actual GPU ids start at 100 per `RenderWorld`).
+pub const solar_colony.MESH_CRYSTAL_SENTINEL: u32 = 65000u32
+
+/// Sentinel `Body.texture_id` resolved to the custom-registered solar-panel texture.
+pub const solar_colony.TEX_SOLAR_SENTINEL: u32 = 65001u32
+
+priv fn solar_colony.push_crystal_face(mut verts: Vec<assets.Vertex3D>, mut inds: Vec<u32>, a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3) {
+	let n = b.sub(a).cross(c.sub(a)).normalize()
+	let cx = (a.x + b.x + c.x) / 3.0f32
+	let cy = (a.y + b.y + c.y) / 3.0f32
+	let cz = (a.z + b.z + c.z) / 3.0f32
+	let outward = if n.x * cx + n.y * cy + n.z * cz < 0.0f32 { n.scale(-1.0f32) } else { n }
+	let base = verts.len().to_u32()
+	verts.push(assets.Vertex3D { px: a.x, py: a.y, pz: a.z, nx: outward.x, ny: outward.y, nz: outward.z, u: 0.0f32, v: 1.0f32 })
+	verts.push(assets.Vertex3D { px: b.x, py: b.y, pz: b.z, nx: outward.x, ny: outward.y, nz: outward.z, u: 1.0f32, v: 1.0f32 })
+	verts.push(assets.Vertex3D { px: c.x, py: c.y, pz: c.z, nx: outward.x, ny: outward.y, nz: outward.z, u: 0.5f32, v: 0.0f32 })
+	inds.push(base)
+	inds.push(base + 1u32)
+	inds.push(base + 2u32)
+}
+
+/// Custom mesh: an elongated 4-sided bipyramid crystal (8 flat-shaded faces,
+/// 24 vertices, 24 indices) with analytically outward normals.
+pub fn solar_colony.gen_crystal_mesh() -> assets.MeshData {
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	let top = spatial.Vec3.new(0.0f32, 0.9f32, 0.0f32)
+	let bot = spatial.Vec3.new(0.0f32, -0.9f32, 0.0f32)
+	let e0 = spatial.Vec3.new(0.38f32, 0.0f32, 0.0f32)
+	let e1 = spatial.Vec3.new(0.0f32, 0.0f32, 0.38f32)
+	let e2 = spatial.Vec3.new(-0.38f32, 0.0f32, 0.0f32)
+	let e3 = spatial.Vec3.new(0.0f32, 0.0f32, -0.38f32)
+	solar_colony.push_crystal_face(mut verts, mut inds, top, e0, e1)
+	solar_colony.push_crystal_face(mut verts, mut inds, top, e1, e2)
+	solar_colony.push_crystal_face(mut verts, mut inds, top, e2, e3)
+	solar_colony.push_crystal_face(mut verts, mut inds, top, e3, e0)
+	solar_colony.push_crystal_face(mut verts, mut inds, bot, e1, e0)
+	solar_colony.push_crystal_face(mut verts, mut inds, bot, e2, e1)
+	solar_colony.push_crystal_face(mut verts, mut inds, bot, e3, e2)
+	solar_colony.push_crystal_face(mut verts, mut inds, bot, e0, e3)
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+/// Custom texture: RGBA8 solar-panel stripes with bright bus bars every 16 px.
+pub fn solar_colony.gen_solar_panel_texture(width: u32, height: u32) -> assets.TextureData {
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	for y in 0..height {
+		for x in 0..width {
+			let bus = (x % 16u32 == 0u32) || (y % 16u32 == 0u32)
+			let stripe = ((x / 4u32) % 2u32) == 0u32
+			if bus {
+				out.push(190u8)
+				out.push(200u8)
+				out.push(215u8)
+				out.push(255u8)
+			} else if stripe {
+				out.push(30u8)
+				out.push(52u8)
+				out.push(110u8)
+				out.push(255u8)
+			} else {
+				out.push(14u8)
+				out.push(26u8)
+				out.push(62u8)
+				out.push(255u8)
+			}
+		}
+	}
+	assets.TextureData { width: width, height: height, rgba: out }
+}
+
+// ---------------------------------------------------------------------------
+// Render-world construction
+// ---------------------------------------------------------------------------
+
+/// Builds a `render.RenderWorld` from the ECS world: registers the custom
+/// crystal mesh + solar-panel texture, then pushes one instanced 3D draw per
+/// entity that has both `WorldPos` and `Body`.
+///
+/// The camera `eye`/`target` are set here, but `camera_3d.origin` is deliberately
+/// left at its default: callers set it AFTER all meshes are pushed, proving the
+/// deferred camera-relative transform resolution.
+pub fn solar_colony.build_render_world(w: solar_colony.SolarWorld, tick: u64) -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	let crystal = solar_colony.gen_crystal_mesh()
+	let crystal_mesh_id = rw.register_mesh(move crystal)
+	let solar_tex = solar_colony.gen_solar_panel_texture(64u32, 64u32)
+	let solar_tex_id = rw.register_texture(move solar_tex)
+
+	let ents = ecs.Reflect.live_entities(w)
+	for i in 0..ents.len() {
+		let e = ents[i]
+		let pos_opt = w.positions.get(e)
+		let body_opt = w.bodies.get(e)
+		if pos_opt is .Some(pos) {
+			if body_opt is .Some(body) {
+				let mid = if body.mesh_id == solar_colony.MESH_CRYSTAL_SENTINEL { crystal_mesh_id } else { body.mesh_id }
+				let tid = if body.texture_id == solar_colony.TEX_SOLAR_SENTINEL { solar_tex_id } else { body.texture_id }
+				let t = spatial.Transform3D {
+					px: pos.px,
+					py: pos.py,
+					pz: pos.pz,
+					yaw: body.yaw,
+					pitch: body.pitch,
+					sx: body.sx,
+					sy: body.sy,
+					sz: body.sz,
+				}
+				rw.push_mesh_3d(t, mid, tid, render.Color.rgb(body.r, body.g, body.b))
+			}
+		}
+	}
+
+	rw.camera_3d.eye = spatial.Vec3.new(6.0f32, 8.0f32, 26.0f32)
+	rw.camera_3d.target = spatial.Vec3.new(-4.0f32, 4.0f32, -10.0f32)
+	rw.camera_3d.up = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	rw.camera_3d.fov_y_rad = 0.9f32
+	rw.camera_3d.z_near = 0.1f32
+	rw.camera_3d.z_far = 250.0f32
+	rw.ambient = 0.30f32
+	rw.hud_lines.push("SOLAR COLONY // tick=${tick} // entities=${ents.len()}")
+	rw
+}

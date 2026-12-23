@@ -1,0 +1,419 @@
+namespace tilemap;
+
+pub const tilemap.CHUNK_SIZE: i32 = 16i32
+pub const tilemap.TILE_EMPTY: u32 = 0u32
+
+// 4-bit cardinal neighbor bitmask bits (world +Y is North)
+pub const tilemap.MASK_N: u32 = 1u32
+pub const tilemap.MASK_E: u32 = 2u32
+pub const tilemap.MASK_S: u32 = 4u32
+pub const tilemap.MASK_W: u32 = 8u32
+
+/// 2D orthographic camera with zoom, rotation, NDC projection, and conservative frustum bounds.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct tilemap.Camera2D {
+	pub cx: f32 = 0.0f32
+	pub cy: f32 = 0.0f32
+	pub zoom: f32 = 1.0f32
+	pub rot_rad: f32 = 0.0f32
+	pub view_w: f32 = 1280.0f32
+	pub view_h: f32 = 720.0f32
+}
+
+pub fn tilemap.Camera2D.new(cx: f32, cy: f32, zoom: f32, rot_rad: f32, view_w: f32, view_h: f32) -> tilemap.Camera2D {
+	tilemap.Camera2D { cx: cx, cy: cy, zoom: zoom, rot_rad: rot_rad, view_w: view_w, view_h: view_h }
+}
+
+pub fn tilemap.Camera2D.world_to_ndc(cam: tilemap.Camera2D, wx: f32, wy: f32) -> (f32, f32) {
+	let dx = wx - cam.cx
+	let dy = wy - cam.cy
+	let c = std.f32.cos(cam.rot_rad)
+	let s = std.f32.sin(cam.rot_rad)
+	let rx = dx * c + dy * s
+	let ry = -dx * s + dy * c
+	let hw = if cam.view_w > 1.0f32 { cam.view_w * 0.5f32 } else { 1.0f32 }
+	let hh = if cam.view_h > 1.0f32 { cam.view_h * 0.5f32 } else { 1.0f32 }
+	((rx * cam.zoom) / hw, (ry * cam.zoom) / hh)
+}
+
+pub fn tilemap.Camera2D.visible_bounds(cam: tilemap.Camera2D) -> spatial.Aabb2D {
+	let inv_z = if cam.zoom > 0.0001f32 { 1.0f32 / cam.zoom } else { 1.0f32 }
+	let hw = cam.view_w * 0.5f32 * inv_z
+	let hh = cam.view_h * 0.5f32 * inv_z
+	let c = std.f32.cos(cam.rot_rad)
+	let s = std.f32.sin(cam.rot_rad)
+	let ac = if c < 0.0f32 { -c } else { c }
+	let as_ = if s < 0.0f32 { -s } else { s }
+	let ehw = hw * ac + hh * as_
+	let ehh = hw * as_ + hh * ac
+	spatial.Aabb2D {
+		min_x: cam.cx - ehw,
+		min_y: cam.cy - ehh,
+		max_x: cam.cx + ehw,
+		max_y: cam.cy + ehh,
+	}
+}
+
+/// Tileset metadata, collision solidity flags, and 16-entry 4-bit cardinal autotile lookup table.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct tilemap.TileSet {
+	pub tile_size: f32 = 32.0f32
+	pub atlas_cols: u32 = 16u32
+	pub atlas_rows: u32 = 16u32
+	pub tex_id: u32 = 0u32
+	pub solid_flags: Vec<bool> = []
+	pub autotile_lut: Vec<u32> = []
+}
+
+pub fn tilemap.TileSet.new(tile_size: f32, atlas_cols: u32, atlas_rows: u32, tex_id: u32) -> tilemap.TileSet {
+	tilemap.TileSet {
+		tile_size: tile_size,
+		atlas_cols: atlas_cols,
+		atlas_rows: atlas_rows,
+		tex_id: tex_id,
+		solid_flags: [],
+		autotile_lut: [],
+	}
+}
+
+pub fn tilemap.TileSet.is_solid(tset: tilemap.TileSet, tile_id: u32) -> bool {
+	let idx = tile_id.to_u64()
+	idx < tset.solid_flags.len() && tset.solid_flags[idx]
+}
+
+pub fn tilemap.TileSet.resolve_autotile(tset: tilemap.TileSet, mask4: u32, fallback_tile: u32) -> u32 {
+	let idx = (mask4 & 15u32).to_u64()
+	if idx < tset.autotile_lut.len() {
+		tset.autotile_lut[idx]
+	} else {
+		fallback_tile
+	}
+}
+
+priv fn is_terrain_member(tset: tilemap.TileSet, tile_id: u32, terrain_tile: u32) -> bool {
+	if tile_id == tilemap.TILE_EMPTY {
+		return false
+	}
+	tile_id == terrain_tile || tset.autotile_lut.contains(tile_id)
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct tilemap.ChunkKey {
+	pub cx: i32
+	pub cy: i32
+}
+
+/// 16x16 chunk of tile IDs with change epoch tracking.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct tilemap.TileChunk {
+	pub cx: i32
+	pub cy: i32
+	pub tiles: Vec<u32>
+	pub epoch: u64 = 0u64
+}
+
+pub fn tilemap.TileChunk.new(cx: i32, cy: i32) -> tilemap.TileChunk {
+	let tiles: Vec<u32> = Vec.with_capacity<u32>(256u64)
+	for _ in 0..256u64 {
+		tiles.push(tilemap.TILE_EMPTY)
+	}
+	tilemap.TileChunk { cx: cx, cy: cy, tiles: tiles, epoch: 0u64 }
+}
+
+/// Sparse infinite 2D tilemap layer backed by 16x16 `TileChunk`s.
+pub struct tilemap.Layer {
+	pub chunks: Map<tilemap.ChunkKey, tilemap.TileChunk>
+}
+
+pub fn tilemap.Layer.new() -> tilemap.Layer {
+	tilemap.Layer { chunks: Map.new<tilemap.ChunkKey, tilemap.TileChunk>() }
+}
+
+priv fn floor_div_16(v: i32) -> i32 {
+	if v >= 0i32 {
+		v / 16i32
+	} else {
+		(v - 15i32) / 16i32
+	}
+}
+
+priv fn floor_f32_i32(v: f32) -> i32 {
+	let i = v.to_i32()
+	if v < i.to_f32() { i - 1i32 } else { i }
+}
+
+pub fn tilemap.tile_to_chunk(tx: i32, ty: i32) -> (tilemap.ChunkKey, u64) {
+	let cx = floor_div_16(tx)
+	let cy = floor_div_16(ty)
+	let lx = tx - cx * 16i32
+	let ly = ty - cy * 16i32
+	(tilemap.ChunkKey { cx: cx, cy: cy }, (ly * 16i32 + lx).to_u64())
+}
+
+pub fn tilemap.Layer.get_tile(layer: tilemap.Layer, tx: i32, ty: i32) -> u32 {
+	let (key, idx) = tilemap.tile_to_chunk(tx, ty)
+	if layer.chunks.get_view(key) is .Some(ch) {
+		if idx < ch.tiles.len() {
+			return ch.tiles[idx]
+		}
+	}
+	tilemap.TILE_EMPTY
+}
+
+pub fn tilemap.Layer.set_tile(mut layer: tilemap.Layer, tx: i32, ty: i32, tile_id: u32, epoch: u64) {
+	let (key, idx) = tilemap.tile_to_chunk(tx, ty)
+	let chunk = layer.chunks.lookup(key) ?? tilemap.TileChunk.new(key.cx, key.cy)
+	chunk.tiles[idx] = tile_id
+	if epoch >= chunk.epoch {
+		chunk.epoch = epoch
+	}
+	layer.chunks.insert(key, move chunk)
+}
+
+pub fn tilemap.Layer.fill_rect(
+	mut layer: tilemap.Layer,
+	x0: i32,
+	y0: i32,
+	x1: i32,
+	y1: i32,
+	tile_id: u32,
+	epoch: u64,
+) {
+	let min_x = if x0 <= x1 { x0 } else { x1 }
+	let max_x = if x0 <= x1 { x1 } else { x0 }
+	let min_y = if y0 <= y1 { y0 } else { y1 }
+	let max_y = if y0 <= y1 { y1 } else { y0 }
+	let ty = min_y
+	while ty <= max_y {
+		let tx = min_x
+		while tx <= max_x {
+			layer.set_tile(tx, ty, tile_id, epoch)
+			tx += 1i32
+		}
+		ty += 1i32
+	}
+}
+
+/// Computes exact 4-bit N/E/S/W autotile bitmasks across chunk boundaries over `[x0..=x1] x [y0..=y1]`.
+pub fn tilemap.autotile_rect(
+	mut layer: tilemap.Layer,
+	tset: tilemap.TileSet,
+	x0: i32,
+	y0: i32,
+	x1: i32,
+	y1: i32,
+	terrain_tile: u32,
+) {
+	let min_x = if x0 <= x1 { x0 } else { x1 }
+	let max_x = if x0 <= x1 { x1 } else { x0 }
+	let min_y = if y0 <= y1 { y0 } else { y1 }
+	let max_y = if y0 <= y1 { y1 } else { y0 }
+
+	let w = (max_x - min_x + 3i32).to_u64()
+	let h = (max_y - min_y + 3i32).to_u64()
+	let grid: Vec<bool> = Vec.with_capacity<bool>(w * h)
+	let gy = min_y - 1i32
+	while gy <= max_y + 1i32 {
+		let gx = min_x - 1i32
+		while gx <= max_x + 1i32 {
+			let tid = layer.get_tile(gx, gy)
+			grid.push(is_terrain_member(tset, tid, terrain_tile))
+			gx += 1i32
+		}
+		gy += 1i32
+	}
+
+	let ty = min_y
+	while ty <= max_y {
+		let ry = (ty - (min_y - 1i32)).to_u64()
+		let tx = min_x
+		while tx <= max_x {
+			let rx = (tx - (min_x - 1i32)).to_u64()
+			if grid[ry * w + rx] {
+				let mask = 0u32
+				if grid[(ry + 1u64) * w + rx] {
+					mask = mask | tilemap.MASK_N
+				}
+				if grid[ry * w + (rx + 1u64)] {
+					mask = mask | tilemap.MASK_E
+				}
+				if grid[(ry - 1u64) * w + rx] {
+					mask = mask | tilemap.MASK_S
+				}
+				if grid[ry * w + (rx - 1u64)] {
+					mask = mask | tilemap.MASK_W
+				}
+				let resolved = tset.resolve_autotile(mask, terrain_tile)
+				let (ckey, _) = tilemap.tile_to_chunk(tx, ty)
+				let next_epoch = if layer.chunks.get_view(ckey) is .Some(ch) {
+					ch.epoch + 1u64
+				} else {
+					1u64
+				}
+				layer.set_tile(tx, ty, resolved, next_epoch)
+			}
+			tx += 1i32
+		}
+		ty += 1i32
+	}
+}
+
+/// World-space AABB collider produced by merging contiguous solid tiles in a chunk.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct tilemap.BakedCollider {
+	pub min_x: f32
+	pub min_y: f32
+	pub max_x: f32
+	pub max_y: f32
+}
+
+pub fn tilemap.BakedCollider.to_aabb2d(c: tilemap.BakedCollider) -> spatial.Aabb2D {
+	spatial.Aabb2D { min_x: c.min_x, min_y: c.min_y, max_x: c.max_x, max_y: c.max_y }
+}
+
+pub fn tilemap.BakedCollider.to_static_body(c: tilemap.BakedCollider) -> physics2d.Body2D {
+	physics2d.Body2D {
+		x: (c.min_x + c.max_x) * 0.5f32,
+		y: (c.min_y + c.max_y) * 0.5f32,
+		vx: 0.0f32,
+		vy: 0.0f32,
+		half_w: (c.max_x - c.min_x) * 0.5f32,
+		half_h: (c.max_y - c.min_y) * 0.5f32,
+		inv_mass: 0.0f32,
+		restitution: 0.0f32,
+	}
+}
+
+/// Greedily merges adjacent horizontal and vertical solid tiles in chunk `(cx, cy)` into minimal AABBs.
+pub fn tilemap.bake_chunk_colliders(
+	layer: tilemap.Layer,
+	tset: tilemap.TileSet,
+	cx: i32,
+	cy: i32,
+) -> Vec<tilemap.BakedCollider> {
+	let out: Vec<tilemap.BakedCollider> = []
+	let key = tilemap.ChunkKey { cx: cx, cy: cy }
+	let .Some(chunk) = layer.chunks.get_view(key) else {
+		return out
+	}
+
+	let visited: Vec<bool> = Vec.with_capacity<bool>(256u64)
+	for _ in 0..256u64 {
+		visited.push(false)
+	}
+
+	let base_tx = cx * 16i32
+	let base_ty = cy * 16i32
+	let ts = tset.tile_size
+
+	for ly in 0..16i32 {
+		for lx in 0..16i32 {
+			let idx = (ly * 16i32 + lx).to_u64()
+			if !visited[idx] && tset.is_solid(chunk.tiles[idx]) {
+				// Extend horizontal run width
+				let rw = 1i32
+				while lx + rw < 16i32 {
+					let nidx = (ly * 16i32 + lx + rw).to_u64()
+					if !visited[nidx] && tset.is_solid(chunk.tiles[nidx]) {
+						rw += 1i32
+					} else {
+						break
+					}
+				}
+				// Extend vertical run height while full width remains solid and unvisited
+				let rh = 1i32
+				while ly + rh < 16i32 {
+					let row_ok = for dx in 0..rw {
+						let nidx = ((ly + rh) * 16i32 + lx + dx).to_u64()
+						if visited[nidx] || !tset.is_solid(chunk.tiles[nidx]) {
+							break false
+						}
+					} else {
+						true
+					}
+					if row_ok {
+						rh += 1i32
+					} else {
+						break
+					}
+				}
+				// Mark merged rectangle visited
+				for dy in 0..rh {
+					for dx in 0..rw {
+						visited[((ly + dy) * 16i32 + lx + dx).to_u64()] = true
+					}
+				}
+				out.push(tilemap.BakedCollider {
+					min_x: (base_tx + lx).to_f32() * ts,
+					min_y: (base_ty + ly).to_f32() * ts,
+					max_x: (base_tx + lx + rw).to_f32() * ts,
+					max_y: (base_ty + ly + rh).to_f32() * ts,
+				})
+			}
+		}
+	}
+	out
+}
+
+/// Culls invisible chunks against `cam.visible_bounds()` and emits UV-mapped tile quads into `RenderWorld`.
+pub fn tilemap.extract_visible_tiles(
+	layer: tilemap.Layer,
+	tset: tilemap.TileSet,
+	cam: tilemap.Camera2D,
+	mut rw: render.RenderWorld,
+) {
+	let ts = if tset.tile_size > 0.001f32 { tset.tile_size } else { 1.0f32 }
+	let cols = if tset.atlas_cols > 0u32 { tset.atlas_cols } else { 1u32 }
+	let rows = if tset.atlas_rows > 0u32 { tset.atlas_rows } else { 1u32 }
+	let inv_cols = 1.0f32 / cols.to_f32()
+	let inv_rows = 1.0f32 / rows.to_f32()
+
+	let bounds = cam.visible_bounds()
+	let chunk_world = ts * 16.0f32
+	let min_cx = floor_f32_i32(bounds.min_x / chunk_world)
+	let max_cx = floor_f32_i32(bounds.max_x / chunk_world)
+	let min_cy = floor_f32_i32(bounds.min_y / chunk_world)
+	let max_cy = floor_f32_i32(bounds.max_y / chunk_world)
+
+	let tint = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let cy = min_cy
+	while cy <= max_cy {
+		let cx = min_cx
+		while cx <= max_cx {
+			let key = tilemap.ChunkKey { cx: cx, cy: cy }
+			if layer.chunks.get_view(key) is .Some(chunk) {
+				let base_tx = cx * 16i32
+				let base_ty = cy * 16i32
+				for ly in 0..16i32 {
+					let wy0 = (base_ty + ly).to_f32() * ts
+					let wy1 = wy0 + ts
+					if wy1 >= bounds.min_y && wy0 <= bounds.max_y {
+						for lx in 0..16i32 {
+							let tid = chunk.tiles[(ly * 16i32 + lx).to_u64()]
+							if tid != tilemap.TILE_EMPTY {
+								let wx0 = (base_tx + lx).to_f32() * ts
+								let wx1 = wx0 + ts
+								if wx1 >= bounds.min_x && wx0 <= bounds.max_x {
+									let slot = tid - 1u32
+									let col = (slot % cols).to_f32()
+									let row = (slot / cols).to_f32()
+									let u0 = col * inv_cols
+									let u1 = (col + 1.0f32) * inv_cols
+									let v0 = row * inv_rows
+									let v1 = (row + 1.0f32) * inv_rows
+									let (x0, y0) = cam.world_to_ndc(wx0, wy1)
+									let (x1, y1) = cam.world_to_ndc(wx1, wy1)
+									let (x2, y2) = cam.world_to_ndc(wx1, wy0)
+									let (x3, y3) = cam.world_to_ndc(wx0, wy0)
+									rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, tset.tex_id, u0, v0, u1, v1, tint, false)
+								}
+							}
+						}
+					}
+				}
+			}
+			cx += 1i32
+		}
+		cy += 1i32
+	}
+}

@@ -1,0 +1,172 @@
+namespace gas;
+
+priv fn approx(a: f32, b: f32) -> bool {
+	let d = a - b
+	let ad = if d < 0.0f32 { -d } else { d }
+	ad <= 0.001f32
+}
+
+test "gas hierarchical TagRegistry inherits parent tags in O(1) bitmask queries" {
+	let reg = gas.TagRegistry.new()
+	let id_elec = reg.register("State.Stunned.Electric")
+	let id_frost = reg.register("State.Stunned.Frost")
+	let id_buff = reg.register("Buff.Haste")
+
+	assert(id_elec != gas.TAG_NONE)
+	assert(id_frost != id_elec)
+	assert(reg.id_of("State").is_some())
+	assert(reg.id_of("State.Stunned").is_some())
+	assert(reg.parent_of(id_elec) == (reg.id_of("State.Stunned") ?? 0u32))
+
+	let ts = gas.TagSet.empty()
+	assert(reg.add_tag(mut ts, "State.Stunned.Electric"))
+	assert(reg.has_tag(ts, "State"))
+	assert(reg.has_tag(ts, "State.Stunned"))
+	assert(reg.has_tag(ts, "State.Stunned.Electric"))
+	assert(!reg.has_tag(ts, "State.Stunned.Frost"))
+	assert(!reg.has_tag(ts, "Buff.Haste"))
+	assert(id_buff != gas.TAG_NONE)
+}
+
+test "gas Add, Multiply, and Override modifier stacking with clamping and duration expiry" {
+	let es = ecs.Entities.new()
+	let hero = es.spawn()
+	let reg = gas.TagRegistry.new()
+	let tag_stun_elec = reg.register("State.Stunned.Electric")
+
+	let attrs = gas.Attribute.Columns.new()
+	attrs.insert(
+		hero,
+		gas.Attribute {
+			attr_id: 1u32,
+			base: 100.0f32,
+			current: 100.0f32,
+			min_val: 0.0f32,
+			max_val: 500.0f32,
+		},
+		0u64,
+	)
+
+	let effects: Vec<gas.ActiveEffect> = [
+		// +25 * 2 stacks = +50 for 2.0s
+		gas.ActiveEffect {
+			target: hero,
+			attr_id: 1u32,
+			op: gas.OP_ADD,
+			magnitude: 25.0f32,
+			remaining_s: 2.0f32,
+			stacks: 2u32,
+		},
+		// *1.5 for 3.0s -> (100 + 50) * 1.5 = 225
+		gas.ActiveEffect {
+			target: hero,
+			attr_id: 1u32,
+			op: gas.OP_MUL,
+			magnitude: 1.5f32,
+			remaining_s: 3.0f32,
+			grants_tag: tag_stun_elec,
+			stacks: 1u32,
+		},
+		// Override to 42.0 for 1.0s
+		gas.ActiveEffect {
+			target: hero,
+			attr_id: 1u32,
+			op: gas.OP_OVERRIDE,
+			magnitude: 42.0f32,
+			remaining_s: 1.0f32,
+			stacks: 1u32,
+		},
+	]
+
+	let entity_tags = Map.new<ecs.Entity, gas.TagSet>()
+
+	// At t=0.5s: override is active -> current = 42.0, and tag State.Stunned is active
+	gas.step_effects_and_recompute(mut attrs, mut effects, reg, mut entity_tags, 0.5f32, 1u64)
+	assert(approx(attrs.current[0], 42.0f32))
+	let hero_tags = entity_tags.lookup(hero) ?? gas.TagSet.empty()
+	assert(reg.has_tag(hero_tags, "State.Stunned"))
+
+	// At t=1.1s (dt=0.6s): override expired; Add(+50) * Mul(1.5) => (100 + 50) * 1.5 = 225.0
+	gas.step_effects_and_recompute(mut attrs, mut effects, reg, mut entity_tags, 0.6f32, 2u64)
+	assert(approx(attrs.current[0], 225.0f32))
+
+	// At t=2.2s (dt=1.1s): Add expired; only Mul(1.5) remains => 100 * 1.5 = 150.0
+	gas.step_effects_and_recompute(mut attrs, mut effects, reg, mut entity_tags, 1.1f32, 3u64)
+	assert(approx(attrs.current[0], 150.0f32))
+
+	// At t=3.2s (dt=1.0s): all effects expired => base 100.0 and tag cleared
+	gas.step_effects_and_recompute(mut attrs, mut effects, reg, mut entity_tags, 1.0f32, 4u64)
+	assert(approx(attrs.current[0], 100.0f32))
+	assert(effects.is_empty())
+	let cleared_tags = entity_tags.lookup(hero) ?? gas.TagSet.empty()
+	assert(!reg.has_tag(cleared_tags, "State.Stunned"))
+}
+
+test "gas PredictionKey rollback removes mispredicted effects and resets ability slots" {
+	let es = ecs.Entities.new()
+	let hero = es.spawn()
+	let reg = gas.TagRegistry.new()
+	let tag_stun = reg.register("State.Stunned")
+	let tag_stun_elec = reg.register("State.Stunned.Electric")
+
+	let attrs = gas.Attribute.Columns.new()
+	attrs.insert(
+		hero,
+		gas.Attribute { attr_id: 2u32, base: 10.0f32, current: 10.0f32, min_val: 0.0f32, max_val: 100.0f32 },
+		0u64,
+	)
+
+	let effects: Vec<gas.ActiveEffect> = [
+		gas.ActiveEffect {
+			target: hero,
+			attr_id: 2u32,
+			op: gas.OP_ADD,
+			magnitude: 5.0f32,
+			remaining_s: 10.0f32,
+			prediction_key: 0u64,
+			stacks: 1u32,
+		},
+		gas.ActiveEffect {
+			target: hero,
+			attr_id: 2u32,
+			op: gas.OP_ADD,
+			magnitude: 20.0f32,
+			remaining_s: 5.0f32,
+			grants_tag: tag_stun_elec,
+			prediction_key: 77u64,
+			stacks: 1u32,
+		},
+	]
+	let entity_tags = Map.new<ecs.Entity, gas.TagSet>()
+
+	gas.step_effects_and_recompute(mut attrs, mut effects, reg, mut entity_tags, 0.0f32, 1u64)
+	assert(approx(attrs.current[0], 35.0f32))
+
+	// Ability blocked while Stunned (inherited from Stunned.Electric)
+	let slots = gas.AbilitySlot.Columns.new()
+	slots.insert(hero, gas.AbilitySlot { ability_id: 1u32 }, 1u64)
+	let blocked = gas.TagSet.empty()
+	blocked.set_bit(tag_stun - 1u32)
+	let dash = gas.AbilitySpec {
+		ability_id: 9u32,
+		windup_s: 0.1f32,
+		active_s: 0.2f32,
+		recovery_s: 0.1f32,
+		cooldown_s: 2.0f32,
+		blocked_tags: blocked,
+	}
+	assert(!gas.try_activate_ability(mut slots, hero, dash, entity_tags.lookup(hero) ?? gas.TagSet.empty(), 88u64, 2u64))
+
+	// Roll back prediction key 77 -> mispredicted +20 and stun tag vanish
+	let rolled = gas.rollback_prediction_key(mut effects, 77u64)
+	assert(rolled == 1u64)
+	gas.step_effects_and_recompute(mut attrs, mut effects, reg, mut entity_tags, 0.0f32, 3u64)
+	assert(approx(attrs.current[0], 15.0f32))
+
+	// Now ability activates cleanly with prediction key 88, then can be rolled back too
+	assert(gas.try_activate_ability(mut slots, hero, dash, entity_tags.lookup(hero) ?? gas.TagSet.empty(), 88u64, 4u64))
+	assert(slots.phase[0] == gas.PHASE_WINDUP)
+	assert(gas.step_ability_slot(mut slots, hero, dash, 0.15f32, 5u64) == gas.PHASE_ACTIVE)
+	assert(gas.rollback_ability_prediction(mut slots, 88u64, 6u64) == 1u64)
+	assert(slots.phase[0] == gas.PHASE_IDLE)
+}

@@ -1,0 +1,9 @@
+Package {
+	name: "ui_layout"
+	caps: []
+	test_caps: [.Scheduler]
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "render" }
+	]
+}

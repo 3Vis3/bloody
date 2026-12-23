@@ -1,0 +1,200 @@
+namespace platform_native;
+
+pub extern service WindowShim {
+	fn open(title: [u8], width: u32, height: u32) -> u64 = "bpn_window_open"
+	fn close(win: u64) = "bpn_window_close"
+	fn poll(win: u64) -> u32 = "bpn_window_poll"
+	fn x11_display(win: u64) -> u64 = "bpn_window_x11_display"
+	fn x11_window(win: u64) -> u64 = "bpn_window_x11_window"
+	fn width(win: u64) -> u32 = "bpn_window_width"
+	fn height(win: u64) -> u32 = "bpn_window_height"
+	fn keys_mask(win: u64) -> u64 = "bpn_window_keys_mask"
+	fn mouse_x(win: u64) -> f32 = "bpn_window_mouse_x"
+	fn mouse_y(win: u64) -> f32 = "bpn_window_mouse_y"
+	fn mouse_buttons(win: u64) -> u32 = "bpn_window_mouse_buttons"
+	fn resized(win: u64) -> u32 = "bpn_window_resized"
+	fn img_decode(bytes: [u8]) -> u64 = "bpn_img_decode"
+	fn img_width(img: u64) -> u32 = "bpn_img_width"
+	fn img_height(img: u64) -> u32 = "bpn_img_height"
+	fn img_copy_and_free(img: u64, mut dst: [u8]) -> u64 = "bpn_img_copy_and_free"
+}
+
+/// Opaque native window handle passed from platform windowing to `pkg/gpu_native`.
+@derive(Copy, std.Eq, std.Show)
+pub enum platform_native.RawWindowHandle {
+	Headless { width: u32, height: u32 }
+	Wayland { display: u64, surface: u64, width: u32, height: u32 }
+	X11 { display: u64, window: u64, width: u32, height: u32 }
+	Metal { layer: u64, width: u32, height: u32 }
+}
+
+@derive(std.Eq, std.Show)
+pub struct platform_native.WindowConfig {
+	pub title: str
+	pub width: u32 = 800u32
+	pub height: u32 = 600u32
+	pub headless: bool = false
+}
+
+/// Live OS window handle (or headless fallback when no display server is present).
+@derive(Copy, std.Eq, std.Show)
+pub struct platform_native.NativeWindow {
+	pub raw: u64
+	pub handle: platform_native.RawWindowHandle
+}
+
+pub fn platform_native.open_headless(width: u32, height: u32) -> platform_native.RawWindowHandle {
+	platform_native.RawWindowHandle.Headless { width: width, height: height }
+}
+
+/// Opens a live X11 window on Linux when `cfg.headless` is false and a display server is available;
+/// falls back cleanly to `RawWindowHandle.Headless` on headless hosts.
+pub fn platform_native.open_window(cfg: platform_native.WindowConfig) -> platform_native.NativeWindow needs { platform_native.WindowShim } {
+	if cfg.headless {
+		return platform_native.NativeWindow {
+			raw: 0u64,
+			handle: platform_native.RawWindowHandle.Headless { width: cfg.width, height: cfg.height },
+		}
+	}
+	let raw = platform_native.WindowShim.open(cfg.title, cfg.width, cfg.height)
+	if raw == 0u64 {
+		return platform_native.NativeWindow {
+			raw: 0u64,
+			handle: platform_native.RawWindowHandle.Headless { width: cfg.width, height: cfg.height },
+		}
+	}
+	let dpy = platform_native.WindowShim.x11_display(raw)
+	let wid = platform_native.WindowShim.x11_window(raw)
+	let w = platform_native.WindowShim.width(raw)
+	let h = platform_native.WindowShim.height(raw)
+	platform_native.NativeWindow {
+		raw: raw,
+		handle: platform_native.RawWindowHandle.X11 { display: dpy, window: wid, width: w, height: h },
+	}
+}
+
+pub fn platform_native.close_window(win: platform_native.NativeWindow) needs { platform_native.WindowShim } {
+	if win.raw != 0u64 {
+		platform_native.WindowShim.close(win.raw)
+	}
+}
+
+@derive(std.Eq, std.Show)
+pub struct platform_native.PollResult {
+	pub should_close: bool
+	pub resized: bool
+	pub width: u32
+	pub height: u32
+	pub frame: input.InputFrame
+}
+
+/// Polls live window input and maps OS key/pointer state into a deterministic `input.InputFrame`.
+pub fn platform_native.poll_input(win: platform_native.NativeWindow, tick: u64) -> platform_native.PollResult needs { platform_native.WindowShim } {
+	let f = input.InputFrame.empty(tick)
+	if win.raw == 0u64 {
+		return platform_native.PollResult { should_close: false, resized: false, width: 0u32, height: 0u32, frame: f }
+	}
+	let should_close = platform_native.WindowShim.poll(win.raw) != 0u32
+	let resized = platform_native.WindowShim.resized(win.raw) != 0u32
+	let w = platform_native.WindowShim.width(win.raw)
+	let h = platform_native.WindowShim.height(win.raw)
+	let mask = platform_native.WindowShim.keys_mask(win.raw)
+
+	let ax = 0.0f32
+	let ay = 0.0f32
+	if (mask & (1u64 << 0u64)) != 0u64 { f.press_key(input.KEY_W); ay = ay + 1.0f32 }
+	if (mask & (1u64 << 1u64)) != 0u64 { f.press_key(input.KEY_S); ay = ay - 1.0f32 }
+	if (mask & (1u64 << 2u64)) != 0u64 { f.press_key(input.KEY_A); ax = ax - 1.0f32 }
+	if (mask & (1u64 << 3u64)) != 0u64 { f.press_key(input.KEY_D); ax = ax + 1.0f32 }
+	if (mask & (1u64 << 4u64)) != 0u64 { f.press_key(input.KEY_UP); ay = ay + 1.0f32 }
+	if (mask & (1u64 << 5u64)) != 0u64 { f.press_key(input.KEY_DOWN); ay = ay - 1.0f32 }
+	if (mask & (1u64 << 6u64)) != 0u64 { f.press_key(input.KEY_LEFT); ax = ax - 1.0f32 }
+	if (mask & (1u64 << 7u64)) != 0u64 { f.press_key(input.KEY_RIGHT); ax = ax + 1.0f32 }
+	if (mask & (1u64 << 8u64)) != 0u64 { f.press_key(input.KEY_SPACE) }
+	if (mask & (1u64 << 9u64)) != 0u64 { f.press_key(input.KEY_ENTER) }
+	if (mask & (1u64 << 10u64)) != 0u64 { f.press_key(input.KEY_ESC) }
+	if (mask & (1u64 << 15u64)) != 0u64 { f.press_key(input.KEY_1) }
+	if (mask & (1u64 << 16u64)) != 0u64 { f.press_key(input.KEY_2) }
+	if (mask & (1u64 << 17u64)) != 0u64 { f.press_key(input.KEY_3) }
+	if (mask & (1u64 << 18u64)) != 0u64 { f.press_key(input.KEY_Q) }
+	if (mask & (1u64 << 19u64)) != 0u64 { f.press_key(input.KEY_R) }
+	f.action_bits = mask
+	f.axis_x = if ax < -1.0f32 { -1.0f32 } else if ax > 1.0f32 { 1.0f32 } else { ax }
+	f.axis_y = if ay < -1.0f32 { -1.0f32 } else if ay > 1.0f32 { 1.0f32 } else { ay }
+	f.pointer_x = platform_native.WindowShim.mouse_x(win.raw)
+	f.pointer_y = platform_native.WindowShim.mouse_y(win.raw)
+	f.pointer_buttons = platform_native.WindowShim.mouse_buttons(win.raw).to_u8()
+
+	platform_native.PollResult { should_close: should_close, resized: resized, width: w, height: h, frame: f }
+}
+
+/// Native filesystem `AssetSource` layer loading assets from `root_dir` on disk.
+pub layer AssetSource.Fs(root_dir: str): assets.AssetSource needs { std.sys.Fs } {
+	fn load_bytes(path: str) -> Vec<u8> fails { assets.AssetError } {
+		let full = std.path.join(root_dir, path)
+		try {
+			std.sys.Fs.read(full)?
+		} catch {
+			std.sys.IoError { .. } => fail assets.AssetError.NotFound(full),
+		}
+	}
+	fn exists(path: str) -> bool {
+		let full = std.path.join(root_dir, path)
+		try {
+			std.sys.Fs.exists(full)?
+		} catch {
+			std.sys.IoError { .. } => false,
+		}
+	}
+}
+
+/// Writes raw bytes to disk (used for offscreen PNG renders, replays, and text scenes).
+pub fn platform_native.write_file_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+	std.sys.Fs.write(path, bytes)?
+}
+
+pub fn platform_native.write_file_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+	std.sys.write_text(path, text)?
+}
+
+/// Decodes PNG or WebP image bytes into an RGBA8 `assets.TextureData`.
+pub fn platform_native.decode_image_rgba8(bytes: [u8]) -> Option<assets.TextureData> needs { platform_native.WindowShim } {
+	let h = platform_native.WindowShim.img_decode(bytes)
+	if h == 0u64 { return .None }
+	let w = platform_native.WindowShim.img_width(h)
+	let ht = platform_native.WindowShim.img_height(h)
+	let need = w.to_u64() * ht.to_u64() * 4u64
+	let buf: Vec<u8> = Vec.with_capacity<u8>(need)
+	for _ in 0..need { buf.push(0u8) }
+	let copied = platform_native.WindowShim.img_copy_and_free(h, mut buf.items.slice_mut(0u64, need))
+	if copied != need { return .None }
+	.Some(assets.TextureData { width: w, height: ht, rgba: buf })
+}
+
+/// Loads and decodes a PNG or WebP image file from disk into an RGBA8 `assets.TextureData`.
+pub fn platform_native.load_image_file(path: str) -> Option<assets.TextureData> needs { std.sys.Fs, platform_native.WindowShim } {
+	let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+	platform_native.decode_image_rgba8(raw.view_of())
+}
+
+test "platform_native live window open/fallback, poll, and fs asset source" {
+	let h = platform_native.open_headless(640u32, 480u32)
+	assert(h == platform_native.RawWindowHandle.Headless { width: 640u32, height: 480u32 })
+
+	provide { platform_native.WindowShim } {
+		let win = platform_native.open_window(platform_native.WindowConfig { title: "Bloody Test", width: 320u32, height: 240u32, headless: false })
+		let polled = platform_native.poll_input(win, 1u64)
+		assert(!polled.should_close)
+		platform_native.close_window(win)
+	}
+
+	provide { std.sys.MemFs } {
+		std.sys.Fs.make_dir_all("/assets")?
+		std.sys.write_text("/assets/scene.json", "{\"ok\":true}")?
+		provide { platform_native.AssetSource.Fs("/assets") } {
+			assert(assets.AssetSource.exists("scene.json"))
+			let bytes = assets.AssetSource.load_bytes("scene.json")?
+			assert(bytes.len() == 11u64)
+		}
+	}
+}

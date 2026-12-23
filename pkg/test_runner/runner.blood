@@ -1,0 +1,34 @@
+namespace test_runner;
+
+/// Full headless simulation harness handles (`Gpu.Sim`, `Audio.Sim`).
+pub struct test_runner.SimEnv {
+	pub gpu_box: u64
+	pub audio_box: u64
+}
+
+pub fn test_runner.SimEnv.new() -> test_runner.SimEnv {
+	test_runner.SimEnv {
+		gpu_box: gpu_api.sim_state_new(),
+		audio_box: audio_api.sim_state_new(),
+	}
+}
+
+pub fn test_runner.SimEnv.close(move env: test_runner.SimEnv) {
+	gpu_api.sim_state_drop(env.gpu_box)
+	audio_api.sim_state_drop(env.audio_box)
+}
+
+pub fn test_runner.assert_world_eq<W: std.Eq + std.Show>(label: str, a: W, b: W) needs { std.test.Asserts } {
+	std.test.assert_eq(label, a, b)
+}
+
+test "test_runner sim env wires gpu sim and audio sim cleanly" {
+	let env = test_runner.SimEnv.new()
+	provide { gpu_api.Gpu.Sim(env.gpu_box), audio_api.Audio.Sim(env.audio_box) } {
+		let _ = audio_api.Audio.play(audio_api.PlayDesc { sound: audio_api.SoundId { id: 1u32 } })
+		assert(audio_api.Audio.active_voices() == 1u64)
+		let caps = gpu_api.Gpu.capabilities()
+		assert(caps.backend_name == "Gpu.Sim")
+	}
+	env.close()
+}

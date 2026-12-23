@@ -1,0 +1,458 @@
+namespace agent;
+
+/// Typed world mutations shared by coding agents (JSON-RPC) and the visual editor (`pkg/editor`).
+@derive(std.Eq, std.Show, std.Json)
+pub enum agent.Transaction {
+	Spawn
+	Despawn { pub entity: ecs.Entity }
+	SetComponent { pub table_idx: u64, pub entity: ecs.Entity, pub json: str }
+	SetComponentByName { pub table_name: str, pub entity: ecs.Entity, pub json: str }
+	RestoreSnapshot { pub snapshot_json: str }
+	LoadScene { pub scene_json: str }
+}
+
+/// Control requests returned to the per-game host so it can invoke its own static tick function.
+@derive(std.Eq, std.Show, std.Json)
+pub enum agent.ControlAction {
+	Step { pub ticks: u64 }
+	InjectInput { pub frame: input.InputFrame }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum agent.HistoryEntry {
+	RowDelta {
+		pub label: str
+		pub table_idx: u64
+		pub entity: ecs.Entity
+		pub prev_json: Option<str>
+		pub next_json: str
+	}
+	FullSnapshot {
+		pub label: str
+		pub before_json: str
+		pub after_json: str
+	}
+}
+
+/// Undo/redo transaction log over any `W: ecs.Reflect` world.
+pub struct agent.AgentSession {
+	pub undo_stack: Vec<agent.HistoryEntry>
+	pub redo_stack: Vec<agent.HistoryEntry>
+	pub recorded_inputs: input.InputLog
+	pub tx_count: u64
+}
+
+pub fn agent.AgentSession.new() -> agent.AgentSession {
+	agent.AgentSession {
+		undo_stack: [],
+		redo_stack: [],
+		recorded_inputs: input.InputLog.new(),
+		tx_count: 0u64,
+	}
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.TxResult {
+	pub ok: bool
+	pub spawned: Option<ecs.Entity> = .None
+	pub message: str = ""
+}
+
+pub fn agent.apply_transaction<W: ecs.Reflect>(
+	mut session: agent.AgentSession,
+	mut w: W,
+	tx: agent.Transaction,
+	tick: u64,
+) -> agent.TxResult {
+	match tx {
+		agent.Transaction.SetComponent { table_idx, entity, json } => {
+			let prev = ecs.Reflect.get_json(w, table_idx, entity)
+			if prev.is_some() {
+				let ok = ecs.Reflect.set_json(mut w, table_idx, entity, json, tick)
+				if ok {
+					session.undo_stack.push(agent.HistoryEntry.RowDelta {
+						label: "updated",
+						table_idx: table_idx,
+						entity: entity,
+						prev_json: prev,
+						next_json: json.clone(),
+					})
+					session.redo_stack.clear()
+					session.tx_count += 1u64
+				}
+				return agent.TxResult { ok: ok, spawned: .None, message: if ok { "updated" } else { "invalid_table_or_json" } }
+			}
+			// Inserting a row that did not exist before: capture pre-insert snapshot for clean undo
+			let before = ecs.Reflect.snapshot_json(w)
+			let ok = ecs.Reflect.set_json(mut w, table_idx, entity, json, tick)
+			if ok {
+				let after = ecs.Reflect.snapshot_json(w)
+				session.undo_stack.push(agent.HistoryEntry.FullSnapshot {
+					label: "inserted",
+					before_json: before,
+					after_json: after,
+				})
+				session.redo_stack.clear()
+				session.tx_count += 1u64
+			}
+			return agent.TxResult { ok: ok, spawned: .None, message: if ok { "updated" } else { "invalid_table_or_json" } }
+		}
+		agent.Transaction.SetComponentByName { table_name, entity, json } => {
+			let .Some(table_idx) = ecs.find_table_by_name(w, table_name) else {
+				return agent.TxResult { ok: false, spawned: .None, message: "unknown_table:${table_name}" }
+			}
+			return agent.apply_transaction(
+				mut session,
+				mut w,
+				agent.Transaction.SetComponent { table_idx: table_idx, entity: entity, json: json.clone() },
+				tick,
+			)
+		}
+		_ => {}
+	}
+	let before = ecs.Reflect.snapshot_json(w)
+	let res = match tx {
+		agent.Transaction.Spawn => {
+			let e = ecs.Reflect.spawn_entity(mut w)
+			agent.TxResult { ok: true, spawned: .Some(e), message: "spawned" }
+		}
+		agent.Transaction.Despawn { entity } => {
+			let ok = ecs.Reflect.despawn_entity(mut w, entity, tick)
+			agent.TxResult { ok: ok, spawned: .None, message: if ok { "despawned" } else { "not_found" } }
+		}
+		agent.Transaction.RestoreSnapshot { snapshot_json } => {
+			let ok = ecs.Reflect.restore_json(mut w, snapshot_json, tick)
+			agent.TxResult { ok: ok, spawned: .None, message: if ok { "restored" } else { "bad_snapshot" } }
+		}
+		agent.Transaction.LoadScene { scene_json } => {
+			let ok = assets.load_scene_json(mut w, scene_json, tick)
+			agent.TxResult { ok: ok, spawned: .None, message: if ok { "scene_loaded" } else { "bad_scene" } }
+		}
+		_ => agent.TxResult { ok: false, spawned: .None, message: "unreachable" },
+	}
+	if res.ok {
+		let after = ecs.Reflect.snapshot_json(w)
+		session.undo_stack.push(agent.HistoryEntry.FullSnapshot {
+			label: res.message.clone(),
+			before_json: before,
+			after_json: after,
+		})
+		session.redo_stack.clear()
+		session.tx_count += 1u64
+	}
+	res
+}
+
+pub fn agent.undo<W: ecs.Reflect>(mut session: agent.AgentSession, mut w: W, tick: u64) -> bool {
+	let entry = session.undo_stack.pop() catch { std.NotFound { .. } => return false }
+	let ok = match entry {
+		agent.HistoryEntry.RowDelta { table_idx, entity, prev_json, .. } => match prev_json {
+			.Some(pj) => ecs.Reflect.set_json(mut w, table_idx, entity, pj, tick),
+			.None => false,
+		},
+		agent.HistoryEntry.FullSnapshot { before_json, .. } => ecs.Reflect.restore_json(mut w, before_json, tick),
+	}
+	if ok {
+		session.redo_stack.push(entry)
+	}
+	ok
+}
+
+pub fn agent.redo<W: ecs.Reflect>(mut session: agent.AgentSession, mut w: W, tick: u64) -> bool {
+	let entry = session.redo_stack.pop() catch { std.NotFound { .. } => return false }
+	let ok = match entry {
+		agent.HistoryEntry.RowDelta { table_idx, entity, next_json, .. } => ecs.Reflect.set_json(mut w, table_idx, entity, next_json, tick),
+		agent.HistoryEntry.FullSnapshot { after_json, .. } => ecs.Reflect.restore_json(mut w, after_json, tick),
+	}
+	if ok {
+		session.undo_stack.push(entry)
+	}
+	ok
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 protocol envelope & dispatcher
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.RpcRequest {
+	pub jsonrpc: str = "2.0"
+	pub id: u64 = 1u64
+	pub method: str
+	pub params_json: str = "{}"
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.RpcResponse {
+	pub jsonrpc: str = "2.0"
+	pub id: u64
+	pub ok: bool
+	pub result_json: str = ""
+	pub error: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.GetParams {
+	pub table_idx: u64
+	pub entity: ecs.Entity
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.SetParams {
+	pub table_idx: u64
+	pub entity: ecs.Entity
+	pub json: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.GetByNameParams {
+	pub table_name: str
+	pub entity: ecs.Entity
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.SetByNameParams {
+	pub table_name: str
+	pub entity: ecs.Entity
+	pub json: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.EntityParam {
+	pub entity: ecs.Entity
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.StepParams {
+	pub ticks: u64 = 1u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.SnapshotParam {
+	pub snapshot_json: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.RpcDispatchOut {
+	pub response_json: str
+	pub control: Option<agent.ControlAction>
+}
+
+priv fn make_ok_resp(id: u64, result_json: str) -> str {
+	std.json.encode(agent.RpcResponse {
+		jsonrpc: "2.0",
+		id: id,
+		ok: true,
+		result_json: result_json.clone(),
+		error: "",
+	})
+}
+
+priv fn make_err_resp(id: u64, err: str) -> str {
+	std.json.encode(agent.RpcResponse {
+		jsonrpc: "2.0",
+		id: id,
+		ok: false,
+		result_json: "",
+		error: err.clone(),
+	})
+}
+
+/// Dispatches one JSON-RPC line against any `W: ecs.Reflect` world.
+/// Control methods (`sim.step`, `sim.input`) return an `Option<ControlAction>` to the per-game host.
+pub fn agent.dispatch_rpc<W: ecs.Reflect>(
+	mut session: agent.AgentSession,
+	mut w: W,
+	req_line: str,
+	tick: u64,
+) -> agent.RpcDispatchOut {
+	let req = try {
+		std.json.decode<agent.RpcRequest>(req_line)?
+	} catch {
+		std.json.Bad { .. } => {
+			return agent.RpcDispatchOut {
+				response_json: make_err_resp(0u64, "invalid_rpc_json"),
+				control: .None,
+			}
+		}
+	}
+
+	if req.method == "world.schema" {
+		let s = ecs.Reflect.world_schema(w)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(s)), control: .None }
+	}
+	if req.method == "world.entities" {
+		let ents = ecs.Reflect.live_entities(w)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(ents)), control: .None }
+	}
+	if req.method == "world.snapshot" {
+		let snap = ecs.Reflect.snapshot_json(w)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, snap), control: .None }
+	}
+	if req.method == "world.spawn" {
+		let res = agent.apply_transaction(mut session, mut w, agent.Transaction.Spawn, tick)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+	}
+	if req.method == "world.despawn" {
+		let p = try { std.json.decode<agent.EntityParam>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		let res = agent.apply_transaction(mut session, mut w, agent.Transaction.Despawn { entity: p.entity }, tick)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+	}
+	if req.method == "world.get" {
+		let p = try { std.json.decode<agent.GetParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		match ecs.Reflect.get_json(w, p.table_idx, p.entity) {
+			.Some(j) => return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, j), control: .None },
+			.None => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "not_found"), control: .None },
+		}
+	}
+	if req.method == "world.set" {
+		let p = try { std.json.decode<agent.SetParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		let res = agent.apply_transaction(
+			mut session,
+			mut w,
+			agent.Transaction.SetComponent { table_idx: p.table_idx, entity: p.entity, json: p.json },
+			tick,
+		)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+	}
+	if req.method == "world.get_by_name" {
+		let p = try { std.json.decode<agent.GetByNameParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		let .Some(tidx) = ecs.find_table_by_name(w, p.table_name) else {
+			return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "unknown_table"), control: .None }
+		}
+		match ecs.Reflect.get_json(w, tidx, p.entity) {
+			.Some(j) => return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, j), control: .None },
+			.None => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "not_found"), control: .None },
+		}
+	}
+	if req.method == "world.set_by_name" {
+		let p = try { std.json.decode<agent.SetByNameParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		let res = agent.apply_transaction(
+			mut session,
+			mut w,
+			agent.Transaction.SetComponentByName { table_name: p.table_name, entity: p.entity, json: p.json },
+			tick,
+		)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+	}
+	if req.method == "world.restore" {
+		let p = try { std.json.decode<agent.SnapshotParam>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+		}
+		let res = agent.apply_transaction(
+			mut session,
+			mut w,
+			agent.Transaction.RestoreSnapshot { snapshot_json: p.snapshot_json },
+			tick,
+		)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+	}
+	if req.method == "world.undo" {
+		let ok = agent.undo(mut session, mut w, tick)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, if ok { "true" } else { "false" }), control: .None }
+	}
+	if req.method == "world.redo" {
+		let ok = agent.redo(mut session, mut w, tick)
+		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, if ok { "true" } else { "false" }), control: .None }
+	}
+	if req.method == "sim.step" {
+		let p = try { std.json.decode<agent.StepParams>(req.params_json)? } catch {
+			std.json.Bad { .. } => agent.StepParams { ticks: 1u64 },
+		}
+		return agent.RpcDispatchOut {
+			response_json: make_ok_resp(req.id, "{\"scheduled_ticks\":${p.ticks}}"),
+			control: .Some(agent.ControlAction.Step { ticks: p.ticks }),
+		}
+	}
+	if req.method == "sim.input" {
+		let f = try { std.json.decode<input.InputFrame>(req.params_json)? } catch {
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_input_frame"), control: .None },
+		}
+		session.recorded_inputs.record(f.clone())
+		return agent.RpcDispatchOut {
+			response_json: make_ok_resp(req.id, "{\"queued_tick\":${f.tick}}"),
+			control: .Some(agent.ControlAction.InjectInput { frame: f }),
+		}
+	}
+	agent.RpcDispatchOut {
+		response_json: make_err_resp(req.id, "unknown_method:${req.method}"),
+		control: .None,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic trace & replay envelope
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.TraceFile {
+	pub seed: u64
+	pub dt_sec: f64
+	pub ticks: u64
+	pub initial_snapshot_json: str
+	pub inputs: input.InputLog
+	pub expected_final_snapshot_json: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent.InvariantViolation {
+	pub tick: u64
+	pub name: str
+	pub detail: str
+}
+
+// ---- Unit tests ----
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct AgentTag {
+	pub hp: i32
+}
+
+@derive(ecs.World)
+priv struct AgentTestWorld {
+	pub entities: ecs.Entities
+	pub tags: ecs.Sparse<AgentTag>
+}
+
+test "agent transactions, undo/redo, and JSON-RPC dispatch over ecs.Reflect" {
+	let w = AgentTestWorld { entities: ecs.Entities.new(), tags: ecs.Sparse.new<AgentTag>() }
+	let session = agent.AgentSession.new()
+
+	// Spawn via JSON-RPC
+	let r1 = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 1u64, method: "world.spawn" }), 1u64)
+	let resp1 = std.json.decode<agent.RpcResponse>(r1.response_json)?
+	assert(resp1.ok)
+	let tx1 = std.json.decode<agent.TxResult>(resp1.result_json)?
+	let .Some(e) = tx1.spawned else { assert(false); return () }
+
+	// Set component via JSON-RPC
+	let set_p = std.json.encode(agent.SetParams { table_idx: 0u64, entity: e, json: "{\"hp\":100}" })
+	let r2 = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 2u64, method: "world.set", params_json: set_p }), 2u64)
+	assert(std.json.decode<agent.RpcResponse>(r2.response_json)?.ok)
+	assert(w.tags.get_cloned(e) == .Some(AgentTag { hp: 100i32 }))
+
+	// Undo restores hp removal, redo puts hp back
+	assert(agent.undo(mut session, mut w, 3u64))
+	assert(w.tags.get_cloned(e).is_none())
+	assert(agent.redo(mut session, mut w, 4u64))
+	assert(w.tags.get_cloned(e) == .Some(AgentTag { hp: 100i32 }))
+
+	// Step returns ControlAction to per-game host
+	let r3 = agent.dispatch_rpc(
+		mut session,
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.step", params_json: "{\"ticks\":5}" }),
+		5u64,
+	)
+	assert(r3.control == .Some(agent.ControlAction.Step { ticks: 5u64 }))
+}

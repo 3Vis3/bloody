@@ -1,0 +1,772 @@
+namespace gpu_api;
+
+// ---------------------------------------------------------------------------
+// 1. Gpu.Sim: Pure-Blood non-rasterizing validator layer for `blood test`
+// ---------------------------------------------------------------------------
+
+pub const gpu_api.ISSUER_SIM: u64 = 0x5349_4D47_5055_0001u64
+pub const gpu_api.ISSUER_WASM: u64 = 0x5741_534D_5055_0002u64
+
+pub struct gpu_api.SimReadback {
+	pub data: Vec<u8>
+}
+
+pub struct gpu_api.GpuSimState {
+	pub device_gen: u64
+	pub next_id: u64
+	pub buffers: Map<u64, Vec<u8>>
+	pub textures: Set<u64>
+	pub shaders: Set<u64>
+	pub pipelines: Set<u64>
+	pub compute_pipelines: Set<u64>
+	pub bind_groups: Set<u64>
+	pub encoders: Set<u64>
+	pub cmds: Set<u64>
+	pub fences: Set<u64>
+	pub readbacks: Map<u64, gpu_api.SimReadback>
+	pub last_error: Option<gpu_api.Error>
+	pub draw_calls: u64
+	pub submit_count: u64
+	pub swapchain_w: u32
+	pub swapchain_h: u32
+	pub swapchain_fmt: gpu_api.TextureFormat
+}
+
+pub fn gpu_api.sim_state_new() -> u64 {
+	let st = gpu_api.GpuSimState {
+		device_gen: 1u64,
+		next_id: 1u64,
+		buffers: Map.new<u64, Vec<u8>>(),
+		textures: Set.new<u64>(),
+		shaders: Set.new<u64>(),
+		pipelines: Set.new<u64>(),
+		compute_pipelines: Set.new<u64>(),
+		bind_groups: Set.new<u64>(),
+		encoders: Set.new<u64>(),
+		cmds: Set.new<u64>(),
+		fences: Set.new<u64>(),
+		readbacks: Map.new<u64, gpu_api.SimReadback>(),
+		last_error: .None,
+		draw_calls: 0u64,
+		submit_count: 0u64,
+		swapchain_w: 640u32,
+		swapchain_h: 480u32,
+		swapchain_fmt: .Rgba8Unorm,
+	}
+	std.hot.box_new<gpu_api.GpuSimState>(move st)
+}
+
+pub fn gpu_api.sim_state_drop(box_id: u64) {
+	std.hot.box_drop<gpu_api.GpuSimState>(box_id)
+}
+
+pub fn gpu_api.sim_stats(box_id: u64) -> (u64, u64) {
+	std.hot.with_box<gpu_api.GpuSimState, (u64, u64)>(box_id) { st =>
+		(st.draw_calls, st.submit_count)
+	}
+}
+
+priv fn sim_alloc_id(mut st: gpu_api.GpuSimState) -> u64 {
+	let id = st.next_id
+	st.next_id += 1u64
+	id
+}
+
+pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
+	fn device_gen() -> u64 {
+		std.hot.with_box<gpu_api.GpuSimState, u64>(box_id) { st => st.device_gen }
+	}
+	fn capabilities() -> gpu_api.Capabilities {
+		std.hot.with_box<gpu_api.GpuSimState, gpu_api.Capabilities>(box_id) { st =>
+			gpu_api.Capabilities {
+				tier: .Tier0WebGpu,
+				swapchain_format: st.swapchain_fmt,
+				max_texture_dim: 8192u32,
+				backend_name: "Gpu.Sim",
+				swapchain_width: st.swapchain_w,
+				swapchain_height: st.swapchain_h,
+			}
+		}
+	}
+	fn poll_error() -> Option<gpu_api.Error> {
+		std.hot.with_box_mut<gpu_api.GpuSimState, Option<gpu_api.Error>>(box_id) { mut st =>
+			let err = st.last_error.clone()
+			st.last_error = .None
+			err
+		}
+	}
+
+	fn configure_swapchain(desc: gpu_api.SwapchainDesc) fails { gpu_api.Error } {
+		if desc.width == 0u32 || desc.height == 0u32 {
+			fail gpu_api.Error.BadState
+		}
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
+			st.swapchain_w = desc.width
+			st.swapchain_h = desc.height
+			st.swapchain_fmt = desc.format
+			0u64
+		}
+	}
+	fn acquire_swapchain_texture() -> gpu_api.SwapchainTexture fails { gpu_api.Error } {
+		let (id, gen) = std.hot.with_box_mut<gpu_api.GpuSimState, (u64, u64)>(box_id) { mut st =>
+			let id = sim_alloc_id(mut st)
+			let _ = st.textures.insert(id)
+			(id, st.device_gen)
+		}
+		gpu_api.make_swapchain_texture(id, gpu_api.ISSUER_SIM, gen)
+	}
+	fn present_swapchain_texture(move tex: gpu_api.SwapchainTexture) {
+		let p = gpu_api.take_swapchain_texture(move tex)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.textures.remove(p.raw)
+		}
+	}
+
+	fn create_buffer(desc: gpu_api.BufferDesc) -> gpu_api.Buffer fails { gpu_api.Error } {
+		let (id, gen) = std.hot.with_box_mut<gpu_api.GpuSimState, (u64, u64)>(box_id) { mut st =>
+			let id = sim_alloc_id(mut st)
+			let buf: Vec<u8> = Vec.with_capacity<u8>(desc.size)
+			for _ in 0..desc.size {
+				buf.push(0u8)
+			}
+			st.buffers.insert(id, move buf)
+			(id, st.device_gen)
+		}
+		gpu_api.make_buffer(id, gpu_api.ISSUER_SIM, gen)
+	}
+	fn destroy_buffer(move b: gpu_api.Buffer) {
+		let p = gpu_api.take_buffer(move b)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.buffers.remove(p.raw).is_some()
+		}
+	}
+	fn write_buffer(mut b: gpu_api.Buffer, offset: u64, bytes: [u8]) {
+		let p = gpu_api.buffer_parts(b)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
+			if st.buffers.lookup(p.raw) is .Some(data) {
+				if offset + bytes.len() <= data.len() {
+					for i in 0..bytes.len() {
+						data[offset + i] = bytes[i]
+					}
+					st.buffers.insert(p.raw, move data)
+				} else {
+					st.last_error = .Some(gpu_api.Error.BadState)
+				}
+			} else {
+				st.last_error = .Some(gpu_api.Error.InvalidHandle)
+			}
+			0u64
+		}
+	}
+
+	fn create_texture(desc: gpu_api.TextureDesc) -> gpu_api.Texture fails { gpu_api.Error } {
+		if desc.width == 0u32 || desc.height == 0u32 || desc.mip_levels == 0u32 || desc.sample_count == 0u32 {
+			fail gpu_api.Error.BadState
+		}
+		let (id, gen) = std.hot.with_box_mut<gpu_api.GpuSimState, (u64, u64)>(box_id) { mut st =>
+			let id = sim_alloc_id(mut st)
+			let _ = st.textures.insert(id)
+			(id, st.device_gen)
+		}
+		gpu_api.make_texture(id, gpu_api.ISSUER_SIM, gen)
+	}
+	fn destroy_texture(move t: gpu_api.Texture) {
+		let p = gpu_api.take_texture(move t)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.textures.remove(p.raw)
+		}
+	}
+	fn write_texture_rgba8(mut _t: gpu_api.Texture, _width: u32, _height: u32, _rgba: [u8]) {}
+
+	fn compile_shader(_format: gpu_api.ShaderFormat, bytes: [u8]) -> gpu_api.Shader fails { gpu_api.Error } {
+		if bytes.is_empty() {
+			fail gpu_api.Error.DeviceError("empty shader")
+		}
+		let (id, gen) = std.hot.with_box_mut<gpu_api.GpuSimState, (u64, u64)>(box_id) { mut st =>
+			let id = sim_alloc_id(mut st)
+			let _ = st.shaders.insert(id)
+			(id, st.device_gen)
+		}
+		gpu_api.make_shader(id, gpu_api.ISSUER_SIM, gen)
+	}
+	fn destroy_shader(move s: gpu_api.Shader) {
+		let p = gpu_api.take_shader(move s)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.shaders.remove(p.raw)
+		}
+	}
+	fn create_render_pipeline(shader: gpu_api.Shader, _vs_entry: str, _fs_entry: str, _desc: gpu_api.RenderPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error } {
+		let sp = gpu_api.shader_parts(shader)
+		let res = std.hot.with_box_mut<gpu_api.GpuSimState, Option<(u64, u64)>>(box_id) { mut st =>
+			if !st.shaders.contains(sp.raw) {
+				.None
+			} else {
+				let id = sim_alloc_id(mut st)
+				let _ = st.pipelines.insert(id)
+				.Some((id, st.device_gen))
+			}
+		}
+		match res {
+			.Some((id, gen)) => gpu_api.make_pipeline(id, gpu_api.ISSUER_SIM, gen),
+			.None => fail gpu_api.Error.InvalidHandle,
+		}
+	}
+	fn destroy_render_pipeline(move p: gpu_api.Pipeline) {
+		let parts = gpu_api.take_pipeline(move p)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.pipelines.remove(parts.raw)
+		}
+	}
+	fn create_compute_pipeline(shader: gpu_api.Shader, _entry: str) -> gpu_api.ComputePipeline fails { gpu_api.Error } {
+		let sp = gpu_api.shader_parts(shader)
+		let res = std.hot.with_box_mut<gpu_api.GpuSimState, Option<(u64, u64)>>(box_id) { mut st =>
+			if !st.shaders.contains(sp.raw) {
+				.None
+			} else {
+				let id = sim_alloc_id(mut st)
+				let _ = st.compute_pipelines.insert(id)
+				.Some((id, st.device_gen))
+			}
+		}
+		match res {
+			.Some((id, gen)) => gpu_api.make_compute_pipeline(id, gpu_api.ISSUER_SIM, gen),
+			.None => fail gpu_api.Error.InvalidHandle,
+		}
+	}
+	fn destroy_compute_pipeline(move p: gpu_api.ComputePipeline) {
+		let parts = gpu_api.take_compute_pipeline(move p)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.compute_pipelines.remove(parts.raw)
+		}
+	}
+
+	fn begin_bind_group() -> gpu_api.BindGroupBuilder {
+		let (id, gen) = std.hot.with_box_mut<gpu_api.GpuSimState, (u64, u64)>(box_id) { mut st =>
+			(sim_alloc_id(mut st), st.device_gen)
+		}
+		gpu_api.make_bind_group_builder(id, gpu_api.ISSUER_SIM, gen)
+	}
+	fn bind_buffer(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _b: gpu_api.Buffer, _offset: u64, _size: u64) {}
+	fn bind_texture(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _t: gpu_api.Texture) {}
+	fn bind_sampler(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _linear_filter: bool) {}
+	fn build_bind_group(move bg: gpu_api.BindGroupBuilder) -> gpu_api.BindGroup {
+		let p = gpu_api.take_bind_group_builder(move bg)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.bind_groups.insert(p.raw)
+		}
+		gpu_api.make_bind_group(p.raw, p.issuer, p.device_gen)
+	}
+	fn discard_bind_group(move bg: gpu_api.BindGroupBuilder) {
+		let _ = gpu_api.take_bind_group_builder(move bg)
+	}
+	fn destroy_bind_group(move g: gpu_api.BindGroup) {
+		let p = gpu_api.take_bind_group(move g)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.bind_groups.remove(p.raw)
+		}
+	}
+
+	fn begin_encoder() -> gpu_api.Encoder {
+		let (id, gen) = std.hot.with_box_mut<gpu_api.GpuSimState, (u64, u64)>(box_id) { mut st =>
+			let id = sim_alloc_id(mut st)
+			let _ = st.encoders.insert(id)
+			(id, st.device_gen)
+		}
+		gpu_api.make_encoder(id, gpu_api.ISSUER_SIM, gen)
+	}
+	fn copy_buffer(mut _e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, dst: gpu_api.Buffer, dst_off: u64, len: u64) {
+		let sp = gpu_api.buffer_parts(src)
+		let dp = gpu_api.buffer_parts(dst)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
+			if st.buffers.lookup(sp.raw) is .Some(sdata) {
+				if st.buffers.lookup(dp.raw) is .Some(ddata) {
+					if src_off + len <= sdata.len() && dst_off + len <= ddata.len() {
+						for i in 0..len {
+							ddata[dst_off + i] = sdata[src_off + i]
+						}
+						st.buffers.insert(dp.raw, move ddata)
+					} else {
+						st.last_error = .Some(gpu_api.Error.BadState)
+					}
+				}
+			}
+			0u64
+		}
+	}
+	fn copy_buf_to_tex(mut _e: gpu_api.Encoder, _src: gpu_api.Buffer, _src_off: u64, _layout: gpu_api.RowLayout, _dst: gpu_api.Texture) {}
+	fn copy_tex_to_buf(mut _e: gpu_api.Encoder, _src: gpu_api.Texture, _dst: gpu_api.Buffer, _layout: gpu_api.RowLayout) {}
+
+	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass {
+		let p = gpu_api.take_encoder(move e)
+		let tp = gpu_api.target_ref_parts(desc.color)
+		let has_depth = desc.depth.is_some()
+		let dp_raw: u64 = match desc.depth {
+			.Some(da) => gpu_api.target_ref_parts(da.target).raw,
+			.None => 0u64,
+		}
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
+			if desc.depth_only {
+				if !has_depth || !st.textures.contains(dp_raw) {
+					st.last_error = .Some(gpu_api.Error.InvalidHandle)
+				}
+			} else {
+				if !st.textures.contains(tp.raw) {
+					st.last_error = .Some(gpu_api.Error.InvalidHandle)
+				} else if has_depth && !st.textures.contains(dp_raw) {
+					st.last_error = .Some(gpu_api.Error.InvalidHandle)
+				}
+			}
+			0u64
+		}
+		gpu_api.make_render_pass(p.raw, p.issuer, p.device_gen)
+	}
+	fn set_render_pipeline(mut _p: gpu_api.RenderPass, _pipe: gpu_api.Pipeline) {}
+	fn set_render_bind_group(mut _p: gpu_api.RenderPass, _index: u32, _group: gpu_api.BindGroup) {}
+	fn set_vertex_buffer(mut _p: gpu_api.RenderPass, _slot: u32, _b: gpu_api.Buffer, _offset: u64, _size: u64) {}
+	fn set_index_buffer(mut _p: gpu_api.RenderPass, _b: gpu_api.Buffer, _format: gpu_api.IndexFormat, _offset: u64, _size: u64) {}
+	fn set_scissor(mut _p: gpu_api.RenderPass, _rect: gpu_api.DeviceBox) {}
+	fn draw(mut _p: gpu_api.RenderPass, _vertices: u32, _instances: u32, _first_vertex: u32, _first_instance: u32) {
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
+			st.draw_calls += 1u64
+			st.draw_calls
+		}
+	}
+	fn draw_indexed(mut _p: gpu_api.RenderPass, _indices: u32, _instances: u32, _first_index: u32, _base_vertex: i32, _first_instance: u32) {
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
+			st.draw_calls += 1u64
+			st.draw_calls
+		}
+	}
+	fn end_render(move p: gpu_api.RenderPass) -> gpu_api.Encoder {
+		let parts = gpu_api.take_render_pass(move p)
+		gpu_api.make_encoder(parts.raw, parts.issuer, parts.device_gen)
+	}
+
+	fn begin_compute(move e: gpu_api.Encoder) -> gpu_api.ComputePass {
+		let p = gpu_api.take_encoder(move e)
+		gpu_api.make_compute_pass(p.raw, p.issuer, p.device_gen)
+	}
+	fn set_compute_pipeline(mut _p: gpu_api.ComputePass, _pipe: gpu_api.ComputePipeline) {}
+	fn set_compute_bind_group(mut _p: gpu_api.ComputePass, _index: u32, _group: gpu_api.BindGroup) {}
+	fn dispatch(mut _p: gpu_api.ComputePass, _x: u32, _y: u32, _z: u32) {}
+	fn end_compute(move p: gpu_api.ComputePass) -> gpu_api.Encoder {
+		let parts = gpu_api.take_compute_pass(move p)
+		gpu_api.make_encoder(parts.raw, parts.issuer, parts.device_gen)
+	}
+
+	fn finish(move e: gpu_api.Encoder) -> gpu_api.CommandBuffer {
+		let p = gpu_api.take_encoder(move e)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
+			let _ = st.encoders.remove(p.raw)
+			let _ = st.cmds.insert(p.raw)
+			0u64
+		}
+		gpu_api.make_command_buffer(p.raw, p.issuer, p.device_gen)
+	}
+	fn discard_encoder(move e: gpu_api.Encoder) {
+		let p = gpu_api.take_encoder(move e)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.encoders.remove(p.raw)
+		}
+	}
+	fn discard_commands(move cmd: gpu_api.CommandBuffer) {
+		let p = gpu_api.take_command_buffer(move cmd)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.cmds.remove(p.raw)
+		}
+	}
+
+	fn submit(move cmd: gpu_api.CommandBuffer) -> gpu_api.Fence fails { gpu_api.Error } {
+		let p = gpu_api.take_command_buffer(move cmd)
+		let res = std.hot.with_box_mut<gpu_api.GpuSimState, Result<(u64, u64), gpu_api.Error>>(box_id) { mut st =>
+			let _ = st.cmds.remove(p.raw)
+			let err_opt = st.last_error.clone()
+			if err_opt is .Some(err) {
+				st.last_error = .None
+				.Err(err)
+			} else {
+				let fid = sim_alloc_id(mut st)
+				let _ = st.fences.insert(fid)
+				st.submit_count += 1u64
+				.Ok((fid, st.device_gen))
+			}
+		}
+		match res {
+			.Ok((fid, gen)) => gpu_api.make_fence(fid, gpu_api.ISSUER_SIM, gen),
+			.Err(e) => fail e,
+		}
+	}
+	fn poll_fence(fence: gpu_api.Fence) -> gpu_api.FenceState {
+		let p = gpu_api.fence_parts(fence)
+		let ok = std.hot.with_box<gpu_api.GpuSimState, bool>(box_id) { st => st.fences.contains(p.raw) }
+		if ok { .Signaled } else { .Pending }
+	}
+	fn release_fence(move fence: gpu_api.Fence) {
+		let p = gpu_api.take_fence(move fence)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.fences.remove(p.raw)
+		}
+	}
+	fn request_readback(b: gpu_api.Buffer, offset: u64, len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error } {
+		let p = gpu_api.buffer_parts(b)
+		let res = std.hot.with_box_mut<gpu_api.GpuSimState, Option<(u64, u64)>>(box_id) { mut st =>
+			if st.buffers.lookup(p.raw) is .Some(data) {
+				if offset + len <= data.len() {
+					let slice: Vec<u8> = Vec.with_capacity<u8>(len)
+					for i in 0..len {
+						slice.push(data[offset + i])
+					}
+					let tid = sim_alloc_id(mut st)
+					st.readbacks.insert(tid, gpu_api.SimReadback { data: slice })
+					.Some((tid, st.device_gen))
+				} else {
+					.None
+				}
+			} else {
+				.None
+			}
+		}
+		match res {
+			.Some((tid, gen)) => gpu_api.make_readback_ticket(tid, gpu_api.ISSUER_SIM, gen),
+			.None => fail gpu_api.Error.InvalidHandle,
+		}
+	}
+	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut dst: [u8]) -> gpu_api.ReadbackPoll {
+		let p = gpu_api.take_readback_ticket(move ticket)
+		let data_opt = std.hot.with_box_mut<gpu_api.GpuSimState, Option<gpu_api.SimReadback>>(box_id) { mut st =>
+			st.readbacks.remove(p.raw)
+		}
+		match data_opt {
+			.Some(rb) => {
+				let n = if rb.data.len() < dst.len() { rb.data.len() } else { dst.len() }
+				for i in 0..n {
+					dst[i] = rb.data[i]
+				}
+				gpu_api.ReadbackPoll.Ready { bytes: n }
+			}
+			.None => gpu_api.ReadbackPoll.Ready { bytes: 0u64 },
+		}
+	}
+	fn discard_readback(move ticket: gpu_api.ReadbackTicket) {
+		let p = gpu_api.take_readback_ticket(move ticket)
+		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			st.readbacks.remove(p.raw).is_some()
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 2. Gpu.Wasm: Zero-import pull-ABI binary command-buffer encoder layer
+// ---------------------------------------------------------------------------
+
+pub struct gpu_api.WasmGpuState {
+	pub device_gen: u64
+	pub next_id: u64
+	pub cmd_buf: std.bytes.Bytes
+	pub frame_count: u64
+	pub draw_count: u64
+}
+
+pub fn gpu_api.wasm_state_new() -> u64 {
+	let st = gpu_api.WasmGpuState {
+		device_gen: 1u64,
+		next_id: 1u64,
+		cmd_buf: std.bytes.Bytes.with_capacity(4096u64),
+		frame_count: 0u64,
+		draw_count: 0u64,
+	}
+	std.hot.box_new<gpu_api.WasmGpuState>(move st)
+}
+
+pub fn gpu_api.wasm_state_begin_frame(box_id: u64) {
+	let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+		st.cmd_buf.clear()
+		st.frame_count += 1u64
+		st.frame_count
+	}
+}
+
+pub fn gpu_api.wasm_state_cmd_len(box_id: u64) -> u32 {
+	std.hot.with_box<gpu_api.WasmGpuState, u32>(box_id) { st => st.cmd_buf.len().to_u32() }
+}
+
+pub fn gpu_api.wasm_state_drop(box_id: u64) {
+	std.hot.box_drop<gpu_api.WasmGpuState>(box_id)
+}
+
+pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
+	fn device_gen() -> u64 { std.hot.with_box<gpu_api.WasmGpuState, u64>(box_id) { st => st.device_gen } }
+	fn capabilities() -> gpu_api.Capabilities {
+		gpu_api.Capabilities {
+			tier: .Tier0WebGpu,
+			swapchain_format: .Bgra8Unorm,
+			max_texture_dim: 4096u32,
+			backend_name: "Gpu.Wasm",
+		}
+	}
+	fn poll_error() -> Option<gpu_api.Error> { .None }
+	fn configure_swapchain(_desc: gpu_api.SwapchainDesc) fails { gpu_api.Error } {}
+	fn acquire_swapchain_texture() -> gpu_api.SwapchainTexture fails { gpu_api.Error } {
+		gpu_api.make_swapchain_texture(1u64, gpu_api.ISSUER_WASM, 1u64)
+	}
+	fn present_swapchain_texture(move tex: gpu_api.SwapchainTexture) { let _ = gpu_api.take_swapchain_texture(move tex) }
+
+	fn create_buffer(_desc: gpu_api.BufferDesc) -> gpu_api.Buffer fails { gpu_api.Error } {
+		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st => let i = st.next_id; st.next_id += 1u64; i }
+		gpu_api.make_buffer(id, gpu_api.ISSUER_WASM, 1u64)
+	}
+	fn destroy_buffer(move b: gpu_api.Buffer) { let _ = gpu_api.take_buffer(move b) }
+	fn write_buffer(mut b: gpu_api.Buffer, offset: u64, bytes: [u8]) {
+		let p = gpu_api.buffer_parts(b)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			let payload_len = (12u64 + bytes.len()).to_u32()
+			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_WRITE_BUF)
+			st.cmd_buf.push_u32_le(payload_len)
+			st.cmd_buf.push_u32_le(p.raw.to_u32())
+			st.cmd_buf.push_u32_le(offset.to_u32())
+			st.cmd_buf.push_u32_le(bytes.len().to_u32())
+			st.cmd_buf.push_bytes(bytes)
+			st.cmd_buf.len()
+		}
+	}
+	fn create_texture(_desc: gpu_api.TextureDesc) -> gpu_api.Texture fails { gpu_api.Error } {
+		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st => let i = st.next_id; st.next_id += 1u64; i }
+		gpu_api.make_texture(id, gpu_api.ISSUER_WASM, 1u64)
+	}
+	fn destroy_texture(move t: gpu_api.Texture) { let _ = gpu_api.take_texture(move t) }
+	fn write_texture_rgba8(mut _t: gpu_api.Texture, _width: u32, _height: u32, _rgba: [u8]) {}
+	fn compile_shader(_format: gpu_api.ShaderFormat, _bytes: [u8]) -> gpu_api.Shader fails { gpu_api.Error } {
+		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st => let i = st.next_id; st.next_id += 1u64; i }
+		gpu_api.make_shader(id, gpu_api.ISSUER_WASM, 1u64)
+	}
+	fn destroy_shader(move s: gpu_api.Shader) { let _ = gpu_api.take_shader(move s) }
+	fn create_render_pipeline(_shader: gpu_api.Shader, _vs_entry: str, _fs_entry: str, _desc: gpu_api.RenderPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error } {
+		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st => let i = st.next_id; st.next_id += 1u64; i }
+		gpu_api.make_pipeline(id, gpu_api.ISSUER_WASM, 1u64)
+	}
+	fn destroy_render_pipeline(move p: gpu_api.Pipeline) { let _ = gpu_api.take_pipeline(move p) }
+	fn create_compute_pipeline(_shader: gpu_api.Shader, _entry: str) -> gpu_api.ComputePipeline fails { gpu_api.Error } {
+		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st => let i = st.next_id; st.next_id += 1u64; i }
+		gpu_api.make_compute_pipeline(id, gpu_api.ISSUER_WASM, 1u64)
+	}
+	fn destroy_compute_pipeline(move p: gpu_api.ComputePipeline) { let _ = gpu_api.take_compute_pipeline(move p) }
+
+	fn begin_bind_group() -> gpu_api.BindGroupBuilder { gpu_api.make_bind_group_builder(1u64, gpu_api.ISSUER_WASM, 1u64) }
+	fn bind_buffer(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _b: gpu_api.Buffer, _offset: u64, _size: u64) {}
+	fn bind_texture(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _t: gpu_api.Texture) {}
+	fn bind_sampler(mut _bg: gpu_api.BindGroupBuilder, _binding: u32, _linear_filter: bool) {}
+	fn build_bind_group(move bg: gpu_api.BindGroupBuilder) -> gpu_api.BindGroup { let p = gpu_api.take_bind_group_builder(move bg); gpu_api.make_bind_group(p.raw, p.issuer, p.device_gen) }
+	fn discard_bind_group(move bg: gpu_api.BindGroupBuilder) { let _ = gpu_api.take_bind_group_builder(move bg) }
+	fn destroy_bind_group(move g: gpu_api.BindGroup) { let _ = gpu_api.take_bind_group(move g) }
+
+	fn begin_encoder() -> gpu_api.Encoder { gpu_api.make_encoder(1u64, gpu_api.ISSUER_WASM, 1u64) }
+	fn copy_buffer(mut _e: gpu_api.Encoder, _src: gpu_api.Buffer, _src_off: u64, _dst: gpu_api.Buffer, _dst_off: u64, _len: u64) {}
+	fn copy_buf_to_tex(mut _e: gpu_api.Encoder, _src: gpu_api.Buffer, _src_off: u64, _layout: gpu_api.RowLayout, _dst: gpu_api.Texture) {}
+	fn copy_tex_to_buf(mut _e: gpu_api.Encoder, _src: gpu_api.Texture, _dst: gpu_api.Buffer, _layout: gpu_api.RowLayout) {}
+
+	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass {
+		let p = gpu_api.take_encoder(move e)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_CLEAR_PASS)
+			st.cmd_buf.push_u32_le(16u32)
+			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.r))
+			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.g))
+			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.b))
+			st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.a))
+			st.cmd_buf.len()
+		}
+		gpu_api.make_render_pass(p.raw, p.issuer, p.device_gen)
+	}
+	fn set_render_pipeline(mut _p: gpu_api.RenderPass, _pipe: gpu_api.Pipeline) {}
+	fn set_render_bind_group(mut _p: gpu_api.RenderPass, _index: u32, _group: gpu_api.BindGroup) {}
+	fn set_vertex_buffer(mut _p: gpu_api.RenderPass, _slot: u32, _b: gpu_api.Buffer, _offset: u64, _size: u64) {}
+	fn set_index_buffer(mut _p: gpu_api.RenderPass, _b: gpu_api.Buffer, _format: gpu_api.IndexFormat, _offset: u64, _size: u64) {}
+	fn set_scissor(mut _p: gpu_api.RenderPass, _rect: gpu_api.DeviceBox) {}
+	fn draw(mut _p: gpu_api.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_DRAW)
+			st.cmd_buf.push_u32_le(16u32)
+			st.cmd_buf.push_u32_le(vertices)
+			st.cmd_buf.push_u32_le(instances)
+			st.cmd_buf.push_u32_le(first_vertex)
+			st.cmd_buf.push_u32_le(first_instance)
+			st.draw_count += 1u64
+			st.draw_count
+		}
+	}
+	fn draw_indexed(mut _p: gpu_api.RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_DRAW_INDEXED)
+			st.cmd_buf.push_u32_le(20u32)
+			st.cmd_buf.push_u32_le(indices)
+			st.cmd_buf.push_u32_le(instances)
+			st.cmd_buf.push_u32_le(first_index)
+			st.cmd_buf.push_u32_le(base_vertex.to_u32())
+			st.cmd_buf.push_u32_le(first_instance)
+			st.draw_count += 1u64
+			st.draw_count
+		}
+	}
+	fn end_render(move p: gpu_api.RenderPass) -> gpu_api.Encoder { let parts = gpu_api.take_render_pass(move p); gpu_api.make_encoder(parts.raw, parts.issuer, parts.device_gen) }
+
+	fn begin_compute(move e: gpu_api.Encoder) -> gpu_api.ComputePass { let p = gpu_api.take_encoder(move e); gpu_api.make_compute_pass(p.raw, p.issuer, p.device_gen) }
+	fn set_compute_pipeline(mut _p: gpu_api.ComputePass, _pipe: gpu_api.ComputePipeline) {}
+	fn set_compute_bind_group(mut _p: gpu_api.ComputePass, _index: u32, _group: gpu_api.BindGroup) {}
+	fn dispatch(mut _p: gpu_api.ComputePass, _x: u32, _y: u32, _z: u32) {}
+	fn end_compute(move p: gpu_api.ComputePass) -> gpu_api.Encoder { let parts = gpu_api.take_compute_pass(move p); gpu_api.make_encoder(parts.raw, parts.issuer, parts.device_gen) }
+
+	fn finish(move e: gpu_api.Encoder) -> gpu_api.CommandBuffer { let p = gpu_api.take_encoder(move e); gpu_api.make_command_buffer(p.raw, p.issuer, p.device_gen) }
+	fn discard_encoder(move e: gpu_api.Encoder) { let _ = gpu_api.take_encoder(move e) }
+	fn discard_commands(move cmd: gpu_api.CommandBuffer) { let _ = gpu_api.take_command_buffer(move cmd) }
+	fn submit(move cmd: gpu_api.CommandBuffer) -> gpu_api.Fence fails { gpu_api.Error } {
+		let _ = gpu_api.take_command_buffer(move cmd)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_SUBMIT)
+			st.cmd_buf.push_u32_le(0u32)
+			st.cmd_buf.len()
+		}
+		gpu_api.make_fence(1u64, gpu_api.ISSUER_WASM, 1u64)
+	}
+	fn poll_fence(_fence: gpu_api.Fence) -> gpu_api.FenceState { .Signaled }
+	fn release_fence(move fence: gpu_api.Fence) { let _ = gpu_api.take_fence(move fence) }
+	fn request_readback(_b: gpu_api.Buffer, _offset: u64, _len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error } {
+		gpu_api.make_readback_ticket(1u64, gpu_api.ISSUER_WASM, 1u64)
+	}
+	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut _dst: [u8]) -> gpu_api.ReadbackPoll {
+		let _ = gpu_api.take_readback_ticket(move ticket)
+		gpu_api.ReadbackPoll.Ready { bytes: 0u64 }
+	}
+	fn discard_readback(move ticket: gpu_api.ReadbackTicket) { let _ = gpu_api.take_readback_ticket(move ticket) }
+}
+
+test "gpu sim validates linear handles, buffers, readback, and render pass" {
+	let box_id = gpu_api.sim_state_new()
+	provide { gpu_api.Gpu.Sim(box_id) } {
+		let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 8u64, usage: gpu_api.BUF_COPY_DST | gpu_api.BUF_MAP_READ })?
+		defer gpu_api.Gpu.destroy_buffer(move buf)
+		gpu_api.Gpu.write_buffer(mut buf, 0u64, [1u8, 2u8, 3u8, 4u8])
+		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 64u32,
+			height: 64u32,
+			format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move tex)
+		let sh = gpu_api.Gpu.compile_shader(.Wgsl, "fn main() {}")?
+		defer gpu_api.Gpu.destroy_shader(move sh)
+		let pipe = gpu_api.Gpu.create_render_pipeline(sh, "vs", "fs", gpu_api.RenderPipelineDesc {})?
+		defer gpu_api.Gpu.destroy_render_pipeline(move pipe)
+
+		let enc = gpu_api.Gpu.begin_encoder()
+		let pass = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color: tex.target(),
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.25f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
+		gpu_api.Gpu.draw(mut pass, 6u32, 1u32, 0u32, 0u32)
+		let enc2 = gpu_api.Gpu.end_render(move pass)
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		defer gpu_api.Gpu.release_fence(move fence)
+		assert(gpu_api.Gpu.poll_fence(fence) == .Signaled)
+
+		let ticket = gpu_api.Gpu.request_readback(buf, 0u64, 4u64)?
+		let out: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+		match gpu_api.Gpu.poll_readback(move ticket, mut out.items.slice_mut(0u64, 4u64)) {
+			gpu_api.ReadbackPoll.Ready { bytes: n } => {
+				assert(n == 4u64)
+				assert(out[0] == 1u8 && out[3] == 4u8)
+			}
+			gpu_api.ReadbackPoll.Pending { ticket: t } => {
+				gpu_api.Gpu.discard_readback(move t)
+				assert(false)
+			}
+		}
+	}
+	let (draws, submits) = gpu_api.sim_stats(box_id)
+	assert(draws == 1u64 && submits == 1u64)
+	gpu_api.sim_state_drop(box_id)
+}
+
+test "gpu sim validates HDR, sRGB, depth-only shadow pass, and depth_write=false" {
+	let box_id = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(box_id)
+	provide { gpu_api.Gpu.Sim(box_id) } {
+		let hdr = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 128u32, height: 128u32, format: .Rgba16Float,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+			mip_levels: 1u32, sample_count: 1u32,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move hdr)
+		let srgb_rgba = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 64u32, height: 64u32, format: .Rgba8UnormSrgb,
+			usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move srgb_rgba)
+		let srgb_bgra = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 64u32, height: 64u32, format: .Bgra8UnormSrgb,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move srgb_bgra)
+		let shadow = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 256u32, height: 256u32, format: .Depth32Float,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move shadow)
+		let sh = gpu_api.Gpu.compile_shader(.Wgsl, "fn main() {}")?
+		defer gpu_api.Gpu.destroy_shader(move sh)
+		let pipe_shadow = gpu_api.Gpu.create_render_pipeline(
+			sh, "vs", "",
+			gpu_api.RenderPipelineDesc {
+				depth_format: .Some(.Depth32Float),
+				depth_write: true,
+				depth_only: true,
+			},
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move pipe_shadow)
+		let pipe_hdr = gpu_api.Gpu.create_render_pipeline(
+			sh, "vs", "fs",
+			gpu_api.RenderPipelineDesc {
+				color_format: .Rgba16Float,
+				depth_format: .Some(.Depth32Float),
+				depth_write: false,
+			},
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move pipe_hdr)
+
+		let enc = gpu_api.Gpu.begin_encoder()
+		let sp = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color: shadow.target(),
+				depth: .Some(gpu_api.DepthAttachment { target: shadow.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				depth_only: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut sp, pipe_shadow)
+		gpu_api.Gpu.draw(mut sp, 3u32, 1u32, 0u32, 0u32)
+		let enc2 = gpu_api.Gpu.end_render(move sp)
+		let hp = gpu_api.Gpu.begin_render(
+			move enc2,
+			gpu_api.RenderPassDesc {
+				color: hdr.target(),
+				depth: .None,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut hp, pipe_hdr)
+		gpu_api.Gpu.draw(mut hp, 3u32, 1u32, 0u32, 0u32)
+		let enc3 = gpu_api.Gpu.end_render(move hp)
+		let cmd = gpu_api.Gpu.finish(move enc3)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+	let (draws, submits) = gpu_api.sim_stats(box_id)
+	assert(draws == 2u64 && submits == 1u64)
+}

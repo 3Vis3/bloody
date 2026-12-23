@@ -1,0 +1,397 @@
+namespace render;
+
+// ---------------------------------------------------------------------------
+// Game-Agnostic Proportional TrueType Font Atlas + Crisp 2D UI Primitives
+// ---------------------------------------------------------------------------
+
+/// Rasterized glyph atlas data produced by a platform font loader (e.g. FreeType).
+pub struct render.FontAtlasData {
+	pub texture: assets.TextureData
+	pub advances: Vec<f32>
+	pub bearing_x: Vec<f32>
+	pub cell_w: u32
+	pub cell_h: u32
+	pub cols: u32
+	pub rows: u32
+	pub pixel_size: u32
+	pub baseline_ratio: f32
+	pub origin_x_ratio: f32
+}
+
+/// GPU-registered proportional font atlas with graceful fallback to `render.TEX_FONT`.
+@derive(std.Show)
+pub struct render.FontAtlas {
+	pub tex_id: u32 = 6u32
+	pub cols: u32 = 16u32
+	pub rows: u32 = 6u32
+	pub cell_w: f32 = 8.0f32
+	pub cell_h: f32 = 8.0f32
+	pub pixel_size: f32 = 8.0f32
+	pub baseline_ratio: f32 = 0.85f32
+	pub origin_x_ratio: f32 = 0.0f32
+	pub advances: Vec<f32> = []
+	pub bearing_x: Vec<f32> = []
+	pub valid: bool = false
+}
+
+pub fn render.FontAtlas.fallback() -> render.FontAtlas {
+	render.FontAtlas {
+		tex_id: render.TEX_FONT,
+		cols: 16u32,
+		rows: 6u32,
+		cell_w: 8.0f32,
+		cell_h: 8.0f32,
+		pixel_size: 8.0f32,
+		baseline_ratio: 0.85f32,
+		origin_x_ratio: 0.0f32,
+		advances: [],
+		bearing_x: [],
+		valid: false,
+	}
+}
+
+pub fn render.FontAtlas.from_data(mut rw: render.RenderWorld, move data: render.FontAtlasData) -> render.FontAtlas {
+	let tex_id = rw.register_texture(move data.texture)
+	render.FontAtlas {
+		tex_id: tex_id,
+		cols: data.cols,
+		rows: data.rows,
+		cell_w: data.cell_w.to_f32(),
+		cell_h: data.cell_h.to_f32(),
+		pixel_size: data.pixel_size.to_f32(),
+		baseline_ratio: data.baseline_ratio,
+		origin_x_ratio: data.origin_x_ratio,
+		advances: data.advances,
+		bearing_x: data.bearing_x,
+		valid: tex_id >= 100u32 && data.cols > 0u32 && data.rows > 0u32 && data.pixel_size > 0u32,
+	}
+}
+
+priv fn glyph_slot(ch: u32) -> u32 {
+	if ch >= 32u32 && ch <= 126u32 {
+		ch - 32u32
+	} else if ch == 0x00B7u32 {
+		95u32
+	} else if ch == 0x2212u32 || ch == 0x2013u32 || ch == 0x2014u32 {
+		13u32 // '-'
+	} else if ch == 0x00C8u32 || ch == 0x00C9u32 {
+		37u32 // 'E'
+	} else if ch == 0x00E8u32 || ch == 0x00E9u32 {
+		69u32 // 'e'
+	} else if ch == 0x00C0u32 || ch == 0x00C1u32 {
+		33u32 // 'A'
+	} else if ch == 0x00E0u32 || ch == 0x00E1u32 {
+		65u32 // 'a'
+	} else if ch == 0x00CCu32 || ch == 0x00CDu32 {
+		41u32 // 'I'
+	} else if ch == 0x00ECu32 || ch == 0x00EDu32 {
+		73u32 // 'i'
+	} else if ch == 0x00D2u32 || ch == 0x00D3u32 {
+		47u32 // 'O'
+	} else if ch == 0x00F2u32 || ch == 0x00F3u32 {
+		79u32 // 'o'
+	} else if ch == 0x00D9u32 || ch == 0x00DAu32 {
+		53u32 // 'U'
+	} else if ch == 0x00F9u32 || ch == 0x00FAu32 {
+		85u32 // 'u'
+	} else {
+		0u32
+	}
+}
+
+priv fn slot_advance(font: render.FontAtlas, slot: u32) -> f32 {
+	let idx = slot.to_u64()
+	if idx < font.advances.len() {
+		font.advances[idx]
+	} else {
+		0.56f32
+	}
+}
+
+priv fn ui_px_to_ndc(x: f32, y: f32, view_w: f32, view_h: f32) -> (f32, f32) {
+	(x / (view_w * 0.5f32) - 1.0f32, 1.0f32 - y / (view_h * 0.5f32))
+}
+
+/// Measures the exact proportional width in pixels of `text` rendered at `height_px`.
+pub fn render.measure_text_px(font: render.FontAtlas, text: str, height_px: f32) -> f32 {
+	if !font.valid {
+		let count: f32 = 0.0f32
+		for _ in text.chars() {
+			count = count + 1.0f32
+		}
+		return count * height_px * 0.62f32
+	}
+	let total = 0.0f32
+	for ch in text.chars() {
+		let slot = glyph_slot(ch)
+		total = total + slot_advance(font, slot) * height_px
+	}
+	total
+}
+
+/// Draws proportional TrueType text (or fallback bitmap text) in screen pixels.
+/// `align`: `0` = left, `1` = center, `2` = right.
+/// `y_px` is the top of the text box (`height_px` tall).
+pub fn render.push_text_px(
+	mut rw: render.RenderWorld,
+	font: render.FontAtlas,
+	x_px: f32,
+	y_px: f32,
+	height_px: f32,
+	align: u32,
+	text: str,
+	color: render.Color,
+	view_w: f32,
+	view_h: f32,
+) {
+	let total_w = render.measure_text_px(font, text, height_px)
+	let start_x = if align == 1u32 {
+		x_px - total_w * 0.5f32
+	} else if align == 2u32 {
+		x_px - total_w
+	} else {
+		x_px
+	}
+
+	if !font.valid {
+		let cw_px = height_px * 0.62f32
+		let (nx, ny) = ui_px_to_ndc(start_x, y_px, view_w, view_h)
+		rw.push_text_2d(nx, ny, cw_px / (view_w * 0.5f32), height_px / (view_h * 0.5f32), text, color)
+		return ()
+	}
+
+	let scale = height_px / font.pixel_size
+	let quad_w = font.cell_w * scale
+	let quad_h = font.cell_h * scale
+	let origin_x_px = font.cell_w * font.origin_x_ratio * scale
+	let baseline_cell_px = font.cell_h * font.baseline_ratio
+	let cell_top_y = y_px - (baseline_cell_px - font.pixel_size * 0.80f32) * scale
+
+	let atlas_w = font.cols.to_f32() * font.cell_w
+	let atlas_h = font.rows.to_f32() * font.cell_h
+	let eps_u = 0.5f32 / atlas_w
+	let eps_v = 0.5f32 / atlas_h
+	let inv_cols = 1.0f32 / font.cols.to_f32()
+	let inv_rows = 1.0f32 / font.rows.to_f32()
+
+	let pen_x = start_x
+	for ch in text.chars() {
+		let slot = glyph_slot(ch)
+		let adv_px = slot_advance(font, slot) * height_px
+		if slot > 0u32 {
+			let col = (slot % font.cols).to_f32()
+			let row = (slot / font.cols).to_f32()
+			let u0 = col * inv_cols + eps_u
+			let u1 = (col + 1.0f32) * inv_cols - eps_u
+			let v0 = row * inv_rows + eps_v
+			let v1 = (row + 1.0f32) * inv_rows - eps_v
+
+			let qx0 = pen_x - origin_x_px
+			let qy0 = cell_top_y
+			let qx1 = qx0 + quad_w
+			let qy1 = qy0 + quad_h
+
+			let (nx0, ny0) = ui_px_to_ndc(qx0, qy0, view_w, view_h)
+			let (nx1, ny1) = ui_px_to_ndc(qx1, qy0, view_w, view_h)
+			let (nx2, ny2) = ui_px_to_ndc(qx1, qy1, view_w, view_h)
+			let (nx3, ny3) = ui_px_to_ndc(qx0, qy1, view_w, view_h)
+			rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, font.tex_id, u0, v0, u1, v1, color, false)
+		}
+		pen_x = pen_x + adv_px
+	}
+}
+
+priv fn push_rect_px(mut rw: render.RenderWorld, x: f32, y: f32, w: f32, h: f32, color: render.Color, view_w: f32, view_h: f32) {
+	if w <= 0.01f32 || h <= 0.01f32 { return () }
+	let (x0, y0) = ui_px_to_ndc(x, y, view_w, view_h)
+	let (x1, y1) = ui_px_to_ndc(x + w, y, view_w, view_h)
+	let (x2, y2) = ui_px_to_ndc(x + w, y + h, view_w, view_h)
+	let (x3, y3) = ui_px_to_ndc(x, y + h, view_w, view_h)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, false)
+}
+
+priv fn push_corner_fan_px(
+	mut rw: render.RenderWorld,
+	cx: f32, cy: f32, r: f32,
+	ang_start: f32,
+	color: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let step = (std.f32.PI * 0.5f32) / 4.0f32
+	let (ncx, ncy) = ui_px_to_ndc(cx, cy, view_w, view_h)
+	for seg in 0u32..2u32 {
+		let a0 = ang_start + (seg * 2u32).to_f32() * step
+		let a1 = a0 + step
+		let a2 = a1 + step
+		let (p1x, p1y) = ui_px_to_ndc(cx + std.f32.cos(a0) * r, cy + std.f32.sin(a0) * r, view_w, view_h)
+		let (p2x, p2y) = ui_px_to_ndc(cx + std.f32.cos(a1) * r, cy + std.f32.sin(a1) * r, view_w, view_h)
+		let (p3x, p3y) = ui_px_to_ndc(cx + std.f32.cos(a2) * r, cy + std.f32.sin(a2) * r, view_w, view_h)
+		rw.push_poly_2d(ncx, ncy, p1x, p1y, p2x, p2y, p3x, p3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, false)
+	}
+}
+
+/// Pushes a smooth non-overlapping rounded rectangle in screen pixels (safe for translucent alpha).
+pub fn render.push_rounded_rect_px(
+	mut rw: render.RenderWorld,
+	x: f32, y: f32, w: f32, h: f32,
+	radius: f32,
+	color: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let max_r = std.f32.min(w * 0.5f32, h * 0.5f32)
+	let r = std.f32.clamp(radius, 0.0f32, max_r)
+	if r <= 0.5f32 {
+		push_rect_px(mut rw, x, y, w, h, color, view_w, view_h)
+		return ()
+	}
+	// Non-overlapping center + 4 edge strips
+	push_rect_px(mut rw, x + r, y + r, w - 2.0f32 * r, h - 2.0f32 * r, color, view_w, view_h)
+	push_rect_px(mut rw, x + r, y, w - 2.0f32 * r, r, color, view_w, view_h)
+	push_rect_px(mut rw, x + r, y + h - r, w - 2.0f32 * r, r, color, view_w, view_h)
+	push_rect_px(mut rw, x, y + r, r, h - 2.0f32 * r, color, view_w, view_h)
+	push_rect_px(mut rw, x + w - r, y + r, r, h - 2.0f32 * r, color, view_w, view_h)
+	// 4 smooth non-overlapping corner fans (TL, TR, BR, BL in screen coords where +Y is down)
+	push_corner_fan_px(mut rw, x + r, y + r, r, std.f32.PI, color, view_w, view_h)
+	push_corner_fan_px(mut rw, x + w - r, y + r, r, std.f32.PI * 1.5f32, color, view_w, view_h)
+	push_corner_fan_px(mut rw, x + w - r, y + h - r, r, 0.0f32, color, view_w, view_h)
+	push_corner_fan_px(mut rw, x + r, y + h - r, r, std.f32.PI * 0.5f32, color, view_w, view_h)
+}
+
+priv fn push_corner_ring_px(
+	mut rw: render.RenderWorld,
+	cx: f32, cy: f32, r_in: f32, r_out: f32,
+	ang_start: f32,
+	color: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let segs = 4u32
+	let step = (std.f32.PI * 0.5f32) / segs.to_f32()
+	for i in 0u32..segs {
+		let a0 = ang_start + i.to_f32() * step
+		let a1 = a0 + step
+		let c0 = std.f32.cos(a0); let s0 = std.f32.sin(a0)
+		let c1 = std.f32.cos(a1); let s1 = std.f32.sin(a1)
+		let (p0x, p0y) = ui_px_to_ndc(cx + c0 * r_out, cy + s0 * r_out, view_w, view_h)
+		let (p1x, p1y) = ui_px_to_ndc(cx + c1 * r_out, cy + s1 * r_out, view_w, view_h)
+		let (p2x, p2y) = ui_px_to_ndc(cx + c1 * r_in, cy + s1 * r_in, view_w, view_h)
+		let (p3x, p3y) = ui_px_to_ndc(cx + c0 * r_in, cy + s0 * r_in, view_w, view_h)
+		rw.push_poly_2d(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, false)
+	}
+}
+
+priv fn push_rounded_border_px(
+	mut rw: render.RenderWorld,
+	x: f32, y: f32, w: f32, h: f32,
+	radius: f32, border_px: f32,
+	color: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let max_r = std.f32.min(w * 0.5f32, h * 0.5f32)
+	let r = std.f32.clamp(radius, 0.0f32, max_r)
+	let bp = std.f32.clamp(border_px, 0.5f32, max_r)
+	let r_in = std.f32.max(0.0f32, r - bp)
+	// 4 non-overlapping straight border edges
+	push_rect_px(mut rw, x + r, y, w - 2.0f32 * r, bp, color, view_w, view_h)
+	push_rect_px(mut rw, x + r, y + h - bp, w - 2.0f32 * r, bp, color, view_w, view_h)
+	push_rect_px(mut rw, x, y + r, bp, h - 2.0f32 * r, color, view_w, view_h)
+	push_rect_px(mut rw, x + w - bp, y + r, bp, h - 2.0f32 * r, color, view_w, view_h)
+	// 4 smooth hollow corner arcs
+	if r > 0.5f32 {
+		push_corner_ring_px(mut rw, x + r, y + r, r_in, r, std.f32.PI, color, view_w, view_h)
+		push_corner_ring_px(mut rw, x + w - r, y + r, r_in, r, std.f32.PI * 1.5f32, color, view_w, view_h)
+		push_corner_ring_px(mut rw, x + w - r, y + h - r, r_in, r, 0.0f32, color, view_w, view_h)
+		push_corner_ring_px(mut rw, x + r, y + h - r, r_in, r, std.f32.PI * 0.5f32, color, view_w, view_h)
+	}
+}
+
+/// Pushes a sleek rounded glass panel with crisp hollow border, translucent-safe fill, and subtle top highlight strip.
+pub fn render.push_rounded_panel_px(
+	mut rw: render.RenderWorld,
+	x: f32, y: f32, w: f32, h: f32,
+	radius: f32,
+	border_px: f32,
+	bg: render.Color,
+	border: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	// Inner glass fill (never overlapped by border geometry, so translucent alpha is 100% pure)
+	let ir = std.f32.max(0.0f32, radius - border_px)
+	render.push_rounded_rect_px(mut rw, x + border_px, y + border_px, w - border_px * 2.0f32, h - border_px * 2.0f32, ir, bg, view_w, view_h)
+	// Hollow outer border frame
+	if border_px > 0.1f32 && border.a > 0.01f32 {
+		push_rounded_border_px(mut rw, x, y, w, h, radius, border_px, border, view_w, view_h)
+	}
+	// Subtle top inner specular highlight strip
+	let hi_pad = std.f32.max(border_px + 2.0f32, radius * 0.65f32)
+	if w > hi_pad * 2.0f32 + 4.0f32 && h > 10.0f32 {
+		push_rect_px(mut rw, x + hi_pad, y + border_px + 1.0f32, w - hi_pad * 2.0f32, 1.5f32, render.Color.rgba(1.0f32, 0.98f32, 0.92f32, 0.10f32), view_w, view_h)
+	}
+}
+
+priv fn push_skew_quad_px(
+	mut rw: render.RenderWorld,
+	x: f32, y: f32, w: f32, h: f32,
+	skew_top_px: f32,
+	color: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	if w <= 0.01f32 || h <= 0.01f32 { return () }
+	let (x0, y0) = ui_px_to_ndc(x + skew_top_px, y, view_w, view_h)
+	let (x1, y1) = ui_px_to_ndc(x + w + skew_top_px, y, view_w, view_h)
+	let (x2, y2) = ui_px_to_ndc(x + w, y + h, view_w, view_h)
+	let (x3, y3) = ui_px_to_ndc(x, y + h, view_w, view_h)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, false)
+}
+
+/// Pushes a skewed dual-tone glossy progress/health bar with crisp outer border and top highlight edge.
+pub fn render.push_bevel_bar_px(
+	mut rw: render.RenderWorld,
+	x: f32, y: f32, w: f32, h: f32,
+	skew_px: f32,
+	ratio: f32,
+	fill_top: render.Color,
+	fill_bot: render.Color,
+	bg: render.Color,
+	border: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let r = std.f32.clamp(ratio, 0.0f32, 1.0f32)
+	let bp = 2.0f32
+	if border.a > 0.01f32 {
+		push_skew_quad_px(mut rw, x - bp, y - bp, w + bp * 2.0f32, h + bp * 2.0f32, skew_px, border, view_w, view_h)
+	}
+	push_skew_quad_px(mut rw, x, y, w, h, skew_px, bg, view_w, view_h)
+	let fw = w * r
+	if fw > 1.0f32 {
+		let half_h = h * 0.48f32
+		let mid_skew = skew_px * (1.0f32 - half_h / std.f32.max(1.0f32, h))
+		// Top bright glossy half
+		let (t0x, t0y) = ui_px_to_ndc(x + skew_px, y, view_w, view_h)
+		let (t1x, t1y) = ui_px_to_ndc(x + fw + skew_px, y, view_w, view_h)
+		let (t2x, t2y) = ui_px_to_ndc(x + fw + mid_skew, y + half_h, view_w, view_h)
+		let (t3x, t3y) = ui_px_to_ndc(x + mid_skew, y + half_h, view_w, view_h)
+		rw.push_poly_2d(t0x, t0y, t1x, t1y, t2x, t2y, t3x, t3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, fill_top, false)
+		// Bottom deeper shaded half
+		let (b2x, b2y) = ui_px_to_ndc(x + fw, y + h, view_w, view_h)
+		let (b3x, b3y) = ui_px_to_ndc(x, y + h, view_w, view_h)
+		rw.push_poly_2d(t3x, t3y, t2x, t2y, b2x, b2y, b3x, b3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, fill_bot, false)
+		// Razor-thin top inner specular rim
+		let rim_h = std.f32.min(2.0f32, h * 0.16f32)
+		let rim_skew = skew_px * (1.0f32 - rim_h / std.f32.max(1.0f32, h))
+		let (r2x, r2y) = ui_px_to_ndc(x + fw + rim_skew, y + rim_h, view_w, view_h)
+		let (r3x, r3y) = ui_px_to_ndc(x + rim_skew, y + rim_h, view_w, view_h)
+		rw.push_poly_2d(t0x, t0y, t1x, t1y, r2x, r2y, r3x, r3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(1.0f32, 0.96f32, 0.90f32, 0.36f32), false)
+	}
+}
+
+test "render.FontAtlas fallback and UI primitives emit valid quads" {
+	let rw = render.RenderWorld.new()
+	let fb = render.FontAtlas.fallback()
+	assert(!fb.valid)
+	let w = render.measure_text_px(fb, "HELLO", 20.0f32)
+	assert(w > 50.0f32 && w < 80.0f32)
+	render.push_text_px(mut rw, fb, 640.0f32, 40.0f32, 20.0f32, 1u32, "HELLO", render.Color.rgb(1.0f32, 1.0f32, 1.0f32), 1280.0f32, 720.0f32)
+	render.push_rounded_panel_px(mut rw, 20.0f32, 20.0f32, 200.0f32, 60.0f32, 8.0f32, 2.0f32, render.Color.rgba(0.05f32, 0.06f32, 0.12f32, 0.85f32), render.Color.rgb(0.95f32, 0.74f32, 0.30f32), 1280.0f32, 720.0f32)
+	render.push_bevel_bar_px(mut rw, 40.0f32, 100.0f32, 220.0f32, 22.0f32, 6.0f32, 0.75f32, render.Color.rgb(1.0f32, 0.36f32, 0.25f32), render.Color.rgb(0.75f32, 0.12f32, 0.16f32), render.Color.rgb(0.25f32, 0.12f32, 0.18f32), render.Color.rgb(0.95f32, 0.74f32, 0.30f32), 1280.0f32, 720.0f32)
+	assert(rw.quads_2d.len() > 25u64)
+}

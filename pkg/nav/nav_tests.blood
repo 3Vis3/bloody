@@ -1,0 +1,152 @@
+namespace nav;
+
+priv fn path_length(pts: [spatial.Vec2]) -> f32 {
+	let total = 0.0f32
+	if pts.len() < 2u64 {
+		return total
+	}
+	for i in 0..(pts.len() - 1u64) {
+		let dx = pts[i + 1u64].x - pts[i].x
+		let dz = pts[i + 1u64].y - pts[i].y
+		total = total + std.f32.sqrt(dx * dx + dz * dz)
+	}
+	total
+}
+
+test "NavMesh.from_grid with obstacle wall proves obstacle avoidance, funnel smoothing, and off-mesh link shortcut" {
+	// 10x10 grid (cell_size = 2.0 -> 20x20 world) with a solid vertical wall at col = 5, rows 0..8 (gap at rows 8..9).
+	let cols: u64 = 10u64
+	let rows: u64 = 10u64
+	let blocked: Vec<bool> = Vec.with_capacity<bool>(cols * rows)
+	for r in 0..rows {
+		for c in 0..cols {
+			blocked.push(c == 5u64 && r < 8u64)
+		}
+	}
+
+	let mesh = nav.NavMesh.from_grid(cols, rows, 2.0f32, blocked.view_of())
+	assert(mesh.polys.len() == 92u64)
+
+	// Path from left side of wall (x=1, z=1) to right side of wall (x=19, z=1) must detour around row 8 gap (z >= 16).
+	let path = nav.find_path(mesh, 1.0f32, 1.0f32, 19.0f32, 1.0f32)
+	assert(path.len() >= 3u64)
+	assert(std.f32.abs(path[0].x - 1.0f32) < 0.01f32 && std.f32.abs(path[0].y - 1.0f32) < 0.01f32)
+	let last = path[path.len() - 1u64]
+	assert(std.f32.abs(last.x - 19.0f32) < 0.01f32 && std.f32.abs(last.y - 1.0f32) < 0.01f32)
+
+	// Funnel smoothing collapses the 25+ cell detour corridor to only the corner pivots around the wall.
+	assert(path.len() <= 6u64)
+	// Also verify funnel string-pulling collapses a multi-cell diagonal corridor in the open left room to 2 endpoints.
+	let diag = nav.find_path(mesh, 1.0f32, 1.0f32, 9.0f32, 9.0f32)
+	assert(diag.len() == 2u64)
+	assert(std.f32.abs(path_length(diag.view_of()) - std.f32.sqrt(128.0f32)) < 0.05f32)
+	let max_z = 0.0f32
+	for i in 0..path.len() {
+		if path[i].y > max_z {
+			max_z = path[i].y
+		}
+	}
+	assert(max_z >= 15.9f32)
+	let detour_len = path_length(path.view_of())
+	assert(detour_len > 30.0f32)
+
+	// Add an off-mesh bridge/portal link jumping straight across the wall at row 0 (col 4 -> col 6, cost 4.0).
+	let .Some(p_left) = mesh.find_poly(9.0f32, 1.0f32) else { assert(false); return () }
+	let .Some(p_right) = mesh.find_poly(13.0f32, 1.0f32) else { assert(false); return () }
+	mesh.add_off_mesh_link(nav.NavOffMeshLink {
+		start_poly: p_left,
+		end_poly: p_right,
+		start_x: 9.0f32,
+		start_z: 1.0f32,
+		end_x: 13.0f32,
+		end_z: 1.0f32,
+		cost: 4.0f32,
+		bidirectional: true,
+		flags: 1u32,
+	})
+
+	let shortcut = nav.find_path(mesh, 1.0f32, 1.0f32, 19.0f32, 1.0f32)
+	assert(shortcut.len() >= 2u64)
+	let short_len = path_length(shortcut.view_of())
+	// Shortcut goes straight across y=1 (length ~18.0) instead of detouring (~37+).
+	assert(short_len < 20.0f32)
+	for i in 0..shortcut.len() {
+		assert(shortcut[i].y < 2.5f32)
+	}
+}
+
+priv fn make_crossing_crowd(count: u64) -> nav.NavAgent.Columns {
+	let es = ecs.Entities.new()
+	let cols = nav.NavAgent.Columns.with_capacity(count)
+	let ring_r = 22.0f32
+	for i in 0..count {
+		let e = es.spawn()
+		let angle = (i.to_f32() / count.to_f32()) * std.f32.TAU
+		let cx = std.f32.cos(angle) * ring_r
+		let cz = std.f32.sin(angle) * ring_r
+		cols.insert(e, nav.NavAgent {
+			px: cx,
+			pz: cz,
+			vx: 0.0f32,
+			vz: 0.0f32,
+			pref_vx: 0.0f32,
+			pref_vz: 0.0f32,
+			radius: 0.45f32,
+			max_speed: 4.0f32,
+			goal_x: -cx,
+			goal_z: -cz,
+		}, 0u64)
+	}
+	cols
+}
+
+test "CrowdAvoidKern Serial vs Pool bit-identical reciprocal collision avoidance for 64 crossing agents" {
+	let a = make_crossing_crowd(64u64)
+	let b = a.clone()
+	let dt = 0.1f32
+	let horizon = 2.5f32
+
+	provide { nav.CrowdAvoidKern.Serial } {
+		for t in 1..=200u64 {
+			nav.update_preferred_velocities(mut a, dt, t)
+			nav.step_crowd(mut a, horizon, dt, t)
+		}
+	}
+
+	provide { std.tasks.PoolTasks } {
+		provide { nav.CrowdAvoidKern.Pool } {
+			for t in 1..=200u64 {
+				nav.update_preferred_velocities(mut b, dt, t)
+				nav.step_crowd(mut b, horizon, dt, t)
+			}
+		}
+	}
+
+	// Bit-identical across Serial and Pool!
+	assert(a == b)
+
+	// Verify agents actually made major progress across the antipodal crossing and avoided collisions.
+	let n = a.len()
+	let total_remaining = 0.0f32
+	let min_pair_dist = std.f32.INFINITY
+	for i in 0..n {
+		let dx = a.goal_x[i] - a.px[i]
+		let dz = a.goal_z[i] - a.pz[i]
+		total_remaining = total_remaining + std.f32.sqrt(dx * dx + dz * dz)
+		let j = i + 1u64
+		while j < n {
+			let px_d = a.px[j] - a.px[i]
+			let pz_d = a.pz[j] - a.pz[i]
+			let d = std.f32.sqrt(px_d * px_d + pz_d * pz_d)
+			if d < min_pair_dist {
+				min_pair_dist = d
+			}
+			j += 1u64
+		}
+	}
+	// Started 44.0 units from goal; after 14s at 4 u/s, average remaining distance should be well below 10.0.
+	let avg_rem = total_remaining / n.to_f32()
+	assert(avg_rem < 10.0f32)
+	// No deep overlap between any pair of agents (combined radius is 0.90).
+	assert(min_pair_dist > 0.80f32)
+}

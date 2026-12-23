@@ -1,0 +1,18 @@
+Package {
+	name: "brainrot_native"
+	entry: "brainrot_native.main"
+	deps: [
+		Dep { name: "brainrot_sim" }
+		Dep { name: "ecs" }
+		Dep { name: "input" }
+		Dep { name: "audio_api" }
+		Dep { name: "audio_native", allow_ffi: true }
+		Dep { name: "gpu_api" }
+		Dep { name: "gpu_native", allow_ffi: true }
+		Dep { name: "platform_native", allow_ffi: true }
+		Dep { name: "render" }
+		Dep { name: "net" }
+		Dep { name: "server_native" }
+		Dep { name: "editor" }
+	]
+}

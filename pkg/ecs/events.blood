@@ -1,0 +1,70 @@
+namespace ecs;
+
+/// Double-buffered deterministic event queue preserving backing buffer capacity across ticks.
+@derive(std.Json, bind.Pack)
+pub struct ecs.EventQueue<T> {
+	pub curr: Vec<T> = []
+	pub next: Vec<T> = []
+}
+
+impl<T: std.Eq> std.Eq for ecs.EventQueue<T> {
+	fn eq(a: ecs.EventQueue<T>, b: ecs.EventQueue<T>) -> bool {
+		a.curr == b.curr && a.next == b.next
+	}
+}
+
+impl<T: std.Show> std.Show for ecs.EventQueue<T> {
+	fn show(x: ecs.EventQueue<T>, mut out: str) {
+		out.push("EventQueue(curr=${x.curr.len()}, next=${x.next.len()})")
+	}
+}
+
+pub fn ecs.EventQueue.new<T>() -> ecs.EventQueue<T> {
+	ecs.EventQueue { curr: [], next: [] }
+}
+
+pub fn ecs.EventQueue.with_capacity<T>(cap: u64) -> ecs.EventQueue<T> {
+	ecs.EventQueue {
+		curr: Vec.with_capacity<T>(cap),
+		next: Vec.with_capacity<T>(cap),
+	}
+}
+
+pub fn ecs.EventQueue.send<T>(mut q: ecs.EventQueue<T>, move ev: T) {
+	q.next.push(move ev)
+}
+
+pub fn ecs.EventQueue.read<T>(q: ecs.EventQueue<T>) -> [T] {
+	q.curr.view_of()
+}
+
+pub fn ecs.EventQueue.curr_len<T>(q: ecs.EventQueue<T>) -> u64 {
+	q.curr.len()
+}
+
+pub fn ecs.EventQueue.next_len<T>(q: ecs.EventQueue<T>) -> u64 {
+	q.next.len()
+}
+
+pub fn ecs.EventQueue.is_empty<T>(q: ecs.EventQueue<T>) -> bool {
+	q.curr.is_empty() && q.next.is_empty()
+}
+
+pub fn ecs.EventQueue.get_view<T>(q: ecs.EventQueue<T>, idx: u64) -> Option<view T> {
+	q.curr.get_view(idx)
+}
+
+pub fn ecs.EventQueue.get_cloned<T: std.Clone>(q: ecs.EventQueue<T>, idx: u64) -> Option<T> {
+	q.curr.get_cloned(idx)
+}
+
+/// Moves `next` into `curr` and clears the previous `curr` buffer into `next`, preserving capacity.
+pub fn ecs.EventQueue.swap_buffers<T: std.Storable>(mut q: ecs.EventQueue<T>) {
+	q.curr.clear()
+	std.mem.swap(mut q.curr, mut q.next)
+}
+
+pub fn ecs.EventQueue.clear<T>(mut q: ecs.EventQueue<T>) {
+	q.curr.clear()
+	q.next.clear()
+}

@@ -1,0 +1,65 @@
+namespace render;
+
+// ---------------------------------------------------------------------------
+// Tests for Persistent GpuCache, TransientPool Alias Execution, 3D Surface,
+// and 3-Pass GGX PBR + Directional Shadows + Multi-Light + ACES HDR
+// ---------------------------------------------------------------------------
+
+test "GpuCache, TransientPool alias slots, render_3d_to_surface, and 3-pass PBR run cleanly on Gpu.Sim" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		// 1. Initialize persistent GpuCache once and ensure clean destruction via defer
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		assert(cache.sampler_linear && !cache.sampler_shadow)
+
+		// 2. Plan a 3-pass RenderGraph where 3 logical HDR textures alias into 2 physical slots
+		let rg = render.RenderGraph.new()
+		let t_gbuf = rg.add_texture("gbuf", 256u32, 256u32, .Rgba16Float)
+		let t_lit = rg.add_texture("lit", 256u32, 256u32, .Rgba16Float)
+		let t_bloom = rg.add_texture("bloom", 256u32, 256u32, .Rgba16Float)
+		let _ = rg.add_pass("pass_geom", [], [t_gbuf])
+		let _ = rg.add_pass("pass_light", [t_gbuf], [t_lit])
+		let _ = rg.add_pass("pass_bloom", [t_lit], [t_bloom])
+
+		let plan = try {
+			rg.plan()?
+		} catch {
+			render.GraphError.CycleDetected(_) => { assert(false); return () }
+			render.GraphError.UnknownResource(_) => { assert(false); return () }
+		}
+		assert(plan.pass_order.len() == 3u64)
+		assert(plan.alias_slot_count == 2u32)
+
+		let pool = render.TransientPool.init_from_plan(rg, plan)?
+		defer render.TransientPool.destroy(move pool)
+		assert(pool.slot_count() == 2u32)
+		assert(pool.target_for_resource(t_gbuf).is_some())
+		assert(pool.target_for_resource(t_lit).is_some())
+		assert(pool.target_for_resource(t_bloom).is_some())
+		// t_gbuf (step 0..1) and t_bloom (step 2..2) share alias slot 0!
+		assert(pool.target_for_resource(t_gbuf) == pool.target_for_resource(t_bloom))
+
+		// 3. Verify 3D live swapchain presentation via persistent cache
+		let rw = render.RenderWorld.new()
+		rw.push_cube_3d(spatial.Transform3D { px: 0.0, py: 0.0, pz: 0.0 }, render.Color.rgb(0.9f32, 0.4f32, 0.2f32))
+		render.render_3d_to_surface(cache, rw)?
+
+		// 4. Verify 3-pass GGX PBR + Shadows + Multi-Light + ACES HDR offscreen & surface
+		let scene = render.build_pbr_showcase_scene()
+		assert(scene.lights.len() == 3u64)
+		assert(scene.draws.len() >= 8u64)
+
+		let rgba = render.render_pbr_offscreen(cache, scene, 64u32, 36u32)?
+		assert(rgba.len() == 64u64 * 36u64 * 4u64)
+
+		render.render_pbr_to_surface(cache, scene)?
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+
+	let (draws, submits) = gpu_api.sim_stats(gbox)
+	assert(draws >= 10u64)
+	assert(submits >= 3u64)
+}

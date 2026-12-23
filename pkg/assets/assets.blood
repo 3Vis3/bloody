@@ -1,0 +1,917 @@
+namespace assets;
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct assets.AssetId {
+	pub h0: u64
+	pub h1: u64
+	pub h2: u64
+	pub h3: u64
+}
+
+priv fn load_u64_le_arr(d: [u8; 32], off: u64) -> u64 {
+	d[off].to_u64()
+		| (d[off + 1u64].to_u64() << 8u64)
+		| (d[off + 2u64].to_u64() << 16u64)
+		| (d[off + 3u64].to_u64() << 24u64)
+		| (d[off + 4u64].to_u64() << 32u64)
+		| (d[off + 5u64].to_u64() << 40u64)
+		| (d[off + 6u64].to_u64() << 48u64)
+		| (d[off + 7u64].to_u64() << 56u64)
+}
+
+pub fn assets.AssetId.from_bytes(bytes: [u8]) -> assets.AssetId {
+	let d = std.hash.blake3(bytes)
+	assets.AssetId {
+		h0: load_u64_le_arr(d, 0u64),
+		h1: load_u64_le_arr(d, 8u64),
+		h2: load_u64_le_arr(d, 16u64),
+		h3: load_u64_le_arr(d, 24u64),
+	}
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+	if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn push_u64_hex(mut b: std.bytes.Bytes, v: u64) {
+	for i in 0..8u64 {
+		let byte = ((v >> (i * 8u64)) & 255u64).to_u8()
+		b.push_byte(hex_nibble(byte >> 4u8))
+		b.push_byte(hex_nibble(byte & 15u8))
+	}
+}
+
+pub fn assets.AssetId.hex(id: assets.AssetId) -> str {
+	let b = std.bytes.Bytes.with_capacity(64u64)
+	push_u64_hex(mut b, id.h0)
+	push_u64_hex(mut b, id.h1)
+	push_u64_hex(mut b, id.h2)
+	push_u64_hex(mut b, id.h3)
+	try {
+		b.to_str()?
+	} catch {
+		std.Malformed { .. } => "<invalid-hex>",
+	}
+}
+
+/// Generational typed handle referencing an entry in `AssetStore<T>`.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct assets.Handle<T> {
+	pub index: u32
+	pub gen: u32
+	pub id: assets.AssetId
+}
+
+pub struct assets.AssetStore<T> {
+	pub items: Vec<Option<T>>
+	pub gens: Vec<u32>
+	pub ids: Vec<assets.AssetId>
+	pub by_id: Map<assets.AssetId, u32>
+}
+
+pub fn assets.AssetStore.new<T>() -> assets.AssetStore<T> {
+	assets.AssetStore {
+		items: [],
+		gens: [],
+		ids: [],
+		by_id: Map.new<assets.AssetId, u32>(),
+	}
+}
+
+pub fn assets.AssetStore.insert<T>(mut store: assets.AssetStore<T>, id: assets.AssetId, move asset: T) -> assets.Handle<T> {
+	if store.by_id.lookup(id) is .Some(idx) {
+		let i = idx.to_u64()
+		store.items[i] = .Some(move asset)
+		return assets.Handle<T> { index: idx, gen: store.gens[i], id: id }
+	}
+	let idx = store.items.len().to_u32()
+	store.items.push(.Some(move asset))
+	store.gens.push(1u32)
+	store.ids.push(id)
+	store.by_id.insert(id, idx)
+	assets.Handle<T> { index: idx, gen: 1u32, id: id }
+}
+
+pub fn assets.AssetStore.get_cloned<T: std.Clone>(store: assets.AssetStore<T>, h: assets.Handle<T>) -> Option<T> {
+	let i = h.index.to_u64()
+	if i >= store.items.len() || store.gens[i] != h.gen {
+		return .None
+	}
+	if store.items[i] is .Some(v) {
+		.Some(v.clone())
+	} else {
+		.None
+	}
+}
+
+pub fn assets.AssetStore.remove<T>(mut store: assets.AssetStore<T>, h: assets.Handle<T>) -> bool {
+	let i = h.index.to_u64()
+	if i >= store.items.len() || store.gens[i] != h.gen || store.items[i].is_none() {
+		return false
+	}
+	store.items[i] = .None
+	store.gens[i] = store.gens[i] + 1u32
+	let _ = store.by_id.remove(h.id)
+	true
+}
+
+@derive(std.Eq, std.Show)
+pub enum assets.AssetError {
+	NotFound(str)
+	CycleDetected(str)
+	InvalidFormat(str)
+}
+
+pub service AssetSource {
+	fn load_bytes(path: str) -> Vec<u8> fails { assets.AssetError }
+	fn exists(path: str) -> bool
+}
+
+pub struct assets.MemAssetMap {
+	pub files: Map<str, Vec<u8>>
+}
+
+pub fn assets.mem_assets_new() -> u64 {
+	std.hot.box_new<assets.MemAssetMap>(assets.MemAssetMap { files: Map.new<str, Vec<u8>>() })
+}
+
+pub fn assets.mem_assets_put(box_id: u64, path: str, bytes: [u8]) {
+	let owned: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+	for i in 0..bytes.len() {
+		owned.push(bytes[i])
+	}
+	let _ = std.hot.with_box_mut<assets.MemAssetMap, u64>(box_id) { mut m =>
+		m.files.insert(path.clone(), move owned)
+		m.files.len()
+	}
+}
+
+pub fn assets.mem_assets_drop(box_id: u64) {
+	std.hot.box_drop<assets.MemAssetMap>(box_id)
+}
+
+pub layer AssetSource.Mem(box_id: u64): AssetSource {
+	fn load_bytes(path: str) -> Vec<u8> fails { assets.AssetError } {
+		let found = std.hot.with_box<assets.MemAssetMap, Option<Vec<u8>>>(box_id) { m =>
+			m.files.lookup(path)
+		}
+		match found {
+			.Some(bytes) => bytes,
+			.None => fail assets.AssetError.NotFound(path.clone()),
+		}
+	}
+	fn exists(path: str) -> bool {
+		std.hot.with_box<assets.MemAssetMap, bool>(box_id) { m =>
+			m.files.contains(path)
+		}
+	}
+}
+
+/// Directed acyclic asset dependency graph with topological load planner.
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct assets.AssetEdge {
+	pub asset: u32
+	pub dep: u32
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct assets.AssetGraph {
+	pub nodes: Vec<u32> = []
+	pub edges: Vec<assets.AssetEdge> = []
+	pub names: Vec<str> = []
+}
+
+pub fn assets.AssetGraph.new() -> assets.AssetGraph {
+	assets.AssetGraph { nodes: [], edges: [], names: [] }
+}
+
+pub fn assets.AssetGraph.add_node(mut g: assets.AssetGraph, id: u32) {
+	if !g.nodes.contains(id) {
+		g.nodes.push(id)
+		g.names.push("asset_${id}")
+	}
+}
+
+pub fn assets.AssetGraph.add_named_node(mut g: assets.AssetGraph, name: str) -> u32 {
+	for i in 0..g.names.len() {
+		if g.names[i] == name {
+			return g.nodes[i]
+		}
+	}
+	let id = g.nodes.len().to_u32()
+	g.nodes.push(id)
+	g.names.push(name.clone())
+	id
+}
+
+pub fn assets.AssetGraph.add_named_dep(mut g: assets.AssetGraph, asset_name: str, dep_name: str) -> bool {
+	let a = g.add_named_node(asset_name)
+	let d = g.add_named_node(dep_name)
+	g.add_dep(a, d)
+}
+
+pub fn assets.AssetGraph.name_of(g: assets.AssetGraph, id: u32) -> str {
+	for i in 0..g.nodes.len() {
+		if g.nodes[i] == id && i < g.names.len() {
+			return g.names[i].clone()
+		}
+	}
+	"asset_${id}"
+}
+
+pub fn assets.AssetGraph.load_order_names(g: assets.AssetGraph) -> Vec<str> fails { assets.AssetError } {
+	let order = g.load_order()?
+	let out: Vec<str> = Vec.with_capacity<str>(order.len())
+	for i in 0..order.len() {
+		out.push(g.name_of(order[i]))
+	}
+	out
+}
+
+pub fn assets.AssetGraph.would_cycle(g: assets.AssetGraph, asset: u32, dep: u32) -> bool {
+	if asset == dep {
+		return true
+	}
+	let stack: Vec<u32> = [dep]
+	let visited: Vec<u32> = []
+	while !stack.is_empty() {
+		let cur = stack.pop() catch { std.NotFound { .. } => 0u32 }
+		if cur == asset {
+			return true
+		}
+		if !visited.contains(cur) {
+			visited.push(cur)
+			for i in 0..g.edges.len() {
+				if g.edges[i].asset == cur {
+					stack.push(g.edges[i].dep)
+				}
+			}
+		}
+	}
+	false
+}
+
+pub fn assets.AssetGraph.add_dep(mut g: assets.AssetGraph, asset: u32, dep: u32) -> bool {
+	if g.would_cycle(asset, dep) {
+		return false
+	}
+	g.add_node(asset)
+	g.add_node(dep)
+	let edge = assets.AssetEdge { asset: asset, dep: dep }
+	if !g.edges.contains(edge) {
+		g.edges.push(edge)
+	}
+	true
+}
+
+/// Returns a deterministic dependency-first load order (dependencies appear before dependents).
+pub fn assets.AssetGraph.load_order(g: assets.AssetGraph) -> Vec<u32> fails { assets.AssetError } {
+	let done: Vec<u32> = []
+	let remaining = g.nodes.clone()
+	while !remaining.is_empty() {
+		let progressed = false
+		let i: u64 = 0
+		while i < remaining.len() {
+			let n = remaining[i]
+			let ready = true
+			for e in 0..g.edges.len() {
+				if g.edges[e].asset == n && !done.contains(g.edges[e].dep) {
+					ready = false
+				}
+			}
+			if ready {
+				done.push(n)
+				ecs.vec_swap_remove_drop(mut remaining, i)
+				progressed = true
+			} else {
+				i += 1
+			}
+		}
+		if !progressed {
+			fail assets.AssetError.CycleDetected("asset dependency cycle")
+		}
+	}
+	done
+}
+
+/// Procedural 3D vertex and mesh data shared by games and render passes.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct assets.Vertex3D {
+	pub px: f32
+	pub py: f32
+	pub pz: f32
+	pub nx: f32
+	pub ny: f32
+	pub nz: f32
+	pub u: f32
+	pub v: f32
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct assets.MeshData {
+	pub vertices: Vec<assets.Vertex3D>
+	pub indices: Vec<u32>
+}
+
+pub fn assets.gen_quad_mesh() -> assets.MeshData {
+	assets.MeshData {
+		vertices: [
+			assets.Vertex3D { px: -0.5f32, py: -0.5f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.0f32, v: 1.0f32 },
+			assets.Vertex3D { px:  0.5f32, py: -0.5f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 1.0f32, v: 1.0f32 },
+			assets.Vertex3D { px:  0.5f32, py:  0.5f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 1.0f32, v: 0.0f32 },
+			assets.Vertex3D { px: -0.5f32, py:  0.5f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.0f32, v: 0.0f32 },
+		],
+		indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+	}
+}
+
+priv fn push_face(
+	mut verts: Vec<assets.Vertex3D>,
+	mut inds: Vec<u32>,
+	p0: spatial.Vec3, p1: spatial.Vec3, p2: spatial.Vec3, p3: spatial.Vec3,
+	n: spatial.Vec3,
+) {
+	let base = verts.len().to_u32()
+	verts.push(assets.Vertex3D { px: p0.x, py: p0.y, pz: p0.z, nx: n.x, ny: n.y, nz: n.z, u: 0.0f32, v: 1.0f32 })
+	verts.push(assets.Vertex3D { px: p1.x, py: p1.y, pz: p1.z, nx: n.x, ny: n.y, nz: n.z, u: 1.0f32, v: 1.0f32 })
+	verts.push(assets.Vertex3D { px: p2.x, py: p2.y, pz: p2.z, nx: n.x, ny: n.y, nz: n.z, u: 1.0f32, v: 0.0f32 })
+	verts.push(assets.Vertex3D { px: p3.x, py: p3.y, pz: p3.z, nx: n.x, ny: n.y, nz: n.z, u: 0.0f32, v: 0.0f32 })
+	inds.push(base)
+	inds.push(base + 1u32)
+	inds.push(base + 2u32)
+	inds.push(base)
+	inds.push(base + 2u32)
+	inds.push(base + 3u32)
+}
+
+/// Unit cube `[-0.5, 0.5]^3` with outward flat face normals (24 vertices, 36 indices).
+pub fn assets.gen_cube_mesh() -> assets.MeshData {
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	let h = 0.5f32
+	// +Z front
+	push_face(mut verts, mut inds, spatial.Vec3.new(-h, -h, h), spatial.Vec3.new(h, -h, h), spatial.Vec3.new(h, h, h), spatial.Vec3.new(-h, h, h), spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+	// -Z back
+	push_face(mut verts, mut inds, spatial.Vec3.new(h, -h, -h), spatial.Vec3.new(-h, -h, -h), spatial.Vec3.new(-h, h, -h), spatial.Vec3.new(h, h, -h), spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+	// +X right
+	push_face(mut verts, mut inds, spatial.Vec3.new(h, -h, h), spatial.Vec3.new(h, -h, -h), spatial.Vec3.new(h, h, -h), spatial.Vec3.new(h, h, h), spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+	// -X left
+	push_face(mut verts, mut inds, spatial.Vec3.new(-h, -h, -h), spatial.Vec3.new(-h, -h, h), spatial.Vec3.new(-h, h, h), spatial.Vec3.new(-h, h, -h), spatial.Vec3.new(-1.0f32, 0.0f32, 0.0f32))
+	// +Y top
+	push_face(mut verts, mut inds, spatial.Vec3.new(-h, h, h), spatial.Vec3.new(h, h, h), spatial.Vec3.new(h, h, -h), spatial.Vec3.new(-h, h, -h), spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+	// -Y bottom
+	push_face(mut verts, mut inds, spatial.Vec3.new(-h, -h, -h), spatial.Vec3.new(h, -h, -h), spatial.Vec3.new(h, -h, h), spatial.Vec3.new(-h, -h, h), spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+pub fn assets.gen_checker_rgba8(width: u32, height: u32, tile: u32) -> Vec<u8> {
+	let t = if tile == 0u32 { 1u32 } else { tile }
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	for y in 0..height {
+		for x in 0..width {
+			let odd = (((x / t) + (y / t)) & 1u32) == 1u32
+			let c = if odd { 230u8 } else { 40u8 }
+			out.push(c)
+			out.push(c)
+			out.push(c)
+			out.push(255u8)
+		}
+	}
+	out
+}
+
+/// Smooth UV sphere of radius 0.5 with outward normals and spherical UVs.
+pub fn assets.gen_uv_sphere_mesh(lat_segs: u32, lon_segs: u32) -> assets.MeshData {
+	let stacks = if lat_segs < 4u32 { 4u32 } else { lat_segs }
+	let slices = if lon_segs < 6u32 { 6u32 } else { lon_segs }
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	for iy in 0..=stacks {
+		let v = iy.to_f32() / stacks.to_f32()
+		let phi = v * std.f32.PI
+		let sp = std.f32.sin(phi)
+		let cp = std.f32.cos(phi)
+		for ix in 0..=slices {
+			let u = ix.to_f32() / slices.to_f32()
+			let theta = u * std.f32.TAU
+			let nx = sp * std.f32.cos(theta)
+			let ny = cp
+			let nz = sp * std.f32.sin(theta)
+			verts.push(assets.Vertex3D {
+				px: nx * 0.5f32, py: ny * 0.5f32, pz: nz * 0.5f32,
+				nx: nx, ny: ny, nz: nz,
+				u: u, v: v,
+			})
+		}
+	}
+	let stride = slices + 1u32
+	for iy in 0..stacks {
+		for ix in 0..slices {
+			let a = iy * stride + ix
+			let b = (iy + 1u32) * stride + ix
+			let c = (iy + 1u32) * stride + ix + 1u32
+			let d = iy * stride + ix + 1u32
+			inds.push(a); inds.push(d); inds.push(b)
+			inds.push(d); inds.push(c); inds.push(b)
+		}
+	}
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+/// Capped cylinder of radius 0.5 and height 1.0 along Y with smooth side normals.
+pub fn assets.gen_cylinder_mesh(segs: u32) -> assets.MeshData {
+	let n = if segs < 6u32 { 6u32 } else { segs }
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	// Side ring
+	for i in 0..=n {
+		let u = i.to_f32() / n.to_f32()
+		let ang = u * std.f32.TAU
+		let nx = std.f32.cos(ang)
+		let nz = std.f32.sin(ang)
+		verts.push(assets.Vertex3D { px: nx * 0.5f32, py: -0.5f32, pz: nz * 0.5f32, nx: nx, ny: 0.0f32, nz: nz, u: u, v: 1.0f32 })
+		verts.push(assets.Vertex3D { px: nx * 0.5f32, py:  0.5f32, pz: nz * 0.5f32, nx: nx, ny: 0.0f32, nz: nz, u: u, v: 0.0f32 })
+	}
+	for i in 0..n {
+		let b = i * 2u32
+		inds.push(b); inds.push(b + 1u32); inds.push(b + 2u32)
+		inds.push(b + 1u32); inds.push(b + 3u32); inds.push(b + 2u32)
+	}
+	// Top cap
+	let top_center = verts.len().to_u32()
+	verts.push(assets.Vertex3D { px: 0.0f32, py: 0.5f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.5f32, v: 0.5f32 })
+	let top_ring = verts.len().to_u32()
+	for i in 0..=n {
+		let ang = (i.to_f32() / n.to_f32()) * std.f32.TAU
+		let cx = std.f32.cos(ang)
+		let cz = std.f32.sin(ang)
+		verts.push(assets.Vertex3D { px: cx * 0.5f32, py: 0.5f32, pz: cz * 0.5f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.5f32 + cx * 0.5f32, v: 0.5f32 + cz * 0.5f32 })
+	}
+	for i in 0..n {
+		inds.push(top_center); inds.push(top_ring + i + 1u32); inds.push(top_ring + i)
+	}
+	// Bottom cap
+	let bot_center = verts.len().to_u32()
+	verts.push(assets.Vertex3D { px: 0.0f32, py: -0.5f32, pz: 0.0f32, nx: 0.0f32, ny: -1.0f32, nz: 0.0f32, u: 0.5f32, v: 0.5f32 })
+	let bot_ring = verts.len().to_u32()
+	for i in 0..=n {
+		let ang = (i.to_f32() / n.to_f32()) * std.f32.TAU
+		let cx = std.f32.cos(ang)
+		let cz = std.f32.sin(ang)
+		verts.push(assets.Vertex3D { px: cx * 0.5f32, py: -0.5f32, pz: cz * 0.5f32, nx: 0.0f32, ny: -1.0f32, nz: 0.0f32, u: 0.5f32 + cx * 0.5f32, v: 0.5f32 + cz * 0.5f32 })
+	}
+	for i in 0..n {
+		inds.push(bot_center); inds.push(bot_ring + i); inds.push(bot_ring + i + 1u32)
+	}
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+/// Pointed cone (or pyramid when `segs == 4`) of base radius 0.5 and height 1.0.
+pub fn assets.gen_cone_mesh(segs: u32) -> assets.MeshData {
+	let n = if segs < 3u32 { 3u32 } else { segs }
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	let slope_ny = 0.4472136f32
+	let slope_r = 0.8944272f32
+	for i in 0..n {
+		let a0 = (i.to_f32() / n.to_f32()) * std.f32.TAU
+		let a1 = ((i + 1u32).to_f32() / n.to_f32()) * std.f32.TAU
+		let amid = (a0 + a1) * 0.5f32
+		let base = verts.len().to_u32()
+		let c0 = std.f32.cos(a0); let s0 = std.f32.sin(a0)
+		let c1 = std.f32.cos(a1); let s1 = std.f32.sin(a1)
+		let cm = std.f32.cos(amid); let sm = std.f32.sin(amid)
+		verts.push(assets.Vertex3D { px: c0 * 0.5f32, py: -0.5f32, pz: s0 * 0.5f32, nx: c0 * slope_r, ny: slope_ny, nz: s0 * slope_r, u: i.to_f32() / n.to_f32(), v: 1.0f32 })
+		verts.push(assets.Vertex3D { px: 0.0f32, py: 0.5f32, pz: 0.0f32, nx: cm * slope_r, ny: slope_ny, nz: sm * slope_r, u: (i.to_f32() + 0.5f32) / n.to_f32(), v: 0.0f32 })
+		verts.push(assets.Vertex3D { px: c1 * 0.5f32, py: -0.5f32, pz: s1 * 0.5f32, nx: c1 * slope_r, ny: slope_ny, nz: s1 * slope_r, u: (i + 1u32).to_f32() / n.to_f32(), v: 1.0f32 })
+		inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+	}
+	let bot_c = verts.len().to_u32()
+	verts.push(assets.Vertex3D { px: 0.0f32, py: -0.5f32, pz: 0.0f32, nx: 0.0f32, ny: -1.0f32, nz: 0.0f32, u: 0.5f32, v: 0.5f32 })
+	let bot_r = verts.len().to_u32()
+	for i in 0..=n {
+		let a = (i.to_f32() / n.to_f32()) * std.f32.TAU
+		verts.push(assets.Vertex3D { px: std.f32.cos(a) * 0.5f32, py: -0.5f32, pz: std.f32.sin(a) * 0.5f32, nx: 0.0f32, ny: -1.0f32, nz: 0.0f32, u: 0.5f32, v: 0.5f32 })
+	}
+	for i in 0..n {
+		inds.push(bot_c); inds.push(bot_r + i); inds.push(bot_r + i + 1u32)
+	}
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+/// Smooth torus lying in the XZ plane with major radius `major_r` and tube radius `minor_r`.
+pub fn assets.gen_torus_mesh(major_segs: u32, minor_segs: u32, major_r: f32, minor_r: f32) -> assets.MeshData {
+	let maj = if major_segs < 8u32 { 8u32 } else { major_segs }
+	let min = if minor_segs < 6u32 { 6u32 } else { minor_segs }
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	for i in 0..=maj {
+		let u = i.to_f32() / maj.to_f32()
+		let theta = u * std.f32.TAU
+		let ct = std.f32.cos(theta)
+		let st = std.f32.sin(theta)
+		for j in 0..=min {
+			let v = j.to_f32() / min.to_f32()
+			let phi = v * std.f32.TAU
+			let cp = std.f32.cos(phi)
+			let sp = std.f32.sin(phi)
+			let r = major_r + minor_r * cp
+			verts.push(assets.Vertex3D {
+				px: r * ct,
+				py: minor_r * sp,
+				pz: r * st,
+				nx: cp * ct,
+				ny: sp,
+				nz: cp * st,
+				u: u * 4.0f32,
+				v: v,
+			})
+		}
+	}
+	let stride = min + 1u32
+	for i in 0..maj {
+		for j in 0..min {
+			let a = i * stride + j
+			let b = (i + 1u32) * stride + j
+			let c = (i + 1u32) * stride + j + 1u32
+			let d = i * stride + j + 1u32
+			inds.push(a); inds.push(b); inds.push(d)
+			inds.push(b); inds.push(c); inds.push(d)
+		}
+	}
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+/// Procedural heightmap terrain grid in XZ with smooth analytical normals and tiled UVs.
+pub fn assets.gen_terrain_mesh(cols: u32, rows: u32, width: f32, depth: f32, amp: f32) -> assets.MeshData {
+	let nx = if cols < 2u32 { 2u32 } else { cols }
+	let nz = if rows < 2u32 { 2u32 } else { rows }
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	let freq = 0.45f32
+	for iz in 0..=nz {
+		let v = iz.to_f32() / nz.to_f32()
+		let z = (v - 0.5f32) * depth
+		for ix in 0..=nx {
+			let u = ix.to_f32() / nx.to_f32()
+			let x = (u - 0.5f32) * width
+			let h = (std.f32.sin(x * freq) * std.f32.cos(z * freq) + 0.4f32 * std.f32.sin((x + z) * freq * 0.7f32)) * amp
+			let dh_dx = (std.f32.cos(x * freq) * freq * std.f32.cos(z * freq) + 0.28f32 * freq * std.f32.cos((x + z) * freq * 0.7f32)) * amp
+			let dh_dz = (-std.f32.sin(x * freq) * std.f32.sin(z * freq) * freq + 0.28f32 * freq * std.f32.cos((x + z) * freq * 0.7f32)) * amp
+			let n = spatial.Vec3.new(-dh_dx, 1.0f32, -dh_dz).normalize()
+			verts.push(assets.Vertex3D { px: x, py: h, pz: z, nx: n.x, ny: n.y, nz: n.z, u: u * 4.0f32, v: v * 4.0f32 })
+		}
+	}
+	let stride = nx + 1u32
+	for iz in 0..nz {
+		for ix in 0..nx {
+			let a = iz * stride + ix
+			let b = (iz + 1u32) * stride + ix
+			let c = (iz + 1u32) * stride + ix + 1u32
+			let d = iz * stride + ix + 1u32
+			inds.push(a); inds.push(b); inds.push(d)
+			inds.push(b); inds.push(c); inds.push(d)
+		}
+	}
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+/// Owned procedural RGBA8 texture payload ready for `Gpu.write_texture_rgba8`.
+@derive(std.Eq, std.Show)
+pub struct assets.TextureData {
+	pub width: u32
+	pub height: u32
+	pub rgba: Vec<u8>
+}
+
+pub fn assets.gen_white_texture() -> assets.TextureData {
+	let rgba: Vec<u8> = Vec.with_capacity<u8>(64u64)
+	for _ in 0..64 { rgba.push(255u8) }
+	assets.TextureData { width: 4u32, height: 4u32, rgba: rgba }
+}
+
+pub fn assets.gen_checker_texture(width: u32, height: u32, tile: u32) -> assets.TextureData {
+	assets.TextureData { width: width, height: height, rgba: assets.gen_checker_rgba8(width, height, tile) }
+}
+
+pub fn assets.gen_brick_texture(width: u32, height: u32) -> assets.TextureData {
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	let bw = if width >= 16u32 { width / 4u32 } else { 4u32 }
+	let bh = if height >= 16u32 { height / 8u32 } else { 2u32 }
+	for y in 0..height {
+		let row = y / bh
+		let local_y = y % bh
+		let shift = if (row & 1u32) == 1u32 { bw / 2u32 } else { 0u32 }
+		for x in 0..width {
+			let local_x = (x + shift) % bw
+			let mortar = local_y == 0u32 || local_x == 0u32
+			if mortar {
+				out.push(195u8); out.push(188u8); out.push(178u8); out.push(255u8)
+			} else {
+				let shade = (((row * 17u32 + ((x + shift) / bw) * 31u32) % 35u32)).to_u8()
+				out.push(168u8 + shade); out.push(78u8 + (shade / 2u8)); out.push(56u8 + (shade / 3u8)); out.push(255u8)
+			}
+		}
+	}
+	assets.TextureData { width: width, height: height, rgba: out }
+}
+
+pub fn assets.gen_neon_grid_texture(width: u32, height: u32) -> assets.TextureData {
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	let cell = if width >= 16u32 { width / 4u32 } else { 4u32 }
+	for y in 0..height {
+		let ly = y % cell
+		for x in 0..width {
+			let lx = x % cell
+			let edge = lx <= 1u32 || ly <= 1u32
+			if edge {
+				out.push(60u8); out.push(225u8); out.push(250u8); out.push(255u8)
+			} else {
+				out.push(22u8); out.push(32u8); out.push(54u8); out.push(255u8)
+			}
+		}
+	}
+	assets.TextureData { width: width, height: height, rgba: out }
+}
+
+pub fn assets.gen_planet_bands_texture(width: u32, height: u32) -> assets.TextureData {
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	for y in 0..height {
+		let v = y.to_f32() / height.to_f32()
+		let band = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 6.0f32)
+		for x in 0..width {
+			let u = x.to_f32() / width.to_f32()
+			let swirl = 0.5f32 + 0.5f32 * std.f32.sin((u * 4.0f32 + v * 10.0f32) * std.f32.PI)
+			let r = (135.0f32 + 100.0f32 * band + 18.0f32 * swirl).to_u8()
+			let g = (95.0f32 + 85.0f32 * (1.0f32 - band * 0.6f32) + 25.0f32 * swirl).to_u8()
+			let b = (70.0f32 + 90.0f32 * swirl).to_u8()
+			out.push(r); out.push(g); out.push(b); out.push(255u8)
+		}
+	}
+	assets.TextureData { width: width, height: height, rgba: out }
+}
+
+/// Smooth tintable radial glow matching `src/draw.ts` (`0->0.87`, `0.32->0.45`, `1->0.0`, pure white RGB).
+pub fn assets.gen_radial_glow_texture(width: u32, height: u32) -> assets.TextureData {
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	for y in 0..height {
+		let dy = ((y.to_f32() + 0.5f32) / height.to_f32()) * 2.0f32 - 1.0f32
+		for x in 0..width {
+			let dx = ((x.to_f32() + 0.5f32) / width.to_f32()) * 2.0f32 - 1.0f32
+			let d = std.f32.sqrt(dx * dx + dy * dy)
+			let a_f = if d >= 1.0f32 {
+				0.0f32
+			} else if d <= 0.32f32 {
+				let t = d / 0.32f32
+				0.87f32 * (1.0f32 - t) + 0.45f32 * t
+			} else {
+				let t = (d - 0.32f32) / 0.68f32
+				let s = 1.0f32 - t
+				0.45f32 * s * s
+			}
+			let alpha = (std.f32.clamp(a_f, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+			out.push(255u8); out.push(255u8); out.push(255u8); out.push(alpha)
+		}
+	}
+	assets.TextureData { width: width, height: height, rgba: out }
+}
+
+priv fn pack(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64) -> u64 {
+	r0 | (r1 << 5u64) | (r2 << 10u64) | (r3 << 15u64) | (r4 << 20u64) | (r5 << 25u64) | (r6 << 30u64)
+}
+
+/// Returns 7 rows of 5-bit pixel masks packed into a `u64` (row `r` in bits `r*5 .. r*5+4`, MSB = left pixel).
+priv fn font_glyph_bits(ch_in: u8) -> u64 {
+	let ch = if ch_in >= 97u8 && ch_in <= 122u8 { ch_in - 32u8 } else { ch_in }
+	match ch {
+		33u8 => pack(4, 4, 4, 4, 4, 0, 4),       // !
+		34u8 => pack(10, 10, 0, 0, 0, 0, 0),     // "
+		35u8 => pack(10, 31, 10, 10, 31, 10, 0), // #
+		36u8 => pack(4, 15, 20, 14, 5, 30, 4),   // $
+		37u8 => pack(25, 26, 4, 4, 11, 19, 0),   // %
+		38u8 => pack(12, 18, 20, 8, 21, 18, 13), // &
+		39u8 => pack(4, 4, 8, 0, 0, 0, 0),       // '
+		40u8 => pack(2, 4, 8, 8, 8, 4, 2),       // (
+		41u8 => pack(8, 4, 2, 2, 2, 4, 8),       // )
+		42u8 => pack(0, 4, 21, 14, 21, 4, 0),    // *
+		43u8 => pack(0, 4, 4, 31, 4, 4, 0),      // +
+		44u8 => pack(0, 0, 0, 0, 4, 4, 8),       // ,
+		45u8 => pack(0, 0, 0, 31, 0, 0, 0),      // -
+		46u8 => pack(0, 0, 0, 0, 0, 12, 12),     // .
+		47u8 => pack(1, 2, 2, 4, 8, 8, 16),      // /
+		48u8 => pack(14, 17, 19, 21, 25, 17, 14),// 0
+		49u8 => pack(4, 12, 4, 4, 4, 4, 14),     // 1
+		50u8 => pack(14, 17, 1, 6, 8, 16, 31),   // 2
+		51u8 => pack(30, 1, 1, 14, 1, 1, 30),    // 3
+		52u8 => pack(2, 6, 10, 18, 31, 2, 2),    // 4
+		53u8 => pack(31, 16, 30, 1, 1, 17, 14),  // 5
+		54u8 => pack(14, 16, 30, 17, 17, 17, 14),// 6
+		55u8 => pack(31, 1, 2, 4, 8, 8, 8),      // 7
+		56u8 => pack(14, 17, 17, 14, 17, 17, 14),// 8
+		57u8 => pack(14, 17, 17, 15, 1, 2, 12),  // 9
+		58u8 => pack(0, 12, 12, 0, 12, 12, 0),   // :
+		59u8 => pack(0, 4, 4, 0, 4, 4, 8),       // ;
+		60u8 => pack(2, 4, 8, 16, 8, 4, 2),      // <
+		61u8 => pack(0, 0, 31, 0, 31, 0, 0),     // =
+		62u8 => pack(8, 4, 2, 1, 2, 4, 8),       // >
+		63u8 => pack(14, 17, 1, 6, 4, 0, 4),     // ?
+		64u8 => pack(14, 17, 23, 21, 23, 16, 14),// @
+		65u8 => pack(14, 17, 17, 31, 17, 17, 17),// A
+		66u8 => pack(30, 17, 17, 30, 17, 17, 30),// B
+		67u8 => pack(14, 17, 16, 16, 16, 17, 14),// C
+		68u8 => pack(30, 17, 17, 17, 17, 17, 30),// D
+		69u8 => pack(31, 16, 16, 30, 16, 16, 31),// E
+		70u8 => pack(31, 16, 16, 30, 16, 16, 16),// F
+		71u8 => pack(14, 17, 16, 23, 17, 17, 15),// G
+		72u8 => pack(17, 17, 17, 31, 17, 17, 17),// H
+		73u8 => pack(14, 4, 4, 4, 4, 4, 14),     // I
+		74u8 => pack(7, 2, 2, 2, 18, 18, 12),    // J
+		75u8 => pack(17, 18, 20, 24, 20, 18, 17),// K
+		76u8 => pack(16, 16, 16, 16, 16, 16, 31),// L
+		77u8 => pack(17, 27, 21, 21, 17, 17, 17),// M
+		78u8 => pack(17, 25, 21, 19, 17, 17, 17),// N
+		79u8 => pack(14, 17, 17, 17, 17, 17, 14),// O
+		80u8 => pack(30, 17, 17, 30, 16, 16, 16),// P
+		81u8 => pack(14, 17, 17, 17, 21, 18, 13),// Q
+		82u8 => pack(30, 17, 17, 30, 20, 18, 17),// R
+		83u8 => pack(15, 16, 16, 14, 1, 1, 30),  // S
+		84u8 => pack(31, 4, 4, 4, 4, 4, 4),      // T
+		85u8 => pack(17, 17, 17, 17, 17, 17, 14),// U
+		86u8 => pack(17, 17, 17, 17, 17, 10, 4), // V
+		87u8 => pack(17, 17, 17, 21, 21, 27, 17),// W
+		88u8 => pack(17, 17, 10, 4, 10, 17, 17), // X
+		89u8 => pack(17, 17, 10, 4, 4, 4, 4),    // Y
+		90u8 => pack(31, 1, 2, 4, 8, 16, 31),    // Z
+		91u8 => pack(14, 8, 8, 8, 8, 8, 14),     // [
+		92u8 => pack(16, 8, 8, 4, 2, 2, 1),      // backslash
+		93u8 => pack(14, 2, 2, 2, 2, 2, 14),     // ]
+		94u8 => pack(4, 10, 17, 0, 0, 0, 0),     // ^
+		95u8 => pack(0, 0, 0, 0, 0, 0, 31),      // _
+		123u8 => pack(6, 8, 8, 16, 8, 8, 6),     // {
+		124u8 => pack(4, 4, 4, 4, 4, 4, 4),      // |
+		125u8 => pack(12, 2, 2, 1, 2, 2, 12),    // }
+		_ => 0u64,
+	}
+}
+
+/// Procedural 256x96 RGBA8 bold + dark-outlined bitmap font atlas (16x6 grid of 16x16 cells, ASCII 32..127).
+/// Each 5x7 foreground pixel stamps a bold 2x2 white block surrounded by a crisp 1px dark outline (`#090a15`)
+/// so small HUD text and floating combat numbers stay sharp and readable at any resolution.
+pub fn assets.gen_font_atlas_texture() -> assets.TextureData {
+	let w = 256u32
+	let h = 96u32
+	let out: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+	for _ in 0..(w.to_u64() * h.to_u64() * 4u64) {
+		out.push(0u8)
+	}
+	for code in 32u32..128u32 {
+		let idx = code - 32u32
+		let cell_x = (idx % 16u32) * 16u32
+		let cell_y = (idx / 16u32) * 16u32
+		let bits = font_glyph_bits(code.to_u8())
+		// Pass 1: 1px dark outline (`#090a15`) around every 2x2 foreground block
+		for row in 0u32..7u32 {
+			let mask = (bits >> (row.to_u64() * 5u64)) & 31u64
+			for col in 0u32..5u32 {
+				if ((mask >> (4u32 - col).to_u64()) & 1u64) != 0u64 {
+					let bx = cell_x + 3u32 + col * 2u32
+					let by = cell_y + 1u32 + row * 2u32
+					for oy in 0u32..4u32 {
+						for ox in 0u32..4u32 {
+							let px = bx + ox - 1u32
+							let py = by + oy - 1u32
+							if px >= cell_x && px < cell_x + 16u32 && py >= cell_y && py < cell_y + 16u32 {
+								let off = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+								out[off] = 9u8
+								out[off + 1u64] = 10u8
+								out[off + 2u64] = 21u8
+								out[off + 3u64] = 235u8
+							}
+						}
+					}
+				}
+			}
+		}
+		// Pass 2: Crisp bold 2x2 white glyph core
+		for row in 0u32..7u32 {
+			let mask = (bits >> (row.to_u64() * 5u64)) & 31u64
+			for col in 0u32..5u32 {
+				if ((mask >> (4u32 - col).to_u64()) & 1u64) != 0u64 {
+					let bx = cell_x + 3u32 + col * 2u32
+					let by = cell_y + 1u32 + row * 2u32
+					for oy in 0u32..2u32 {
+						for ox in 0u32..2u32 {
+							let off = ((by + oy).to_u64() * w.to_u64() + (bx + ox).to_u64()) * 4u64
+							out[off] = 255u8
+							out[off + 1u64] = 255u8
+							out[off + 2u64] = 255u8
+							out[off + 3u64] = 255u8
+						}
+					}
+				}
+			}
+		}
+	}
+	assets.TextureData { width: w, height: h, rgba: out }
+}
+
+/// Data-first text scene envelope serialized over any `W: ecs.Reflect`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct assets.SceneFile {
+	pub version: u32 = 1u32
+	pub name: str
+	pub world_snapshot_json: str
+}
+
+pub fn assets.save_scene_json<W: ecs.Reflect>(name: str, w: W) -> str {
+	std.json.encode(assets.SceneFile {
+		version: 1u32,
+		name: name.clone(),
+		world_snapshot_json: ecs.Reflect.snapshot_json(w),
+	})
+}
+
+pub fn assets.load_scene_json<W: ecs.Reflect>(mut w: W, scene_json: str, tick: u64) -> bool {
+	let scene = try {
+		std.json.decode<assets.SceneFile>(scene_json)?
+	} catch {
+		std.json.Bad { .. } => return false,
+	}
+	ecs.Reflect.restore_json(mut w, scene.world_snapshot_json, tick)
+}
+
+// ---- verify.spec proof for AssetGraph acyclicity ----
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum GraphAct {
+	AddDep(u32, u32)
+}
+
+priv struct GraphModel {
+	pub n: u32
+}
+
+impl verify.Model<assets.AssetGraph, GraphAct> for GraphModel {
+	fn init(_m: GraphModel, mut out: Vec<assets.AssetGraph>) {
+		out.push(assets.AssetGraph.new())
+	}
+	fn actions(m: GraphModel, _s: assets.AssetGraph, mut out: Vec<GraphAct>) {
+		for a in 0..m.n {
+			for b in 0..m.n {
+				out.push(GraphAct.AddDep(a, b))
+			}
+		}
+	}
+	fn step(_m: GraphModel, s: assets.AssetGraph, a: GraphAct) -> Option<assets.AssetGraph> {
+		let next = s.clone()
+		match a {
+			GraphAct.AddDep(u, v) => {
+				if next.add_dep(u, v) { .Some(next) } else { .None }
+			}
+		}
+	}
+	fn check(_m: GraphModel, s: assets.AssetGraph, mut broken: Vec<verify.FailureId>) {
+		let ok = try {
+			let order = s.load_order()?
+			order.len() == s.nodes.len()
+		} catch {
+			assets.AssetError.CycleDetected(_) => false,
+			assets.AssetError.NotFound(_) => false,
+			assets.AssetError.InvalidFormat(_) => false,
+		}
+		if !ok {
+			broken.push(verify.FailureId.invariant("asset_graph", verify.FailureKind.Custom("load_order_failed")))
+		}
+	}
+}
+
+test "content-hashed asset store, mem source, procedural meshes, and verify.spec DAG" {
+	let id1 = assets.AssetId.from_bytes("mesh:cube")
+	let id2 = assets.AssetId.from_bytes("mesh:cube")
+	assert(id1 == id2)
+	assert(id1.hex().len() == 64u64)
+
+	let store = assets.AssetStore.new<assets.MeshData>()
+	let cube = assets.gen_cube_mesh()
+	assert(cube.vertices.len() == 24u64 && cube.indices.len() == 36u64)
+	let h = store.insert(id1, move cube)
+	assert(store.get_cloned(h).is_some())
+	assert(store.remove(h))
+	assert(store.get_cloned(h).is_none())
+
+	let mbox = assets.mem_assets_new()
+	assets.mem_assets_put(mbox, "scenes/main.json", "{}")
+	provide { assets.AssetSource.Mem(mbox) } {
+		assert(assets.AssetSource.exists("scenes/main.json"))
+		let data = assets.AssetSource.load_bytes("scenes/main.json")?
+		assert(data.len() == 2u64)
+	}
+	assets.mem_assets_drop(mbox)
+
+	let _ = verify.spec<GraphModel, assets.AssetGraph, GraphAct>(GraphModel { n: 3u32 }).explore(verify.ExploreOptions {
+		name: "asset_graph_dag",
+		max_states: .Some(5000u64),
+		max_depth: .None,
+		deadlock: false,
+	})
+}

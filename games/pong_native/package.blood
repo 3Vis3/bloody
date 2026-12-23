@@ -1,0 +1,20 @@
+Package {
+	name: "pong_native"
+	entry: "pong_native.main"
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "input" }
+		Dep { name: "audio_api" }
+		Dep { name: "gpu_api" }
+		Dep { name: "gpu_native", allow_ffi: true }
+		Dep { name: "render" }
+		Dep { name: "agent" }
+		Dep { name: "agent_native", caps: [.Stdio] }
+		Dep { name: "editor" }
+		Dep { name: "pong_sim" }
+	]
+	ffi: Ffi {
+		symbols: ["bgn_*"]
+	}
+}

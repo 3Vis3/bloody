@@ -1,0 +1,996 @@
+namespace nav;
+
+/// Shared portal edge connecting a `NavPoly` to an adjacent polygon in the XZ plane.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct nav.Portal {
+	pub neighbor: u64
+	pub ax: f32
+	pub az: f32
+	pub bx: f32
+	pub bz: f32
+}
+
+/// Convex navigation polygon in the XZ plane with elevation `y`, centroid, neighbor portals, area cost, and flags.
+pub struct nav.NavPoly {
+	pub verts: Vec<spatial.Vec2>
+	pub elevation: f32
+	pub centroid: spatial.Vec2
+	pub portals: Vec<nav.Portal>
+	pub area_cost: f32
+	pub flags: u32
+}
+
+/// Off-mesh link connecting two polygons directly (e.g., jumps, ladders, bridges, or teleports).
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct nav.NavOffMeshLink {
+	pub start_poly: u64
+	pub end_poly: u64
+	pub start_x: f32
+	pub start_z: f32
+	pub end_x: f32
+	pub end_z: f32
+	pub cost: f32
+	pub bidirectional: bool
+	pub flags: u32
+}
+
+/// Polygon-based 3D/XZ navigation mesh with portal adjacency and off-mesh links.
+pub struct nav.NavMesh {
+	pub polys: Vec<nav.NavPoly>
+	pub links: Vec<nav.NavOffMeshLink>
+}
+
+pub fn nav.NavMesh.new() -> nav.NavMesh {
+	nav.NavMesh { polys: [], links: [] }
+}
+
+pub fn nav.NavMesh.add_poly(mut mesh: nav.NavMesh, move poly: nav.NavPoly) -> u64 {
+	let id = mesh.polys.len()
+	mesh.polys.push(move poly)
+	id
+}
+
+pub fn nav.NavMesh.add_off_mesh_link(mut mesh: nav.NavMesh, link: nav.NavOffMeshLink) {
+	mesh.links.push(link)
+}
+
+/// Bakes a deterministic navigation mesh directly from a 2D occupancy grid (`blocked[row * cols + col]`).
+pub fn nav.NavMesh.from_grid(cols: u64, rows: u64, cell_size: f32, blocked: [bool]) -> nav.NavMesh {
+	let cs = if cell_size > 0.001f32 { cell_size } else { 1.0f32 }
+	let total = cols * rows
+	let cell_to_poly: Vec<i64> = Vec.with_capacity<i64>(total)
+	let polys: Vec<nav.NavPoly> = []
+
+	for r in 0..rows {
+		for c in 0..cols {
+			let idx = r * cols + c
+			let is_blocked = if idx < blocked.len() { blocked[idx] } else { false }
+			if is_blocked {
+				cell_to_poly.push(-1i64)
+			} else {
+				let pid = polys.len()
+				cell_to_poly.push(pid.to_i64())
+				let x0 = c.to_f32() * cs
+				let z0 = r.to_f32() * cs
+				let x1 = x0 + cs
+				let z1 = z0 + cs
+				let verts: Vec<spatial.Vec2> = [
+					spatial.Vec2.new(x0, z0),
+					spatial.Vec2.new(x1, z0),
+					spatial.Vec2.new(x1, z1),
+					spatial.Vec2.new(x0, z1),
+				]
+				let centroid = spatial.Vec2.new(x0 + 0.5f32 * cs, z0 + 0.5f32 * cs)
+				polys.push(nav.NavPoly {
+					verts: move verts,
+					elevation: 0.0f32,
+					centroid: centroid,
+					portals: [],
+					area_cost: 1.0f32,
+					flags: 1u32,
+				})
+			}
+		}
+	}
+
+	// Connect 4-connected neighbor cells with exact shared portal edges.
+	for r in 0..rows {
+		for c in 0..cols {
+			let pid_i = cell_to_poly[r * cols + c]
+			if pid_i >= 0i64 {
+				let pid = pid_i.to_u64()
+				let x0 = c.to_f32() * cs
+				let z0 = r.to_f32() * cs
+				let x1 = x0 + cs
+				let z1 = z0 + cs
+
+				// +X neighbor
+				if c + 1u64 < cols {
+					let nid = cell_to_poly[r * cols + (c + 1u64)]
+					if nid >= 0i64 {
+						polys[pid].portals.push(nav.Portal {
+							neighbor: nid.to_u64(),
+							ax: x1, az: z1,
+							bx: x1, bz: z0,
+						})
+					}
+				}
+				// -X neighbor
+				if c > 0u64 {
+					let nid = cell_to_poly[r * cols + (c - 1u64)]
+					if nid >= 0i64 {
+						polys[pid].portals.push(nav.Portal {
+							neighbor: nid.to_u64(),
+							ax: x0, az: z0,
+							bx: x0, bz: z1,
+						})
+					}
+				}
+				// +Z neighbor
+				if r + 1u64 < rows {
+					let nid = cell_to_poly[(r + 1u64) * cols + c]
+					if nid >= 0i64 {
+						polys[pid].portals.push(nav.Portal {
+							neighbor: nid.to_u64(),
+							ax: x0, az: z1,
+							bx: x1, bz: z1,
+						})
+					}
+				}
+				// -Z neighbor
+				if r > 0u64 {
+					let nid = cell_to_poly[(r - 1u64) * cols + c]
+					if nid >= 0i64 {
+						polys[pid].portals.push(nav.Portal {
+							neighbor: nid.to_u64(),
+							ax: x1, az: z0,
+							bx: x0, bz: z0,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	nav.NavMesh { polys: move polys, links: [] }
+}
+
+priv fn tri_area2(a: spatial.Vec2, b: spatial.Vec2, c: spatial.Vec2) -> f32 {
+	(b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn vec2_dist(a: spatial.Vec2, b: spatial.Vec2) -> f32 {
+	let dx = b.x - a.x
+	let dy = b.y - a.y
+	std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn vec2_near_eq(a: spatial.Vec2, b: spatial.Vec2) -> bool {
+	let dx = a.x - b.x
+	let dy = a.y - b.y
+	dx * dx + dy * dy <= 1e-8f32
+}
+
+priv fn point_in_convex_poly(p: spatial.Vec2, verts: [spatial.Vec2]) -> bool {
+	let n = verts.len()
+	if n < 3u64 {
+		return false
+	}
+	let has_pos = false
+	let has_neg = false
+	for i in 0..n {
+		let a = verts[i]
+		let b = verts[(i + 1u64) % n]
+		let cross = tri_area2(a, b, p)
+		if cross > 1e-5f32 {
+			has_pos = true
+		} else if cross < -1e-5f32 {
+			has_neg = true
+		}
+		if has_pos && has_neg {
+			return false
+		}
+	}
+	true
+}
+
+/// Finds the polygon index containing `(x, z)`, falling back to the nearest polygon centroid.
+pub fn nav.NavMesh.find_poly(mesh: nav.NavMesh, x: f32, z: f32) -> Option<u64> {
+	let n = mesh.polys.len()
+	if n == 0u64 {
+		return .None
+	}
+	let p = spatial.Vec2.new(x, z)
+	for i in 0..n {
+		if point_in_convex_poly(p, mesh.polys[i].verts.view_of()) {
+			return .Some(i)
+		}
+	}
+	let best_idx: u64 = 0u64
+	let best_d2 = std.f32.INFINITY
+	for i in 0..n {
+		let c = mesh.polys[i].centroid
+		let dx = c.x - x
+		let dz = c.y - z
+		let d2 = dx * dx + dz * dz
+		if d2 < best_d2 {
+			best_d2 = d2
+			best_idx = i
+		}
+	}
+	.Some(best_idx)
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+priv struct FunnelPortal {
+	pub left: spatial.Vec2
+	pub right: spatial.Vec2
+}
+
+priv fn find_shared_portal(mesh: nav.NavMesh, from_poly: u64, to_poly: u64) -> Option<FunnelPortal> {
+	let p_from = mesh.polys[from_poly]
+	for i in 0..p_from.portals.len() {
+		let pt = p_from.portals[i]
+		if pt.neighbor == to_poly {
+			let a = spatial.Vec2.new(pt.ax, pt.az)
+			let b = spatial.Vec2.new(pt.bx, pt.bz)
+			// Orient portal so `left` is left of `from_centroid -> right`, i.e., tri_area2(from_centroid, right, left) >= 0.
+			if tri_area2(p_from.centroid, a, b) <= 0.0f32 {
+				return .Some(FunnelPortal { left: a, right: b })
+			} else {
+				return .Some(FunnelPortal { left: b, right: a })
+			}
+		}
+	}
+	.None
+}
+
+priv fn push_unique_point(mut out: Vec<spatial.Vec2>, p: spatial.Vec2) {
+	if out.is_empty() {
+		out.push(p)
+		return ()
+	}
+	let n = out.len()
+	if vec2_near_eq(out[n - 1u64], p) {
+		return ()
+	}
+	if n >= 2u64 {
+		let a = out[n - 2u64]
+		let b = out[n - 1u64]
+		let abx = b.x - a.x
+		let abz = b.y - a.y
+		let bcx = p.x - b.x
+		let bcz = p.y - b.y
+		let cross = abx * bcz - abz * bcx
+		let dot = abx * bcx + abz * bcz
+		if std.f32.abs(cross) <= 1e-4f32 && dot >= 0.0f32 {
+			out[n - 1u64] = p
+			return ()
+		}
+	}
+	out.push(p)
+}
+
+/// Simple Stupid Funnel Algorithm (string-pulling) smoothing a contiguous portal corridor.
+priv fn funnel_smooth_segment(
+	mesh: nav.NavMesh,
+	corridor: [u64],
+	start_pt: spatial.Vec2,
+	end_pt: spatial.Vec2,
+	mut out: Vec<spatial.Vec2>,
+) {
+	let portals: Vec<FunnelPortal> = []
+	portals.push(FunnelPortal { left: start_pt, right: start_pt })
+	if corridor.len() > 1u64 {
+		for i in 0..(corridor.len() - 1u64) {
+			if find_shared_portal(mesh, corridor[i], corridor[i + 1u64]) is .Some(fp) {
+				portals.push(fp)
+			}
+		}
+	}
+	portals.push(FunnelPortal { left: end_pt, right: end_pt })
+
+	push_unique_point(mut out, start_pt)
+
+	let portal_apex = portals[0].left
+	let portal_left = portals[0].left
+	let portal_right = portals[0].right
+	let apex_index: u64 = 0u64
+	let left_index: u64 = 0u64
+	let right_index: u64 = 0u64
+
+	let i: u64 = 1u64
+	let n_portals = portals.len()
+	while i < n_portals {
+		let left = portals[i].left
+		let right = portals[i].right
+		let restarted = false
+
+		// Update right funnel leg.
+		if tri_area2(portal_apex, portal_right, right) >= 0.0f32 {
+			if vec2_near_eq(portal_apex, portal_left) || tri_area2(portal_apex, portal_left, right) < 0.0f32 {
+				portal_right = right
+				right_index = i
+			} else {
+				// Right crossed left: emit portal_left as new apex.
+				push_unique_point(mut out, portal_left)
+				portal_apex = portal_left
+				apex_index = left_index
+				portal_left = portal_apex
+				portal_right = portal_apex
+				left_index = apex_index
+				right_index = apex_index
+				i = apex_index
+				restarted = true
+			}
+		}
+
+		// Update left funnel leg.
+		if !restarted && tri_area2(portal_apex, portal_left, left) <= 0.0f32 {
+			if vec2_near_eq(portal_apex, portal_right) || tri_area2(portal_apex, portal_right, left) > 0.0f32 {
+				portal_left = left
+				left_index = i
+			} else {
+				// Left crossed right: emit portal_right as new apex.
+				push_unique_point(mut out, portal_right)
+				portal_apex = portal_right
+				apex_index = right_index
+				portal_left = portal_apex
+				portal_right = portal_apex
+				left_index = apex_index
+				right_index = apex_index
+				i = apex_index
+			}
+		}
+
+		i += 1u64
+	}
+
+	push_unique_point(mut out, end_pt)
+}
+
+/// Deterministic A* over polygon adjacency + off-mesh links, followed by funnel string-pulling smoothing.
+pub fn nav.find_path(
+	mesh: nav.NavMesh,
+	start_x: f32,
+	start_z: f32,
+	goal_x: f32,
+	goal_z: f32,
+) -> Vec<spatial.Vec2> {
+	let out: Vec<spatial.Vec2> = []
+	let n = mesh.polys.len()
+	if n == 0u64 {
+		return out
+	}
+	let .Some(start_poly) = mesh.find_poly(start_x, start_z) else {
+		return out
+	}
+	let .Some(goal_poly) = mesh.find_poly(goal_x, goal_z) else {
+		return out
+	}
+
+	let start_pt = spatial.Vec2.new(start_x, start_z)
+	let goal_pt = spatial.Vec2.new(goal_x, goal_z)
+	if start_poly == goal_poly {
+		push_unique_point(mut out, start_pt)
+		push_unique_point(mut out, goal_pt)
+		return out
+	}
+
+	// Compute admissible heuristic scale accounting for low-cost off-mesh shortcuts and area costs.
+	let h_scale = 1.0f32
+	for i in 0..n {
+		let ac = mesh.polys[i].area_cost
+		if ac > 0.0f32 && ac < h_scale {
+			h_scale = ac
+		}
+	}
+	for i in 0..mesh.links.len() {
+		let lk = mesh.links[i]
+		let d = vec2_dist(spatial.Vec2.new(lk.start_x, lk.start_z), spatial.Vec2.new(lk.end_x, lk.end_z))
+		if d > 1e-4f32 {
+			let ratio = std.f32.max(0.0f32, lk.cost) / d
+			if ratio < h_scale {
+				h_scale = ratio
+			}
+		}
+	}
+
+	let g_score: Vec<f32> = Vec.with_capacity<f32>(n)
+	let f_score: Vec<f32> = Vec.with_capacity<f32>(n)
+	let parent: Vec<u64> = Vec.with_capacity<u64>(n)
+	let parent_link: Vec<i64> = Vec.with_capacity<i64>(n)
+	let in_open: Vec<bool> = Vec.with_capacity<bool>(n)
+	let closed: Vec<bool> = Vec.with_capacity<bool>(n)
+
+	for _ in 0..n {
+		g_score.push(std.f32.INFINITY)
+		f_score.push(std.f32.INFINITY)
+		parent.push(0u64)
+		parent_link.push(-1i64)
+		in_open.push(false)
+		closed.push(false)
+	}
+
+	g_score[start_poly] = 0.0f32
+	f_score[start_poly] = vec2_dist(mesh.polys[start_poly].centroid, goal_pt) * h_scale
+	in_open[start_poly] = true
+
+	let found = false
+	let running = true
+	while running {
+		// Deterministically select lowest f_score open node (tie-break by g_score, then poly index).
+		let cur: u64 = 0u64
+		let has_cur = false
+		let best_f = std.f32.INFINITY
+		let best_g = std.f32.INFINITY
+
+		for i in 0..n {
+			if in_open[i] {
+				let fi = f_score[i]
+				let gi = g_score[i]
+				if !has_cur || fi < best_f || (fi == best_f && gi < best_g) {
+					has_cur = true
+					cur = i
+					best_f = fi
+					best_g = gi
+				}
+			}
+		}
+
+		if !has_cur {
+			running = false
+		} else if cur == goal_poly {
+			found = true
+			running = false
+		} else {
+			in_open[cur] = false
+			closed[cur] = true
+			let cur_c = mesh.polys[cur].centroid
+			let cur_ac = mesh.polys[cur].area_cost
+
+			// Relax portal edges
+			let portals_len = mesh.polys[cur].portals.len()
+			for pi in 0..portals_len {
+				let nb = mesh.polys[cur].portals[pi].neighbor
+				if nb < n && !closed[nb] {
+					let step_cost = vec2_dist(cur_c, mesh.polys[nb].centroid) * 0.5f32 * (cur_ac + mesh.polys[nb].area_cost)
+					let cand_g = g_score[cur] + step_cost
+					if cand_g < g_score[nb] {
+						g_score[nb] = cand_g
+						f_score[nb] = cand_g + vec2_dist(mesh.polys[nb].centroid, goal_pt) * h_scale
+						parent[nb] = cur
+						parent_link[nb] = -1i64
+						in_open[nb] = true
+					}
+				}
+			}
+
+			// Relax off-mesh links
+			for li in 0..mesh.links.len() {
+				let lk = mesh.links[li]
+				let target_opt: Option<u64> = if lk.start_poly == cur {
+					.Some(lk.end_poly)
+				} else if lk.bidirectional && lk.end_poly == cur {
+					.Some(lk.start_poly)
+				} else {
+					.None
+				}
+				if target_opt is .Some(nb) {
+					if nb < n && !closed[nb] {
+						let cand_g = g_score[cur] + std.f32.max(0.0f32, lk.cost)
+						if cand_g < g_score[nb] {
+							g_score[nb] = cand_g
+							f_score[nb] = cand_g + vec2_dist(mesh.polys[nb].centroid, goal_pt) * h_scale
+							parent[nb] = cur
+							parent_link[nb] = li.to_i64()
+							in_open[nb] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !found {
+		return out
+	}
+
+	// Reconstruct polygon corridor from start_poly to goal_poly.
+	let rev_polys: Vec<u64> = []
+	let rev_links: Vec<i64> = []
+	let node = goal_poly
+	let safety: u64 = 0u64
+	while node != start_poly && safety <= n {
+		rev_polys.push(node)
+		rev_links.push(parent_link[node])
+		node = parent[node]
+		safety += 1u64
+	}
+	rev_polys.push(start_poly)
+
+	let corridor: Vec<u64> = Vec.with_capacity<u64>(rev_polys.len())
+	let edge_links: Vec<i64> = Vec.with_capacity<i64>(rev_links.len())
+	let rp = rev_polys.len()
+	while rp > 0u64 {
+		rp -= 1u64
+		corridor.push(rev_polys[rp])
+	}
+	let rl = rev_links.len()
+	while rl > 0u64 {
+		rl -= 1u64
+		edge_links.push(rev_links[rl])
+	}
+
+	// Funnel-smooth each contiguous portal segment between off-mesh links.
+	let seg_start = start_pt
+	let seg_polys: Vec<u64> = [corridor[0]]
+	for step in 0..edge_links.len() {
+		let li = edge_links[step]
+		let next_poly = corridor[step + 1u64]
+		if li < 0i64 {
+			seg_polys.push(next_poly)
+		} else {
+			let lk = mesh.links[li.to_u64()]
+			let forward = lk.start_poly == corridor[step]
+			let link_enter = if forward {
+				spatial.Vec2.new(lk.start_x, lk.start_z)
+			} else {
+				spatial.Vec2.new(lk.end_x, lk.end_z)
+			}
+			let link_exit = if forward {
+				spatial.Vec2.new(lk.end_x, lk.end_z)
+			} else {
+				spatial.Vec2.new(lk.start_x, lk.start_z)
+			}
+			funnel_smooth_segment(mesh, seg_polys.view_of(), seg_start, link_enter, mut out)
+			push_unique_point(mut out, link_exit)
+			seg_start = link_exit
+			seg_polys.clear()
+			seg_polys.push(next_poly)
+		}
+	}
+	funnel_smooth_segment(mesh, seg_polys.view_of(), seg_start, goal_pt, mut out)
+	out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic ORCA/RVO Crowd Avoidance (`NavAgent` + `CrowdAvoidKern`)
+// ---------------------------------------------------------------------------
+
+/// Crowd navigation agent stored in Structure-of-Arrays columns via `@derive(ecs.Columns)`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct nav.NavAgent {
+	pub px: f32 = 0.0f32
+	pub pz: f32 = 0.0f32
+	pub vx: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub pref_vx: f32 = 0.0f32
+	pub pref_vz: f32 = 0.0f32
+	pub radius: f32 = 0.5f32
+	pub max_speed: f32 = 5.0f32
+	pub goal_x: f32 = 0.0f32
+	pub goal_z: f32 = 0.0f32
+}
+
+/// Updates each agent's preferred velocity toward `(goal_x, goal_z)` clamped to `max_speed`.
+pub fn nav.update_preferred_velocities(mut agents: nav.NavAgent.Columns, dt: f32, tick: u64) {
+	let n = agents.len()
+	let inv_dt = if dt > 0.0001f32 { 1.0f32 / dt } else { 60.0f32 }
+	for i in 0..n {
+		let dx = agents.goal_x[i] - agents.px[i]
+		let dz = agents.goal_z[i] - agents.pz[i]
+		let d = std.f32.sqrt(dx * dx + dz * dz)
+		if d <= 0.01f32 {
+			agents.pref_vx[i] = 0.0f32
+			agents.pref_vz[i] = 0.0f32
+		} else {
+			let spd = std.f32.min(agents.max_speed[i], d * inv_dt)
+			agents.pref_vx[i] = (dx / d) * spd
+			agents.pref_vz[i] = (dz / d) * spd
+		}
+	}
+	if n > 0u64 {
+		agents.mark_changed(tick)
+	}
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+priv struct OrcaLine {
+	pub px: f32
+	pub pz: f32
+	pub dx: f32
+	pub dz: f32
+}
+
+priv fn det2(ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+	ax * bz - az * bx
+}
+
+priv fn dot2(ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+	ax * bx + az * bz
+}
+
+priv fn linear_program_1(
+	lines: [OrcaLine],
+	line_no: u64,
+	radius: f32,
+	opt_x: f32,
+	opt_z: f32,
+	dir_opt: bool,
+) -> Option<spatial.Vec2> {
+	let ln = lines[line_no]
+	let dot_prod = ln.px * ln.dx + ln.pz * ln.dz
+	let disc = dot_prod * dot_prod + radius * radius - (ln.px * ln.px + ln.pz * ln.pz)
+	if disc < 0.0f32 {
+		return .None
+	}
+	let sqrt_disc = std.f32.sqrt(disc)
+	let t_left = -dot_prod - sqrt_disc
+	let t_right = -dot_prod + sqrt_disc
+
+	for i in 0..line_no {
+		let prev = lines[i]
+		let denom = det2(ln.dx, ln.dz, prev.dx, prev.dz)
+		let numer = det2(prev.dx, prev.dz, ln.px - prev.px, ln.pz - prev.pz)
+		if std.f32.abs(denom) <= 1e-5f32 {
+			if numer < 0.0f32 {
+				return .None
+			}
+		} else {
+			let t = numer / denom
+			if denom >= 0.0f32 {
+				t_right = std.f32.min(t_right, t)
+			} else {
+				t_left = std.f32.max(t_left, t)
+			}
+			if t_left > t_right {
+				return .None
+			}
+		}
+	}
+
+	let t = if dir_opt {
+		if dot2(opt_x, opt_z, ln.dx, ln.dz) > 0.0f32 { t_right } else { t_left }
+	} else {
+		let proj = dot2(ln.dx, ln.dz, opt_x - ln.px, opt_z - ln.pz)
+		std.f32.clamp(proj, t_left, t_right)
+	}
+	.Some(spatial.Vec2.new(ln.px + t * ln.dx, ln.pz + t * ln.dz))
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+priv struct Lp2Result {
+	pub vel: spatial.Vec2
+	pub fail_line: u64
+}
+
+priv fn linear_program_2(
+	lines: [OrcaLine],
+	radius: f32,
+	opt_x: f32,
+	opt_z: f32,
+	dir_opt: bool,
+) -> Lp2Result {
+	let rx = opt_x
+	let rz = opt_z
+	if dir_opt {
+		rx = opt_x * radius
+		rz = opt_z * radius
+	} else {
+		let len_sq = opt_x * opt_x + opt_z * opt_z
+		if len_sq > radius * radius {
+			let inv = radius / std.f32.sqrt(len_sq)
+			rx = opt_x * inv
+			rz = opt_z * inv
+		}
+	}
+
+	let n = lines.len()
+	for i in 0..n {
+		let ln = lines[i]
+		if det2(ln.dx, ln.dz, ln.px - rx, ln.pz - rz) > 0.0f32 {
+			let temp_x = rx
+			let temp_z = rz
+			match linear_program_1(lines, i, radius, opt_x, opt_z, dir_opt) {
+				.Some(v) => {
+					rx = v.x
+					rz = v.y
+				}
+				.None => {
+					return Lp2Result { vel: spatial.Vec2.new(temp_x, temp_z), fail_line: i }
+				}
+			}
+		}
+	}
+	Lp2Result { vel: spatial.Vec2.new(rx, rz), fail_line: n }
+}
+
+priv fn linear_program_3(
+	lines: [OrcaLine],
+	begin_line: u64,
+	radius: f32,
+	init_vel: spatial.Vec2,
+) -> spatial.Vec2 {
+	let res_x = init_vel.x
+	let res_z = init_vel.y
+	let distance = 0.0f32
+	let n = lines.len()
+
+	for i in begin_line..n {
+		let li = lines[i]
+		if det2(li.dx, li.dz, li.px - res_x, li.pz - res_z) > distance {
+			let proj_lines: Vec<OrcaLine> = []
+			for j in 0..i {
+				let lj = lines[j]
+				let determinant = det2(li.dx, li.dz, lj.dx, lj.dz)
+				let px = 0.0f32
+				let pz = 0.0f32
+				let skip = false
+				if std.f32.abs(determinant) <= 1e-5f32 {
+					if dot2(li.dx, li.dz, lj.dx, lj.dz) > 0.0f32 {
+						skip = true
+					} else {
+						px = 0.5f32 * (li.px + lj.px)
+						pz = 0.5f32 * (li.pz + lj.pz)
+					}
+				} else {
+					let t = det2(lj.dx, lj.dz, li.px - lj.px, li.pz - lj.pz) / determinant
+					px = li.px + t * li.dx
+					pz = li.pz + t * li.dz
+				}
+				if !skip {
+					let ddx = lj.dx - li.dx
+					let ddz = lj.dz - li.dz
+					let dl = std.f32.sqrt(ddx * ddx + ddz * ddz)
+					if dl > 1e-6f32 {
+						proj_lines.push(OrcaLine { px: px, pz: pz, dx: ddx / dl, dz: ddz / dl })
+					}
+				}
+			}
+			let temp_x = res_x
+			let temp_z = res_z
+			let lp = linear_program_2(proj_lines.view_of(), radius, -li.dz, li.dx, true)
+			if lp.fail_line < proj_lines.len() {
+				res_x = temp_x
+				res_z = temp_z
+			} else {
+				res_x = lp.vel.x
+				res_z = lp.vel.y
+			}
+			distance = det2(li.dx, li.dz, li.px - res_x, li.pz - res_z)
+		}
+	}
+	spatial.Vec2.new(res_x, res_z)
+}
+
+pub service CrowdAvoidKern {
+	fn compute_avoidance(
+		mut out_vel: [spatial.Vec2],
+		px: [f32],
+		pz: [f32],
+		vx: [f32],
+		vz: [f32],
+		pref_vx: [f32],
+		pref_vz: [f32],
+		radius: [f32],
+		max_speed: [f32],
+		time_horizon: f32,
+		dt: f32,
+	)
+}
+
+pub fn nav.compute_avoidance_chunk(
+	mut out_vel: [spatial.Vec2],
+	px: [f32],
+	pz: [f32],
+	vx: [f32],
+	vz: [f32],
+	pref_vx: [f32],
+	pref_vz: [f32],
+	radius: [f32],
+	max_speed: [f32],
+	base: u64,
+	time_horizon: f32,
+	dt: f32,
+) {
+	let total = px.len()
+	let tau = if time_horizon > 0.05f32 { time_horizon } else { 1.5f32 }
+	let inv_tau = 1.0f32 / tau
+	let time_step = if dt > 0.001f32 { dt } else { 1.0f32 / 60.0f32 }
+	let inv_step = 1.0f32 / time_step
+
+	for local_i in 0..out_vel.len() {
+		let i = base + local_i
+		let r_i = radius[i]
+		let ms_i = max_speed[i]
+		let lines: Vec<OrcaLine> = []
+
+		for j in 0..total {
+			if j != i {
+				let rel_px = px[j] - px[i]
+				let rel_pz = pz[j] - pz[i]
+				let combined_r = r_i + radius[j]
+				let max_range = (ms_i + max_speed[j]) * tau + combined_r + 0.5f32
+				let dist_sq = rel_px * rel_px + rel_pz * rel_pz
+
+				if dist_sq <= max_range * max_range {
+					let rel_vx = vx[i] - vx[j]
+					let rel_vz = vz[i] - vz[j]
+					let combined_r_sq = combined_r * combined_r
+
+					let dir_x = 0.0f32
+					let dir_z = 0.0f32
+					let u_x = 0.0f32
+					let u_z = 0.0f32
+
+					if dist_sq > combined_r_sq {
+						let wx = rel_vx - inv_tau * rel_px
+						let wz = rel_vz - inv_tau * rel_pz
+						let w_len_sq = wx * wx + wz * wz
+						let dot_p = wx * rel_px + wz * rel_pz
+
+						if dot_p < 0.0f32 && dot_p * dot_p > combined_r_sq * w_len_sq {
+							// Project onto cutoff circle.
+							let w_len = std.f32.sqrt(w_len_sq)
+							if w_len > 1e-6f32 {
+								let ux = wx / w_len
+								let uz = wz / w_len
+								dir_x = uz
+								dir_z = -ux
+								let mag = combined_r * inv_tau - w_len
+								u_x = mag * ux
+								u_z = mag * uz
+							} else {
+								let d = std.f32.sqrt(dist_sq)
+								let ux = -rel_px / d
+								let uz = -rel_pz / d
+								dir_x = uz
+								dir_z = -ux
+								u_x = combined_r * inv_tau * ux
+								u_z = combined_r * inv_tau * uz
+							}
+						} else {
+							// Project onto left or right leg of velocity obstacle cone.
+							let leg = std.f32.sqrt(dist_sq - combined_r_sq)
+							let inv_d2 = 1.0f32 / dist_sq
+							if det2(rel_px, rel_pz, wx, wz) > 0.0f32 {
+								// Left leg
+								dir_x = (rel_px * leg - rel_pz * combined_r) * inv_d2
+								dir_z = (rel_px * combined_r + rel_pz * leg) * inv_d2
+							} else {
+								// Right leg (consistent right-hand tie-break on exact head-on symmetry)
+								dir_x = -(rel_px * leg + rel_pz * combined_r) * inv_d2
+								dir_z = -(-rel_px * combined_r + rel_pz * leg) * inv_d2
+							}
+							let proj = rel_vx * dir_x + rel_vz * dir_z
+							u_x = proj * dir_x - rel_vx
+							u_z = proj * dir_z - rel_vz
+						}
+					} else {
+						// Agents already overlapping: separate within `time_step`.
+						let wx = rel_vx - inv_step * rel_px
+						let wz = rel_vz - inv_step * rel_pz
+						let w_len = std.f32.sqrt(wx * wx + wz * wz)
+						let ux = 0.0f32
+						let uz = 0.0f32
+						if w_len > 1e-5f32 {
+							ux = wx / w_len
+							uz = wz / w_len
+						} else if dist_sq > 1e-8f32 {
+							let d = std.f32.sqrt(dist_sq)
+							ux = -rel_px / d
+							uz = -rel_pz / d
+						} else {
+							ux = if i < j { -1.0f32 } else { 1.0f32 }
+							uz = 0.0f32
+						}
+						dir_x = uz
+						dir_z = -ux
+						let mag = combined_r * inv_step - w_len
+						u_x = mag * ux
+						u_z = mag * uz
+					}
+
+					lines.push(OrcaLine {
+						px: vx[i] + 0.5f32 * u_x,
+						pz: vz[i] + 0.5f32 * u_z,
+						dx: dir_x,
+						dz: dir_z,
+					})
+				}
+			}
+		}
+
+		let lp2 = linear_program_2(lines.view_of(), ms_i, pref_vx[i], pref_vz[i], false)
+		let solved = if lp2.fail_line < lines.len() {
+			linear_program_3(lines.view_of(), lp2.fail_line, ms_i, lp2.vel)
+		} else {
+			lp2.vel
+		}
+		out_vel[local_i] = solved
+	}
+}
+
+pub layer CrowdAvoidKern.Serial: CrowdAvoidKern {
+	fn compute_avoidance(
+		mut out_vel: [spatial.Vec2],
+		px: [f32],
+		pz: [f32],
+		vx: [f32],
+		vz: [f32],
+		pref_vx: [f32],
+		pref_vz: [f32],
+		radius: [f32],
+		max_speed: [f32],
+		time_horizon: f32,
+		dt: f32,
+	) {
+		nav.compute_avoidance_chunk(
+			mut out_vel, px, pz, vx, vz, pref_vx, pref_vz, radius, max_speed, 0u64, time_horizon, dt,
+		)
+	}
+}
+
+pub layer CrowdAvoidKern.Pool: CrowdAvoidKern needs { std.tasks.Tasks } {
+	fn compute_avoidance(
+		mut out_vel: [spatial.Vec2],
+		px: [f32],
+		pz: [f32],
+		vx: [f32],
+		vz: [f32],
+		pref_vx: [f32],
+		pref_vz: [f32],
+		radius: [f32],
+		max_speed: [f32],
+		time_horizon: f32,
+		dt: f32,
+	) {
+		std.tasks.par_for_chunks_mut(mut out_vel, 16u64) { idx, mut chunk =>
+			nav.compute_avoidance_chunk(
+				mut chunk, px, pz, vx, vz, pref_vx, pref_vz, radius, max_speed, idx * 16u64, time_horizon, dt,
+			)
+		}
+	}
+}
+
+/// Runs one deterministic ORCA/RVO crowd-avoidance and integration step across `agents`.
+pub fn nav.step_crowd(
+	mut agents: nav.NavAgent.Columns,
+	time_horizon: f32,
+	dt: f32,
+	tick: u64,
+) needs { nav.CrowdAvoidKern } {
+	let n = agents.len()
+	if n == 0u64 {
+		return ()
+	}
+	let out_vel: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n)
+	for _ in 0..n {
+		out_vel.push(spatial.Vec2.new(0.0f32, 0.0f32))
+	}
+
+	nav.CrowdAvoidKern.compute_avoidance(
+		mut out_vel.items.slice_mut(0u64, n),
+		agents.px.view_of(),
+		agents.pz.view_of(),
+		agents.vx.view_of(),
+		agents.vz.view_of(),
+		agents.pref_vx.view_of(),
+		agents.pref_vz.view_of(),
+		agents.radius.view_of(),
+		agents.max_speed.view_of(),
+		time_horizon,
+		dt,
+	)
+
+	for i in 0..n {
+		let nvx = out_vel[i].x
+		let nvz = out_vel[i].y
+		agents.vx[i] = nvx
+		agents.vz[i] = nvz
+		agents.px[i] = agents.px[i] + nvx * dt
+		agents.pz[i] = agents.pz[i] + nvz * dt
+	}
+	agents.mark_changed(tick)
+}

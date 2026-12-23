@@ -1,0 +1,430 @@
+namespace vfx;
+
+/// Color gradient keyframe at normalized lifetime `t` in `[0, 1]`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct vfx.ColorKey {
+	pub t: f32 = 0.0f32
+	pub r: f32 = 1.0f32
+	pub g: f32 = 1.0f32
+	pub b: f32 = 1.0f32
+	pub a: f32 = 1.0f32
+}
+
+/// Zero-allocation fixed 4-stop color-over-lifetime gradient.
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct vfx.ColorCurve4 {
+	pub k0: vfx.ColorKey
+	pub k1: vfx.ColorKey
+	pub k2: vfx.ColorKey
+	pub k3: vfx.ColorKey
+	pub count: u32 = 2u32
+}
+
+priv fn lerp_key(a: vfx.ColorKey, b: vfx.ColorKey, t: f32) -> render.Color {
+	let span = b.t - a.t
+	let u = if span <= 0.000001f32 { 0.0f32 } else { std.f32.clamp((t - a.t) / span, 0.0f32, 1.0f32) }
+	render.Color {
+		r: std.f32.lerp(a.r, b.r, u),
+		g: std.f32.lerp(a.g, b.g, u),
+		b: std.f32.lerp(a.b, b.b, u),
+		a: std.f32.lerp(a.a, b.a, u),
+	}
+}
+
+priv fn key_to_color(k: vfx.ColorKey) -> render.Color {
+	render.Color { r: k.r, g: k.g, b: k.b, a: k.a }
+}
+
+/// Evaluates a fixed 4-stop color curve at normalized time `t` with zero heap allocation.
+pub fn vfx.ColorCurve4.eval(c: vfx.ColorCurve4, t: f32) -> render.Color {
+	let n = if c.count < 1u32 { 1u32 } else if c.count > 4u32 { 4u32 } else { c.count }
+	if n == 1u32 || t <= c.k0.t {
+		return key_to_color(c.k0)
+	}
+	if n == 2u32 {
+		if t >= c.k1.t { return key_to_color(c.k1) }
+		return lerp_key(c.k0, c.k1, t)
+	}
+	if n == 3u32 {
+		if t <= c.k1.t { return lerp_key(c.k0, c.k1, t) }
+		if t >= c.k2.t { return key_to_color(c.k2) }
+		return lerp_key(c.k1, c.k2, t)
+	}
+	if t <= c.k1.t { return lerp_key(c.k0, c.k1, t) }
+	if t <= c.k2.t { return lerp_key(c.k1, c.k2, t) }
+	if t >= c.k3.t { return key_to_color(c.k3) }
+	lerp_key(c.k2, c.k3, t)
+}
+
+/// Columnar particle emitter component with deterministic xorshift64 PRNG seed.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct vfx.ParticleEmitter {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub rate: f32 = 10.0f32
+	pub burst: u32 = 0u32
+	pub accum: f32 = 0.0f32
+	pub speed_min: f32 = 1.0f32
+	pub speed_max: f32 = 3.0f32
+	pub spread_rad: f32 = 0.5f32
+	pub life_min: f32 = 0.5f32
+	pub life_max: f32 = 1.5f32
+	pub size_start: f32 = 0.05f32
+	pub size_end: f32 = 0.01f32
+	pub gravity_y: f32 = -9.81f32
+	pub seed: u64 = 1u64
+	pub r0: f32 = 1.0f32
+	pub g0: f32 = 0.9f32
+	pub b0: f32 = 0.5f32
+	pub a0: f32 = 1.0f32
+	pub r1: f32 = 1.0f32
+	pub g1: f32 = 0.2f32
+	pub b1: f32 = 0.0f32
+	pub a1: f32 = 0.0f32
+	pub additive: bool = true
+	pub active: bool = true
+}
+
+/// Columnar particle simulation component in camera-relative `f32` space.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct vfx.Particle {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub z: f32 = 0.0f32
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub age: f32 = 0.0f32
+	pub max_age: f32 = 1.0f32
+	pub size_start: f32 = 0.05f32
+	pub size_end: f32 = 0.01f32
+	pub r0: f32 = 1.0f32
+	pub g0: f32 = 1.0f32
+	pub b0: f32 = 1.0f32
+	pub a0: f32 = 1.0f32
+	pub r1: f32 = 1.0f32
+	pub g1: f32 = 1.0f32
+	pub b1: f32 = 1.0f32
+	pub a1: f32 = 0.0f32
+	pub gravity_y: f32 = -9.81f32
+	pub additive: bool = true
+}
+
+/// Deterministic xorshift64 step (nonzero state guarantee).
+@overflow(wrap)
+pub fn vfx.xorshift64(state: u64) -> u64 {
+	let x = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+	x = x ^ (x << 13u64)
+	x = x ^ (x >> 7u64)
+	x = x ^ (x << 17u64)
+	x
+}
+
+priv fn rand_unit_f32(mut state: u64) -> f32 {
+	state = vfx.xorshift64(state)
+	let bits = (state >> 40u64).to_f32()
+	bits / 16777216.0f32
+}
+
+/// Parallelizable particle integration kernel (`Serial` and `Pool` layers).
+pub service VfxKern {
+	fn step_vel_y(mut vy: [f32], gravity_y: [f32], dt: f32)
+	fn step_pos(mut pos: [f32], vel: [f32], dt: f32)
+	fn step_age(mut age: [f32], dt: f32)
+}
+
+pub fn vfx.step_vel_y_chunk(mut vy: [f32], gravity_y: [f32], base: u64, dt: f32) {
+	for i in 0..vy.len() {
+		vy[i] = vy[i] + gravity_y[base + i] * dt
+	}
+}
+
+pub fn vfx.step_pos_chunk(mut pos: [f32], vel: [f32], base: u64, dt: f32) {
+	for i in 0..pos.len() {
+		pos[i] = pos[i] + vel[base + i] * dt
+	}
+}
+
+pub fn vfx.step_age_chunk(mut age: [f32], dt: f32) {
+	for elem in mut age {
+		elem = elem + dt
+	}
+}
+
+pub layer VfxKern.Serial: VfxKern {
+	fn step_vel_y(mut vy: [f32], gravity_y: [f32], dt: f32) {
+		vfx.step_vel_y_chunk(mut vy, gravity_y, 0u64, dt)
+	}
+	fn step_pos(mut pos: [f32], vel: [f32], dt: f32) {
+		vfx.step_pos_chunk(mut pos, vel, 0u64, dt)
+	}
+	fn step_age(mut age: [f32], dt: f32) {
+		vfx.step_age_chunk(mut age, dt)
+	}
+}
+
+pub layer VfxKern.Pool: VfxKern needs { std.tasks.Tasks } {
+	fn step_vel_y(mut vy: [f32], gravity_y: [f32], dt: f32) {
+		std.tasks.par_for_chunks_mut(mut vy, 64u64) { idx, mut chunk =>
+			vfx.step_vel_y_chunk(mut chunk, gravity_y, idx * 64u64, dt)
+		}
+	}
+	fn step_pos(mut pos: [f32], vel: [f32], dt: f32) {
+		std.tasks.par_for_chunks_mut(mut pos, 64u64) { idx, mut chunk =>
+			vfx.step_pos_chunk(mut chunk, vel, idx * 64u64, dt)
+		}
+	}
+	fn step_age(mut age: [f32], dt: f32) {
+		std.tasks.par_for_chunks_mut(mut age, 64u64) { _idx, mut chunk =>
+			vfx.step_age_chunk(mut chunk, dt)
+		}
+	}
+}
+
+/// Advances all particles deterministically using the active `VfxKern` layer.
+pub fn vfx.step_particles(
+	mut particles: vfx.Particle.Columns,
+	dt: f32,
+	tick: u64,
+) needs { vfx.VfxKern } {
+	let n = particles.len()
+	if n == 0u64 {
+		return ()
+	}
+	let grav = particles.gravity_y.view_of()
+	vfx.VfxKern.step_vel_y(mut particles.vy.items.slice_mut(0u64, n), grav, dt)
+	let vx = particles.vx.view_of()
+	let vy = particles.vy.view_of()
+	let vz = particles.vz.view_of()
+	vfx.VfxKern.step_pos(mut particles.x.items.slice_mut(0u64, n), vx, dt)
+	vfx.VfxKern.step_pos(mut particles.y.items.slice_mut(0u64, n), vy, dt)
+	vfx.VfxKern.step_pos(mut particles.z.items.slice_mut(0u64, n), vz, dt)
+	vfx.VfxKern.step_age(mut particles.age.items.slice_mut(0u64, n), dt)
+	particles.mark_changed(tick)
+}
+
+/// Deterministically emits burst and rate particles from all active emitters.
+pub fn vfx.spawn_from_emitters(
+	mut entities: ecs.Entities,
+	mut emitters: vfx.ParticleEmitter.Columns,
+	mut particles: vfx.Particle.Columns,
+	origin: spatial.WorldPos,
+	dt: f32,
+	tick: u64,
+) -> u64 {
+	let step = if dt > 0.0f32 { dt } else { 0.0f32 }
+	let total_spawned: u64 = 0u64
+	let n = emitters.len()
+	for i in 0..n {
+		if emitters.active[i] {
+			let count = emitters.burst[i].to_u64()
+			emitters.burst[i] = 0u32
+			let accum = emitters.accum[i] + emitters.rate[i] * step
+			while accum >= 1.0f32 {
+				accum = accum - 1.0f32
+				count += 1u64
+			}
+			emitters.accum[i] = accum
+
+			if count > 0u64 {
+				let seed = emitters.seed[i]
+				let rx = (emitters.px[i] - origin.x).to_f32()
+				let ry = (emitters.py[i] - origin.y).to_f32()
+				let rz = (emitters.pz[i] - origin.z).to_f32()
+				let smin = emitters.speed_min[i]
+				let smax = emitters.speed_max[i]
+				let spread = emitters.spread_rad[i]
+				let lmin = emitters.life_min[i]
+				let lmax = emitters.life_max[i]
+				let sz0 = emitters.size_start[i]
+				let sz1 = emitters.size_end[i]
+				let grav = emitters.gravity_y[i]
+				let r0 = emitters.r0[i]
+				let g0 = emitters.g0[i]
+				let b0 = emitters.b0[i]
+				let a0 = emitters.a0[i]
+				let r1 = emitters.r1[i]
+				let g1 = emitters.g1[i]
+				let b1 = emitters.b1[i]
+				let a1 = emitters.a1[i]
+				let add = emitters.additive[i]
+
+				for _ in 0..count {
+					let u_spd = rand_unit_f32(mut seed)
+					let u_ang = rand_unit_f32(mut seed)
+					let u_phi = rand_unit_f32(mut seed)
+					let u_life = rand_unit_f32(mut seed)
+
+					let spd = std.f32.lerp(smin, smax, u_spd)
+					let theta = u_ang * spread
+					let phi = u_phi * std.f32.TAU
+					let sin_t = std.f32.sin(theta)
+					let vx = sin_t * std.f32.cos(phi) * spd
+					let vy = std.f32.cos(theta) * spd
+					let vz = sin_t * std.f32.sin(phi) * spd
+					let life = std.f32.max(0.001f32, std.f32.lerp(lmin, lmax, u_life))
+
+					let e = entities.spawn()
+					particles.insert(
+						e,
+						vfx.Particle {
+							x: rx,
+							y: ry,
+							z: rz,
+							vx: vx,
+							vy: vy,
+							vz: vz,
+							age: 0.0f32,
+							max_age: life,
+							size_start: sz0,
+							size_end: sz1,
+							r0: r0,
+							g0: g0,
+							b0: b0,
+							a0: a0,
+							r1: r1,
+							g1: g1,
+							b1: b1,
+							a1: a1,
+							gravity_y: grav,
+							additive: add,
+						},
+						tick,
+					)
+					total_spawned += 1u64
+				}
+				emitters.seed[i] = seed
+			}
+		}
+	}
+	if total_spawned > 0u64 {
+		emitters.mark_changed(tick)
+		particles.mark_changed(tick)
+	}
+	total_spawned
+}
+
+/// Removes expired particles (`age >= max_age`) and despawns their entities.
+pub fn vfx.compact_dead_particles(
+	mut entities: ecs.Entities,
+	mut particles: vfx.Particle.Columns,
+	tick: u64,
+) -> u64 {
+	let removed: u64 = 0u64
+	let i: u64 = 0u64
+	while i < particles.len() {
+		if particles.age[i] >= particles.max_age[i] {
+			let e = particles.entities[i]
+			let _ = particles.remove(e, tick)
+			let _ = entities.despawn(e)
+			removed += 1u64
+		} else {
+			i += 1u64
+		}
+	}
+	removed
+}
+
+/// Extracts live particles as additive/alpha radial-glow billboards into `render.RenderWorld`.
+pub fn vfx.extract_particles_2d(
+	particles: vfx.Particle.Columns,
+	mut rw: render.RenderWorld,
+	view_w: f32,
+	view_h: f32,
+) -> u64 {
+	let half_vw = if view_w > 0.0001f32 { view_w * 0.5f32 } else { 1.0f32 }
+	let half_vh = if view_h > 0.0001f32 { view_h * 0.5f32 } else { 1.0f32 }
+	let emitted: u64 = 0u64
+	let n = particles.len()
+	for i in 0..n {
+		let max_a = particles.max_age[i]
+		let age = particles.age[i]
+		if max_a > 0.000001f32 && age < max_a {
+			let t = std.f32.clamp(age / max_a, 0.0f32, 1.0f32)
+			let sz = std.f32.lerp(particles.size_start[i], particles.size_end[i], t)
+			let col = render.Color {
+				r: std.f32.lerp(particles.r0[i], particles.r1[i], t),
+				g: std.f32.lerp(particles.g0[i], particles.g1[i], t),
+				b: std.f32.lerp(particles.b0[i], particles.b1[i], t),
+				a: std.f32.lerp(particles.a0[i], particles.a1[i], t),
+			}
+			let cx = particles.x[i] / half_vw
+			let cy = particles.y[i] / half_vh
+			let hw = sz / half_vw
+			let hh = sz / half_vh
+			rw.push_quad(render.Quad2D {
+				cx: cx,
+				cy: cy,
+				half_w: hw,
+				half_h: hh,
+				color: col,
+				shape: render.SHAPE_TEXTURED,
+				texture_id: render.TEX_RADIAL_GLOW,
+				additive: particles.additive[i],
+			})
+			emitted += 1u64
+		}
+	}
+	emitted
+}
+
+/// Entry-point name for `vfx.VFX_COMPUTE_WGSL`.
+pub const vfx.VFX_COMPUTE_ENTRY: str = "step_particles"
+
+/// Storage-buffer descriptor for `capacity` GPU particles (48 bytes per particle).
+pub fn vfx.gpu_particle_buffer_desc(capacity: u64) -> gpu_api.BufferDesc {
+	gpu_api.BufferDesc {
+		size: capacity * 48u64,
+		usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC,
+	}
+}
+
+/// Uniform-buffer descriptor for `VfxParams` (16 bytes).
+pub fn vfx.gpu_params_buffer_desc() -> gpu_api.BufferDesc {
+	gpu_api.BufferDesc {
+		size: 16u64,
+		usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	}
+}
+
+/// WebGPU compute shader matching `gpu_api.ComputePipeline` for GPU particle stepping.
+pub const vfx.VFX_COMPUTE_WGSL: str = r#"
+struct VfxParams {
+	dt: f32,
+	count: u32,
+	_pad0: u32,
+	_pad1: u32,
+}
+
+struct GpuParticle {
+	pos_age: vec4<f32>,
+	vel_max_age: vec4<f32>,
+	gravity_size: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: VfxParams;
+@group(0) @binding(1) var<storage, read_write> particles: array<GpuParticle>;
+
+@compute @workgroup_size(64, 1, 1)
+fn step_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let idx = gid.x;
+	if (idx >= params.count) {
+		return;
+	}
+	var p = particles[idx];
+	let dt = params.dt;
+	let age = p.pos_age.w + dt;
+	let max_age = p.vel_max_age.w;
+	if (age < max_age) {
+		var vel = p.vel_max_age.xyz;
+		vel.y = vel.y + p.gravity_size.x * dt;
+		let pos = p.pos_age.xyz + vel * dt;
+		p.pos_age = vec4<f32>(pos, age);
+		p.vel_max_age = vec4<f32>(vel, max_age);
+	} else {
+		p.pos_age.w = age;
+	}
+	particles[idx] = p;
+}
+"#

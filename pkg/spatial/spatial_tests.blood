@@ -1,0 +1,107 @@
+namespace spatial;
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+	std.f32.abs(a - b) <= eps
+}
+
+test "Quat identity, axis-angle, mul, conjugate, and rotate_vec3" {
+	let id = spatial.Quat.identity()
+	let v = spatial.Vec3.new(1.0f32, 2.0f32, 3.0f32)
+	let rv = id.rotate_vec3(v)
+	assert(approx_eq(rv.x, v.x, 0.0001f32) && approx_eq(rv.y, v.y, 0.0001f32) && approx_eq(rv.z, v.z, 0.0001f32))
+
+	// 90 deg around +Y rotates +X (1, 0, 0) to (0, 0, -1)
+	let qy90 = spatial.Quat.from_axis_angle(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), std.f32.HALF_PI)
+	let rot_x = qy90.rotate_vec3(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+	assert(approx_eq(rot_x.x, 0.0f32, 0.001f32))
+	assert(approx_eq(rot_x.y, 0.0f32, 0.001f32))
+	assert(approx_eq(rot_x.z, -1.0f32, 0.001f32))
+
+	// Composing two 90-deg rotations around +Y gives 180 deg: (1, 0, 0) -> (-1, 0, 0)
+	let qy180 = qy90.mul(qy90)
+	let rot_180 = qy180.rotate_vec3(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+	assert(approx_eq(rot_180.x, -1.0f32, 0.001f32))
+	assert(approx_eq(rot_180.z, 0.0f32, 0.001f32))
+
+	// Conjugate inverts unit quaternion rotation
+	let back = qy90.conjugate().rotate_vec3(rot_x)
+	assert(approx_eq(back.x, 1.0f32, 0.001f32) && approx_eq(back.y, 0.0f32, 0.001f32) && approx_eq(back.z, 0.0f32, 0.001f32))
+
+	// JSON serialization roundtrip
+	let enc = std.json.encode(qy90)
+	let dec = std.json.decode<spatial.Quat>(enc)?
+	assert(dec == qy90)
+}
+
+test "Quat from_euler, to_mat4, slerp, and Transform3D.model_matrix_quat" {
+	let yaw = 0.6f32
+	let pitch = -0.35f32
+	let q = spatial.Quat.from_euler(yaw, pitch, 0.0f32)
+	let qm = q.to_mat4()
+	let em = spatial.Mat4.rotate_y(yaw).mul(spatial.Mat4.rotate_x(pitch))
+	for i in 0..16u64 {
+		assert(approx_eq(qm.m[i], em.m[i], 0.001f32))
+	}
+
+	// to_mat4 matches rotate_vec3 for arbitrary 3-axis Euler rotation
+	let q3 = spatial.Quat.from_euler(0.7f32, 0.4f32, -0.5f32)
+	let v = spatial.Vec3.new(1.5f32, -2.0f32, 0.75f32)
+	let rv = q3.rotate_vec3(v)
+	let mv = q3.to_mat4().mul_vec4(spatial.Vec4 { x: v.x, y: v.y, z: v.z, w: 1.0f32 })
+	assert(approx_eq(rv.x, mv.x, 0.001f32) && approx_eq(rv.y, mv.y, 0.001f32) && approx_eq(rv.z, mv.z, 0.001f32))
+
+	// Slerp midpoint between 0 and 90 deg around +Z is 45 deg (including negated antipodal sign)
+	let qa = spatial.Quat.identity()
+	let qb = spatial.Quat.from_axis_angle(spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32), std.f32.HALF_PI)
+	let qb_neg = spatial.Quat.new(-qb.x, -qb.y, -qb.z, -qb.w)
+	let mid = qa.slerp(qb_neg, 0.5f32)
+	let v_mid = mid.rotate_vec3(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+	let inv_sqrt2 = 0.70710678f32
+	assert(approx_eq(v_mid.x, inv_sqrt2, 0.001f32) && approx_eq(v_mid.y, inv_sqrt2, 0.001f32))
+
+	// Transform3D.model_matrix_quat matches model_matrix_relative at large 64-bit world origin
+	let origin = spatial.WorldPos.new(50_000.0, 10.0, -25_000.0)
+	let pos = spatial.WorldPos.new(50_003.5, 12.0, -24_998.0)
+	let t3 = spatial.Transform3D {
+		px: pos.x, py: pos.y, pz: pos.z,
+		yaw: yaw, pitch: pitch,
+		sx: 2.0f32, sy: 3.0f32, sz: 0.5f32,
+	}
+	let m_rel = t3.model_matrix_relative(origin)
+	let m_quat = spatial.Transform3D.model_matrix_quat(pos, q, 2.0f32, 3.0f32, 0.5f32, origin)
+	for i in 0..16u64 {
+		assert(approx_eq(m_rel.m[i], m_quat.m[i], 0.001f32))
+	}
+}
+
+test "propagate_child_transforms_2d resolves multi-level hierarchy topologically regardless of insertion order" {
+	let es = ecs.Entities.new()
+	let root = es.spawn()
+	let mid = es.spawn()
+	let leaf = es.spawn()
+
+	// Insert leaf BEFORE mid BEFORE root to prove topological parent-first resolution
+	let local = spatial.Transform2D.Columns.new()
+	local.insert(leaf, spatial.Transform2D { x: 2.0f32, y: 0.0f32, rot: 0.25f32, sx: 0.5f32, sy: 0.5f32 }, 1u64)
+	local.insert(mid, spatial.Transform2D { x: 3.0f32, y: 0.0f32, rot: std.f32.HALF_PI, sx: 2.0f32, sy: 2.0f32 }, 1u64)
+	local.insert(root, spatial.Transform2D { x: 10.0f32, y: 5.0f32, rot: std.f32.HALF_PI, sx: 2.0f32, sy: 2.0f32 }, 1u64)
+
+	let rel = ecs.Relation.new<ecs.ChildOf>()
+	assert(rel.add_acyclic(mid, root, 1u64))
+	assert(rel.add_acyclic(leaf, mid, 1u64))
+
+	let world = spatial.Transform2D.Columns.new()
+	spatial.propagate_child_transforms_2d(local, mut world, rel, 2u64)
+
+	// root: pos=(10, 5), rot=pi/2, scale=(2, 2)
+	// mid: local (3, 0) * scale (2, 2) = (6, 0), rotated +90 deg -> (0, 6) + (10, 5) = (10, 11), rot=pi, scale=(4, 4)
+	// leaf: local (2, 0) * scale (4, 4) = (8, 0), rotated +180 deg -> (-8, 0) + (10, 11) = (2, 11), rot=pi+0.25, scale=(2, 2)
+	let .Some(mw) = world.get(mid) else { assert(false); return () }
+	assert(approx_eq(mw.x, 10.0f32, 0.001f32) && approx_eq(mw.y, 11.0f32, 0.001f32))
+	assert(approx_eq(mw.sx, 4.0f32, 0.001f32) && approx_eq(mw.sy, 4.0f32, 0.001f32))
+
+	let .Some(lw) = world.get(leaf) else { assert(false); return () }
+	assert(approx_eq(lw.x, 2.0f32, 0.001f32) && approx_eq(lw.y, 11.0f32, 0.001f32))
+	assert(approx_eq(lw.rot, std.f32.PI + 0.25f32, 0.001f32))
+	assert(approx_eq(lw.sx, 2.0f32, 0.001f32) && approx_eq(lw.sy, 2.0f32, 0.001f32))
+}

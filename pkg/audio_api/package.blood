@@ -1,0 +1,8 @@
+Package {
+	name: "audio_api"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+	]
+}

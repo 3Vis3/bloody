@@ -1,0 +1,11 @@
+Package {
+	name: "assets"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+	]
+	test_deps: [
+		Dep { name: "verify", source: .Blood }
+	]
+}

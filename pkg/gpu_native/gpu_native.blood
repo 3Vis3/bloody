@@ -1,0 +1,555 @@
+namespace gpu_native;
+
+pub const gpu_native.ISSUER_NATIVE: u64 = 0x4E41_5449_5645_0003u64
+
+pub extern service NativeShim {
+	fn init(force_fallback: u32) -> u64 = "bgn_init"
+	fn shutdown(dev: u64) = "bgn_shutdown"
+	fn attach_surface(dev: u64, kind: u32, handle_a: u64, handle_b: u64, width: u32, height: u32) -> u32 = "bgn_attach_surface"
+	fn configure_surface(dev: u64, width: u32, height: u32, fmt: u32, vsync: u32) -> u32 = "bgn_configure_surface"
+	fn surface_format(dev: u64) -> u32 = "bgn_surface_format"
+	fn surface_width(dev: u64) -> u32 = "bgn_surface_width"
+	fn surface_height(dev: u64) -> u32 = "bgn_surface_height"
+	fn acquire_swapchain(dev: u64) -> u64 = "bgn_acquire_swapchain"
+	fn present_swapchain(dev: u64) -> u32 = "bgn_present_swapchain"
+	fn error_count(dev: u64) -> u32 = "bgn_error_count"
+	fn backend_type(dev: u64) -> u32 = "bgn_backend_type"
+	fn create_buffer(dev: u64, size: u64, usage: u64) -> u64 = "bgn_create_buffer"
+	fn destroy_buffer(buf: u64) = "bgn_destroy_buffer"
+	fn write_buffer(dev: u64, buf: u64, offset: u64, data: [u8]) = "bgn_write_buffer"
+	fn create_texture(dev: u64, width: u32, height: u32, fmt: u32, usage: u64, mip_levels: u32, sample_count: u32) -> u64 = "bgn_create_texture"
+	fn destroy_texture(tex: u64) = "bgn_destroy_texture"
+	fn write_texture_rgba8(dev: u64, tex: u64, width: u32, height: u32, rgba: [u8]) = "bgn_write_texture_rgba8"
+	fn compile_shader(dev: u64, wgsl: [u8]) -> u64 = "bgn_compile_shader"
+	fn destroy_shader(sh: u64) = "bgn_destroy_shader"
+	fn create_render_pipeline(
+		dev: u64,
+		sh: u64,
+		vs_entry: [u8],
+		fs_entry: [u8],
+		color_fmt: u32,
+		has_depth: u32,
+		depth_fmt: u32,
+		cull_back: u32,
+		vertex_stride: u32,
+		attrs: [u8],
+	) -> u64 = "bgn_create_render_pipeline"
+	fn destroy_render_pipeline(pipe: u64) = "bgn_destroy_render_pipeline"
+	fn create_compute_pipeline(dev: u64, sh: u64, entry: [u8]) -> u64 = "bgn_create_compute_pipeline"
+	fn destroy_compute_pipeline(pipe: u64) = "bgn_destroy_compute_pipeline"
+	fn bg_begin() -> u64 = "bgn_bg_begin"
+	fn bg_bind_buffer(bg: u64, binding: u32, buf: u64, offset: u64, size: u64) = "bgn_bg_bind_buffer"
+	fn bg_bind_texture(bg: u64, binding: u32, tex: u64) = "bgn_bg_bind_texture"
+	fn bg_bind_sampler(bg: u64, binding: u32, linear_filter: u32) = "bgn_bg_bind_sampler"
+	fn bg_build(bg: u64) -> u64 = "bgn_bg_build"
+	fn bg_discard(bg: u64) = "bgn_bg_discard"
+	fn bg_destroy(bg: u64) = "bgn_bg_destroy"
+	fn begin_encoder(dev: u64) -> u64 = "bgn_begin_encoder"
+	fn copy_buffer(enc: u64, src: u64, src_off: u64, dst: u64, dst_off: u64, len: u64) = "bgn_copy_buffer"
+	fn copy_buf_to_tex(enc: u64, src: u64, src_off: u64, bpr: u32, rpi: u32, dst_tex: u64) = "bgn_copy_buf_to_tex"
+	fn copy_tex_to_buf(enc: u64, src_tex: u64, dst_buf: u64, dst_off: u64, bpr: u32, rpi: u32) = "bgn_copy_tex_to_buf"
+	fn begin_render(
+		enc: u64,
+		color_tex: u64,
+		load_op: u32,
+		store_op: u32,
+		cr: f64,
+		cg: f64,
+		cb: f64,
+		ca: f64,
+		has_depth: u32,
+		depth_tex: u64,
+		depth_load_op: u32,
+		depth_store_op: u32,
+		depth_clear: f32,
+	) -> u64 = "bgn_begin_render"
+	fn set_render_pipeline(pass: u64, pipe: u64) = "bgn_set_render_pipeline"
+	fn set_render_bind_group(dev: u64, pass: u64, index: u32, bg: u64) = "bgn_set_render_bind_group"
+	fn set_vertex_buffer(pass: u64, slot: u32, buf: u64, offset: u64, size: u64) = "bgn_set_vertex_buffer"
+	fn set_index_buffer(pass: u64, buf: u64, fmt: u32, offset: u64, size: u64) = "bgn_set_index_buffer"
+	fn set_scissor(pass: u64, x: u32, y: u32, w: u32, h: u32) = "bgn_set_scissor"
+	fn draw(pass: u64, vertices: u32, instances: u32, first_v: u32, first_i: u32) = "bgn_draw"
+	fn draw_indexed(pass: u64, indices: u32, instances: u32, first_idx: u32, base_v: i32, first_i: u32) = "bgn_draw_indexed"
+	fn end_render(pass: u64) -> u64 = "bgn_end_render"
+	fn begin_compute(enc: u64) -> u64 = "bgn_begin_compute"
+	fn set_compute_pipeline(pass: u64, pipe: u64) = "bgn_set_compute_pipeline"
+	fn set_compute_bind_group(dev: u64, pass: u64, index: u32, bg: u64) = "bgn_set_compute_bind_group"
+	fn dispatch(pass: u64, x: u32, y: u32, z: u32) = "bgn_dispatch"
+	fn end_compute(pass: u64) -> u64 = "bgn_end_compute"
+	fn finish_encoder(enc: u64) -> u64 = "bgn_finish_encoder"
+	fn discard_encoder(enc: u64) = "bgn_discard_encoder"
+	fn discard_commands(cmd: u64) = "bgn_discard_commands"
+	fn submit(dev: u64, cmd: u64) -> u32 = "bgn_submit"
+	fn request_readback(dev: u64, buf: u64, offset: u64, size: u64) -> u64 = "bgn_request_readback"
+	fn poll_readback(rb: u64, mut dst: [u8]) -> u64 = "bgn_poll_readback"
+	fn discard_readback(rb: u64) = "bgn_discard_readback"
+}
+
+priv fn fmt_code(f: gpu_api.TextureFormat) -> u32 {
+	match f {
+		.Rgba8Unorm => 0u32,
+		.Bgra8Unorm => 1u32,
+		.Depth32Float => 2u32,
+		.Rgba16Float => 3u32,
+		.Rgba8UnormSrgb => 4u32,
+		.Bgra8UnormSrgb => 5u32,
+	}
+}
+
+priv fn code_to_fmt(code: u32) -> gpu_api.TextureFormat {
+	match code {
+		1u32 => .Bgra8Unorm,
+		2u32 => .Depth32Float,
+		3u32 => .Rgba16Float,
+		4u32 => .Rgba8UnormSrgb,
+		5u32 => .Bgra8UnormSrgb,
+		_ => .Rgba8Unorm,
+	}
+}
+
+priv fn vfmt_code(f: gpu_api.VertexFormat) -> u32 {
+	match f {
+		.Float32x2 => 0u32,
+		.Float32x3 => 1u32,
+		.Float32x4 => 2u32,
+	}
+}
+
+priv fn backend_label(code: u32) -> str {
+	match code {
+		4u32 => "wgpu-native v29 (D3D12)",
+		5u32 => "wgpu-native v29 (Metal)",
+		6u32 => "wgpu-native v29 (Vulkan)",
+		7u32 => "wgpu-native v29 (OpenGL)",
+		_ => "wgpu-native v29 (Auto)",
+	}
+}
+
+pub fn gpu_native.device_init(force_fallback: bool) -> u64 needs { gpu_native.NativeShim } fails { gpu_api.Error } {
+	let h = gpu_native.NativeShim.init(if force_fallback { 1u32 } else { 0u32 })
+	if h == 0u64 {
+		fail gpu_api.Error.DeviceError("failed to initialize wgpu-native device")
+	}
+	h
+}
+
+pub fn gpu_native.device_shutdown(dev: u64) needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.shutdown(dev)
+}
+
+pub fn gpu_native.device_error_count(dev: u64) -> u32 needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.error_count(dev)
+}
+
+/// Attaches a live X11 window (`Display*`, `Window`) as the wgpu presentation surface.
+pub fn gpu_native.attach_surface_x11(dev: u64, display: u64, window: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.attach_surface(dev, 1u32, display, window, width, height) != 0u32
+}
+
+/// Attaches a live Wayland surface (`wl_display*`, `wl_surface*`) as the wgpu presentation surface.
+pub fn gpu_native.attach_surface_wayland(dev: u64, display: u64, surface: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.attach_surface(dev, 2u32, display, surface, width, height) != 0u32
+}
+
+/// Attaches a live macOS `CAMetalLayer*` as the wgpu presentation surface.
+pub fn gpu_native.attach_surface_metal(dev: u64, metal_layer: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.attach_surface(dev, 3u32, metal_layer, 0u64, width, height) != 0u32
+}
+
+pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
+	fn device_gen() -> u64 { 1u64 }
+	fn capabilities() -> gpu_api.Capabilities {
+		let bt = gpu_native.NativeShim.backend_type(dev)
+		let sf = code_to_fmt(gpu_native.NativeShim.surface_format(dev))
+		let sw = gpu_native.NativeShim.surface_width(dev)
+		let sh = gpu_native.NativeShim.surface_height(dev)
+		gpu_api.Capabilities {
+			tier: .Tier1Desktop,
+			swapchain_format: sf,
+			max_texture_dim: 8192u32,
+			backend_name: backend_label(bt),
+			swapchain_width: sw,
+			swapchain_height: sh,
+		}
+	}
+	fn poll_error() -> Option<gpu_api.Error> {
+		let c = gpu_native.NativeShim.error_count(dev)
+		if c > 0u32 { .Some(gpu_api.Error.DeviceError("wgpu uncaptured error")) } else { .None }
+	}
+	fn configure_swapchain(desc: gpu_api.SwapchainDesc) fails { gpu_api.Error } {
+		let ok = gpu_native.NativeShim.configure_surface(dev, desc.width, desc.height, fmt_code(desc.format), if desc.vsync { 1u32 } else { 0u32 })
+		if ok == 0u32 {
+			fail gpu_api.Error.SwapchainOutdated
+		}
+	}
+	fn acquire_swapchain_texture() -> gpu_api.SwapchainTexture fails { gpu_api.Error } {
+		let raw = gpu_native.NativeShim.acquire_swapchain(dev)
+		if raw == 0u64 {
+			fail gpu_api.Error.SwapchainOutdated
+		}
+		gpu_api.make_swapchain_texture(raw, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn present_swapchain_texture(move tex: gpu_api.SwapchainTexture) {
+		let _ = gpu_api.take_swapchain_texture(move tex)
+		let _ = gpu_native.NativeShim.present_swapchain(dev)
+	}
+
+	fn create_buffer(desc: gpu_api.BufferDesc) -> gpu_api.Buffer fails { gpu_api.Error } {
+		let h = gpu_native.NativeShim.create_buffer(dev, desc.size, desc.usage)
+		if h == 0u64 { fail gpu_api.Error.DeviceError("create_buffer failed") }
+		gpu_api.make_buffer(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn destroy_buffer(move b: gpu_api.Buffer) {
+		let p = gpu_api.take_buffer(move b)
+		gpu_native.NativeShim.destroy_buffer(p.raw)
+	}
+	fn write_buffer(mut b: gpu_api.Buffer, offset: u64, bytes: [u8]) {
+		let p = gpu_api.buffer_parts(b)
+		gpu_native.NativeShim.write_buffer(dev, p.raw, offset, bytes)
+	}
+
+	fn create_texture(desc: gpu_api.TextureDesc) -> gpu_api.Texture fails { gpu_api.Error } {
+		let h = gpu_native.NativeShim.create_texture(dev, desc.width, desc.height, fmt_code(desc.format), desc.usage, desc.mip_levels, desc.sample_count)
+		if h == 0u64 { fail gpu_api.Error.DeviceError("create_texture failed") }
+		gpu_api.make_texture(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn destroy_texture(move t: gpu_api.Texture) {
+		let p = gpu_api.take_texture(move t)
+		gpu_native.NativeShim.destroy_texture(p.raw)
+	}
+	fn write_texture_rgba8(mut t: gpu_api.Texture, width: u32, height: u32, rgba: [u8]) {
+		let p = gpu_api.texture_parts(t)
+		gpu_native.NativeShim.write_texture_rgba8(dev, p.raw, width, height, rgba)
+	}
+
+	fn compile_shader(_format: gpu_api.ShaderFormat, bytes: [u8]) -> gpu_api.Shader fails { gpu_api.Error } {
+		let h = gpu_native.NativeShim.compile_shader(dev, bytes)
+		if h == 0u64 { fail gpu_api.Error.DeviceError("compile_shader failed") }
+		gpu_api.make_shader(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn destroy_shader(move s: gpu_api.Shader) {
+		let p = gpu_api.take_shader(move s)
+		gpu_native.NativeShim.destroy_shader(p.raw)
+	}
+
+	fn create_render_pipeline(
+		shader: gpu_api.Shader,
+		vs_entry: str,
+		fs_entry: str,
+		desc: gpu_api.RenderPipelineDesc,
+	) -> gpu_api.Pipeline fails { gpu_api.Error } {
+		let sp = gpu_api.shader_parts(shader)
+		let has_depth = if desc.depth_format.is_some() || desc.depth_only { 1u32 } else { 0u32 }
+		let depth_fmt = match desc.depth_format {
+			.Some(df) => fmt_code(df),
+			.None => 2u32,
+		}
+		let flags = (if desc.cull_back { 1u32 } else { 0u32 })
+			| (if desc.additive { 2u32 } else { 0u32 })
+			| (if !desc.depth_write { 4u32 } else { 0u32 })
+			| (if desc.depth_only { 8u32 } else { 0u32 })
+		let stride: u32 = 0u32
+		let attr_buf = std.bytes.Bytes.new()
+		if desc.vertex_layout is .Some(vl) {
+			stride = vl.stride
+			for i in 0..vl.attrs.len() {
+				let a = vl.attrs[i]
+				attr_buf.push_u32_le(a.location)
+				attr_buf.push_u32_le(a.offset)
+				attr_buf.push_u32_le(vfmt_code(a.format))
+			}
+		}
+		let h = gpu_native.NativeShim.create_render_pipeline(
+			dev,
+			sp.raw,
+			vs_entry,
+			fs_entry,
+			fmt_code(desc.color_format),
+			has_depth,
+			depth_fmt,
+			flags,
+			stride,
+			attr_buf.view_of(),
+		)
+		if h == 0u64 { fail gpu_api.Error.DeviceError("create_render_pipeline failed") }
+		gpu_api.make_pipeline(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn destroy_render_pipeline(move p: gpu_api.Pipeline) {
+		let parts = gpu_api.take_pipeline(move p)
+		gpu_native.NativeShim.destroy_render_pipeline(parts.raw)
+	}
+	fn create_compute_pipeline(shader: gpu_api.Shader, entry: str) -> gpu_api.ComputePipeline fails { gpu_api.Error } {
+		let sp = gpu_api.shader_parts(shader)
+		let h = gpu_native.NativeShim.create_compute_pipeline(dev, sp.raw, entry)
+		if h == 0u64 { fail gpu_api.Error.DeviceError("create_compute_pipeline failed") }
+		gpu_api.make_compute_pipeline(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn destroy_compute_pipeline(move p: gpu_api.ComputePipeline) {
+		let parts = gpu_api.take_compute_pipeline(move p)
+		gpu_native.NativeShim.destroy_compute_pipeline(parts.raw)
+	}
+
+	fn begin_bind_group() -> gpu_api.BindGroupBuilder {
+		let h = gpu_native.NativeShim.bg_begin()
+		gpu_api.make_bind_group_builder(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn bind_buffer(mut bg: gpu_api.BindGroupBuilder, binding: u32, b: gpu_api.Buffer, offset: u64, size: u64) {
+		let bgp = gpu_api.bind_group_builder_parts(bg)
+		let bp = gpu_api.buffer_parts(b)
+		gpu_native.NativeShim.bg_bind_buffer(bgp.raw, binding, bp.raw, offset, size)
+	}
+	fn bind_texture(mut bg: gpu_api.BindGroupBuilder, binding: u32, t: gpu_api.Texture) {
+		let bgp = gpu_api.bind_group_builder_parts(bg)
+		let tp = gpu_api.texture_parts(t)
+		gpu_native.NativeShim.bg_bind_texture(bgp.raw, binding, tp.raw)
+	}
+	fn bind_sampler(mut bg: gpu_api.BindGroupBuilder, binding: u32, linear_filter: bool) {
+		let bgp = gpu_api.bind_group_builder_parts(bg)
+		gpu_native.NativeShim.bg_bind_sampler(bgp.raw, binding, if linear_filter { 1u32 } else { 0u32 })
+	}
+	fn build_bind_group(move bg: gpu_api.BindGroupBuilder) -> gpu_api.BindGroup {
+		let p = gpu_api.take_bind_group_builder(move bg)
+		let h = gpu_native.NativeShim.bg_build(p.raw)
+		gpu_api.make_bind_group(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn discard_bind_group(move bg: gpu_api.BindGroupBuilder) {
+		let p = gpu_api.take_bind_group_builder(move bg)
+		gpu_native.NativeShim.bg_discard(p.raw)
+	}
+	fn destroy_bind_group(move g: gpu_api.BindGroup) {
+		let p = gpu_api.take_bind_group(move g)
+		gpu_native.NativeShim.bg_destroy(p.raw)
+	}
+
+	fn begin_encoder() -> gpu_api.Encoder {
+		let h = gpu_native.NativeShim.begin_encoder(dev)
+		gpu_api.make_encoder(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn copy_buffer(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, dst: gpu_api.Buffer, dst_off: u64, len: u64) {
+		let ep = gpu_api.encoder_parts(e)
+		let sp = gpu_api.buffer_parts(src)
+		let dp = gpu_api.buffer_parts(dst)
+		gpu_native.NativeShim.copy_buffer(ep.raw, sp.raw, src_off, dp.raw, dst_off, len)
+	}
+	fn copy_buf_to_tex(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, layout: gpu_api.RowLayout, dst: gpu_api.Texture) {
+		let ep = gpu_api.encoder_parts(e)
+		let sp = gpu_api.buffer_parts(src)
+		let dp = gpu_api.texture_parts(dst)
+		gpu_native.NativeShim.copy_buf_to_tex(ep.raw, sp.raw, src_off, layout.bytes_per_row, layout.rows_per_image, dp.raw)
+	}
+	fn copy_tex_to_buf(mut e: gpu_api.Encoder, src: gpu_api.Texture, dst: gpu_api.Buffer, layout: gpu_api.RowLayout) {
+		let ep = gpu_api.encoder_parts(e)
+		let sp = gpu_api.texture_parts(src)
+		let dp = gpu_api.buffer_parts(dst)
+		gpu_native.NativeShim.copy_tex_to_buf(ep.raw, sp.raw, dp.raw, layout.offset, layout.bytes_per_row, layout.rows_per_image)
+	}
+
+	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass {
+		let ep = gpu_api.take_encoder(move e)
+		let color_raw = if desc.depth_only { 0u64 } else { gpu_api.target_ref_parts(desc.color).raw }
+		let load_u = match desc.load { .Clear => 0u32, .Load => 1u32 }
+		let store_u = match desc.store { .Store => 0u32, .Discard => 1u32 }
+		let has_depth: u32 = 0u32
+		let depth_raw: u64 = 0u64
+		let depth_load_u: u32 = 0u32
+		let depth_store_u: u32 = 0u32
+		let depth_clr: f32 = 1.0f32
+		if desc.depth is .Some(da) {
+			has_depth = 1u32
+			depth_raw = gpu_api.target_ref_parts(da.target).raw
+			depth_load_u = match da.load { .Clear => 0u32, .Load => 1u32 }
+			depth_store_u = match da.store { .Store => 0u32, .Discard => 1u32 }
+			depth_clr = da.clear
+		}
+		let ph = gpu_native.NativeShim.begin_render(
+			ep.raw,
+			color_raw,
+			load_u,
+			store_u,
+			desc.clear.r.to_f64(),
+			desc.clear.g.to_f64(),
+			desc.clear.b.to_f64(),
+			desc.clear.a.to_f64(),
+			has_depth,
+			depth_raw,
+			depth_load_u,
+			depth_store_u,
+			depth_clr,
+		)
+		gpu_api.make_render_pass(ph, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn set_render_pipeline(mut p: gpu_api.RenderPass, pipe: gpu_api.Pipeline) {
+		let pp = gpu_api.render_pass_parts(p)
+		let pl = gpu_api.pipeline_parts(pipe)
+		gpu_native.NativeShim.set_render_pipeline(pp.raw, pl.raw)
+	}
+	fn set_render_bind_group(mut p: gpu_api.RenderPass, index: u32, group: gpu_api.BindGroup) {
+		let pp = gpu_api.render_pass_parts(p)
+		let gp = gpu_api.bind_group_parts(group)
+		gpu_native.NativeShim.set_render_bind_group(dev, pp.raw, index, gp.raw)
+	}
+	fn set_vertex_buffer(mut p: gpu_api.RenderPass, slot: u32, b: gpu_api.Buffer, offset: u64, size: u64) {
+		let pp = gpu_api.render_pass_parts(p)
+		let bp = gpu_api.buffer_parts(b)
+		gpu_native.NativeShim.set_vertex_buffer(pp.raw, slot, bp.raw, offset, size)
+	}
+	fn set_index_buffer(mut p: gpu_api.RenderPass, b: gpu_api.Buffer, format: gpu_api.IndexFormat, offset: u64, size: u64) {
+		let pp = gpu_api.render_pass_parts(p)
+		let bp = gpu_api.buffer_parts(b)
+		let fcode = match format { .Uint16 => 0u32, .Uint32 => 1u32 }
+		gpu_native.NativeShim.set_index_buffer(pp.raw, bp.raw, fcode, offset, size)
+	}
+	fn set_scissor(mut p: gpu_api.RenderPass, rect: gpu_api.DeviceBox) {
+		let pp = gpu_api.render_pass_parts(p)
+		gpu_native.NativeShim.set_scissor(pp.raw, rect.x, rect.y, rect.width, rect.height)
+	}
+	fn draw(mut p: gpu_api.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+		let pp = gpu_api.render_pass_parts(p)
+		gpu_native.NativeShim.draw(pp.raw, vertices, instances, first_vertex, first_instance)
+	}
+	fn draw_indexed(mut p: gpu_api.RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+		let pp = gpu_api.render_pass_parts(p)
+		gpu_native.NativeShim.draw_indexed(pp.raw, indices, instances, first_index, base_vertex, first_instance)
+	}
+	fn end_render(move p: gpu_api.RenderPass) -> gpu_api.Encoder {
+		let pp = gpu_api.take_render_pass(move p)
+		let eh = gpu_native.NativeShim.end_render(pp.raw)
+		gpu_api.make_encoder(eh, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+
+	fn begin_compute(move e: gpu_api.Encoder) -> gpu_api.ComputePass {
+		let ep = gpu_api.take_encoder(move e)
+		let ch = gpu_native.NativeShim.begin_compute(ep.raw)
+		gpu_api.make_compute_pass(ch, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn set_compute_pipeline(mut p: gpu_api.ComputePass, pipe: gpu_api.ComputePipeline) {
+		let pp = gpu_api.compute_pass_parts(p)
+		let pl = gpu_api.compute_pipeline_parts(pipe)
+		gpu_native.NativeShim.set_compute_pipeline(pp.raw, pl.raw)
+	}
+	fn set_compute_bind_group(mut p: gpu_api.ComputePass, index: u32, group: gpu_api.BindGroup) {
+		let pp = gpu_api.compute_pass_parts(p)
+		let gp = gpu_api.bind_group_parts(group)
+		gpu_native.NativeShim.set_compute_bind_group(dev, pp.raw, index, gp.raw)
+	}
+	fn dispatch(mut p: gpu_api.ComputePass, x: u32, y: u32, z: u32) {
+		let pp = gpu_api.compute_pass_parts(p)
+		gpu_native.NativeShim.dispatch(pp.raw, x, y, z)
+	}
+	fn end_compute(move p: gpu_api.ComputePass) -> gpu_api.Encoder {
+		let pp = gpu_api.take_compute_pass(move p)
+		let eh = gpu_native.NativeShim.end_compute(pp.raw)
+		gpu_api.make_encoder(eh, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+
+	fn finish(move e: gpu_api.Encoder) -> gpu_api.CommandBuffer {
+		let ep = gpu_api.take_encoder(move e)
+		let ch = gpu_native.NativeShim.finish_encoder(ep.raw)
+		gpu_api.make_command_buffer(ch, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn discard_encoder(move e: gpu_api.Encoder) {
+		let ep = gpu_api.take_encoder(move e)
+		gpu_native.NativeShim.discard_encoder(ep.raw)
+	}
+	fn discard_commands(move cmd: gpu_api.CommandBuffer) {
+		let cp = gpu_api.take_command_buffer(move cmd)
+		gpu_native.NativeShim.discard_commands(cp.raw)
+	}
+
+	fn submit(move cmd: gpu_api.CommandBuffer) -> gpu_api.Fence fails { gpu_api.Error } {
+		let cp = gpu_api.take_command_buffer(move cmd)
+		let ok = gpu_native.NativeShim.submit(dev, cp.raw)
+		if ok == 0u32 {
+			fail gpu_api.Error.DeviceError("wgpu submit reported error")
+		}
+		gpu_api.make_fence(1u64, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn poll_fence(_fence: gpu_api.Fence) -> gpu_api.FenceState { .Signaled }
+	fn release_fence(move fence: gpu_api.Fence) { let _ = gpu_api.take_fence(move fence) }
+	fn request_readback(b: gpu_api.Buffer, offset: u64, len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error } {
+		let bp = gpu_api.buffer_parts(b)
+		let h = gpu_native.NativeShim.request_readback(dev, bp.raw, offset, len)
+		if h == 0u64 {
+			fail gpu_api.Error.DeviceError("request_readback failed")
+		}
+		gpu_api.make_readback_ticket(h, gpu_native.ISSUER_NATIVE, 1u64)
+	}
+	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut dst: [u8]) -> gpu_api.ReadbackPoll {
+		let tp = gpu_api.take_readback_ticket(move ticket)
+		let n = gpu_native.NativeShim.poll_readback(tp.raw, mut dst)
+		gpu_api.readback_ready(n)
+	}
+	fn discard_readback(move ticket: gpu_api.ReadbackTicket) {
+		let tp = gpu_api.take_readback_ticket(move ticket)
+		gpu_native.NativeShim.discard_readback(tp.raw)
+	}
+}
+
+test "gpu_native executes live GPU compute shader and reads back results" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		let wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(4)
+fn cs_double(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let i = gid.x;
+	if (i < 4u) {
+		data[i] = data[i] * 3u + 1u;
+	}
+}
+"#
+		provide { gpu_native.Gpu.Native(dev) } {
+			let sbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64,
+				usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move sbuf)
+			let rbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rbuf)
+
+			let init_b = std.bytes.Bytes.with_capacity(16u64)
+			init_b.push_u32_le(1u32)
+			init_b.push_u32_le(2u32)
+			init_b.push_u32_le(10u32)
+			init_b.push_u32_le(20u32)
+			gpu_api.Gpu.write_buffer(mut sbuf, 0u64, init_b.view_of())
+
+			let sh = gpu_api.Gpu.compile_shader(.Wgsl, wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move sh)
+			let pipe = gpu_api.Gpu.create_compute_pipeline(sh, "cs_double")?
+			defer gpu_api.Gpu.destroy_compute_pipeline(move pipe)
+
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, sbuf, 0u64, 16u64)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+			let enc = gpu_api.Gpu.begin_encoder()
+			let cpass = gpu_api.Gpu.begin_compute(move enc)
+			gpu_api.Gpu.set_compute_pipeline(mut cpass, pipe)
+			gpu_api.Gpu.set_compute_bind_group(mut cpass, 0u32, bg)
+			gpu_api.Gpu.dispatch(mut cpass, 1u32, 1u32, 1u32)
+			let enc2 = gpu_api.Gpu.end_compute(move cpass)
+			gpu_api.Gpu.copy_buffer(mut enc2, sbuf, 0u64, rbuf, 0u64, 16u64)
+			let cmd = gpu_api.Gpu.finish(move enc2)
+			let fence = gpu_api.Gpu.submit(move cmd)?
+			defer gpu_api.Gpu.release_fence(move fence)
+
+			let ticket = gpu_api.Gpu.request_readback(rbuf, 0u64, 16u64)?
+			let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+			for _ in 0..16 { out.push(0u8) }
+			let poll = gpu_api.Gpu.poll_readback(move ticket, mut out.items.slice_mut(0u64, 16u64))
+			let _ = gpu_api.readback_finish(move poll)
+			assert(std.bytes.load_u32_le(out.view_of(), 0u64) == 4u32)
+			assert(std.bytes.load_u32_le(out.view_of(), 4u64) == 7u32)
+			assert(std.bytes.load_u32_le(out.view_of(), 8u64) == 31u32)
+			assert(std.bytes.load_u32_le(out.view_of(), 12u64) == 61u32)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}

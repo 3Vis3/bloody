@@ -1,0 +1,1521 @@
+namespace brainrot_sim;
+
+// ---------------------------------------------------------------------------
+// 1:1 Visual Isometric Renderer for Brainrot Inferno 3.1
+// Every primitive maps 1:1 to `src/draw.ts`, `src/ritual.ts`, `src/island-terrain.ts`,
+// `src/island.ts`, `src/sprites.ts`, `src/render.ts`, and `src/hud.ts`.
+// ---------------------------------------------------------------------------
+
+pub const brainrot_sim.RISE: f32 = 0.40824829f32 // SQRT1_2 * ISO_SQUASH
+
+@derive(std.Show)
+pub struct brainrot_sim.ArtAtlas {
+	pub has_art: bool = false
+	pub voragini: u32 = 0u32
+	pub scorci: u32 = 0u32
+	pub cotto: u32 = 0u32
+	pub moka: u32 = 0u32
+	pub squadra: u32 = 0u32
+	pub brigata: u32 = 0u32
+	pub mantelli: u32 = 0u32
+	pub utensili: u32 = 0u32
+	pub demoni: u32 = 0u32
+	pub dogana: u32 = 0u32
+	pub ostacoli: u32 = 0u32
+	pub archi: u32 = 0u32
+	pub reliquie: u32 = 0u32
+	pub colazione: u32 = 0u32
+	pub icone: u32 = 0u32
+	pub doni: u32 = 0u32
+	pub font_display: render.FontAtlas = render.FontAtlas.fallback()
+	pub font_ui: render.FontAtlas = render.FontAtlas.fallback()
+	pub font_ui_solid: render.FontAtlas = render.FontAtlas.fallback()
+}
+
+pub fn brainrot_sim.ArtAtlas.none() -> brainrot_sim.ArtAtlas {
+	brainrot_sim.ArtAtlas {}
+}
+
+pub fn brainrot_sim.iso_proj(wx: f32, wy: f32) -> (f32, f32) {
+	((wx - wy) * brainrot_sim.SQRT1_2, (wx + wy) * brainrot_sim.RISE)
+}
+
+pub fn brainrot_sim.world_to_ndc(wx: f32, wy: f32, cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32) -> (f32, f32) {
+	let (u, v) = brainrot_sim.iso_proj(wx, wy)
+	let sx = view_w * 0.5f32 + (u - cam_u) * zoom
+	let sy = view_h * 0.53f32 + (v - cam_v) * zoom
+	(sx / (view_w * 0.5f32) - 1.0f32, 1.0f32 - sy / (view_h * 0.5f32))
+}
+
+pub fn brainrot_sim.px_to_ndc(sx: f32, sy: f32, view_w: f32, view_h: f32) -> (f32, f32) {
+	(sx / (view_w * 0.5f32) - 1.0f32, 1.0f32 - sy / (view_h * 0.5f32))
+}
+
+pub fn brainrot_sim.uv_grid(col: u32, row: u32, cols: u32, rows: u32, inset: f32) -> (f32, f32, f32, f32) {
+	let u0 = col.to_f32() / cols.to_f32() + inset
+	let u1 = (col + 1u32).to_f32() / cols.to_f32() - inset
+	let v0 = row.to_f32() / rows.to_f32() + inset
+	let v1 = (row + 1u32).to_f32() / rows.to_f32() - inset
+	(u0, v0, u1, v1)
+}
+
+pub fn brainrot_sim.uv_box(x0: f32, y0: f32, x1: f32, y1: f32, raw_w: f32, raw_h: f32) -> (f32, f32, f32, f32) {
+	(x0 / raw_w, y0 / raw_h, x1 / raw_w, y1 / raw_h)
+}
+
+/// Draws a world-space billboard sprite anchored by its bottom-center foot at `(wx, wy)`.
+pub fn brainrot_sim.draw_world_billboard(
+	mut rw: render.RenderWorld,
+	wx: f32, wy: f32,
+	world_w: f32, world_h: f32,
+	bottom_offset_px: f32,
+	flip_x: bool,
+	tex_id: u32,
+	u0: f32, v0: f32, u1: f32, v1: f32,
+	tint: render.Color,
+	additive: bool,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let (u, v) = brainrot_sim.iso_proj(wx, wy)
+	let foot_sx = view_w * 0.5f32 + (u - cam_u) * zoom
+	let foot_sy = view_h * 0.53f32 + (v - cam_v) * zoom + bottom_offset_px * zoom
+	let sw = world_w * zoom
+	let sh = world_h * zoom
+	let (x0, y0) = brainrot_sim.px_to_ndc(foot_sx - sw * 0.5f32, foot_sy - sh, view_w, view_h)
+	let (x1, y1) = brainrot_sim.px_to_ndc(foot_sx + sw * 0.5f32, foot_sy - sh, view_w, view_h)
+	let (x2, y2) = brainrot_sim.px_to_ndc(foot_sx + sw * 0.5f32, foot_sy, view_w, view_h)
+	let (x3, y3) = brainrot_sim.px_to_ndc(foot_sx - sw * 0.5f32, foot_sy, view_w, view_h)
+	let su0 = if flip_x { u1 } else { u0 }
+	let su1 = if flip_x { u0 } else { u1 }
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, tex_id, su0, v0, su1, v1, tint, additive)
+}
+
+/// Smooth tintable radial glow matching `src/draw.ts` `glow()`.
+pub fn brainrot_sim.draw_world_glow(
+	mut rw: render.RenderWorld,
+	wx: f32, wy: f32,
+	y_lift: f32,
+	radius_world: f32,
+	col: render.Color,
+	additive: bool,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let (u, v) = brainrot_sim.iso_proj(wx, wy)
+	let sx = view_w * 0.5f32 + (u - cam_u) * zoom
+	let sy = view_h * 0.53f32 + (v - cam_v) * zoom - y_lift * zoom
+	let r = radius_world * zoom
+	let (x0, y0) = brainrot_sim.px_to_ndc(sx - r, sy - r, view_w, view_h)
+	let (x1, y1) = brainrot_sim.px_to_ndc(sx + r, sy - r, view_w, view_h)
+	let (x2, y2) = brainrot_sim.px_to_ndc(sx + r, sy + r, view_w, view_h)
+	let (x3, y3) = brainrot_sim.px_to_ndc(sx - r, sy + r, view_w, view_h)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, render.TEX_RADIAL_GLOW, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, additive)
+}
+
+/// Crisp world-plane isometric ring with exact stroke width in world pixels (`stroke_w / radius`).
+pub fn brainrot_sim.draw_iso_ring_stroke(
+	mut rw: render.RenderWorld,
+	wx: f32, wy: f32,
+	radius_world: f32,
+	stroke_world: f32,
+	dashed: bool,
+	col: render.Color,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let (nx, ny) = brainrot_sim.world_to_ndc(wx, wy, cam_u, cam_v, zoom, view_w, view_h)
+	let rx = (radius_world * zoom) / (view_w * 0.5f32)
+	let ry = (radius_world * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32)
+	let norm_th = std.f32.clamp((stroke_world * 1.45f32) / std.f32.max(1.0f32, radius_world), 0.025f32, 0.45f32)
+	if dashed {
+		rw.push_dashed_ring_2d(nx, ny, rx, ry, norm_th, col)
+	} else {
+		rw.push_ring_thick_2d(nx, ny, rx, ry, norm_th, col)
+	}
+}
+
+pub fn brainrot_sim.draw_iso_disc_px(
+	mut rw: render.RenderWorld,
+	wx: f32, wy: f32,
+	radius_world: f32,
+	col: render.Color,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let (nx, ny) = brainrot_sim.world_to_ndc(wx, wy, cam_u, cam_v, zoom, view_w, view_h)
+	let rx = (radius_world * zoom) / (view_w * 0.5f32)
+	let ry = (radius_world * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32)
+	rw.push_circle_2d(nx, ny, rx, ry, col)
+}
+
+/// Draws a world-plane rectangle strip from `(ax, ay)` to `(bx, by)` offset along `(nx, ny)` by `[off0, off1]`.
+pub fn brainrot_sim.draw_world_strip(
+	mut rw: render.RenderWorld,
+	ax: f32, ay: f32, bx: f32, by: f32,
+	nx: f32, ny: f32, off0: f32, off1: f32,
+	col: render.Color,
+	additive: bool,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let (x0, y0) = brainrot_sim.world_to_ndc(ax + nx * off0, ay + ny * off0, cam_u, cam_v, zoom, view_w, view_h)
+	let (x1, y1) = brainrot_sim.world_to_ndc(bx + nx * off0, by + ny * off0, cam_u, cam_v, zoom, view_w, view_h)
+	let (x2, y2) = brainrot_sim.world_to_ndc(bx + nx * off1, by + ny * off1, cam_u, cam_v, zoom, view_w, view_h)
+	let (x3, y3) = brainrot_sim.world_to_ndc(ax + nx * off1, ay + ny * off1, cam_u, cam_v, zoom, view_w, view_h)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, additive)
+}
+
+/// Draws a screen-aligned thick beam from `(ax, ay)` to `(bx, by)` lifted vertically by `y_lift`.
+pub fn brainrot_sim.draw_iso_beam(
+	mut rw: render.RenderWorld,
+	ax: f32, ay: f32, bx: f32, by: f32,
+	half_w_world: f32,
+	y_lift: f32,
+	col: render.Color,
+	additive: bool,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let (au, av) = brainrot_sim.iso_proj(ax, ay)
+	let (bu, bv) = brainrot_sim.iso_proj(bx, by)
+	let sax = view_w * 0.5f32 + (au - cam_u) * zoom
+	let say = view_h * 0.53f32 + (av - cam_v) * zoom - y_lift * zoom
+	let sbx = view_w * 0.5f32 + (bu - cam_u) * zoom
+	let sby = view_h * 0.53f32 + (bv - cam_v) * zoom - y_lift * zoom
+	let dx = sbx - sax
+	let dy = sby - say
+	let d = std.f32.sqrt(dx * dx + dy * dy)
+	if d < 1.0f32 { return () }
+	let nx = (-dy / d) * half_w_world * zoom
+	let ny = (dx / d) * half_w_world * zoom
+	let (x0, y0) = brainrot_sim.px_to_ndc(sax + nx, say + ny, view_w, view_h)
+	let (x1, y1) = brainrot_sim.px_to_ndc(sbx + nx, sby + ny, view_w, view_h)
+	let (x2, y2) = brainrot_sim.px_to_ndc(sbx - nx, sby - ny, view_w, view_h)
+	let (x3, y3) = brainrot_sim.px_to_ndc(sax - nx, say - ny, view_w, view_h)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, additive)
+}
+
+/// 1:1 multi-layer beveled island cornice (`src/island-terrain.ts` `rim()`):
+/// inner floor shadow + `skin.edge` backing + `skin.metal`/`skin.rock` band + razor-thin `skin.lip` highlight
+/// + inset trim line + centered filigree diamond!
+pub fn brainrot_sim.draw_beveled_rim(
+	mut rw: render.RenderWorld,
+	ax: f32, ay: f32, bx: f32, by: f32,
+	in_nx: f32, in_ny: f32,
+	is_near: bool,
+	realm: u32,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let pal = brainrot_sim.realm_palette(realm)
+	let metal = match realm {
+		0u32 => render.Color.rgb(0.741f32, 0.459f32, 0.259f32), // #bd7542
+		1u32 => render.Color.rgb(0.655f32, 0.467f32, 0.243f32), // #a7773e
+		_ => render.Color.rgb(0.659f32, 0.365f32, 0.208f32),    // #a85d35
+	}
+	// 1. Soft dark inner floor shadow (`0..46` inward)
+	brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, in_nx, in_ny, 14.0f32, 46.0f32, render.Color.rgba(0.04f32, 0.03f32, 0.10f32, 0.34f32), false, cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, in_nx, in_ny, 0.0f32, 22.0f32, render.Color.rgba(0.04f32, 0.03f32, 0.10f32, 0.65f32), false, cam_u, cam_v, zoom, view_w, view_h)
+	// 2. Dark stone cornice backing (`0..18`)
+	brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, in_nx, in_ny, 0.0f32, 18.0f32, pal.edge, false, cam_u, cam_v, zoom, view_w, view_h)
+	// 3. Metallic / stone main band (`2..13`)
+	brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, in_nx, in_ny, 2.0f32, 13.0f32, if is_near { metal } else { pal.rock }, false, cam_u, cam_v, zoom, view_w, view_h)
+	// 4. Razor-thin bright highlight bevel (`0..3.5`) + glint line (`12..14`)
+	brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, in_nx, in_ny, 0.0f32, if is_near { 3.5f32 } else { 2.4f32 }, pal.lip, false, cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, in_nx, in_ny, 12.0f32, 14.0f32, render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, 0.72f32), false, cam_u, cam_v, zoom, view_w, view_h)
+	// 5. Delicate inset trim line (`25..27`) + centered filigree diamond (`r=7` edge, `r=4` glint)
+	brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, in_nx, in_ny, 25.0f32, 27.0f32, render.Color.rgba(pal.lip.r, pal.lip.g, pal.lip.b, 0.55f32), false, cam_u, cam_v, zoom, view_w, view_h)
+	let mx = (ax + bx) * 0.5f32 + in_nx * 26.0f32
+	let my = (ay + by) * 0.5f32 + in_ny * 26.0f32
+	let (dnx, dny) = brainrot_sim.world_to_ndc(mx, my, cam_u, cam_v, zoom, view_w, view_h)
+	rw.push_diamond_2d(dnx, dny, (9.0f32 * zoom) / (view_w * 0.5f32), (9.0f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), pal.edge)
+	rw.push_diamond_2d(dnx, dny, (5.5f32 * zoom) / (view_w * 0.5f32), (5.5f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), pal.glint)
+}
+
+/// 1:1 Saturnita Eclissi shield (`src/render.ts`): translucent purple disc + crisp 8px `#af87f9` outer ring
+/// + 2.4px `#fff5ff` highlight + rotating dashed `#e7d5ff` inner ring!
+pub fn brainrot_sim.draw_eclissi_1to1(
+	mut rw: render.RenderWorld,
+	wx: f32, wy: f32,
+	alpha: f32,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let r = brainrot_sim.ECLIPSE_RADIUS
+	brainrot_sim.draw_iso_disc_px(mut rw, wx, wy, r, render.Color.rgba(0.631f32, 0.510f32, 1.0f32, 0.17f32 * alpha), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, wx, wy, r, 7.5f32, false, render.Color.rgba(0.686f32, 0.529f32, 0.976f32, 0.92f32 * alpha), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, wx, wy, r + 4.0f32, 2.5f32, false, render.Color.rgba(1.0f32, 0.96f32, 1.0f32, 0.92f32 * alpha), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, wx, wy, r - 11.0f32, 3.2f32, true, render.Color.rgba(0.906f32, 0.835f32, 1.0f32, 0.85f32 * alpha), cam_u, cam_v, zoom, view_w, view_h)
+}
+
+/// 1:1 Saturnita orbiting moon (`src/render.ts`): soft lavender glow + `#d7c6ff` orb + cream core + `#7fdb58` green spot!
+pub fn brainrot_sim.draw_saturnita_moon_1to1(
+	mut rw: render.RenderWorld,
+	wx: f32, wy: f32,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	brainrot_sim.draw_world_glow(mut rw, wx, wy, 14.0f32, 38.0f32, render.Color.rgba(0.745f32, 0.537f32, 1.0f32, 0.62f32), true, cam_u, cam_v, zoom, view_w, view_h)
+	let (mu, mv) = brainrot_sim.iso_proj(wx, wy)
+	let sx = view_w * 0.5f32 + (mu - cam_u) * zoom
+	let sy = view_h * 0.53f32 + (mv - cam_v) * zoom - 14.0f32 * zoom
+	let (nx, ny) = brainrot_sim.px_to_ndc(sx, sy, view_w, view_h)
+	rw.push_circle_2d(nx, ny, (13.5f32 * zoom) / (view_w * 0.5f32), (13.5f32 * zoom) / (view_h * 0.5f32), render.Color.rgb(0.843f32, 0.776f32, 1.0f32))
+	let (cnx, cny) = brainrot_sim.px_to_ndc(sx - 2.5f32 * zoom, sy - 2.5f32 * zoom, view_w, view_h)
+	rw.push_circle_2d(cnx, cny, (10.5f32 * zoom) / (view_w * 0.5f32), (10.5f32 * zoom) / (view_h * 0.5f32), render.Color.rgb(1.0f32, 0.976f32, 0.863f32))
+	let (gnx, gny) = brainrot_sim.px_to_ndc(sx + 5.0f32 * zoom, sy - 11.0f32 * zoom, view_w, view_h)
+	rw.push_circle_2d(gnx, gny, (6.5f32 * zoom) / (view_w * 0.5f32), (3.8f32 * zoom) / (view_h * 0.5f32), render.Color.rgb(0.498f32, 0.859f32, 0.345f32))
+}
+
+/// 1:1 Projectile rendering (`src/draw.ts` `drawShot()`): Cavatappi sine corkscrew, Forchetta crescent wave,
+/// Rotella spinning wheel, Sac a poche cream puff, and hostile red comet dart!
+pub fn brainrot_sim.draw_shot_1to1(
+	mut rw: render.RenderWorld,
+	px: f32, py: f32, vx: f32, vy: f32,
+	radius: f32, life: f32, kind: u32, friendly: bool,
+	atlas: brainrot_sim.ArtAtlas,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let (pu, pv) = brainrot_sim.iso_proj(px, py)
+	let sx = view_w * 0.5f32 + (pu - cam_u) * zoom
+	let sy = view_h * 0.53f32 + (pv - cam_v) * zoom
+	// Ground shadow
+	let (shx, shy) = brainrot_sim.px_to_ndc(sx, sy, view_w, view_h)
+	rw.push_circle_2d(shx, shy, (radius * 1.1f32 * zoom) / (view_w * 0.5f32), (radius * 0.45f32 * zoom) / (view_h * 0.5f32), render.Color.rgba(0.05f32, 0.03f32, 0.08f32, 0.32f32))
+
+	let sy_lift = sy - 14.0f32 * zoom
+	// Screen-space travel direction (`inclination(vx, vy)`)
+	let svx = (vx - vy) * brainrot_sim.SQRT1_2
+	let svy = (vx + vy) * brainrot_sim.RISE
+	let svd = std.f32.sqrt(svx * svx + svy * svy)
+	let dir_x = if svd > 0.01f32 { svx / svd } else { 1.0f32 }
+	let dir_y = if svd > 0.01f32 { svy / svd } else { 0.0f32 }
+	let perp_x = -dir_y
+	let perp_y = dir_x
+
+	let col = if !friendly {
+		render.Color.rgb(1.0f32, 0.286f32, 0.188f32)
+	} else {
+		match kind {
+			1u32 => render.Color.rgb(0.45f32, 0.88f32, 1.0f32),   // Cavatappi cyan/orange spiral
+			2u32 => render.Color.rgb(1.0f32, 0.66f32, 0.25f32),   // Rotella
+			3u32 => render.Color.rgb(1.0f32, 0.45f32, 0.67f32),   // Sac a poche
+			5u32 => render.Color.rgb(1.0f32, 0.82f32, 0.28f32),   // Espresso wave
+			6u32 => render.Color.rgb(0.55f32, 0.94f32, 1.0f32),   // Granita shard
+			_ => render.Color.rgb(1.0f32, 0.62f32, 0.22f32),      // Forchetta wave
+		}
+	}
+
+	// Soft subtle glow halo (`src/draw.ts` `glow`)
+	brainrot_sim.draw_world_glow(mut rw, px, py, 14.0f32, radius * 2.1f32, render.Color.rgba(col.r, col.g, col.b, 0.45f32), true, cam_u, cam_v, zoom, view_w, view_h)
+
+	if friendly && kind == 1u32 {
+		// Cavatappi sine-wave corkscrew ribbon + bright cream tip orb (`docs/arena.webp` & `docs/dogana.webp`!)
+		let segs = 12u32
+		let prev_x = sx + (-2.2f32 * radius) * dir_x * zoom
+		let prev_y = sy_lift + (-2.2f32 * radius) * dir_y * zoom
+		for i in 1u32..=segs {
+			let t = i.to_f32() / segs.to_f32()
+			let along = (-2.2f32 + 3.2f32 * t) * radius
+			let wave = radius * 0.72f32 * std.f32.sin(t * 14.0f32 + life * 36.0f32)
+			let cx = sx + (along * dir_x + wave * perp_x) * zoom
+			let cy = sy_lift + (along * dir_y + wave * perp_y) * zoom
+			let ddx = cx - prev_x
+			let ddy = cy - prev_y
+			let dd = std.f32.sqrt(ddx * ddx + ddy * ddy)
+			if dd > 0.5f32 {
+				let h = 3.2f32 * zoom
+				let nx = (-ddy / dd) * h
+				let ny = (ddx / dd) * h
+				let (p0x, p0y) = brainrot_sim.px_to_ndc(prev_x + nx, prev_y + ny, view_w, view_h)
+				let (p1x, p1y) = brainrot_sim.px_to_ndc(cx + nx, cy + ny, view_w, view_h)
+				let (p2x, p2y) = brainrot_sim.px_to_ndc(cx - nx, cy - ny, view_w, view_h)
+				let (p3x, p3y) = brainrot_sim.px_to_ndc(prev_x - nx, prev_y - ny, view_w, view_h)
+				rw.push_poly_2d(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, false)
+			}
+			prev_x = cx; prev_y = cy
+		}
+		let (tnx, tny) = brainrot_sim.px_to_ndc(sx + dir_x * radius * zoom, sy_lift + dir_y * radius * zoom, view_w, view_h)
+		rw.push_circle_2d(tnx, tny, (radius * 0.52f32 * zoom) / (view_w * 0.5f32), (radius * 0.52f32 * zoom) / (view_h * 0.5f32), render.Color.rgb(1.0f32, 0.976f32, 0.863f32))
+	} else if friendly && kind == 2u32 && atlas.has_art && atlas.utensili > 0u32 {
+		// Rotella spinning pizza wheel
+		let (cnx, cny) = brainrot_sim.px_to_ndc(sx, sy_lift, view_w, view_h)
+		let u0 = 0.39f32 / 3.0f32
+		let u1 = 0.94f32 / 3.0f32
+		let v0 = 0.515f32
+		let v1 = 0.79f32
+		rw.push_rotated_sprite_2d(cnx, cny, (radius * zoom) / (view_w * 0.5f32), (radius * zoom) / (view_h * 0.5f32), life * 18.0f32, view_w / view_h, atlas.utensili, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false)
+		rw.push_ring_thick_2d(cnx, cny, (radius * zoom) / (view_w * 0.5f32), (radius * zoom) / (view_h * 0.5f32), 0.10f32, render.Color.rgb(1.0f32, 0.976f32, 0.863f32))
+	} else if friendly && kind == 3u32 {
+		// Sac a poche cream puff
+		let (cnx, cny) = brainrot_sim.px_to_ndc(sx, sy_lift, view_w, view_h)
+		rw.push_circle_2d(cnx, cny, (radius * zoom) / (view_w * 0.5f32), (radius * zoom) / (view_h * 0.5f32), render.Color.rgb(1.0f32, 0.451f32, 0.671f32))
+		let (onx, ony) = brainrot_sim.px_to_ndc(sx + 2.5f32 * zoom, sy_lift - 2.5f32 * zoom, view_w, view_h)
+		rw.push_circle_2d(onx, ony, (radius * 0.82f32 * zoom) / (view_w * 0.5f32), (radius * 0.74f32 * zoom) / (view_h * 0.5f32), render.Color.rgb(1.0f32, 0.976f32, 0.863f32))
+	} else if friendly {
+		// Forchetta / Espresso curved quadratic Bezier crescent wave (`src/draw.ts` lines 242-251)
+		// Outer Q: (-2r, -1.5r) -> (2r, 0) -> (-2r, 1.5r); Inner Q: (-2r, -1.5r) -> (-0.08r, 0) -> (-2r, 1.5r)
+		let segs = 8u32
+		let ox0 = -2.0f32 * radius; let oy0 = -1.5f32 * radius
+		let ox1 = 2.0f32 * radius;  let oy1 = 0.0f32
+		let ox2 = -2.0f32 * radius; let oy2 = 1.5f32 * radius
+		let ix1 = -0.08f32 * radius
+		let cream = render.Color.rgb(1.0f32, 0.976f32, 0.847f32)
+		for i in 0u32..segs {
+			let ta = i.to_f32() / segs.to_f32()
+			let tb = (i + 1u32).to_f32() / segs.to_f32()
+			let ua = 1.0f32 - ta; let ub = 1.0f32 - tb
+			let oax = ua * ua * ox0 + 2.0f32 * ua * ta * ox1 + ta * ta * ox2
+			let oay = ua * ua * oy0 + 2.0f32 * ua * ta * oy1 + ta * ta * oy2
+			let obx = ub * ub * ox0 + 2.0f32 * ub * tb * ox1 + tb * tb * ox2
+			let oby = ub * ub * oy0 + 2.0f32 * ub * tb * oy1 + tb * tb * oy2
+			let iax = ua * ua * ox0 + 2.0f32 * ua * ta * ix1 + ta * ta * ox2
+			let ibx = ub * ub * ox0 + 2.0f32 * ub * tb * ix1 + tb * tb * ox2
+
+			let (p0x, p0y) = brainrot_sim.px_to_ndc(sx + (oax * dir_x + oay * perp_x) * zoom, sy_lift + (oax * dir_y + oay * perp_y) * zoom, view_w, view_h)
+			let (p1x, p1y) = brainrot_sim.px_to_ndc(sx + (obx * dir_x + oby * perp_x) * zoom, sy_lift + (obx * dir_y + oby * perp_y) * zoom, view_w, view_h)
+			let (p2x, p2y) = brainrot_sim.px_to_ndc(sx + (ibx * dir_x + oby * perp_x) * zoom, sy_lift + (ibx * dir_y + oby * perp_y) * zoom, view_w, view_h)
+			let (p3x, p3y) = brainrot_sim.px_to_ndc(sx + (iax * dir_x + oay * perp_x) * zoom, sy_lift + (iax * dir_y + oay * perp_y) * zoom, view_w, view_h)
+			rw.push_poly_2d(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, false)
+
+			// Crisp 2.8px `#fff9d8` outer leading rim along the crescent arc
+			let rax = oax - 3.2f32; let rbx = obx - 3.2f32
+			let (r2x, r2y) = brainrot_sim.px_to_ndc(sx + (rbx * dir_x + oby * perp_x) * zoom, sy_lift + (rbx * dir_y + oby * perp_y) * zoom, view_w, view_h)
+			let (r3x, r3y) = brainrot_sim.px_to_ndc(sx + (rax * dir_x + oay * perp_x) * zoom, sy_lift + (rax * dir_y + oay * perp_y) * zoom, view_w, view_h)
+			rw.push_poly_2d(p0x, p0y, p1x, p1y, r2x, r2y, r3x, r3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, cream, false)
+		}
+	} else {
+		// Hostile shot: tapered red comet tail + red orb + orange rim + cream core (`src/draw.ts`)
+		let tail_x = sx - dir_x * radius * 2.8f32 * zoom
+		let tail_y = sy_lift - dir_y * radius * 2.8f32 * zoom
+		let (t0x, t0y) = brainrot_sim.px_to_ndc(tail_x, tail_y, view_w, view_h)
+		let (t1x, t1y) = brainrot_sim.px_to_ndc(sx + perp_x * radius * zoom, sy_lift + perp_y * radius * zoom, view_w, view_h)
+		let (t2x, t2y) = brainrot_sim.px_to_ndc(sx - perp_x * radius * zoom, sy_lift - perp_y * radius * zoom, view_w, view_h)
+		rw.push_tri_2d(t0x, t0y, t1x, t1y, t2x, t2y, render.Color.rgb(0.925f32, 0.129f32, 0.110f32), false)
+		let (cnx, cny) = brainrot_sim.px_to_ndc(sx, sy_lift, view_w, view_h)
+		rw.push_circle_2d(cnx, cny, (radius * zoom) / (view_w * 0.5f32), (radius * zoom) / (view_h * 0.5f32), render.Color.rgb(0.875f32, 0.133f32, 0.141f32))
+		rw.push_ring_thick_2d(cnx, cny, ((radius + 1.5f32) * zoom) / (view_w * 0.5f32), ((radius + 1.5f32) * zoom) / (view_h * 0.5f32), 0.16f32, render.Color.rgb(1.0f32, 0.690f32, 0.412f32))
+		rw.push_circle_2d(cnx, cny, (radius * 0.44f32 * zoom) / (view_w * 0.5f32), (radius * 0.44f32 * zoom) / (view_h * 0.5f32), render.Color.rgb(1.0f32, 0.976f32, 0.812f32))
+	}
+}
+
+/// 1:1 Boss Ritual renderer (`src/ritual.ts`): spiky sawtooth `Corona di spine`, feathered foamy `Alta marea`,
+/// layered `Caldera`, glowing `Girarrosto` ember spirals, `Doppia imposta`, and `Chele della laguna`!
+pub fn brainrot_sim.draw_ritual_1to1(
+	mut rw: render.RenderWorld,
+	rk: i32, rtime: f32, rx: f32, ry: f32, rangle: f32, rgap: f32,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	if rk < 0i32 { return () }
+	let active = rtime >= 0.0f32
+	if rk == brainrot_sim.RITUAL_CORONA {
+		// Re Carciofone: Corona di spine (exact `src/ritual.ts` lines 16-48!)
+		brainrot_sim.draw_iso_ring_stroke(mut rw, rx, ry, 65.0f32, 4.0f32, false, render.Color.rgb(0.80f32, 1.0f32, 0.50f32), cam_u, cam_v, zoom, view_w, view_h)
+		let base_a = rangle + (if active { rtime * 0.84f32 } else { 0.0f32 })
+		for arm in 0u32..2u32 {
+			let a = base_a + arm.to_f32() * std.f32.PI
+			let ca = std.f32.cos(a); let sa = std.f32.sin(a)
+			let px = -sa; let py = ca
+			let ax = rx + ca * 64.0f32; let ay = ry + sa * 64.0f32
+			let bx = rx + ca * 568.0f32; let by = ry + sa * 568.0f32
+			// Translucent red danger corridor (`#ff402753`) + red border lines
+			brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, px, py, -30.0f32, 30.0f32, render.Color.rgba(1.0f32, 0.25f32, 0.15f32, 0.33f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, px, py, -30.0f32, -27.0f32, render.Color.rgb(1.0f32, 0.39f32, 0.28f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, px, py, 27.0f32, 30.0f32, render.Color.rgb(1.0f32, 0.39f32, 0.28f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			// Dark central stem (`#231425`) + olive vine (`#9ea812`)
+			brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, px, py, -11.0f32, 11.0f32, render.Color.rgb(0.137f32, 0.078f32, 0.145f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			if active {
+				brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, px, py, -6.0f32, 6.0f32, render.Color.rgb(0.620f32, 0.659f32, 0.071f32), false, cam_u, cam_v, zoom, view_w, view_h)
+				// Sharp `#deff59` triangular sawtooth thorns along BOTH sides every 38 units!
+				let dist_s = 95.0f32
+				while dist_s < 555.0f32 {
+					for side_i in 0u32..2u32 {
+						let s = if side_i == 0u32 { 1.0f32 } else { -1.0f32 }
+						let (t0x, t0y) = brainrot_sim.world_to_ndc(rx + ca * (dist_s - 18.0f32), ry + sa * (dist_s - 18.0f32), cam_u, cam_v, zoom, view_w, view_h)
+						let (t1x, t1y) = brainrot_sim.world_to_ndc(rx + ca * (dist_s + 2.0f32) + px * s * 27.0f32, ry + sa * (dist_s + 2.0f32) + py * s * 27.0f32, cam_u, cam_v, zoom, view_w, view_h)
+						let (t2x, t2y) = brainrot_sim.world_to_ndc(rx + ca * (dist_s + 9.0f32) + px * s * 3.0f32, ry + sa * (dist_s + 9.0f32) + py * s * 3.0f32, cam_u, cam_v, zoom, view_w, view_h)
+						rw.push_tri_2d(t0x, t0y, t1x, t1y, t2x, t2y, render.Color.rgb(0.871f32, 1.0f32, 0.349f32), false)
+					}
+					dist_s = dist_s + 38.0f32
+				}
+				// Hot cream core (`#fff4a6`)
+				brainrot_sim.draw_world_strip(mut rw, ax, ay, bx, by, px, py, -3.0f32, 3.0f32, render.Color.rgb(1.0f32, 0.957f32, 0.651f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			}
+		}
+	} else if rk == brainrot_sim.RITUAL_ALTA_MAREA {
+		// Medusa Gorgonzola: Alta marea (feathered 4-band blue-cyan tidal wall + cream foam + red danger lip + cyan safe lane!)
+		let dur = brainrot_sim.ritual_duration(rk)
+		let front = if active { 136.0f32 + 1264.0f32 * (rtime / dur) } else { 220.0f32 }
+		// Translucent cyan safe corridor (`#45fff12b`) + dashed cyan borders (`[15, 10]`, `#6cfff6c1`)
+		brainrot_sim.draw_world_strip(mut rw, 150.0f32, rgap, 1380.0f32, rgap, 0.0f32, 1.0f32, -98.0f32, 98.0f32, render.Color.rgba(0.271f32, 1.0f32, 0.945f32, 0.17f32), false, cam_u, cam_v, zoom, view_w, view_h)
+		let dash_x = 155.0f32
+		while dash_x < 1370.0f32 {
+			let dx1 = std.f32.min(1375.0f32, dash_x + 26.0f32)
+			brainrot_sim.draw_world_strip(mut rw, dash_x, rgap, dx1, rgap, 0.0f32, 1.0f32, -100.0f32, -96.0f32, render.Color.rgba(0.424f32, 1.0f32, 0.965f32, 0.78f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_world_strip(mut rw, dash_x, rgap, dx1, rgap, 0.0f32, 1.0f32, 96.0f32, 100.0f32, render.Color.rgba(0.424f32, 1.0f32, 0.965f32, 0.78f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			dash_x = dash_x + 44.0f32
+		}
+
+		// Feathered 4-band wave wall on both sides of the safe lane
+		let segs_y: Vec<(f32, f32)> = [(150.0f32, rgap - 98.0f32), (rgap + 98.0f32, 940.0f32)]
+		for si in 0..segs_y.len() {
+			let (ya, yb) = segs_y[si]
+			if yb > ya + 10.0f32 {
+				brainrot_sim.draw_world_strip(mut rw, front, ya, front, yb, 1.0f32, 0.0f32, -86.0f32, -32.0f32, render.Color.rgba(0.0f32, 0.396f32, 0.773f32, 0.35f32), false, cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_world_strip(mut rw, front, ya, front, yb, 1.0f32, 0.0f32, -32.0f32, 6.0f32, render.Color.rgba(0.067f32, 0.451f32, 0.871f32, 0.86f32), false, cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_world_strip(mut rw, front, ya, front, yb, 1.0f32, 0.0f32, 6.0f32, 26.0f32, render.Color.rgba(0.286f32, 0.914f32, 1.0f32, 0.95f32), false, cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_world_strip(mut rw, front, ya, front, yb, 1.0f32, 0.0f32, 26.0f32, 37.0f32, render.Color.rgb(0.780f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
+				// Crisp 5px `#fa423c` red leading edge
+				brainrot_sim.draw_world_strip(mut rw, front, ya, front, yb, 1.0f32, 0.0f32, 37.0f32, 42.0f32, render.Color.rgb(0.980f32, 0.259f32, 0.235f32), false, cam_u, cam_v, zoom, view_w, view_h)
+				// Cream foam bubbles every 20px along the crest!
+				let fy = ya + 12.0f32
+				while fy < yb - 6.0f32 {
+					let wobble = 6.0f32 * std.f32.sin(rtime * 10.0f32 + fy)
+					brainrot_sim.draw_iso_disc_px(mut rw, front + 28.0f32 + wobble, fy, 10.0f32, render.Color.rgb(1.0f32, 0.976f32, 0.863f32), cam_u, cam_v, zoom, view_w, view_h)
+					fy = fy + 20.0f32
+				}
+			}
+		}
+	} else if rk == brainrot_sim.RITUAL_CALDERA {
+		// Vesuvio Calamario: layered lava shockwave rings (`53px #ff3e2477`, `29px #e53a15`, `15px #ffb231`, `6px #fff8bf`)
+		for ring_i in 0u32..2u32 {
+			let t = rtime - ring_i.to_f32() * 1.95f32
+			if t >= 0.0f32 {
+				let rad = 92.0f32 + t * 333.0f32
+				brainrot_sim.draw_iso_ring_stroke(mut rw, rx, ry, rad, 44.0f32, false, render.Color.rgba(1.0f32, 0.243f32, 0.141f32, 0.45f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_ring_stroke(mut rw, rx, ry, rad, 24.0f32, false, render.Color.rgb(0.898f32, 0.227f32, 0.082f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_ring_stroke(mut rw, rx, ry, rad + 6.0f32, 12.0f32, false, render.Color.rgb(1.0f32, 0.698f32, 0.192f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_ring_stroke(mut rw, rx, ry, rad + 10.0f32, 5.0f32, false, render.Color.rgb(1.0f32, 0.973f32, 0.749f32), cam_u, cam_v, zoom, view_w, view_h)
+			}
+		}
+	} else if rk == brainrot_sim.RITUAL_GIRARROSTO {
+		// Cannolotto: 3 curved ember arms (`glow #ef4a14` + `#d03b22` + `#ff8366` rim + `#ffab3a` + cream ring)
+		for i in 0u32..3u32 {
+			let ba = rangle + (std.f32.TAU * i.to_f32() / 3.0f32) + (if active { rtime * 0.81f32 } else { 0.0f32 })
+			for j in 1u32..=6u32 {
+				let a = ba + 0.097f32 * j.to_f32()
+				let dist_b = 100.0f32 * j.to_f32() + 16.0f32
+				let fx = rx + std.f32.cos(a) * dist_b
+				let fy = ry + std.f32.sin(a) * dist_b
+				brainrot_sim.draw_world_glow(mut rw, fx, fy, 0.0f32, 74.0f32, render.Color.rgba(0.937f32, 0.290f32, 0.078f32, 0.45f32), true, cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_disc_px(mut rw, fx, fy, 48.0f32, render.Color.rgb(0.816f32, 0.231f32, 0.133f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_ring_stroke(mut rw, fx, fy, 48.0f32, 4.0f32, false, render.Color.rgb(1.0f32, 0.514f32, 0.400f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_disc_px(mut rw, fx, fy, 32.0f32, render.Color.rgb(1.0f32, 0.671f32, 0.227f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_ring_stroke(mut rw, fx, fy, 20.0f32, 9.5f32, false, render.Color.rgb(1.0f32, 0.976f32, 0.863f32), cam_u, cam_v, zoom, view_w, view_h)
+			}
+		}
+	} else if rk == brainrot_sim.RITUAL_DOPPIA_IMPOSTA {
+		for i in 0u32..6u32 {
+			let a = rangle + std.f32.PI * i.to_f32() / 3.0f32
+			let sx = rx + std.f32.cos(a) * 226.0f32
+			let sy = ry + std.f32.sin(a) * 226.0f32
+			brainrot_sim.draw_iso_disc_px(mut rw, sx, sy, 108.0f32, render.Color.rgba(0.914f32, 0.220f32, 0.137f32, 0.72f32), cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_iso_ring_stroke(mut rw, sx, sy, 108.0f32, 5.0f32, false, render.Color.rgb(1.0f32, 0.871f32, 0.412f32), cam_u, cam_v, zoom, view_w, view_h)
+		}
+	}
+}
+
+/// 1:1 Jagged 8-segment chain lightning bolt (`src/render.ts` `bolt`).
+pub fn brainrot_sim.draw_chain_bolt_1to1(
+	mut rw: render.RenderWorld,
+	ax: f32, ay: f32, bx: f32, by: f32,
+	col: render.Color,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let prev_x = ax; let prev_y = ay
+	for i in 1u32..=8u32 {
+		let t = i.to_f32() / 8.0f32
+		let jx = if i < 8u32 { std.f32.sin(i.to_f32() * 12.0f32) * 14.0f32 } else { 0.0f32 }
+		let jy = if i < 8u32 { std.f32.cos(i.to_f32() * 6.5f32) * 14.0f32 } else { 0.0f32 }
+		let nx = ax + (bx - ax) * t + jx
+		let ny = ay + (by - ay) * t + jy
+		brainrot_sim.draw_iso_beam(mut rw, prev_x, prev_y, nx, ny, 7.0f32, 22.0f32, col, true, cam_u, cam_v, zoom, view_w, view_h)
+		brainrot_sim.draw_iso_beam(mut rw, prev_x, prev_y, nx, ny, 2.5f32, 22.0f32, render.Color.rgb(1.0f32, 0.976f32, 0.863f32), false, cam_u, cam_v, zoom, view_w, view_h)
+		prev_x = nx; prev_y = ny
+	}
+}
+
+/// 1:1 Floor compass rose medallion (`src/island-terrain.ts` `medallion()`).
+pub fn brainrot_sim.draw_medallion_1to1(
+	mut rw: render.RenderWorld,
+	cx: f32, cy: f32, r: f32, realm: u32, major: bool,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	let pal = brainrot_sim.realm_palette(realm)
+	let ga = if major { 0.42f32 } else { 0.54f32 }
+	brainrot_sim.draw_iso_disc_px(mut rw, cx, cy, r, render.Color.rgba(pal.edge.r, pal.edge.g, pal.edge.b, 0.55f32 * ga), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, cx, cy, r, 11.0f32, false, render.Color.rgba(pal.edge.r, pal.edge.g, pal.edge.b, ga), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, cx, cy, r * 0.99f32, 2.4f32, false, render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, ga), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, cx, cy, r * 0.935f32, 2.2f32, false, render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, ga), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, cx, cy, r * 0.86f32, r * 0.06f32, true, render.Color.rgba(pal.glint.r * 0.65f32, pal.glint.g * 0.60f32, pal.glint.b * 0.50f32, ga), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, cx, cy, r * 0.78f32, 2.2f32, false, render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, ga), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, cx, cy, r * 0.28f32, 2.2f32, false, render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, ga), cam_u, cam_v, zoom, view_w, view_h)
+	let n = if realm == 2u32 { 12u32 } else { 8u32 }
+	for i in 0u32..n {
+		let a = (i.to_f32() * std.f32.TAU / n.to_f32()) - 0.785398f32
+		let ca = std.f32.cos(a); let sa = std.f32.sin(a)
+		let px = -sa; let py = ca
+		let tip_r = r * (if (i & 1u32) == 1u32 { 0.54f32 } else { 0.735f32 })
+		let (b0x, b0y) = brainrot_sim.world_to_ndc(cx + ca * r * 0.22f32, cy + sa * r * 0.22f32, cam_u, cam_v, zoom, view_w, view_h)
+		let (lx, ly) = brainrot_sim.world_to_ndc(cx + ca * r * 0.35f32 - px * r * 0.088f32, cy + sa * r * 0.35f32 - py * r * 0.088f32, cam_u, cam_v, zoom, view_w, view_h)
+		let (rx, ry) = brainrot_sim.world_to_ndc(cx + ca * r * 0.35f32 + px * r * 0.088f32, cy + sa * r * 0.35f32 + py * r * 0.088f32, cam_u, cam_v, zoom, view_w, view_h)
+		let (tx, ty) = brainrot_sim.world_to_ndc(cx + ca * tip_r, cy + sa * tip_r, cam_u, cam_v, zoom, view_w, view_h)
+		rw.push_tri_2d(b0x, b0y, lx, ly, tx, ty, render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, ga), false)
+		rw.push_tri_2d(b0x, b0y, tx, ty, rx, ry, render.Color.rgba(pal.rock.r, pal.rock.g, pal.rock.b, ga), false)
+	}
+	let (ccx, ccy) = brainrot_sim.world_to_ndc(cx, cy, cam_u, cam_v, zoom, view_w, view_h)
+	rw.push_diamond_2d(ccx, ccy, (r * 0.16f32 * zoom) / (view_w * 0.5f32), (r * 0.16f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), render.Color.rgba(pal.glint.r, pal.glint.g, pal.glint.b, ga))
+	rw.push_diamond_2d(ccx, ccy, (r * 0.075f32 * zoom) / (view_w * 0.5f32), (r * 0.075f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), render.Color.rgba(pal.edge.r, pal.edge.g, pal.edge.b, ga))
+}
+
+/// 1:1 Falling Bombardiro lava meteor (`src/draw.ts` `area()`).
+pub fn brainrot_sim.draw_falling_meteor_1to1(
+	mut rw: render.RenderWorld,
+	ax: f32, ay: f32, radius: f32, prog: f32,
+	cam_u: f32, cam_v: f32, zoom: f32, view_w: f32, view_h: f32,
+) {
+	// Ground warning rings
+	brainrot_sim.draw_iso_disc_px(mut rw, ax, ay, radius, render.Color.rgba(1.0f32, 0.804f32, 0.259f32, 0.16f32), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_disc_px(mut rw, ax, ay, radius * prog, render.Color.rgba(1.0f32, 0.804f32, 0.259f32, 0.30f32), cam_u, cam_v, zoom, view_w, view_h)
+	brainrot_sim.draw_iso_ring_stroke(mut rw, ax, ay, radius, 4.0f32, false, render.Color.rgb(1.0f32, 0.804f32, 0.259f32), cam_u, cam_v, zoom, view_w, view_h)
+	// Falling fiery meteor orb with flame tail
+	let lift = 268.0f32 * (1.0f32 - prog * prog)
+	brainrot_sim.draw_world_glow(mut rw, ax, ay, lift, 74.0f32, render.Color.rgba(1.0f32, 0.557f32, 0.110f32, 0.72f32), true, cam_u, cam_v, zoom, view_w, view_h)
+	let (u, v) = brainrot_sim.iso_proj(ax, ay)
+	let sx = view_w * 0.5f32 + (u - cam_u) * zoom
+	let sy = view_h * 0.53f32 + (v - cam_v) * zoom - lift * zoom
+	let (t0x, t0y) = brainrot_sim.px_to_ndc(sx - 24.0f32 * zoom, sy, view_w, view_h)
+	let (t1x, t1y) = brainrot_sim.px_to_ndc(sx + 6.0f32 * zoom, sy - 92.0f32 * zoom, view_w, view_h)
+	let (t2x, t2y) = brainrot_sim.px_to_ndc(sx + 24.0f32 * zoom, sy, view_w, view_h)
+	rw.push_tri_2d(t0x, t0y, t1x, t1y, t2x, t2y, render.Color.rgba(1.0f32, 0.353f32, 0.078f32, 0.72f32), false)
+	let (nx, ny) = brainrot_sim.px_to_ndc(sx, sy, view_w, view_h)
+	rw.push_circle_2d(nx, ny, (29.0f32 * zoom) / (view_w * 0.5f32), (29.0f32 * zoom) / (view_h * 0.5f32), render.Color.rgb(0.922f32, 0.255f32, 0.094f32))
+	rw.push_circle_2d(nx, ny, (21.0f32 * zoom) / (view_w * 0.5f32), (21.0f32 * zoom) / (view_h * 0.5f32), render.Color.rgb(1.0f32, 0.718f32, 0.212f32))
+	rw.push_ring_thick_2d(nx, ny, (30.0f32 * zoom) / (view_w * 0.5f32), (30.0f32 * zoom) / (view_h * 0.5f32), 0.10f32, render.Color.rgb(1.0f32, 0.961f32, 0.392f32))
+}
+
+/// Screen-space textured icon/panel rectangle (`sx, sy` = top-left in pixels).
+pub fn brainrot_sim.draw_hud_sprite(
+	mut rw: render.RenderWorld,
+	sx: f32, sy: f32, sw: f32, sh: f32,
+	tex_id: u32,
+	u0: f32, v0: f32, u1: f32, v1: f32,
+	tint: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let (x0, y0) = brainrot_sim.px_to_ndc(sx, sy, view_w, view_h)
+	let (x1, y1) = brainrot_sim.px_to_ndc(sx + sw, sy, view_w, view_h)
+	let (x2, y2) = brainrot_sim.px_to_ndc(sx + sw, sy + sh, view_w, view_h)
+	let (x3, y3) = brainrot_sim.px_to_ndc(sx, sy + sh, view_w, view_h)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, tex_id, u0, v0, u1, v1, tint, false)
+}
+
+/// Draws a skewed HUD rectangle (`skew_top_px` shifts the top edge to the right).
+pub fn brainrot_sim.draw_hud_skew_quad(
+	mut rw: render.RenderWorld,
+	sx: f32, sy: f32, sw: f32, sh: f32,
+	skew_top_px: f32,
+	col: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let (x0, y0) = brainrot_sim.px_to_ndc(sx + skew_top_px, sy, view_w, view_h)
+	let (x1, y1) = brainrot_sim.px_to_ndc(sx + sw + skew_top_px, sy, view_w, view_h)
+	let (x2, y2) = brainrot_sim.px_to_ndc(sx + sw, sy + sh, view_w, view_h)
+	let (x3, y3) = brainrot_sim.px_to_ndc(sx, sy + sh, view_w, view_h)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, false)
+}
+
+/// Draws a chamfered golden portrait badge frame matching `.vitals .face` in `src/arena.css`.
+pub fn brainrot_sim.draw_portrait_badge(
+	mut rw: render.RenderWorld,
+	sx: f32, sy: f32, sz: f32,
+	view_w: f32, view_h: f32,
+) {
+	let c = sz * 0.16f32
+	// Subtle drop shadow
+	render.push_rounded_rect_px(mut rw, sx + 2.0f32, sy + 4.0f32, sz, sz, c, render.Color.rgba(0.02f32, 0.02f32, 0.06f32, 0.62f32), view_w, view_h)
+	// Outer dark crisp outline
+	render.push_rounded_rect_px(mut rw, sx - 2.0f32, sy - 2.0f32, sz + 4.0f32, sz + 4.0f32, c + 1.0f32, render.Color.rgb(0.06f32, 0.05f32, 0.10f32), view_w, view_h)
+	// Warm golden metallic backing
+	render.push_rounded_rect_px(mut rw, sx, sy, sz, sz, c, render.Color.rgb(0.953f32, 0.745f32, 0.294f32), view_w, view_h)
+	// Subtle inner dark framing well
+	render.push_rounded_rect_px(mut rw, sx + 3.0f32, sy + 3.0f32, sz - 6.0f32, sz - 6.0f32, c * 0.72f32, render.Color.rgb(0.24f32, 0.15f32, 0.14f32), view_w, view_h)
+	// Top highlight sheen on gold rim
+	let (h0x, h0y) = brainrot_sim.px_to_ndc(sx + c, sy + 1.0f32, view_w, view_h)
+	let (h1x, h1y) = brainrot_sim.px_to_ndc(sx + sz - c, sy + 1.0f32, view_w, view_h)
+	let (h2x, h2y) = brainrot_sim.px_to_ndc(sx + sz - c, sy + 3.0f32, view_w, view_h)
+	let (h3x, h3y) = brainrot_sim.px_to_ndc(sx + c, sy + 3.0f32, view_w, view_h)
+	rw.push_poly_2d(h0x, h0y, h1x, h1y, h2x, h2y, h3x, h3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(1.0f32, 0.96f32, 0.78f32, 0.65f32), false)
+}
+
+/// Draws a filled skewed keycap pill (`J`, `SPAZIO`, `K`) with crisp dark border and dark TrueType label.
+pub fn brainrot_sim.draw_keycap_pill(
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	cx: f32, y: f32,
+	label: str,
+	fill_col: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let font_h = 12.5f32
+	let tw = render.measure_text_px(atlas.font_ui_solid, label, font_h)
+	let kw = std.f32.max(22.0f32, tw + 12.0f32)
+	let kh = 19.0f32
+	let kx = cx - kw * 0.5f32
+	let skew = 2.6f32
+	// Dark outer outline (`border: 2px solid #070b16`)
+	brainrot_sim.draw_hud_skew_quad(mut rw, kx - 2.0f32, y - 2.0f32, kw + 4.0f32, kh + 4.0f32, skew, render.Color.rgb(0.027f32, 0.043f32, 0.086f32), view_w, view_h)
+	// Accent fill (`background: var(--key)`)
+	brainrot_sim.draw_hud_skew_quad(mut rw, kx, y, kw, kh, skew, fill_col, view_w, view_h)
+	// Subtle top gloss strip
+	brainrot_sim.draw_hud_skew_quad(mut rw, kx + 1.0f32, y, kw - 2.0f32, 3.0f32, skew * 0.2f32, render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.28f32), view_w, view_h)
+	// Crisp dark label (`#151322`)
+	render.push_text_px(mut rw, atlas.font_ui_solid, cx + skew * 0.45f32, y + 2.2f32, font_h, 1u32, label, render.Color.rgb(0.082f32, 0.075f32, 0.133f32), view_w, view_h)
+}
+
+/// Draws a skewed boon sigil tile (`doni.webp`) with colored accent frame and corner rank badge.
+pub fn brainrot_sim.draw_boon_tile(
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	x: f32, y: f32, sz: f32,
+	boon_id: u32, rank: u32,
+	view_w: f32, view_h: f32,
+) {
+	let col = brainrot_sim.boon_color(boon_id)
+	let skew = 2.5f32
+	// Dark outer frame (`border: 2px solid #080b19`)
+	brainrot_sim.draw_hud_skew_quad(mut rw, x - 2.0f32, y - 2.0f32, sz + 4.0f32, sz + 4.0f32, skew, render.Color.rgb(0.031f32, 0.043f32, 0.098f32), view_w, view_h)
+	// Colored god accent border
+	brainrot_sim.draw_hud_skew_quad(mut rw, x, y, sz, sz, skew, col, view_w, view_h)
+	// Inner dark backing
+	brainrot_sim.draw_hud_skew_quad(mut rw, x + 2.5f32, y + 2.5f32, sz - 5.0f32, sz - 5.0f32, skew * 0.85f32, render.Color.rgb(0.06f32, 0.05f32, 0.11f32), view_w, view_h)
+	if atlas.has_art && atlas.doni > 0u32 {
+		let (du0, dv0, du1, dv1) = brainrot_sim.uv_grid(boon_id % 4u32, boon_id / 4u32, 4u32, 3u32, 0.01f32)
+		brainrot_sim.draw_hud_sprite(mut rw, x + 3.5f32, y + 3.0f32, sz - 6.0f32, sz - 6.0f32, atlas.doni, du0, dv0, du1, dv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	// Bottom-right rank badge (`background: #060916`)
+	let bw = 16.0f32
+	let bh = 16.0f32
+	let bx = x + sz - bw + 2.0f32
+	let by = y + sz - bh + 2.0f32
+	render.push_rounded_rect_px(mut rw, bx, by, bw, bh, 2.5f32, render.Color.rgb(0.024f32, 0.035f32, 0.086f32), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_ui, bx + bw * 0.5f32, by + 1.0f32, 13.0f32, 1u32, "${rank}", render.Color.rgb(0.99f32, 0.98f32, 0.95f32), view_w, view_h)
+}
+
+/// Angled/skewed HUD plate (`skew_px` slants top-right and bottom-left).
+pub fn brainrot_sim.draw_hud_skew_plate(
+	mut rw: render.RenderWorld,
+	sx: f32, sy: f32, sw: f32, sh: f32,
+	skew_px: f32,
+	bg: render.Color,
+	border: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let pad = 2.0f32
+	if border.a > 0.01f32 {
+		let (bx0, by0) = brainrot_sim.px_to_ndc(sx - pad + skew_px, sy - pad, view_w, view_h)
+		let (bx1, by1) = brainrot_sim.px_to_ndc(sx + sw + pad + skew_px, sy - pad, view_w, view_h)
+		let (bx2, by2) = brainrot_sim.px_to_ndc(sx + sw + pad - skew_px, sy + sh + pad, view_w, view_h)
+		let (bx3, by3) = brainrot_sim.px_to_ndc(sx - pad - skew_px, sy + sh + pad, view_w, view_h)
+		rw.push_poly_2d(bx0, by0, bx1, by1, bx2, by2, bx3, by3, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, border, false)
+	}
+
+	let (x0, y0) = brainrot_sim.px_to_ndc(sx + skew_px, sy, view_w, view_h)
+	let (x1, y1) = brainrot_sim.px_to_ndc(sx + sw + skew_px, sy, view_w, view_h)
+	let (x2, y2) = brainrot_sim.px_to_ndc(sx + sw - skew_px, sy + sh, view_w, view_h)
+	let (x3, y3) = brainrot_sim.px_to_ndc(sx - skew_px, sy + sh, view_w, view_h)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x3, y3, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, bg, false)
+}
+
+priv fn enemy_sprite_atlas(kind: u32, atlas: brainrot_sim.ArtAtlas) -> (u32, f32, f32, f32, f32, f32, f32) {
+	match kind {
+		0u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(6.0f32, 21.0f32, 430.0f32, 393.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 68.0f32, 424.0f32 / 372.0f32) }
+		1u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(430.0f32, 19.0f32, 842.0f32, 406.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 79.0f32, 412.0f32 / 387.0f32) }
+		2u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(849.0f32, 29.0f32, 1246.0f32, 403.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 68.0f32, 397.0f32 / 374.0f32) }
+		3u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(0.0f32, 414.0f32, 424.0f32, 798.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 86.0f32, 424.0f32 / 384.0f32) }
+		4u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(433.0f32, 426.0f32, 809.0f32, 796.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 80.0f32, 376.0f32 / 370.0f32) }
+		5u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(815.0f32, 417.0f32, 1248.0f32, 799.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 86.0f32, 433.0f32 / 382.0f32) }
+		6u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(0.0f32, 804.0f32, 431.0f32, 1231.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 175.0f32, 431.0f32 / 427.0f32) }
+		7u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(444.0f32, 802.0f32, 813.0f32, 1254.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 185.0f32, 369.0f32 / 452.0f32) }
+		8u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(829.0f32, 789.0f32, 1240.0f32, 1241.0f32, 1254.0f32, 1254.0f32); (atlas.demoni, u0, v0, u1, v1, 192.0f32, 411.0f32 / 452.0f32) }
+		9u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(0.0f32, 0.0f32, 526.0f32, 513.0f32, 1536.0f32, 1024.0f32); (atlas.dogana, u0, v0, u1, v1, 170.0f32, 526.0f32 / 513.0f32) }
+		10u32 => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(529.0f32, 0.0f32, 1013.0f32, 512.0f32, 1536.0f32, 1024.0f32); (atlas.dogana, u0, v0, u1, v1, 174.0f32, 484.0f32 / 512.0f32) }
+		_ => { let (u0, v0, u1, v1) = brainrot_sim.uv_box(1015.0f32, 0.0f32, 1536.0f32, 514.0f32, 1536.0f32, 1024.0f32); (atlas.dogana, u0, v0, u1, v1, 192.0f32, 521.0f32 / 514.0f32) }
+	}
+}
+
+priv fn enemy_fallback_color(kind: u32) -> render.Color {
+	match kind {
+		0u32 => render.Color.rgb(0.95f32, 0.24f32, 0.20f32),
+		1u32 => render.Color.rgb(0.94f32, 0.90f32, 0.78f32),
+		2u32 => render.Color.rgb(0.98f32, 0.80f32, 0.42f32),
+		3u32 => render.Color.rgb(0.62f32, 0.92f32, 1.00f32),
+		4u32 => render.Color.rgb(0.32f32, 0.86f32, 0.36f32),
+		5u32 => render.Color.rgb(0.92f32, 0.38f32, 0.22f32),
+		6u32 => render.Color.rgb(0.45f32, 0.86f32, 0.34f32),
+		7u32 => render.Color.rgb(0.42f32, 0.90f32, 0.98f32),
+		8u32 => render.Color.rgb(1.00f32, 0.34f32, 0.14f32),
+		9u32 => render.Color.rgb(0.92f32, 0.56f32, 0.24f32),
+		10u32 => render.Color.rgb(0.98f32, 0.30f32, 0.32f32),
+		_ => render.Color.rgb(0.94f32, 0.72f32, 0.40f32),
+	}
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct DrawActor {
+	pub depth: f32
+	pub kind: u32
+	pub idx: u64
+	pub x: f32
+	pub y: f32
+}
+
+/// Full 1:1 visual isometric renderer for Brainrot Inferno.
+pub fn brainrot_sim.extract_isometric_with_atlas(
+	w: brainrot_sim.InfernoWorld,
+	mut rw: render.RenderWorld,
+	atlas: brainrot_sim.ArtAtlas,
+	view_w: f32,
+	view_h: f32,
+	overview: bool,
+) {
+	if w.run.len() == 0u64 { return () }
+
+	let stage = w.run.stage[0]
+	let lay = brainrot_sim.stage_layout(stage)
+	let realm = lay.realm
+	let pal = brainrot_sim.realm_palette(realm)
+	rw.clear_color = gpu_api.ClearColor { r: pal.air.r, g: pal.air.g, b: pal.air.b, a: 1.0f32 }
+
+	let (center_u, center_v) = brainrot_sim.iso_proj(brainrot_sim.BOARD_CX, brainrot_sim.BOARD_CY)
+	let cam_u = center_u
+	let cam_v = center_v + 18.0f32
+	let zoom = if overview {
+		std.f32.min(view_w / 2480.0f32, view_h / 1380.0f32)
+	} else {
+		if w.heroes.len() > 0u64 {
+			let (hu, hv) = brainrot_sim.iso_proj(w.heroes.x[0], w.heroes.y[0])
+			cam_u = center_u * 0.45f32 + hu * 0.55f32
+			cam_v = center_v * 0.45f32 + hv * 0.55f32
+		}
+		std.f32.min(view_w / 1540.0f32, view_h / 870.0f32)
+	}
+
+	// LAYER 1: `voragini.webp` painterly backdrop + dusk-tinted `scorci.webp` skyline landmarks + embers
+	if atlas.has_art && atlas.voragini > 0u32 {
+		let (vu0, vv0, vu1, vv1) = brainrot_sim.uv_grid(0u32, realm, 1u32, 3u32, 0.004f32)
+		let valpha = match realm { 0u32 => 0.76f32, 1u32 => 0.58f32, _ => 0.50f32 }
+		rw.push_poly_2d(-1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, -1.0f32, atlas.voragini, vu0, vv0, vu1, vv1, render.Color.rgba(1.0f32, 1.0f32, 1.0f32, valpha), false)
+	}
+
+	if atlas.has_art && atlas.scorci > 0u32 {
+		let dusk = match realm {
+			0u32 => render.Color.rgba(0.68f32, 0.54f32, 0.62f32, 0.88f32),
+			1u32 => render.Color.rgba(0.56f32, 0.68f32, 0.78f32, 0.86f32),
+			_ => render.Color.rgba(0.66f32, 0.48f32, 0.54f32, 0.88f32),
+		}
+		let (lu0, lv0, lu1, lv1) = brainrot_sim.uv_grid(0u32, realm, 3u32, 3u32, 0.004f32)
+		brainrot_sim.draw_world_billboard(mut rw, lay.x0 + lay.cols.to_f32() * lay.tile * 0.48f32, lay.y0 - lay.tile * 0.14f32, 505.0f32, 505.0f32, 65.0f32, false, atlas.scorci, lu0, lv0, lu1, lv1, dusk, false, cam_u, cam_v, zoom, view_w, view_h)
+		let (mu0, mv0, mu1, mv1) = brainrot_sim.uv_grid(1u32, realm, 3u32, 3u32, 0.004f32)
+		brainrot_sim.draw_world_billboard(mut rw, lay.x0 + lay.tile * 0.85f32, lay.y0 + lay.rows.to_f32() * lay.tile + lay.tile * 0.78f32, 365.0f32, 365.0f32, 36.0f32, false, atlas.scorci, mu0, mv0, mu1, mv1, dusk, false, cam_u, cam_v, zoom, view_w, view_h)
+	}
+
+	for em in 0u32..22u32 {
+		let t = w.run.clock[0]
+		let ex = std.f32.sin(em.to_f32() * 1.97f32 + t * 0.35f32) * 0.94f32
+		let raw_y = em.to_f32() * 0.17f32 + t * 0.08f32
+		let ey = (raw_y - raw_y.to_i64().to_f32()) * 1.92f32 - 0.96f32
+		rw.push_circle_2d(ex, ey, 0.0035f32, 0.0065f32, render.Color.rgba(pal.flame.r, pal.flame.g, pal.flame.b, 0.50f32))
+	}
+
+	// LAYER 2: Exit Bridges (`SPAN = 460`) with `cotto.webp` paving + metallic side rails
+	let (fu0, fv0, fu1, fv1) = brainrot_sim.uv_grid(realm, 0u32, 3u32, 2u32, 0.008f32)
+	let (cu0, cv0, cu1, cv1) = brainrot_sim.uv_grid(realm, 1u32, 3u32, 2u32, 0.008f32)
+	let floor_tex = if atlas.has_art && atlas.cotto > 0u32 { atlas.cotto } else { render.TEX_CHECKER }
+	let cliff_tex = if atlas.has_art && atlas.cotto > 0u32 { atlas.cotto } else { render.TEX_BRICK }
+
+	for db in 0u32..2u32 {
+		let is_right = db == 1u32
+		let bx0 = if is_right { w.run.arch_right_x[0] } else { w.run.arch_left_x[0] - 42.0f32 }
+		let by0 = if is_right { w.run.arch_right_y[0] - 42.0f32 } else { w.run.arch_left_y[0] }
+		let span = 460.0f32
+		let bw = 86.0f32
+		let (p0x, p0y) = if is_right { brainrot_sim.world_to_ndc(bx0 - bw, by0 - span, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0 - span, by0 - bw, cam_u, cam_v, zoom, view_w, view_h) }
+		let (p1x, p1y) = if is_right { brainrot_sim.world_to_ndc(bx0 + bw, by0 - span, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0, by0 - bw, cam_u, cam_v, zoom, view_w, view_h) }
+		let (p2x, p2y) = if is_right { brainrot_sim.world_to_ndc(bx0 + bw, by0, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0, by0 + bw, cam_u, cam_v, zoom, view_w, view_h) }
+		let (p3x, p3y) = if is_right { brainrot_sim.world_to_ndc(bx0 - bw, by0, cam_u, cam_v, zoom, view_w, view_h) } else { brainrot_sim.world_to_ndc(bx0 - span, by0 + bw, cam_u, cam_v, zoom, view_w, view_h) }
+		rw.push_poly_2d(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, floor_tex, fu0, fv0, fu1, fv1, render.Color.rgba(0.68f32, 0.72f32, 0.78f32, 0.74f32), false)
+	}
+
+	// LAYER 3 & 4: Isometric Floor Paving + Beveled Multi-Layer Cornices + Vertical Masonry Cliffs + Sconce Lamps
+	let cliff_h = lay.tile * 0.71f32
+	let max_diag = lay.rows + lay.cols
+	let floor_tint_col = match realm {
+		0u32 => render.Color.rgb(0.84f32, 0.76f32, 0.80f32),
+		1u32 => render.Color.rgb(0.72f32, 0.84f32, 0.88f32),
+		_ => render.Color.rgb(0.82f32, 0.74f32, 0.80f32),
+	}
+
+	for diag in 0u32..max_diag {
+		for r in 0u32..lay.rows {
+			let ci_i = diag.to_i32() - r.to_i32()
+			if ci_i >= 0i32 && ci_i < lay.cols.to_i32() {
+				let c = ci_i.to_u32()
+				if brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32()) {
+					let wx0 = lay.x0 + c.to_f32() * lay.tile
+					let wy0 = lay.y0 + r.to_f32() * lay.tile
+					let wx1 = wx0 + lay.tile
+					let wy1 = wy0 + lay.tile
+
+					let (t_top_x, t_top_y) = brainrot_sim.world_to_ndc(wx0, wy0, cam_u, cam_v, zoom, view_w, view_h)
+					let (t_right_x, t_right_y) = brainrot_sim.world_to_ndc(wx1, wy0, cam_u, cam_v, zoom, view_w, view_h)
+					let (t_bot_x, t_bot_y) = brainrot_sim.world_to_ndc(wx1, wy1, cam_u, cam_v, zoom, view_w, view_h)
+					let (t_left_x, t_left_y) = brainrot_sim.world_to_ndc(wx0, wy1, cam_u, cam_v, zoom, view_w, view_h)
+
+					let tf_u0 = if (c & 1u32) == 0u32 { fu0 } else { fu1 }
+					let tf_u1 = if (c & 1u32) == 0u32 { fu1 } else { fu0 }
+					let tf_v0 = if (r & 1u32) == 0u32 { fv0 } else { fv1 }
+					let tf_v1 = if (r & 1u32) == 0u32 { fv1 } else { fv0 }
+
+					// Diagonal atmospheric light shaft modulation (`ambient()` from `src/island-terrain.ts`)
+					let shaft = 1.0f32 - std.f32.abs(((c.to_f32() + r.to_f32()) / (lay.cols.to_f32() + lay.rows.to_f32())) - 0.44f32) * 0.32f32
+					rw.push_poly_2d(
+						t_top_x, t_top_y, t_right_x, t_right_y, t_bot_x, t_bot_y, t_left_x, t_left_y,
+						floor_tex, tf_u0, tf_v0, tf_u1, tf_v1,
+						render.Color.rgb(floor_tint_col.r * shaft, floor_tint_col.g * shaft, floor_tint_col.b * shaft), false,
+					)
+
+					let has_n = brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32() - 1i32)
+					let has_s = brainrot_sim.layout_solid_floor(lay, ci_i, r.to_i32() + 1i32)
+					let has_w = brainrot_sim.layout_solid_floor(lay, ci_i - 1i32, r.to_i32())
+					let has_e = brainrot_sim.layout_solid_floor(lay, ci_i + 1i32, r.to_i32())
+
+					// 1:1 Multi-layer beveled cornices with dark inner shadow + diamond filigree!
+					if !has_n { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy0, wx1, wy0, 0.0f32, 1.0f32, false, realm, cam_u, cam_v, zoom, view_w, view_h) }
+					if !has_w { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy0, wx0, wy1, 1.0f32, 0.0f32, false, realm, cam_u, cam_v, zoom, view_w, view_h) }
+					if !has_e { brainrot_sim.draw_beveled_rim(mut rw, wx1, wy0, wx1, wy1, -1.0f32, 0.0f32, true, realm, cam_u, cam_v, zoom, view_w, view_h) }
+					if !has_s { brainrot_sim.draw_beveled_rim(mut rw, wx0, wy1, wx1, wy1, 0.0f32, -1.0f32, true, realm, cam_u, cam_v, zoom, view_w, view_h) }
+
+					// Corner brass caps at convex corners
+					if !has_s && !has_e {
+						let (ccx, ccy) = brainrot_sim.world_to_ndc(wx1 - 14.0f32, wy1 - 14.0f32, cam_u, cam_v, zoom, view_w, view_h)
+						rw.push_diamond_2d(ccx, ccy, (15.0f32 * zoom) / (view_w * 0.5f32), (15.0f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), pal.edge)
+						rw.push_diamond_2d(ccx, ccy, (10.0f32 * zoom) / (view_w * 0.5f32), (10.0f32 * brainrot_sim.ISO_SQUASH * zoom) / (view_h * 0.5f32), pal.glint)
+					}
+
+					// Front vertical masonry cliffs (`cotto.webp` row 1, height = tile * 0.71)
+					let cliff_ndc_dy = (cliff_h * zoom) / (view_h * 0.5f32)
+					let flip_bay = ((c * 13u32 + r * 19u32) & 1u32) == 1u32
+					let wall_u0 = if flip_bay { cu1 } else { cu0 }
+					let wall_u1 = if flip_bay { cu0 } else { cu1 }
+					if !has_s {
+						rw.push_poly_2d(t_left_x, t_left_y, t_bot_x, t_bot_y, t_bot_x, t_bot_y - cliff_ndc_dy, t_left_x, t_left_y - cliff_ndc_dy, cliff_tex, wall_u0, cv0, wall_u1, cv1, render.Color.rgb(0.84f32, 0.84f32, 0.90f32), false)
+						rw.push_poly_2d(t_left_x, t_left_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 1.18f32, t_left_x, t_left_y - cliff_ndc_dy * 1.18f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.78f32), false)
+					}
+					if !has_e {
+						rw.push_poly_2d(t_right_x, t_right_y, t_bot_x, t_bot_y, t_bot_x, t_bot_y - cliff_ndc_dy, t_right_x, t_right_y - cliff_ndc_dy, cliff_tex, wall_u0, cv0, wall_u1, cv1, render.Color.rgb(0.56f32, 0.58f32, 0.68f32), false)
+						rw.push_poly_2d(t_right_x, t_right_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 0.78f32, t_bot_x, t_bot_y - cliff_ndc_dy * 1.18f32, t_right_x, t_right_y - cliff_ndc_dy * 1.18f32, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.78f32), false)
+					}
+
+					// Compass rose medallion on Boss Throne `B` or Entry `S` (`src/island-terrain.ts` `medallion()`)
+					let cell_ch = brainrot_sim.layout_cell(lay, ci_i, r.to_i32())
+					if cell_ch == 66u8 || cell_ch == 83u8 {
+						let mcx = wx0 + lay.tile * 0.5f32
+						let mcy = wy0 + lay.tile * 0.5f32
+						let mr = if cell_ch == 66u8 { lay.tile * 1.38f32 } else { lay.tile * 0.61f32 }
+						brainrot_sim.draw_medallion_1to1(mut rw, mcx, mcy, mr, realm, cell_ch == 66u8, cam_u, cam_v, zoom, view_w, view_h)
+					}
+
+					// Wall-mounted sconce lamps (`scorci.webp` col 2) + additive warm/cyan floor & flame halos!
+					if atlas.has_art && atlas.scorci > 0u32 && ((!has_n && (c % 3u32 == 1u32)) || (!has_w && (r % 3u32 == 0u32))) {
+						let lx = if !has_n { wx0 + lay.tile * 0.5f32 } else { wx0 + 18.0f32 }
+						let ly = if !has_n { wy0 + 18.0f32 } else { wy0 + lay.tile * 0.5f32 }
+						let (su0, sv0, su1, sv1) = brainrot_sim.uv_grid(2u32, realm, 3u32, 3u32, 0.005f32)
+						brainrot_sim.draw_world_glow(mut rw, lx, ly, 10.0f32, 165.0f32, render.Color.rgba(pal.light.r, pal.light.g, pal.light.b, 0.28f32), true, cam_u, cam_v, zoom, view_w, view_h)
+						brainrot_sim.draw_world_glow(mut rw, lx, ly, 125.0f32, 115.0f32, render.Color.rgba(pal.light.r, pal.light.g, pal.light.b, 0.45f32), true, cam_u, cam_v, zoom, view_w, view_h)
+						brainrot_sim.draw_world_billboard(mut rw, lx, ly, lay.tile * 0.78f32, lay.tile * 0.78f32, 10.0f32, !has_w, atlas.scorci, su0, sv0, su1, sv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
+					}
+				}
+			}
+		}
+	}
+
+	// LAYER 5: Ground Decals (Shrine thin dashed ring, Seal recessed dark stone + thin gold ring, Eclissi, Rituals)
+	if !w.run.shrine_used[0] {
+		let scol = match w.run.shrine_kind[0] {
+			0u32 => render.Color.rgb(0.35f32, 0.94f32, 0.68f32),
+			1u32 => render.Color.rgb(1.00f32, 0.84f32, 0.33f32),
+			2u32 => render.Color.rgb(0.38f32, 0.87f32, 1.00f32),
+			_ => render.Color.rgb(0.91f32, 0.58f32, 1.00f32),
+		}
+		brainrot_sim.draw_iso_disc_px(mut rw, w.run.shrine_x[0], w.run.shrine_y[0], 76.0f32, render.Color.rgba(0.06f32, 0.04f32, 0.12f32, 0.55f32), cam_u, cam_v, zoom, view_w, view_h)
+		brainrot_sim.draw_iso_ring_stroke(mut rw, w.run.shrine_x[0], w.run.shrine_y[0], 74.0f32, 4.0f32, false, scol, cam_u, cam_v, zoom, view_w, view_h)
+		brainrot_sim.draw_iso_ring_stroke(mut rw, w.run.shrine_x[0], w.run.shrine_y[0], 56.0f32, 3.0f32, true, render.Color.rgba(scol.r, scol.g, scol.b, 0.85f32), cam_u, cam_v, zoom, view_w, view_h)
+	}
+
+	if w.run.step[0] == brainrot_sim.STEP_SIGILLI {
+		for s in 0u32..3u32 {
+			let sx = if s == 0u32 { w.run.seal0_x[0] } else if s == 1u32 { w.run.seal1_x[0] } else { w.run.seal2_x[0] }
+			let sy = if s == 0u32 { w.run.seal0_y[0] } else if s == 1u32 { w.run.seal1_y[0] } else { w.run.seal2_y[0] }
+			let sp = if s == 0u32 { w.run.seal0_prog[0] } else if s == 1u32 { w.run.seal1_prog[0] } else { w.run.seal2_prog[0] }
+			let sc = if sp >= 1.0f32 { render.Color.rgb(0.45f32, 0.96f32, 0.64f32) } else { pal.glint }
+			// Recessed dark circular stone base + crisp thin double golden ring (`docs/mappa.webp`!)
+			brainrot_sim.draw_iso_disc_px(mut rw, sx, sy, brainrot_sim.PLATE_RADIUS, render.Color.rgba(0.05f32, 0.06f32, 0.11f32, 0.68f32), cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_iso_ring_stroke(mut rw, sx, sy, brainrot_sim.PLATE_RADIUS, 4.5f32, false, sc, cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_iso_ring_stroke(mut rw, sx, sy, brainrot_sim.PLATE_RADIUS * 0.80f32, 2.5f32, true, render.Color.rgba(sc.r, sc.g, sc.b, 0.65f32), cam_u, cam_v, zoom, view_w, view_h)
+		}
+	}
+
+	if w.run.step[0] == brainrot_sim.STEP_ORDINE && !w.run.order_done[0] {
+		let ocol = match w.run.order_kind[0] { 0u32 => render.Color.rgb(1.0f32, 0.81f32, 0.26f32), 1u32 => render.Color.rgb(0.34f32, 0.92f32, 1.0f32), _ => render.Color.rgb(1.0f32, 0.52f32, 0.31f32) }
+		for k in 0u32..w.run.order_target_count[0] {
+			if (w.run.order_mask[0] & (1u32 << k)) == 0u32 {
+				let ox = if k == 0u32 { w.run.order0_x[0] } else if k == 1u32 { w.run.order1_x[0] } else { w.run.order2_x[0] }
+				let oy = if k == 0u32 { w.run.order0_y[0] } else if k == 1u32 { w.run.order1_y[0] } else { w.run.order2_y[0] }
+				brainrot_sim.draw_iso_disc_px(mut rw, ox, oy, 70.0f32, render.Color.rgba(0.05f32, 0.04f32, 0.09f32, 0.56f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_ring_stroke(mut rw, ox, oy, 70.0f32, 3.5f32, true, ocol, cam_u, cam_v, zoom, view_w, view_h)
+			}
+		}
+	}
+
+	// Saturnita Eclissi shields (`draw_eclissi_1to1`)
+	for hi in 0..w.heroes.len() {
+		if !w.heroes.dead[hi] && w.heroes.pact[hi] == brainrot_sim.PACT_SATURNITA && w.heroes.aura_t[hi] > 0.0f32 {
+			brainrot_sim.draw_eclissi_1to1(mut rw, w.heroes.x[hi], w.heroes.y[hi], 1.0f32, cam_u, cam_v, zoom, view_w, view_h)
+		}
+	}
+
+	// Active Boss Ritual (`draw_ritual_1to1`)
+	if w.run.ritual_kind[0] >= 0i32 {
+		brainrot_sim.draw_ritual_1to1(
+			mut rw, w.run.ritual_kind[0], w.run.ritual_time[0],
+			w.run.ritual_x[0], w.run.ritual_y[0], w.run.ritual_angle[0], w.run.ritual_gap[0],
+			cam_u, cam_v, zoom, view_w, view_h,
+		)
+	}
+
+	// Hazard areas (falling Bombardiro meteors & hostile warnings)
+	for ai in 0..w.areas.len() {
+		let prog = 1.0f32 - std.f32.clamp(w.areas.delay_t[ai] / std.f32.max(0.01f32, w.areas.max_delay[ai]), 0.0f32, 1.0f32)
+		if w.areas.friendly[ai] {
+			brainrot_sim.draw_falling_meteor_1to1(mut rw, w.areas.x[ai], w.areas.y[ai], w.areas.radius[ai], prog, cam_u, cam_v, zoom, view_w, view_h)
+		} else {
+			brainrot_sim.draw_iso_disc_px(mut rw, w.areas.x[ai], w.areas.y[ai], w.areas.radius[ai], render.Color.rgba(1.0f32, 0.26f32, 0.20f32, 0.16f32), cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_iso_disc_px(mut rw, w.areas.x[ai], w.areas.y[ai], w.areas.radius[ai] * prog, render.Color.rgba(1.0f32, 0.26f32, 0.20f32, 0.30f32), cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_iso_ring_stroke(mut rw, w.areas.x[ai], w.areas.y[ai], w.areas.radius[ai], 4.0f32, false, render.Color.rgb(1.0f32, 0.26f32, 0.20f32), cam_u, cam_v, zoom, view_w, view_h)
+		}
+	}
+
+	// LAYER 6: Depth-Sorted (`x + y`) Props, Shrines, Errands, Seals, Arches, Enemies, Bosses, Heroes
+	let actors: Vec<DrawActor> = []
+	for pr in 0..w.props.len() {
+		actors.push(DrawActor { depth: w.props.x[pr] + w.props.y[pr], kind: 0u32, idx: pr, x: w.props.x[pr], y: w.props.y[pr] })
+	}
+	if !w.run.shrine_used[0] {
+		actors.push(DrawActor { depth: w.run.shrine_x[0] + w.run.shrine_y[0], kind: 1u32, idx: 0u64, x: w.run.shrine_x[0], y: w.run.shrine_y[0] })
+	}
+	if w.run.step[0] == brainrot_sim.STEP_ORDINE && !w.run.order_done[0] {
+		for k in 0u32..w.run.order_target_count[0] {
+			if (w.run.order_mask[0] & (1u32 << k)) == 0u32 {
+				let ox = if k == 0u32 { w.run.order0_x[0] } else if k == 1u32 { w.run.order1_x[0] } else { w.run.order2_x[0] }
+				let oy = if k == 0u32 { w.run.order0_y[0] } else if k == 1u32 { w.run.order1_y[0] } else { w.run.order2_y[0] }
+				actors.push(DrawActor { depth: ox + oy, kind: 2u32, idx: k.to_u64(), x: ox, y: oy })
+			}
+		}
+	}
+	if w.run.step[0] == brainrot_sim.STEP_SIGILLI {
+		for s in 0u32..3u32 {
+			let sx = if s == 0u32 { w.run.seal0_x[0] } else if s == 1u32 { w.run.seal1_x[0] } else { w.run.seal2_x[0] }
+			let sy = if s == 0u32 { w.run.seal0_y[0] } else if s == 1u32 { w.run.seal1_y[0] } else { w.run.seal2_y[0] }
+			actors.push(DrawActor { depth: sx + sy, kind: 3u32, idx: s.to_u64(), x: sx, y: sy })
+		}
+	}
+	actors.push(DrawActor { depth: w.run.arch_left_x[0] + w.run.arch_left_y[0], kind: 4u32, idx: 0u64, x: w.run.arch_left_x[0], y: w.run.arch_left_y[0] })
+	actors.push(DrawActor { depth: w.run.arch_right_x[0] + w.run.arch_right_y[0], kind: 4u32, idx: 1u64, x: w.run.arch_right_x[0], y: w.run.arch_right_y[0] })
+	for ei in 0..w.enemies.len() {
+		actors.push(DrawActor { depth: w.enemies.x[ei] + w.enemies.y[ei], kind: 5u32, idx: ei, x: w.enemies.x[ei], y: w.enemies.y[ei] })
+	}
+	for hi in 0..w.heroes.len() {
+		actors.push(DrawActor { depth: w.heroes.x[hi] + w.heroes.y[hi], kind: 6u32, idx: hi, x: w.heroes.x[hi], y: w.heroes.y[hi] })
+	}
+
+	for i in 1..actors.len() {
+		let cur = actors[i]
+		let j = i
+		while j > 0u64 && actors[j - 1u64].depth > cur.depth {
+			actors[j] = actors[j - 1u64]
+			j -= 1u64
+		}
+		actors[j] = cur
+	}
+
+	let boss_name_hud = ""
+	let boss_hp_ratio = -1.0f32
+	let boss_barrier = false
+
+	for ai_idx in 0..actors.len() {
+		let a = actors[ai_idx]
+		if a.kind == 0u32 {
+			let pr = a.idx
+			let art = w.props.art[pr]
+			let pw = w.props.radius[pr] * 2.92f32
+			brainrot_sim.draw_iso_disc_px(mut rw, a.x, a.y + 8.0f32, w.props.radius[pr] * 1.12f32, render.Color.rgba(0.03f32, 0.03f32, 0.08f32, 0.62f32), cam_u, cam_v, zoom, view_w, view_h)
+			if art == 1u32 || art == 5u32 || art == 6u32 || art == 7u32 {
+				brainrot_sim.draw_world_glow(mut rw, a.x, a.y, pw * 0.45f32, pw * 1.05f32, render.Color.rgba(pal.light.r, pal.light.g, pal.light.b, 0.38f32), true, cam_u, cam_v, zoom, view_w, view_h)
+			}
+			if atlas.has_art && atlas.ostacoli > 0u32 {
+				let (u0, v0, u1, v1) = brainrot_sim.uv_grid(art % 3u32, art / 3u32, 3u32, 3u32, 0.004f32)
+				brainrot_sim.draw_world_billboard(mut rw, a.x, a.y, pw, pw, pw * 0.184f32, false, atlas.ostacoli, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			}
+		} else if a.kind == 1u32 {
+			if atlas.has_art && atlas.reliquie > 0u32 {
+				let cell = w.run.shrine_kind[0] + 3u32
+				let (u0, v0, u1, v1) = brainrot_sim.uv_grid(cell % 3u32, cell / 3u32, 3u32, 3u32, 0.005f32)
+				let bob = std.f32.sin(w.run.clock[0] * 3.0f32) * 5.0f32
+				brainrot_sim.draw_world_billboard(mut rw, a.x, a.y, 74.0f32, 74.0f32, 6.0f32 + bob, false, atlas.reliquie, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			}
+		} else if a.kind == 2u32 {
+			if atlas.has_art && atlas.colazione > 0u32 {
+				let (u0, v0, u1, v1) = brainrot_sim.uv_grid(w.run.order_kind[0], 0u32, 3u32, 3u32, 0.005f32)
+				let ew = if w.run.order_kind[0] == 2u32 { 89.0f32 } else { 74.0f32 }
+				brainrot_sim.draw_world_billboard(mut rw, a.x, a.y, ew, ew, 7.0f32, false, atlas.colazione, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			}
+		} else if a.kind == 3u32 {
+			if atlas.has_art && atlas.archi > 0u32 {
+				let (u0, v0, u1, v1) = brainrot_sim.uv_grid(realm, 1u32, 3u32, 2u32, 0.006f32)
+				let sz = if realm == 1u32 { 145.0f32 } else { 137.0f32 }
+				brainrot_sim.draw_world_billboard(mut rw, a.x, a.y, sz, sz, 24.0f32, false, atlas.archi, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
+				// Floating circular chevron badge above valve (`y = -118`)
+				let (su, sv) = brainrot_sim.iso_proj(a.x, a.y)
+				let bsx = view_w * 0.5f32 + (su - cam_u) * zoom
+				let bsy = view_h * 0.53f32 + (sv - cam_v) * zoom - 118.0f32 * zoom
+				let (bnx, bny) = brainrot_sim.px_to_ndc(bsx, bsy, view_w, view_h)
+				rw.push_circle_2d(bnx, bny, (15.0f32 * zoom) / (view_w * 0.5f32), (15.0f32 * zoom) / (view_h * 0.5f32), render.Color.rgba(0.06f32, 0.05f32, 0.11f32, 0.86f32))
+				rw.push_ring_thick_2d(bnx, bny, (15.0f32 * zoom) / (view_w * 0.5f32), (15.0f32 * zoom) / (view_h * 0.5f32), 0.14f32, pal.glint)
+				let (c0x, c0y) = brainrot_sim.px_to_ndc(bsx - 6.0f32 * zoom, bsy - 3.5f32 * zoom, view_w, view_h)
+				let (c1x, c1y) = brainrot_sim.px_to_ndc(bsx + 6.0f32 * zoom, bsy - 3.5f32 * zoom, view_w, view_h)
+				let (c2x, c2y) = brainrot_sim.px_to_ndc(bsx, bsy + 5.0f32 * zoom, view_w, view_h)
+				rw.push_tri_2d(c0x, c0y, c1x, c1y, c2x, c2y, pal.glint, false)
+			}
+		} else if a.kind == 4u32 {
+			if atlas.has_art && atlas.archi > 0u32 {
+				let (u0, v0, u1, v1) = brainrot_sim.uv_grid(realm, 0u32, 3u32, 2u32, 0.005f32)
+				brainrot_sim.draw_world_billboard(mut rw, a.x, a.y, 226.0f32, 232.0f32, 42.0f32, a.idx == 0u64, atlas.archi, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false, cam_u, cam_v, zoom, view_w, view_h)
+			}
+		} else if a.kind == 5u32 {
+			let ei = a.idx
+			let ek = w.enemies.kind[ei]
+			let (etex, u0, v0, u1, v1, base_h, asp) = enemy_sprite_atlas(ek, atlas)
+			let eh = if w.enemies.elite[ei] && !w.enemies.boss[ei] { base_h * 1.18f32 } else { base_h }
+			let ew = eh * asp
+			brainrot_sim.draw_iso_disc_px(mut rw, a.x, a.y + 6.0f32, ew * 0.44f32, render.Color.rgba(0.04f32, 0.04f32, 0.09f32, 0.66f32), cam_u, cam_v, zoom, view_w, view_h)
+			if w.enemies.boss[ei] {
+				boss_name_hud = brainrot_sim.enemy_name(ek)
+				boss_hp_ratio = std.f32.clamp(w.enemies.hp[ei] / std.f32.max(1.0f32, w.enemies.max_hp[ei]), 0.0f32, 1.0f32)
+				boss_barrier = w.run.ritual_kind[0] >= 0i32
+				brainrot_sim.draw_iso_ring_stroke(mut rw, a.x, a.y, w.enemies.radius[ei] + 13.0f32, 3.5f32, false, render.Color.rgba(1.0f32, 0.56f32, 0.20f32, 0.72f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_ring_stroke(mut rw, a.x, a.y, w.enemies.radius[ei] + 8.0f32, 2.2f32, false, render.Color.rgba(1.0f32, 0.81f32, 0.39f32, 0.72f32), cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_world_glow(mut rw, a.x, a.y, eh * 0.45f32, ew * 0.88f32, render.Color.rgba(pal.light.r, pal.light.g, pal.light.b, 0.24f32), true, cam_u, cam_v, zoom, view_w, view_h)
+			} else if w.enemies.elite[ei] {
+				brainrot_sim.draw_iso_ring_stroke(mut rw, a.x, a.y, w.enemies.radius[ei] + 10.0f32, 3.0f32, false, render.Color.rgba(1.0f32, 0.81f32, 0.39f32, 0.85f32), cam_u, cam_v, zoom, view_w, view_h)
+			}
+			let tint = if w.enemies.hurt_t[ei] > 0.04f32 { render.Color.rgba(1.0f32, 0.92f32, 0.82f32, 0.82f32) } else if w.enemies.chill_t[ei] > 0.0f32 { render.Color.rgb(0.68f32, 0.94f32, 1.0f32) } else { render.Color.rgb(1.0f32, 1.0f32, 1.0f32) }
+			let flip_e = std.f32.cos(w.enemies.aim_angle[ei]) < 0.0f32
+			if atlas.has_art && etex > 0u32 {
+				brainrot_sim.draw_world_billboard(mut rw, a.x, a.y, ew, eh, 12.0f32, flip_e, etex, u0, v0, u1, v1, tint, false, cam_u, cam_v, zoom, view_w, view_h)
+			} else {
+				let (nx, ny) = brainrot_sim.world_to_ndc(a.x, a.y, cam_u, cam_v, zoom, view_w, view_h)
+				rw.push_circle_2d(nx, ny + 0.02f32, (ew * 0.4f32 * zoom) / (view_w * 0.5f32), (eh * 0.4f32 * zoom) / (view_h * 0.5f32), enemy_fallback_color(ek))
+			}
+			// Mini enemy HP bar (floating damage numbers are rendered in the foreground text pass!)
+			if !w.enemies.boss[ei] {
+				let ratio = std.f32.clamp(w.enemies.hp[ei] / std.f32.max(1.0f32, w.enemies.max_hp[ei]), 0.0f32, 1.0f32)
+				if ratio < 0.999f32 || w.enemies.elite[ei] {
+					let (eu, ev) = brainrot_sim.iso_proj(a.x, a.y)
+					let bsx = view_w * 0.5f32 + (eu - cam_u) * zoom
+					let bsy = view_h * 0.53f32 + (ev - cam_v) * zoom - (eh + 8.0f32) * zoom
+					let bw = (if w.enemies.elite[ei] { 83.0f32 } else { 54.0f32 }) * zoom
+					let (bx, by) = brainrot_sim.px_to_ndc(bsx - bw * 0.5f32, bsy, view_w, view_h)
+					rw.push_bar_2d(bx, by, bw / (view_w * 0.5f32), (6.0f32 * zoom) / (view_h * 0.5f32), ratio, render.Color.rgb(0.98f32, 0.25f32, 0.22f32), render.Color.rgb(0.06f32, 0.04f32, 0.08f32))
+				}
+			}
+		} else if a.kind == 6u32 {
+			let hi = a.idx
+			let slot = w.heroes.slot[hi]
+			let hcol = brainrot_sim.player_color(slot)
+			brainrot_sim.draw_iso_disc_px(mut rw, a.x, a.y + 6.0f32, 44.0f32, render.Color.rgba(0.03f32, 0.04f32, 0.09f32, 0.72f32), cam_u, cam_v, zoom, view_w, view_h)
+			brainrot_sim.draw_iso_ring_stroke(mut rw, a.x, a.y + 5.0f32, 46.0f32, 3.2f32, false, if w.heroes.len() > 1u64 { hcol } else { render.Color.rgb(1.0f32, 0.82f32, 0.37f32) }, cam_u, cam_v, zoom, view_w, view_h)
+			if w.heroes.dead[hi] {
+				brainrot_sim.draw_iso_ring_stroke(mut rw, a.x, a.y, brainrot_sim.REVIVE_RANGE, 4.0f32, true, render.Color.rgb(0.28f32, 0.96f32, 0.56f32), cam_u, cam_v, zoom, view_w, view_h)
+			}
+			let frame: u32 = if w.heroes.swing_t[hi] > 0.02f32 || w.heroes.dash_t[hi] > 0.0f32 { 3u32 } else if w.heroes.vx[hi] * w.heroes.vx[hi] + w.heroes.vy[hi] * w.heroes.vy[hi] > 20.0f32 { 1u32 + ((w.run.clock[0] * 10.0f32).to_u32() & 1u32) } else { 0u32 }
+			let hh = if w.heroes.dead[hi] { 67.0f32 } else if frame == 3u32 { 95.0f32 } else { 105.0f32 }
+			let rear = !w.heroes.dead[hi] && (std.f32.sin(w.heroes.angle[hi]) + std.f32.cos(w.heroes.angle[hi])) < -0.32f32
+			let flip_h = std.f32.cos(w.heroes.angle[hi]) - std.f32.sin(w.heroes.angle[hi]) < 0.0f32
+			let htint = if w.heroes.hurt_t[hi] > 0.10f32 { render.Color.rgba(1.0f32, 0.85f32, 0.85f32, 0.65f32) } else { render.Color.rgb(1.0f32, 1.0f32, 1.0f32) }
+
+			if atlas.has_art && atlas.brigata > 0u32 {
+				let htex = if rear && atlas.mantelli > 0u32 { atlas.mantelli } else { atlas.brigata }
+				let (hu0, hv0, hu1, hv1) = brainrot_sim.uv_grid(frame, slot % 4u32, 4u32, 4u32, 0.004f32)
+				let scale_m = if rear { 1.07f32 } else { 1.0f32 }
+				brainrot_sim.draw_world_billboard(mut rw, a.x, a.y, hh * scale_m, hh * scale_m, 14.0f32, flip_h, htex, hu0, hv0, hu1, hv1, htint, false, cam_u, cam_v, zoom, view_w, view_h)
+
+				if !w.heroes.dead[hi] && atlas.utensili > 0u32 {
+					let wep = w.heroes.weapon[hi]
+					let (wu0, wv0, wu1, wv1) = brainrot_sim.uv_grid(wep % 3u32, wep / 3u32, 3u32, 2u32, 0.005f32)
+					let (hu, hv) = brainrot_sim.iso_proj(a.x, a.y)
+					let ux = view_w * 0.5f32 + (hu - cam_u) * zoom + (if flip_h { -22.0f32 } else { 22.0f32 }) * zoom
+					let uy = view_h * 0.53f32 + (hv - cam_v) * zoom - 34.0f32 * zoom
+					let (unx, uny) = brainrot_sim.px_to_ndc(ux, uy, view_w, view_h)
+					let usz = hh * 0.42f32 * zoom
+					rw.push_rotated_sprite_2d(unx, uny, usz / (view_w * 0.5f32), usz / (view_h * 0.5f32), -w.heroes.angle[hi] * 0.5f32, view_w / view_h, atlas.utensili, wu0, wv0, wu1, wv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), false)
+				}
+			} else {
+				let (nx, ny) = brainrot_sim.world_to_ndc(a.x, a.y, cam_u, cam_v, zoom, view_w, view_h)
+				rw.push_circle_2d(nx, ny + 0.02f32, 0.024f32, 0.036f32, hcol)
+			}
+
+			// Local player gold downward triangle (`y0 = -109`) or teammate colored nameplate + HP bar (`cooperativa.webp`)
+			let (hu_m, hv_m) = brainrot_sim.iso_proj(a.x, a.y)
+			let msx = view_w * 0.5f32 + (hu_m - cam_u) * zoom
+			let msy = view_h * 0.53f32 + (hv_m - cam_v) * zoom - 108.0f32 * zoom
+			if hi == 0u64 {
+				let (t0x, t0y) = brainrot_sim.px_to_ndc(msx - 9.0f32, msy - 6.0f32, view_w, view_h)
+				let (t1x, t1y) = brainrot_sim.px_to_ndc(msx + 9.0f32, msy - 6.0f32, view_w, view_h)
+				let (t2x, t2y) = brainrot_sim.px_to_ndc(msx, msy + 6.0f32, view_w, view_h)
+				rw.push_tri_2d(t0x, t0y, t1x, t1y, t2x, t2y, render.Color.rgb(1.0f32, 0.86f32, 0.26f32), false)
+			} else if !overview {
+				let t_names: Vec<str> = ["Moka", "Bruno", "Gaia", "Gino"]
+				let tname = if hi < t_names.len() { t_names[hi] } else { "Ally" }
+				let tr = std.f32.clamp(w.heroes.hp[hi] / std.f32.max(1.0f32, w.heroes.max_hp[hi]), 0.0f32, 1.0f32)
+				render.push_text_px(mut rw, atlas.font_ui, msx, msy - 14.0f32, 15.0f32, 1u32, tname, hcol, view_w, view_h)
+				render.push_bevel_bar_px(mut rw, msx - 28.0f32, msy + 5.0f32, 56.0f32, 6.0f32, 0.0f32, tr, hcol, render.Color.rgb(hcol.r * 0.72f32, hcol.g * 0.72f32, hcol.b * 0.72f32), render.Color.rgb(0.06f32, 0.05f32, 0.10f32), render.Color.rgb(0.03f32, 0.03f32, 0.07f32), view_w, view_h)
+			}
+		}
+	}
+
+	// LAYER 7: Foreground FX (Double Espresso beam, Chain Lightning bolts, 1:1 Projectiles, Saturnita Moons)
+	for vi in 0..w.vfx.len() {
+		let alpha = std.f32.clamp(w.vfx.life[vi] / std.f32.max(0.01f32, w.vfx.max_life[vi]), 0.0f32, 1.0f32)
+		let vk = w.vfx.kind[vi]
+		if vk == 1u32 {
+			if w.vfx.radius[vi] >= 40.0f32 {
+				// Double Espresso beam: glowing endpoint flares + 44px gold outer + 14px cream core
+				brainrot_sim.draw_world_glow(mut rw, w.vfx.x0[vi], w.vfx.y0[vi], 24.0f32, 68.0f32 * alpha, render.Color.rgba(1.0f32, 0.68f32, 0.18f32, 0.72f32 * alpha), true, cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_world_glow(mut rw, w.vfx.x1[vi], w.vfx.y1[vi], 24.0f32, 68.0f32 * alpha, render.Color.rgba(1.0f32, 0.68f32, 0.18f32, 0.72f32 * alpha), true, cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_beam(mut rw, w.vfx.x0[vi], w.vfx.y0[vi], w.vfx.x1[vi], w.vfx.y1[vi], 22.0f32 * alpha, 24.0f32, render.Color.rgba(1.0f32, 0.84f32, 0.26f32, 0.88f32 * alpha), true, cam_u, cam_v, zoom, view_w, view_h)
+				brainrot_sim.draw_iso_beam(mut rw, w.vfx.x0[vi], w.vfx.y0[vi], w.vfx.x1[vi], w.vfx.y1[vi], 7.0f32 * alpha, 24.0f32, render.Color.rgba(1.0f32, 0.98f32, 0.88f32, alpha), false, cam_u, cam_v, zoom, view_w, view_h)
+			} else {
+				brainrot_sim.draw_chain_bolt_1to1(mut rw, w.vfx.x0[vi], w.vfx.y0[vi], w.vfx.x1[vi], w.vfx.y1[vi], render.Color.rgba(w.vfx.r[vi], w.vfx.g[vi], w.vfx.b[vi], alpha), cam_u, cam_v, zoom, view_w, view_h)
+			}
+		} else if vk == 0u32 {
+			brainrot_sim.draw_iso_ring_stroke(mut rw, w.vfx.x0[vi], w.vfx.y0[vi], w.vfx.radius[vi] * (1.1f32 - alpha * 0.2f32), 6.0f32 * alpha + 2.0f32, false, render.Color.rgba(w.vfx.r[vi], w.vfx.g[vi], w.vfx.b[vi], alpha * 0.80f32), cam_u, cam_v, zoom, view_w, view_h)
+		} else {
+			brainrot_sim.draw_world_glow(mut rw, w.vfx.x0[vi], w.vfx.y0[vi], 22.0f32, w.vfx.radius[vi] * alpha, render.Color.rgba(w.vfx.r[vi], w.vfx.g[vi], w.vfx.b[vi], alpha * 0.65f32), true, cam_u, cam_v, zoom, view_w, view_h)
+		}
+	}
+
+	for pi in 0..w.projectiles.len() {
+		brainrot_sim.draw_shot_1to1(
+			mut rw, w.projectiles.x[pi], w.projectiles.y[pi], w.projectiles.vx[pi], w.projectiles.vy[pi],
+			w.projectiles.radius[pi], w.projectiles.life[pi], w.projectiles.kind[pi], w.projectiles.friendly[pi],
+			atlas, cam_u, cam_v, zoom, view_w, view_h,
+		)
+	}
+
+	for hi in 0..w.heroes.len() {
+		if !w.heroes.dead[hi] {
+			let hv = match w.heroes.get(w.heroes.entities[hi]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+			let mrank = brainrot_sim.hero_boon_rank(hv, brainrot_sim.BOON_MOON)
+			if mrank > 0u32 {
+				let moons = 1u32 + mrank
+				for m in 0u32..moons {
+					let ma = w.run.clock[0] * 3.25f32 + (std.f32.TAU * m.to_f32() / moons.to_f32())
+					brainrot_sim.draw_saturnita_moon_1to1(mut rw, w.heroes.x[hi] + std.f32.cos(ma) * 98.0f32, w.heroes.y[hi] + std.f32.sin(ma) * 98.0f32, cam_u, cam_v, zoom, view_w, view_h)
+				}
+			}
+		}
+	}
+
+	// LAYER 7B: Foreground Floating Combat Text (drawn ABOVE projectiles/moons so never occluded!)
+	for ei in 0..w.enemies.len() {
+		if w.enemies.hurt_t[ei] > 0.0f32 {
+			let (_, _, _, _, _, base_h, _) = enemy_sprite_atlas(w.enemies.kind[ei], atlas)
+			let eh = if w.enemies.elite[ei] && !w.enemies.boss[ei] { base_h * 1.18f32 } else { base_h }
+			let (eu, ev) = brainrot_sim.iso_proj(w.enemies.x[ei], w.enemies.y[ei])
+			let dmg_sx = view_w * 0.5f32 + (eu - cam_u) * zoom
+			let dmg_sy = view_h * 0.53f32 + (ev - cam_v) * zoom - (eh * 0.88f32) * zoom
+			let dmg_show = if w.enemies.boss[ei] { "44" } else { "32" }
+			let dmg_sz = if w.enemies.boss[ei] { 26.0f32 } else { 21.0f32 }
+			render.push_text_px(mut rw, atlas.font_display, dmg_sx, dmg_sy, dmg_sz, 1u32, dmg_show, render.Color.rgb(1.0f32, 0.99f32, 0.92f32), view_w, view_h)
+		}
+	}
+	for vi in 0..w.vfx.len() {
+		if w.vfx.kind[vi] == 1u32 && w.vfx.radius[vi] >= 40.0f32 {
+			let mx = (w.vfx.x0[vi] + w.vfx.x1[vi]) * 0.5f32
+			let my = (w.vfx.y0[vi] + w.vfx.y1[vi]) * 0.5f32
+			let (mu, mv) = brainrot_sim.iso_proj(mx, my)
+			let tsx = view_w * 0.5f32 + (mu - cam_u) * zoom
+			let tsy = view_h * 0.53f32 + (mv - cam_v) * zoom - 56.0f32
+			render.push_text_px(mut rw, atlas.font_display, tsx, tsy, 26.0f32, 1u32, "Espresso doppio!", render.Color.rgb(1.0f32, 0.87f32, 0.28f32), view_w, view_h)
+		}
+	}
+
+	// LAYER 8: Soft Screen-Edge Vignette + Top/Bottom HUD Contrast Gradient (`src/render.ts`)
+	rw.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.90f32, half_w: 1.0f32, half_h: 0.10f32, color: render.Color.rgba(0.02f32, 0.02f32, 0.07f32, 0.45f32) })
+	rw.push_quad(render.Quad2D { cx: 0.0f32, cy: -0.90f32, half_w: 1.0f32, half_h: 0.10f32, color: render.Color.rgba(0.02f32, 0.02f32, 0.07f32, 0.45f32) })
+
+	// LAYER 9: 1:1 HUD matching `docs/mappa.webp`, `docs/cooperativa.webp`, `docs/dogana.webp` & `src/arena.css`
+	let hud_dark = render.Color.rgba(0.038f32, 0.048f32, 0.095f32, 0.90f32)
+	let hud_gold = render.Color.rgb(0.957f32, 0.729f32, 0.294f32)
+	let text_w = render.Color.rgb(0.992f32, 0.980f32, 0.945f32)
+
+	if w.heroes.len() > 0u64 {
+		// Top-Left Hero Portrait (.vitals .face) & Skewed Dark Body (.vital-body) + Glossy Crimson HP Bar
+		let hp_r = std.f32.clamp(w.heroes.hp[0] / std.f32.max(1.0f32, w.heroes.max_hp[0]), 0.0f32, 1.0f32)
+		// Drop shadow + dark tapered backing behind Moka's face (NO garish full yellow outline)
+		let (s0x, s0y) = brainrot_sim.px_to_ndc(56.0f32, 22.0f32, view_w, view_h)
+		let (s1x, s1y) = brainrot_sim.px_to_ndc(286.0f32, 22.0f32, view_w, view_h)
+		let (s2x, s2y) = brainrot_sim.px_to_ndc(276.0f32, 74.0f32, view_w, view_h)
+		let (s3x, s3y) = brainrot_sim.px_to_ndc(56.0f32, 74.0f32, view_w, view_h)
+		rw.push_poly_2d(s0x, s0y, s1x, s1y, s2x, s2y, s3x, s3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.02f32, 0.02f32, 0.06f32, 0.52f32), false)
+		let (v0x, v0y) = brainrot_sim.px_to_ndc(54.0f32, 18.0f32, view_w, view_h)
+		let (v1x, v1y) = brainrot_sim.px_to_ndc(284.0f32, 18.0f32, view_w, view_h)
+		let (v2x, v2y) = brainrot_sim.px_to_ndc(274.0f32, 70.0f32, view_w, view_h)
+		let (v3x, v3y) = brainrot_sim.px_to_ndc(54.0f32, 70.0f32, view_w, view_h)
+		rw.push_poly_2d(v0x, v0y, v1x, v1y, v2x, v2y, v3x, v3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgba(0.035f32, 0.047f32, 0.094f32, 0.94f32), false)
+
+		// Italic hero display name
+		render.push_text_px(mut rw, atlas.font_display, 88.0f32, 22.0f32, 19.0f32, 0u32, "Moka", text_w, view_w, view_h)
+
+		// Slanted glossy dual-tone crimson HP bar (`#4d2633` track, `#ff5a43` -> `#c41928` fill)
+		render.push_bevel_bar_px(
+			mut rw, 78.0f32, 46.0f32, 192.0f32, 19.0f32, 5.0f32, hp_r,
+			render.Color.rgb(1.000f32, 0.353f32, 0.255f32),
+			render.Color.rgb(0.769f32, 0.098f32, 0.157f32),
+			render.Color.rgb(0.302f32, 0.149f32, 0.200f32),
+			render.Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+			view_w, view_h,
+		)
+		let hp_txt = "${w.heroes.hp[0].to_i32()} / ${w.heroes.max_hp[0].to_i32()}"
+		render.push_text_px(mut rw, atlas.font_ui, 176.5f32, 47.0f32, 14.5f32, 1u32, hp_txt, render.Color.rgb(1.0f32, 0.976f32, 0.902f32), view_w, view_h)
+
+		// Golden chamfered portrait frame on top of the left edge of the plate
+		brainrot_sim.draw_portrait_badge(mut rw, 16.0f32, 12.0f32, 62.0f32, view_w, view_h)
+		if atlas.has_art && atlas.icone > 0u32 {
+			let (iu0, iv0, iu1, iv1) = brainrot_sim.uv_grid(0u32, 0u32, 3u32, 3u32, 0.01f32)
+			brainrot_sim.draw_hud_sprite(mut rw, 19.0f32, 15.0f32, 56.0f32, 56.0f32, atlas.icone, iu0, iv0, iu1, iv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+		}
+
+		// Co-op Ally Cards (`#allies`): skewed dark translucent strip + 3.5px colored left stripe + pact sigil + white name + colored PV
+		let ally_names: Vec<str> = ["Moka", "Bruno", "Gaia", "Gino"]
+		for hi in 1..w.heroes.len() {
+			let ay = 82.0f32 + (hi - 1u64).to_f32() * 27.0f32
+			let acol = brainrot_sim.player_color(w.heroes.slot[hi])
+			brainrot_sim.draw_hud_skew_quad(mut rw, 18.0f32, ay, 158.0f32, 23.0f32, 2.5f32, render.Color.rgba(0.024f32, 0.035f32, 0.071f32, 0.80f32), view_w, view_h)
+			brainrot_sim.draw_hud_skew_quad(mut rw, 18.0f32, ay, 3.5f32, 23.0f32, 2.5f32, acol, view_w, view_h)
+			if atlas.has_art && atlas.doni > 0u32 {
+				let pid = w.heroes.pact[hi] % 12u32
+				let (pu0, pv0, pu1, pv1) = brainrot_sim.uv_grid(pid % 4u32, pid / 4u32, 4u32, 3u32, 0.01f32)
+				brainrot_sim.draw_hud_sprite(mut rw, 26.0f32, ay + 3.0f32, 17.0f32, 17.0f32, atlas.doni, pu0, pv0, pu1, pv1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+			}
+			let aname = if hi < ally_names.len() { ally_names[hi] } else { "Ally" }
+			render.push_text_px(mut rw, atlas.font_ui, 47.0f32, ay + 3.4f32, 14.0f32, 0u32, aname, text_w, view_w, view_h)
+			render.push_text_px(mut rw, atlas.font_ui, 170.0f32, ay + 3.4f32, 14.0f32, 2u32, "${w.heroes.hp[hi].to_i32()} PV", acol, view_w, view_h)
+		}
+	}
+
+	// Top-Center Stage Banner (`#room-hud`) + Optional Boss HP Bar (`#boss`)
+	let cx_top = view_w * 0.5f32
+	let has_boss = boss_hp_ratio >= 0.0f32
+	if !has_boss {
+		// Sleek dark trapezoid with 3px orange bottom accent line (`docs/mappa.webp`!)
+		let (r0x, r0y) = brainrot_sim.px_to_ndc(cx_top - 168.0f32, 8.0f32, view_w, view_h)
+		let (r1x, r1y) = brainrot_sim.px_to_ndc(cx_top + 168.0f32, 8.0f32, view_w, view_h)
+		let (r2x, r2y) = brainrot_sim.px_to_ndc(cx_top + 132.0f32, 62.0f32, view_w, view_h)
+		let (r3x, r3y) = brainrot_sim.px_to_ndc(cx_top - 132.0f32, 62.0f32, view_w, view_h)
+		rw.push_poly_2d(r0x, r0y, r1x, r1y, r2x, r2y, r3x, r3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, hud_dark, false)
+		let (b0x, b0y) = brainrot_sim.px_to_ndc(cx_top - 134.0f32, 59.5f32, view_w, view_h)
+		let (b1x, b1y) = brainrot_sim.px_to_ndc(cx_top + 134.0f32, 59.5f32, view_w, view_h)
+		let (b2x, b2y) = brainrot_sim.px_to_ndc(cx_top + 131.0f32, 62.5f32, view_w, view_h)
+		let (b3x, b3y) = brainrot_sim.px_to_ndc(cx_top - 131.0f32, 62.5f32, view_w, view_h)
+		rw.push_poly_2d(b0x, b0y, b1x, b1y, b2x, b2y, b3x, b3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, render.Color.rgb(0.933f32, 0.620f32, 0.220f32), false)
+
+		render.push_text_px(mut rw, atlas.font_display, cx_top, 14.0f32, 22.0f32, 1u32, "STANZA ${stage} / 18", text_w, view_w, view_h)
+		let sub_lbl = if w.run.waves[0] > 1u32 {
+			"ONDATA ${w.run.wave[0]} / ${w.run.waves[0]}"
+		} else {
+			lay.title
+		}
+		render.push_text_px(mut rw, atlas.font_ui, cx_top, 40.5f32, 13.5f32, 1u32, sub_lbl, hud_gold, view_w, view_h)
+
+		if w.run.step[0] == brainrot_sim.STEP_SIGILLI {
+			let done = (if w.run.seal0_prog[0] >= 1.0f32 { 1u32 } else { 0u32 }) + (if w.run.seal1_prog[0] >= 1.0f32 { 1u32 } else { 0u32 }) + (if w.run.seal2_prog[0] >= 1.0f32 { 1u32 } else { 0u32 })
+			let task_txt = "Valvole · ${done}/3 · Resta nel cerchio"
+			let task_w = render.measure_text_px(atlas.font_ui, task_txt, 13.5f32) + 26.0f32
+			render.push_rounded_panel_px(mut rw, cx_top - task_w * 0.5f32, 69.0f32, task_w, 25.0f32, 4.0f32, 1.0f32, render.Color.rgba(0.04f32, 0.05f32, 0.10f32, 0.86f32), render.Color.rgba(1.0f32, 0.90f32, 0.65f32, 0.22f32), view_w, view_h)
+			render.push_text_px(mut rw, atlas.font_ui, cx_top, 73.5f32, 13.5f32, 1u32, task_txt, text_w, view_w, view_h)
+		}
+	} else {
+		// Boss Encounter Header (`docs/cooperativa.webp` & `docs/dogana.webp`!)
+		let (r0x, r0y) = brainrot_sim.px_to_ndc(cx_top - 150.0f32, 8.0f32, view_w, view_h)
+		let (r1x, r1y) = brainrot_sim.px_to_ndc(cx_top + 150.0f32, 8.0f32, view_w, view_h)
+		let (r2x, r2y) = brainrot_sim.px_to_ndc(cx_top + 126.0f32, 43.0f32, view_w, view_h)
+		let (r3x, r3y) = brainrot_sim.px_to_ndc(cx_top - 126.0f32, 43.0f32, view_w, view_h)
+		rw.push_poly_2d(r0x, r0y, r1x, r1y, r2x, r2y, r3x, r3y, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, hud_dark, false)
+		render.push_text_px(mut rw, atlas.font_display, cx_top, 14.0f32, 22.0f32, 1u32, "STANZA ${stage} / 18", text_w, view_w, view_h)
+
+		// Skewed Boss HP Bar: 1.5px outer gold rim + 2px dark inner border + glossy blue/crimson fill
+		let bw = 440.0f32
+		let bh = 24.0f32
+		let bx = cx_top - bw * 0.5f32
+		let by = 48.0f32
+		brainrot_sim.draw_hud_skew_quad(mut rw, bx - 3.5f32, by - 3.5f32, bw + 7.0f32, bh + 7.0f32, 5.0f32, hud_gold, view_w, view_h)
+		let b_top = if boss_barrier { render.Color.rgb(0.32f32, 0.74f32, 1.00f32) } else { render.Color.rgb(1.00f32, 0.36f32, 0.26f32) }
+		let b_bot = if boss_barrier { render.Color.rgb(0.11f32, 0.42f32, 0.80f32) } else { render.Color.rgb(0.75f32, 0.10f32, 0.16f32) }
+		render.push_bevel_bar_px(mut rw, bx, by, bw, bh, 5.0f32, boss_hp_ratio, b_top, b_bot, render.Color.rgb(0.188f32, 0.086f32, 0.149f32), render.Color.rgb(0.086f32, 0.047f32, 0.090f32), view_w, view_h)
+		render.push_text_px(mut rw, atlas.font_display, cx_top + 2.0f32, by + 2.8f32, 16.5f32, 1u32, boss_name_hud, text_w, view_w, view_h)
+
+		if boss_barrier {
+			let bar_txt = "BARRIERA · -50% DANNI"
+			let pill_w = render.measure_text_px(atlas.font_ui, bar_txt, 14.0f32) + 28.0f32
+			render.push_rounded_panel_px(mut rw, cx_top - pill_w * 0.5f32, 79.0f32, pill_w, 25.0f32, 3.0f32, 1.5f32, render.Color.rgba(0.035f32, 0.110f32, 0.210f32, 0.90f32), render.Color.rgba(0.36f32, 0.78f32, 1.0f32, 0.78f32), view_w, view_h)
+			render.push_text_px(mut rw, atlas.font_ui, cx_top, 83.2f32, 14.0f32, 1u32, bar_txt, render.Color.rgb(0.68f32, 0.93f32, 1.0f32), view_w, view_h)
+		}
+	}
+
+	// Top-Right Coin Pill (.loot) + Crisp Rounded Pause Button (2 sharp white vertical bars, NO text pipes!)
+	let coins = if w.heroes.len() > 0u64 { w.heroes.coins[0] } else { 0u32 }
+	let pause_x = view_w - 58.0f32
+	let pause_y = 14.0f32
+	render.push_rounded_panel_px(mut rw, pause_x, pause_y, 42.0f32, 42.0f32, 7.0f32, 1.5f32, render.Color.rgba(0.055f32, 0.068f32, 0.125f32, 0.90f32), render.Color.rgba(0.55f32, 0.60f32, 0.74f32, 0.42f32), view_w, view_h)
+	render.push_rounded_rect_px(mut rw, pause_x + 13.5f32, pause_y + 12.0f32, 5.5f32, 18.0f32, 1.2f32, text_w, view_w, view_h)
+	render.push_rounded_rect_px(mut rw, pause_x + 23.0f32, pause_y + 12.0f32, 5.5f32, 18.0f32, 1.2f32, text_w, view_w, view_h)
+
+	let coin_txt = "${coins}"
+	let coin_tw = render.measure_text_px(atlas.font_display, coin_txt, 21.0f32)
+	let loot_w = std.f32.max(88.0f32, coin_tw + 52.0f32)
+	let loot_x = pause_x - 14.0f32 - loot_w
+	brainrot_sim.draw_hud_skew_quad(mut rw, loot_x, 18.0f32, loot_w, 34.0f32, 5.0f32, render.Color.rgba(0.027f32, 0.039f32, 0.082f32, 0.88f32), view_w, view_h)
+	if atlas.has_art && atlas.icone > 0u32 {
+		let (cu0_i, cv0_i, cu1_i, cv1_i) = brainrot_sim.uv_grid(1u32, 0u32, 3u32, 3u32, 0.01f32)
+		brainrot_sim.draw_hud_sprite(mut rw, loot_x - 6.0f32, 13.0f32, 42.0f32, 42.0f32, atlas.icone, cu0_i, cv0_i, cu1_i, cv1_i, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+	}
+	render.push_text_px(mut rw, atlas.font_display, pause_x - 24.0f32, 23.0f32, 21.0f32, 2u32, coin_txt, text_w, view_w, view_h)
+
+	// Upper-Right Isometric Minimap inside sleek rounded glass panel
+	let mm_cx = view_w - 112.0f32
+	let mm_cy = 132.0f32
+	let mm_w = 192.0f32
+	let mm_h = 114.0f32
+	render.push_rounded_panel_px(mut rw, mm_cx - mm_w * 0.5f32, mm_cy - mm_h * 0.5f32, mm_w, mm_h, 10.0f32, 1.5f32, render.Color.rgba(0.042f32, 0.048f32, 0.098f32, 0.76f32), render.Color.rgba(1.0f32, 0.90f32, 0.70f32, 0.28f32), view_w, view_h)
+	let mm_tile_col = match realm {
+		0u32 => render.Color.rgb(0.655f32, 0.471f32, 0.294f32),
+		1u32 => render.Color.rgb(0.282f32, 0.549f32, 0.584f32),
+		_ => render.Color.rgb(0.588f32, 0.318f32, 0.365f32),
+	}
+	let mm_scale = 0.066f32
+	for r in 0u32..lay.rows {
+		for c in 0u32..lay.cols {
+			if brainrot_sim.layout_solid_floor(lay, c.to_i32(), r.to_i32()) {
+				let wx0 = lay.x0 + c.to_f32() * lay.tile
+				let wy0 = lay.y0 + r.to_f32() * lay.tile
+				let (u0, v0) = brainrot_sim.iso_proj(wx0, wy0)
+				let (u1, v1) = brainrot_sim.iso_proj(wx0 + lay.tile, wy0)
+				let (u2, v2) = brainrot_sim.iso_proj(wx0 + lay.tile, wy0 + lay.tile)
+				let (u3, v3) = brainrot_sim.iso_proj(wx0, wy0 + lay.tile)
+				let (mx0, my0) = brainrot_sim.px_to_ndc(mm_cx + (u0 - center_u) * mm_scale, mm_cy + (v0 - center_v) * mm_scale, view_w, view_h)
+				let (mx1, my1) = brainrot_sim.px_to_ndc(mm_cx + (u1 - center_u) * mm_scale, mm_cy + (v1 - center_v) * mm_scale, view_w, view_h)
+				let (mx2, my2) = brainrot_sim.px_to_ndc(mm_cx + (u2 - center_u) * mm_scale, mm_cy + (v2 - center_v) * mm_scale, view_w, view_h)
+				let (mx3, my3) = brainrot_sim.px_to_ndc(mm_cx + (u3 - center_u) * mm_scale, mm_cy + (v3 - center_v) * mm_scale, view_w, view_h)
+				rw.push_poly_2d(mx0, my0, mx1, my1, mx2, my2, mx3, my3, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, mm_tile_col, false)
+			}
+		}
+	}
+	for ei in 0..w.enemies.len() {
+		let (eu, ev) = brainrot_sim.iso_proj(w.enemies.x[ei], w.enemies.y[ei])
+		let (mx, my) = brainrot_sim.px_to_ndc(mm_cx + (eu - center_u) * mm_scale, mm_cy + (ev - center_v) * mm_scale, view_w, view_h)
+		let rad = if w.enemies.boss[ei] { 0.0085f32 } else { 0.0052f32 }
+		rw.push_circle_2d(mx, my, rad + 0.002f32, (rad + 0.002f32) * (view_w / view_h), render.Color.rgb(0.06f32, 0.04f32, 0.10f32))
+		rw.push_circle_2d(mx, my, rad, rad * (view_w / view_h), render.Color.rgb(1.0f32, 0.27f32, 0.24f32))
+	}
+	for hi in 0..w.heroes.len() {
+		let (hu, hv) = brainrot_sim.iso_proj(w.heroes.x[hi], w.heroes.y[hi])
+		let (mx, my) = brainrot_sim.px_to_ndc(mm_cx + (hu - center_u) * mm_scale, mm_cy + (hv - center_v) * mm_scale, view_w, view_h)
+		let c = if hi == 0u64 { render.Color.rgb(1.0f32, 0.99f32, 0.91f32) } else { brainrot_sim.player_color(w.heroes.slot[hi]) }
+		rw.push_circle_2d(mx, my, 0.0088f32, 0.0088f32 * (view_w / view_h), render.Color.rgb(0.06f32, 0.04f32, 0.10f32))
+		rw.push_circle_2d(mx, my, 0.0068f32, 0.0068f32 * (view_w / view_h), c)
+	}
+
+	// Bottom-Left Boon Sigils (`#donations`): colored god frame + dark corner rank badge
+	if w.heroes.len() > 0u64 {
+		let hv = match w.heroes.get(w.heroes.entities[0]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+		let bx = 18.0f32
+		for b in 0u32..12u32 {
+			let rk = brainrot_sim.hero_boon_rank(hv, b)
+			if rk > 0u32 {
+				brainrot_sim.draw_boon_tile(mut rw, atlas, bx, view_h - 62.0f32, 44.0f32, b, rk, view_w, view_h)
+				bx = bx + 53.0f32
+			}
+		}
+	}
+
+	// Bottom-Center 3 Circular Action Buttons (`.combat-tools`) with colored keycap pills + centered TrueType labels
+	let btn_y = view_h - 62.0f32
+	let btn_r = 34.0f32
+	let b_xs: Vec<f32> = [view_w * 0.5f32 - 104.0f32, view_w * 0.5f32, view_w * 0.5f32 + 104.0f32]
+	let b_cols: Vec<render.Color> = [
+		render.Color.rgb(1.000f32, 0.808f32, 0.286f32), // #ffce49
+		render.Color.rgb(0.369f32, 0.859f32, 1.000f32), // #5edbff
+		render.Color.rgb(1.000f32, 0.467f32, 0.271f32), // #ff7745
+	]
+	let b_labels: Vec<str> = [
+		if w.heroes.len() > 0u64 { brainrot_sim.utensil_name(w.heroes.weapon[0]) } else { "FORCHETTA" },
+		"SCATTO",
+		"ESPRESSO",
+	]
+	let b_keys: Vec<str> = ["J", "SPAZIO", "K"]
+	for bi in 0u64..3u64 {
+		let cx_b = b_xs[bi]
+		let (shx, shy) = brainrot_sim.px_to_ndc(cx_b, btn_y + 4.0f32, view_w, view_h)
+		rw.push_circle_2d(shx, shy, (btn_r + 4.5f32) / (view_w * 0.5f32), (btn_r + 4.5f32) / (view_h * 0.5f32), render.Color.rgba(0.016f32, 0.016f32, 0.051f32, 0.76f32))
+		let (bnx, bny) = brainrot_sim.px_to_ndc(cx_b, btn_y, view_w, view_h)
+		// Outer crisp #090913 casing
+		rw.push_circle_2d(bnx, bny, (btn_r + 3.0f32) / (view_w * 0.5f32), (btn_r + 3.0f32) / (view_h * 0.5f32), render.Color.rgb(0.035f32, 0.035f32, 0.075f32))
+		// Inner dark metallic disc + subtle radial sheen
+		rw.push_circle_2d(bnx, bny, btn_r / (view_w * 0.5f32), btn_r / (view_h * 0.5f32), render.Color.rgb(0.086f32, 0.082f32, 0.133f32))
+		rw.push_circle_2d(bnx, bny, (btn_r * 0.76f32) / (view_w * 0.5f32), (btn_r * 0.76f32) / (view_h * 0.5f32), render.Color.rgb(0.165f32, 0.175f32, 0.235f32))
+		// Colored button border ring
+		rw.push_ring_thick_2d(bnx, bny, btn_r / (view_w * 0.5f32), btn_r / (view_h * 0.5f32), 0.12f32, b_cols[bi])
+		if atlas.has_art {
+			if bi == 0u64 && atlas.utensili > 0u32 {
+				let wep = if w.heroes.len() > 0u64 { w.heroes.weapon[0] } else { 0u32 }
+				let (u0, v0, u1, v1) = brainrot_sim.uv_grid(wep % 3u32, wep / 3u32, 3u32, 2u32, 0.01f32)
+				brainrot_sim.draw_hud_sprite(mut rw, cx_b - 24.0f32, btn_y - 24.0f32, 48.0f32, 48.0f32, atlas.utensili, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+			} else if bi == 1u64 && atlas.icone > 0u32 {
+				let (u0, v0, u1, v1) = brainrot_sim.uv_grid(1u32, 1u32, 3u32, 3u32, 0.01f32)
+				brainrot_sim.draw_hud_sprite(mut rw, cx_b - 23.0f32, btn_y - 23.0f32, 46.0f32, 46.0f32, atlas.icone, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+			} else if bi == 2u64 && atlas.icone > 0u32 {
+				let (u0, v0, u1, v1) = brainrot_sim.uv_grid(2u32, 1u32, 3u32, 3u32, 0.01f32)
+				brainrot_sim.draw_hud_sprite(mut rw, cx_b - 23.0f32, btn_y - 23.0f32, 46.0f32, 46.0f32, atlas.icone, u0, v0, u1, v1, render.Color.rgb(1.0f32, 1.0f32, 1.0f32), view_w, view_h)
+			}
+		}
+		// High-contrast filled keycap badge at top-right (`J`, `SPAZIO`, `K`)
+		let kcx = if bi == 1u64 { cx_b + 12.0f32 } else { cx_b + 26.0f32 }
+		brainrot_sim.draw_keycap_pill(mut rw, atlas, kcx, btn_y - 38.0f32, b_keys[bi], b_cols[bi], view_w, view_h)
+		// Centered uppercase action label below button
+		render.push_text_px(mut rw, atlas.font_ui, cx_b, btn_y + 40.0f32, 13.0f32, 1u32, b_labels[bi], text_w, view_w, view_h)
+	}
+
+	// Bottom-Right Run Timer (`#timer`)
+	let total_s = w.run.clock[0].to_u32()
+	let mins = total_s / 60u32
+	let secs = total_s % 60u32
+	let s_pad = if secs < 10u32 { "0${secs}" } else { "${secs}" }
+	let m_pad = if mins < 10u32 { "0${mins}" } else { "${mins}" }
+	let time_str = "${m_pad}:${s_pad}"
+	let tm_w = 72.0f32
+	let tm_x = view_w - 18.0f32 - tm_w
+	brainrot_sim.draw_hud_skew_quad(mut rw, tm_x, view_h - 46.0f32, tm_w, 28.0f32, 3.0f32, render.Color.rgba(0.047f32, 0.039f32, 0.086f32, 0.80f32), view_w, view_h)
+	render.push_text_px(mut rw, atlas.font_display, tm_x + tm_w * 0.5f32 + 1.5f32, view_h - 42.0f32, 16.5f32, 1u32, time_str, render.Color.rgb(1.0f32, 0.929f32, 0.784f32), view_w, view_h)
+
+	rw.hud_lines.push("BRAINROT INFERNO  ST.${stage}/18 ${lay.title}  ENEMIES:${w.enemies.len()}")
+}
+
+pub fn brainrot_sim.extract_isometric_2d(w: brainrot_sim.InfernoWorld) -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	brainrot_sim.extract_isometric_with_atlas(w, mut rw, brainrot_sim.ArtAtlas.none(), 1280.0f32, 720.0f32, false)
+	rw
+}
