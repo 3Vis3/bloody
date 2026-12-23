@@ -512,10 +512,41 @@ pub struct arena3d.ArenaApp {
 }
 
 pub fn arena3d.ArenaApp.new() -> arena3d.ArenaApp {
+	// Populate Physics3DPlugin with a real orbital deck floor + dynamic test probe
+	let phys = physics3d.Physics3DPlugin.new()
+	let p_ents = ecs.Entities.new()
+	let deck = p_ents.spawn()
+	let probe = p_ents.spawn()
+	phys.bodies.insert(deck, physics3d.RigidBody3D {
+		px: 0.0, py: -1.0, pz: 0.0, half_x: 20.0f32, half_y: 1.0f32, half_z: 20.0f32,
+		inv_mass: 0.0f32, inv_ix: 0.0f32, inv_iy: 0.0f32, inv_iz: 0.0f32, is_static: true, shape: physics3d.SHAPE_BOX,
+	}, 0u64)
+	phys.bodies.insert(probe, physics3d.RigidBody3D {
+		px: 0.0, py: 4.0, pz: 0.0, half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+		inv_mass: 1.0f32, shape: physics3d.SHAPE_BOX,
+	}, 0u64)
+
+	// Populate NavPlugin with a real 3D triangle deck NavMesh + patrol agent
+	let nverts: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(-8.0f32, 0.0f32, -8.0f32),
+		spatial.Vec3.new(8.0f32, 0.0f32, -8.0f32),
+		spatial.Vec3.new(8.0f32, 0.0f32, 8.0f32),
+		spatial.Vec3.new(-8.0f32, 0.0f32, 8.0f32),
+	]
+	let nidxs: Vec<u32> = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+	let nav_p = nav.NavPlugin.new(nav.NavMesh.from_triangles(nverts.view_of(), nidxs.view_of(), 4.0f32, 45.0f32, 0.5f32))
+	let n_ents = ecs.Entities.new()
+	let patrol = n_ents.spawn()
+	nav_p.agents.insert(patrol, nav.NavAgent {
+		px: -4.0f32, pz: -4.0f32, vx: 0.0f32, vz: 0.0f32,
+		pref_vx: 0.0f32, pref_vz: 0.0f32, radius: 0.5f32, max_speed: 3.0f32,
+		goal_x: 4.0f32, goal_z: 4.0f32,
+	}, 0u64)
+
 	arena3d.ArenaApp {
 		world: arena3d.new_world(),
-		physics: physics3d.Physics3DPlugin.new(),
-		nav_mod: nav.NavPlugin.new(nav.NavMesh.new()),
+		physics: phys,
+		nav_mod: nav_p,
 		orbit: arena3d.OrbitPlugin.new(),
 		scripts: scripting.ScriptingPlugin.new(),
 		telemetry: arena3d.TelemetryPlugin.new(),
@@ -808,9 +839,21 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 		assert(sa == 1u32 && sb == 1u32)
 	}
 
-	// Verify OrbitPlugin actually advanced app_a.world inside FixedClock (no external step!) and matches app_b bit-identically
+	// Verify OrbitPlugin advanced app_a.world AND Physics3DPlugin + NavPlugin ran real simulation work!
 	assert(app_a.world.bodies.yaw[0] > initial_core_yaw)
 	assert(app_a.world.bodies == app_b.world.bodies)
+	assert(app_a.physics.bodies.py[1] < 4.0)
+	assert(app_a.nav_mod.agents.px[0] > -4.0f32 && app_a.nav_mod.agents.pz[0] > -4.0f32)
+
+	// Verify NavPlugin.step_with_kern steers identically under CrowdAvoidKern.Pool (auto_serial_step = false)
+	app_b.nav_mod.auto_serial_step = false
+	let prev_nav_x = app_b.nav_mod.agents.px[0]
+	provide { std.tasks.Tasks.Deterministic } {
+		provide { nav.CrowdAvoidKern.Pool } {
+			app_b.nav_mod.step_with_kern(1.0f32 / 60.0f32, 4u64)
+		}
+	}
+	assert(app_b.nav_mod.agents.px[0] > prev_nav_x)
 	assert(app_a.orbit.fixed_ticks == 3u64 && app_b.orbit.fixed_ticks == 3u64)
 	assert(app_a.orbit.last_pulse == app_b.orbit.last_pulse)
 	assert(app_a.telemetry.pulse_messages_seen == 3u64 && app_b.telemetry.pulse_messages_seen == 3u64)
@@ -878,4 +921,38 @@ test "arena3d @derive(plugin.App) AppLoop drives deterministic ticks, flushes wo
 		if lp_a.ctx.logs[li] == "shutdown:arena3d.orbit" { shut_orbit_idx = li.to_i64() }
 	}
 	assert(shut_telem_idx >= 0i64 && shut_orbit_idx > shut_telem_idx)
+}
+
+test "arena3d ArenaApp attaches live to agent_native.RpcServer.poll_with_app without world aliasing" {
+	provide { std.sys.Net.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Arena3D")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = arena3d.ArenaApp.new()
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+		let session = agent.AgentSession.new()
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		// Pause via Studio RPC, step 2 ticks via sim.step, and drag OrbitPlugin handle over TCP
+		let req1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.pause" })}\n"
+		let req2 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "sim.step", params_json: std.json.encode(agent.StepParams { ticks: 2u64 }) })}\n"
+		let ev_p = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "arena3d.orbit",
+			event: agent.StudioEvent.HandleDragged { handle_id: "orbit_focus", nx: 0.65f32, ny: 0.45f32, dx: 0.15f32, dy: -0.05f32 },
+		})
+		let req3 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.plugin_event", params_json: ev_p })}\n"
+		std.sys.Net.send(cli.fd, "${req1}${req2}${req3}")?
+
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, mut session, 16667u64)
+			if srv.requests_served >= 3u64 { break }
+		}
+		assert(srv.requests_served >= 3u64)
+		assert(srv.paused && lp.ctx.paused)
+		assert(lp.clock.tick == 2u64 && lp.ctx.tick == 2u64 && app.orbit.fixed_ticks == 2u64)
+		assert(app.orbit.anchor_x == 0.65f32 && app.orbit.anchor_y == 0.45f32)
+		assert(srv.extensions.contributions.len() == 6u64)
+	}
 }

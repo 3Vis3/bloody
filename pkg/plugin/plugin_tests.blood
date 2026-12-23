@@ -394,3 +394,72 @@ test "plugin startup rejects execution order violations, gates stage_mask, syncs
 	assert(wl_lp.startup(mut wl).ok)
 	assert(wl_lp.ctx.commands.is_empty())
 }
+
+@derive(Copy)
+priv struct EventWorldReaderPlugin {
+	pub observed_x_on_event: f32
+}
+
+impl plugin.Plugin for EventWorldReaderPlugin {
+	fn meta(_p: EventWorldReaderPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "ev.reader", name: "Event Reader", version: "1.0" }
+	}
+	fn init(mut _p: EventWorldReaderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut _p: EventWorldReaderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn update(mut _p: EventWorldReaderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: EventWorldReaderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: EventWorldReaderPlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(_p: EventWorldReaderPlugin, _q: agent.StudioQuery) -> Option<agent.StudioContribution> { .None }
+	fn on_studio_event(mut p: EventWorldReaderPlugin, _ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		let ents = ctx.world_entities()
+		if !ents.is_empty() {
+			if ctx.world_get<PluginTestPos>("positions", ents[0]) is .Some(pos) {
+				p.observed_x_on_event = pos.x
+				return true
+			}
+		}
+		false
+	}
+	fn shutdown(mut _p: EventWorldReaderPlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct WorldViewCoherencyApp {
+	@plugin.App(kind: "world")
+	pub world: PluginTestWorld
+
+	@plugin.App(order: "10")
+	pub reader: EventWorldReaderPlugin
+}
+
+test "WorldView refreshes on same-tick writes, paused edits, world_spawn/despawn visibility, and before on_studio_event" {
+	let w = PluginTestWorld { entities: ecs.Entities.new(), positions: PluginTestPos.Columns.new() }
+	let e0 = w.entities.spawn()
+	w.positions.insert(e0, PluginTestPos { x: 1.0f32, y: 2.0f32 }, 5u64)
+
+	let app = WorldViewCoherencyApp { world: w, reader: EventWorldReaderPlugin { observed_x_on_event: 0.0f32 } }
+	let lp = plugin.AppLoop.new(60u32)
+	assert(lp.startup(mut app).ok)
+	assert(lp.ctx.world_get<PluginTestPos>("positions", e0) == .Some(PluginTestPos { x: 1.0f32, y: 2.0f32 }))
+
+	// Mutate app.world at the SAME tick 5 (simulating paused Studio edit or second write in same tick)
+	app.world.positions.insert(e0, PluginTestPos { x: 42.0f32, y: 2.0f32 }, 5u64)
+	// dispatch_studio_events MUST sync WorldView (detecting chunk_hash change even at same tick!) BEFORE calling on_studio_event
+	let evs: Vec<agent.PluginEventEnvelope> = [
+		agent.PluginEventEnvelope {
+			plugin_id: "ev.reader",
+			event: agent.StudioEvent.Command { command_id: "read_now", params_json: "{}" },
+		},
+	]
+	let n = plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx)
+	assert(n == 1u64 && app.reader.observed_x_on_event == 42.0f32)
+
+	// world_spawn makes placeholder immediately visible in world_entities(); world_despawn hides e0 immediately
+	let ph = lp.ctx.world_spawn()
+	lp.ctx.world_set<PluginTestPos>("positions", ph, PluginTestPos { x: 9.0f32, y: 9.0f32 })
+	assert(lp.ctx.world_entities().len() == 2u64)
+	assert(lp.ctx.world_get<PluginTestPos>("positions", ph) == .Some(PluginTestPos { x: 9.0f32, y: 9.0f32 }))
+	lp.ctx.world_despawn(e0)
+	assert(lp.ctx.world_entities().len() == 1u64)
+	assert(lp.ctx.world_get<PluginTestPos>("positions", e0).is_none())
+}

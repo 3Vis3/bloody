@@ -293,39 +293,49 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 	agent.dispatch_rpc(mut session, mut w, req_line, tick)
 }
 
-/// Unified bridge connecting a live TCP `RpcServer` directly to a `@derive(plugin.App)` `AppLoop`:
-/// syncs `paused` state, polls incoming JSON-RPC requests against `w`, forwards queued
-/// `studio.plugin_event` / `studio.ext_invoke` events straight into `app`'s plugins, and refreshes
-/// `srv.extensions` and `srv.media_catalog` directly from `app`'s live `StudioContribution`s.
-pub fn agent_native.RpcServer.poll_with_app<A: plugin.AppRunner, W: ecs.Reflect>(
+/// Unified bridge connecting a live TCP `RpcServer` directly to a `@derive(plugin.App)` `AppLoop`.
+/// Because `@derive(plugin.App)` implements both `plugin.AppRunner` and `ecs.Reflect`, `poll_with_app`
+/// mutates `app.world` directly without aliasing, executes `sim.step` in lockstep with `lp.clock.tick`,
+/// marks `lp.ctx.world` dirty on external RPC edits, and syncs contributions on one registry.
+pub fn agent_native.RpcServer.poll_with_app<A: plugin.AppRunner + ecs.Reflect>(
 	mut srv: agent_native.RpcServer,
 	mut lp: plugin.AppLoop,
 	mut app: A,
 	mut session: agent.AgentSession,
-	mut w: W,
 	frame_us: u64,
 ) -> u64 needs { std.sys.Net } {
 	let query = agent.StudioQuery { tick: lp.ctx.tick, paused: srv.paused }
-	// Keep server registry & media catalog up to date before serving requests
 	plugin.AppRunner.sync_studio_all(app, query, mut srv.extensions, mut srv.media_catalog)
 	for i in 0u64..lp.media_catalog.entries.len() {
 		srv.media_catalog.upsert(lp.media_catalog.entries[i].clone())
 	}
 
-	let tick = lp.ctx.tick
-	let handled = srv.poll_once(mut session, mut w, mut tick, frame_us) { mut _w, move ctrl, mut t =>
+	let before_tick = lp.ctx.tick
+	let tick_counter = before_tick
+	let handled = srv.poll_once(mut session, mut app, mut tick_counter, frame_us) { mut _app, move ctrl, mut t =>
 		match ctrl {
 			agent.ControlAction.Step { ticks } => { t = t + ticks }
 			agent.ControlAction.InjectInput { .. } => {}
 		}
 	}
-	lp.ctx.tick = tick
+	let pending_steps = if tick_counter > before_tick { tick_counter - before_tick } else { 0u64 }
 	lp.ctx.paused = srv.paused
+	if handled > 0u64 {
+		lp.ctx.world.mark_dirty()
+	}
 
 	// Drain Studio/agent plugin events from the single server registry directly into `app`
 	let evs = srv.drain_plugin_events()
 	if !evs.is_empty() {
 		let _ = plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx)
+	}
+
+	// Execute Studio `sim.step` in lockstep with `lp.clock.tick` so unpausing never moves tick backwards
+	if pending_steps > 0u64 {
+		lp.step_fixed_n(mut app, pending_steps)
+	}
+
+	if handled > 0u64 || !evs.is_empty() || pending_steps > 0u64 {
 		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
 		plugin.AppRunner.sync_studio_all(app, post_q, mut srv.extensions, mut srv.media_catalog)
 	}
@@ -860,6 +870,8 @@ priv struct RpcBridgePlugin {
 	pub gain: f32
 	pub enabled: bool
 	pub commands_seen: u64
+	pub fixed_steps: u64
+	pub last_item_x: i32
 }
 
 impl plugin.Plugin for RpcBridgePlugin {
@@ -867,8 +879,23 @@ impl plugin.Plugin for RpcBridgePlugin {
 		plugin.PluginMeta { id: "bridge.demo", name: "Bridge Demo", version: "1.0" }
 	}
 	fn init(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
-	fn fixed_update(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
-	fn update(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut p: RpcBridgePlugin, mut ctx: plugin.PluginCtx) {
+		p.fixed_steps += 1u64
+		let ents = ctx.world_entities()
+		if !ents.is_empty() {
+			if ctx.world_get<StudioTestComp>("items", ents[0]) is .Some(c) {
+				p.last_item_x = c.x
+			}
+		}
+	}
+	fn update(mut p: RpcBridgePlugin, mut ctx: plugin.PluginCtx) {
+		let ents = ctx.world_entities()
+		if !ents.is_empty() {
+			if ctx.world_get<StudioTestComp>("items", ents[0]) is .Some(c) {
+				p.last_item_x = c.x
+			}
+		}
+	}
 	fn post_update(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
 	fn extract(_p: RpcBridgePlugin, mut _rw: render.RenderWorld) {}
 	fn studio_view(p: RpcBridgePlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
@@ -898,44 +925,65 @@ impl plugin.Plugin for RpcBridgePlugin {
 	fn shutdown(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
 }
 
-@derive(Copy, plugin.App)
+@derive(plugin.App)
 priv struct RpcBridgeApp {
+	@plugin.App(kind: "world")
+	pub world: StudioTestWorld
+
 	@plugin.App(order: "10")
 	pub demo: RpcBridgePlugin
 }
 
-test "agent_native RpcServer.poll_with_app unifies Studio TCP events, paused state, and contributions with plugin.AppLoop" {
+test "agent_native RpcServer.poll_with_app mutates app.world directly, advances sim.step in lockstep with FixedClock, and refreshes paused WorldView" {
 	provide { std.sys.Net.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "LivePluginGame")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let e0 = w.entities.spawn()
+		w.items.insert(e0, StudioTestComp { x: 10, y: 20 }, 0u64)
+
 		let session = agent.AgentSession.new()
-		let app = RpcBridgeApp { demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64 } }
+		let app = RpcBridgeApp {
+			world: w,
+			demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64, fixed_steps: 0u64, last_item_x: 0 },
+		}
 		let lp = plugin.AppLoop.new(60u32)
 		assert(lp.startup(mut app).ok)
 
 		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
 		defer agent_native.RpcClient.close(move cli)
 
-		// 1. Send studio.pause and studio.plugin_event over real loopback TCP
+		// 1. Pause, edit app.world directly while paused, step 2 fixed ticks, and send a plugin event!
 		let pause_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.pause" })}\n"
+		let set_p = std.json.encode(agent.SetByNameParams { table_name: "items", entity: e0, json: "{\"x\":77,\"y\":99}" })
+		let set_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "world.set_by_name", params_json: set_p })}\n"
+		let step_p = std.json.encode(agent.StepParams { ticks: 2u64 })
+		let step_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "sim.step", params_json: step_p })}\n"
 		let ev_p = std.json.encode(agent.PluginEventEnvelope {
 			plugin_id: "bridge.demo",
 			event: agent.StudioEvent.WidgetChanged { widget_id: "enabled", value_json: "false" },
 		})
-		let ev_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.plugin_event", params_json: ev_p })}\n"
-		std.sys.Net.send(cli.fd, "${pause_req}${ev_req}")?
+		let ev_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 4u64, method: "studio.plugin_event", params_json: ev_p })}\n"
+		std.sys.Net.send(cli.fd, "${pause_req}${set_req}${step_req}${ev_req}")?
 
 		for _ in 0u32..4096u32 {
-			let _ = srv.poll_with_app(mut lp, mut app, mut session, mut w, 16000u64)
-			if srv.requests_served >= 2u64 { break }
+			let _ = srv.poll_with_app(mut lp, mut app, mut session, 16000u64)
+			if srv.requests_served >= 4u64 { break }
 		}
-		assert(srv.requests_served >= 2u64)
-		// Single source of truth: paused flag AND plugin widget state updated immediately on the live App!
+		assert(srv.requests_served >= 4u64)
 		assert(srv.paused && lp.ctx.paused)
+		// World edit mutated app.world directly and plugin observed x=77 while paused & during step!
+		assert(ecs.Reflect.get_json(app, 0u64, e0) == .Some("{\"x\":77,\"y\":99}"))
+		assert(app.demo.last_item_x == 77)
+		// sim.step ran fixed_update twice AND advanced lp.clock.tick in lockstep (no backwards jump on unpause!)
+		assert(app.demo.fixed_steps == 2u64 && lp.clock.tick == 2u64 && lp.ctx.tick == 2u64)
 		assert(!app.demo.enabled && app.demo.commands_seen == 1u64)
 
-		// Verify server's registry reflects the updated contribution
+		// Unpause and advance 1 frame: tick moves strictly forward from 2 -> 3!
+		lp.ctx.paused = false
+		let s = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(3u64), input.HidKeys.empty())
+		assert(s == 1u32 && lp.clock.tick == 3u64 && lp.ctx.tick == 3u64)
+
 		assert(srv.extensions.contributions.len() == 1u64)
 		assert(srv.extensions.contributions[0].widgets[0] == agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: false })
 	}

@@ -146,7 +146,7 @@ impl plugin.Plugin for scripting.ScriptingPlugin {
 	}
 
 	fn update(mut p: scripting.ScriptingPlugin, mut ctx: plugin.PluginCtx) {
-		if p.enabled {
+		if p.enabled && !ctx.paused {
 			script_run_hook_all(mut p.runtime, "on_update", ctx.dt.to_f64(), ctx.tick, mut ctx)
 		}
 	}

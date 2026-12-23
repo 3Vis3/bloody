@@ -30,12 +30,13 @@ pub fn nav.NavPlugin.new(move mesh: nav.NavMesh) -> nav.NavPlugin {
 	}
 }
 
-/// Steps ORCA crowd avoidance using the caller-provided `nav.CrowdAvoidKern` layer (`Serial` or `Pool`).
+/// Steps goal steering and ORCA crowd avoidance using the caller-provided `nav.CrowdAvoidKern` layer (`Serial` or `Pool`).
 /// Set `p.auto_serial_step = false` when driving `NavPlugin` through `CrowdAvoidKern.Pool`.
 pub fn nav.NavPlugin.step_with_kern(mut p: nav.NavPlugin, dt: f32, tick: u64) needs { nav.CrowdAvoidKern } {
 	if dt <= 0.0f32 || p.agents.len() == 0u64 {
 		return ()
 	}
+	nav.update_preferred_velocities(mut p.agents, dt, tick)
 	nav.step_crowd(mut p.agents, p.time_horizon, dt, tick)
 }
 
@@ -109,7 +110,6 @@ impl plugin.Plugin for nav.NavPlugin {
 		if !p.auto_serial_step || ctx.fixed_dt <= 0.0f32 || p.agents.len() == 0u64 {
 			return ()
 		}
-		nav.update_preferred_velocities(mut p.agents, ctx.fixed_dt, ctx.tick)
 		provide { nav.CrowdAvoidKern.Serial } {
 			p.step_with_kern(ctx.fixed_dt, ctx.tick)
 		}

@@ -17,6 +17,7 @@ pub struct physics3d.Physics3DPlugin {
 	pub enabled: bool = true
 	pub show_bvh: bool = false
 	pub last_islands: u64 = 0u64
+	pub sync_world_table: str = ""
 }
 
 pub fn physics3d.Physics3DPlugin.new() -> physics3d.Physics3DPlugin {
@@ -31,6 +32,7 @@ pub fn physics3d.Physics3DPlugin.new() -> physics3d.Physics3DPlugin {
 		enabled: true,
 		show_bvh: false,
 		last_islands: 0u64,
+		sync_world_table: "",
 	}
 }
 
@@ -165,6 +167,18 @@ impl plugin.Plugin for physics3d.Physics3DPlugin {
 		if !p.enabled || ctx.fixed_dt <= 0.0f32 {
 			return ()
 		}
+		// Optional WorldView sync: read `RigidBody3D` rows from the game's World table before stepping.
+		let sync_tbl = p.sync_world_table
+		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
+			let rows = ctx.world_table_rows(sync_tbl)
+			for i in 0u64..rows.len() {
+				let (e, js) = rows[i]
+				let parsed: Option<physics3d.RigidBody3D> = try { .Some(std.json.decode<physics3d.RigidBody3D>(js)?) } catch { std.json.Bad { .. } => .None }
+				if parsed is .Some(rb) {
+					p.bodies.insert(e, rb, ctx.tick)
+				}
+			}
+		}
 		physics3d.integrate_rigid_bodies_3d(mut p.bodies, 0.0f32, p.gravity_y, 0.0f32, ctx.fixed_dt, ctx.tick)
 		let _ = physics3d.solve_manifolds_warm_3d(
 			mut p.bodies,
@@ -186,6 +200,15 @@ impl plugin.Plugin for physics3d.Physics3DPlugin {
 			ctx.tick,
 		)
 		p.last_islands = islands.len()
+		// Write simulated RigidBody3D rows back to `app.world` via ctx.world_set.
+		if !sync_tbl.is_empty() && ctx.world_has_table(sync_tbl) {
+			for i in 0u64..p.bodies.len() {
+				let e = p.bodies.entities[i]
+				if p.bodies.get(e) is .Some(rb) {
+					ctx.world_set<physics3d.RigidBody3D>(sync_tbl, e, rb)
+				}
+			}
+		}
 	}
 
 	fn update(mut _p: physics3d.Physics3DPlugin, mut _ctx: plugin.PluginCtx) {}
@@ -395,4 +418,39 @@ test "Physics3DPlugin integrates with @derive(plugin.App) and AppLoop" {
 	lp.sync_studio(app, agent.StudioQuery { tick: lp.ctx.tick })
 	assert(lp.extensions.contributions.len() == 1u64 && lp.extensions.contributions[0].id == "bloody.physics3d")
 	lp.shutdown(mut app)
+}
+
+@derive(ecs.World)
+priv struct Physics3DSyncWorld {
+	pub entities: ecs.Entities
+	pub rigid_bodies: physics3d.RigidBody3D.Columns
+}
+
+@derive(plugin.App)
+priv struct Physics3DSyncApp {
+	@plugin.App(kind: "world")
+	pub world: Physics3DSyncWorld
+
+	@plugin.App(order: "10")
+	pub phys3d: physics3d.Physics3DPlugin
+}
+
+test "Physics3DPlugin sync_world_table reads and updates app.world.rigid_bodies through WorldView" {
+	let w = Physics3DSyncWorld {
+		entities: ecs.Entities.new(),
+		rigid_bodies: physics3d.RigidBody3D.Columns.new(),
+	}
+	let e = w.entities.spawn()
+	w.rigid_bodies.insert(e, physics3d.RigidBody3D { px: 0.0, py: 8.0, pz: 0.0, inv_mass: 1.0f32 }, 0u64)
+
+	let p = physics3d.Physics3DPlugin.new()
+	p.sync_world_table = "rigid_bodies"
+	let app = Physics3DSyncApp { world: w, phys3d: p }
+	let lp = plugin.AppLoop.new(60u32)
+	assert(lp.startup(mut app).ok)
+	let steps = lp.step_frame(mut app, 3.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	assert(steps == 3u32)
+	// app.world.rigid_bodies itself fell under gravity through WorldView sync!
+	assert(app.world.rigid_bodies.py[0] < 7.99)
+	assert(app.world.rigid_bodies.vy[0] < 0.0f32)
 }

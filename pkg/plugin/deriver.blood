@@ -1,10 +1,8 @@
 namespace plugin;
 
 // ---------------------------------------------------------------------------
-// @derive(plugin.App) -> compile-time plugin runner & Studio wiring generator
-// Zero dyn Trait, zero Any, zero unsafe. Enforces compile-time `order`,
-// validates `deps` and `after` against actual order, honors `stage_mask`,
-// syncs `ctx.world` (`WorldView`), and flushes or clears `ctx.commands`.
+// @derive(plugin.App) -> compile-time plugin runner, ecs.Reflect forwarding,
+// and Studio wiring generator. Zero dyn Trait, zero Any, zero unsafe.
 // ---------------------------------------------------------------------------
 
 @deriver(
@@ -22,6 +20,7 @@ namespace plugin;
 		"fn {T}.dispatch_studio_events",
 		"fn {T}.shutdown_plugins",
 		"impl plugin.AppRunner for {T}",
+		"impl ecs.Reflect for {T}",
 	],
 	uses: [
 		std.Vec,                            // 0
@@ -43,7 +42,18 @@ namespace plugin;
 		plugin.dispatch_events_for_plugin,  // 16
 		plugin.sync_world_view,             // 17
 		plugin.stage_enabled,               // 18
-		plugin.clear_unflushed_commands,    // 19
+		plugin.stage_enabled_cached,        // 19
+		plugin.clear_unflushed_commands,    // 20
+		ecs.Reflect,                        // 21
+		plugin.empty_schema,                // 22
+		plugin.empty_entities,              // 23
+		plugin.empty_bytes,                 // 24
+		plugin.empty_opt_tinfo,             // 25
+		plugin.empty_opt_entity,            // 26
+		plugin.empty_opt_str,               // 27
+		plugin.empty_mask,                  // 28
+		plugin.invalid_entity,              // 29
+		plugin.zero_hash32,                 // 30
 	],
 )
 pub trait plugin.App {}
@@ -94,7 +104,7 @@ priv fn build_stage_body(
 	u_plugin: std.meta.Def,
 	u_flush_cmds: std.meta.Def,
 	u_sync_world: std.meta.Def,
-	u_stage_enabled: std.meta.Def,
+	u_stage_cached: std.meta.Def,
 	u_clear_cmds: std.meta.Def,
 	world_field: str,
 	world_ty: std.meta.Ty,
@@ -115,9 +125,13 @@ priv fn build_stage_body(
 		let pf = std.meta.field_expr(mut b, p0, plugins[idx].name)
 		let call = std.meta.trait_call(mut b, u_plugin, method_name, [std.meta.inout_arg(pf), std.meta.inout_arg(p1)])
 		if stage_bit != 0u32 {
-			let mcall = std.meta.trait_call(mut b, u_plugin, "meta", [std.meta.read_arg(pf)])
+			let idx_lit = std.meta.u64_lit(mut b, idx)
 			let bit_lit = std.meta.u64_lit(mut b, stage_bit.to_u64())
-			let cond = std.meta.fn_call(mut b, u_stage_enabled, [std.meta.read_arg(mcall), std.meta.read_arg(bit_lit)])
+			let cond = std.meta.fn_call(
+				mut b,
+				u_stage_cached,
+				[std.meta.read_arg(p1), std.meta.read_arg(idx_lit), std.meta.read_arg(bit_lit)],
+			)
 			stmts.push(std.meta.if_expr(mut b, cond, call, std.meta.unit(mut b)))
 		} else {
 			stmts.push(call)
@@ -186,7 +200,18 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 	let u_dispatch_p = s.uses[16]
 	let u_sync_world = s.uses[17]
 	let u_stage_enabled = s.uses[18]
-	let u_clear_cmds = s.uses[19]
+	let u_stage_cached = s.uses[19]
+	let u_clear_cmds = s.uses[20]
+	let u_reflect = s.uses[21]
+	let u_empty_schema = s.uses[22]
+	let u_empty_ents = s.uses[23]
+	let u_empty_bytes = s.uses[24]
+	let u_empty_opt_tinfo = s.uses[25]
+	let u_empty_opt_ent = s.uses[26]
+	let u_empty_opt_str = s.uses[27]
+	let u_empty_mask = s.uses[28]
+	let u_invalid_ent = s.uses[29]
+	let u_zero_h32 = s.uses[30]
 
 	let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
 	let u64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 })
@@ -249,8 +274,8 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 	let p1 = std.meta.param(mut b, 1u32)
 	let p2 = std.meta.param(mut b, 2u32)
 	let p3 = std.meta.param(mut b, 3u32)
+	let p4 = std.meta.param(mut b, 4u32)
 
-	// Helper: build `manifests` body (in compile-time execution order)
 	let man_stmts: Vec<std.meta.Expr> = []
 	let man_var = std.meta.local(mut b, "__manifests")
 	for i in 0..plugins.len() {
@@ -266,7 +291,6 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 		std.meta.block_tail(mut b, man_stmts, man_var),
 	)
 
-	// Helper: build `validate` body (checks deps, conflicts, cycles, AND actual compile-time execution order)
 	let val_stmts: Vec<std.meta.Expr> = []
 	let val_var = std.meta.local(mut b, "__vmanifests")
 	for i in 0..plugins.len() {
@@ -286,11 +310,11 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 		),
 	)
 
-	let init_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "init", 0u32, true, false)
-	let fixed_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "fixed_update", 1u32, true, false)
-	let update_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "update", 2u32, true, false)
-	let post_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "post_update", 4u32, true, false)
-	let shutdown_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_enabled, u_clear_cmds, world_field, world_ty, "shutdown", 0u32, false, true)
+	let init_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_cached, u_clear_cmds, world_field, world_ty, "init", 0u32, true, false)
+	let fixed_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_cached, u_clear_cmds, world_field, world_ty, "fixed_update", 1u32, true, false)
+	let update_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_cached, u_clear_cmds, world_field, world_ty, "update", 2u32, true, false)
+	let post_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_cached, u_clear_cmds, world_field, world_ty, "post_update", 4u32, true, false)
+	let shutdown_body = build_stage_body(mut b, plugins.view_of(), p0, p1, u_plugin, u_flush_cmds, u_sync_world, u_stage_cached, u_clear_cmds, world_field, world_ty, "shutdown", 0u32, false, true)
 
 	// extract(app, mut rw) gated by STAGE_EXTRACT (8)
 	let ext_stmts: Vec<std.meta.Expr> = []
@@ -316,8 +340,13 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 	}
 	let sync_body = std.meta.block_stmts(mut b, sync_stmts)
 
-	// dispatch_studio_events(mut app, events, mut ctx) -> u64
-	let disp_stmts: Vec<std.meta.Expr> = []
+	// dispatch_studio_events(mut app, events, mut ctx) -> u64 (syncs WorldView BEFORE dispatching!)
+	let disp_pre: Vec<std.meta.Expr> = []
+	if world_field != "" {
+		let wf = std.meta.field_expr(mut b, p0, world_field)
+		let ctx_world = std.meta.field_expr(mut b, p2, "world")
+		disp_pre.push(fn_call_typed(mut b, u_sync_world, [world_ty], [std.meta.read_arg(wf), std.meta.inout_arg(ctx_world)]))
+	}
 	let total_acc = std.meta.u64_lit(mut b, 0u64)
 	for i in 0..plugins.len() {
 		let pf = std.meta.field_expr(mut b, p0, plugins[i].name)
@@ -329,20 +358,26 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 		)
 		total_acc = std.meta.bin(mut b, std.meta.BinOp.Add, total_acc, dcall)
 	}
+	let disp_post: Vec<std.meta.Expr> = []
 	let res_var = std.meta.local(mut b, "__disp_n")
 	if world_field != "" {
 		let wf = std.meta.field_expr(mut b, p0, world_field)
-		disp_stmts.push(fn_call_typed(mut b, u_flush_cmds, [world_ty], [std.meta.inout_arg(wf), std.meta.inout_arg(p2)]))
+		disp_post.push(fn_call_typed(mut b, u_flush_cmds, [world_ty], [std.meta.inout_arg(wf), std.meta.inout_arg(p2)]))
 	} else {
-		disp_stmts.push(std.meta.fn_call(mut b, u_clear_cmds, [std.meta.inout_arg(p2)]))
+		disp_post.push(std.meta.fn_call(mut b, u_clear_cmds, [std.meta.inout_arg(p2)]))
 	}
-	let dispatch_body = std.meta.let_expr(
+	let disp_let = std.meta.let_expr(
 		mut b,
 		"__disp_n",
 		u64_ty,
 		total_acc,
-		std.meta.block_tail(mut b, disp_stmts, res_var),
+		std.meta.block_tail(mut b, disp_post, res_var),
 	)
+	let dispatch_body = if disp_pre.is_empty() {
+		disp_let
+	} else {
+		std.meta.block_tail(mut b, disp_pre, disp_let)
+	}
 
 	let fn_manifests = std.meta.Item.Fn {
 		name: "${target_info.name}.plugin_manifests",
@@ -480,6 +515,60 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 		],
 	}
 
+	// Item 11: impl ecs.Reflect for {T} (forwards directly to `app.<world_field>`, solving aliasing cleanly!)
+	let refl_fns: Vec<std.meta.ImplFn> = if world_field != "" {
+		let wf = std.meta.field_expr(mut b, p0, world_field)
+		[
+			std.meta.ImplFn { name: "table_count", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "table_count", [std.meta.read_arg(wf)]) },
+			std.meta.ImplFn { name: "table_info", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "table_info", [std.meta.read_arg(wf), std.meta.read_arg(p1)]) },
+			std.meta.ImplFn { name: "table_epoch", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "table_epoch", [std.meta.read_arg(wf), std.meta.read_arg(p1)]) },
+			std.meta.ImplFn { name: "entity_at", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "entity_at", [std.meta.read_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2)]) },
+			std.meta.ImplFn { name: "has_entity", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "has_entity", [std.meta.read_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2)]) },
+			std.meta.ImplFn { name: "get_json", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "get_json", [std.meta.read_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2)]) },
+			std.meta.ImplFn { name: "set_json", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "set_json", [std.meta.inout_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2), std.meta.read_arg(p3), std.meta.read_arg(p4)]) },
+			std.meta.ImplFn { name: "remove_row", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "remove_row", [std.meta.inout_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2), std.meta.read_arg(p3)]) },
+			std.meta.ImplFn { name: "pack_table", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "pack_table", [std.meta.read_arg(wf), std.meta.read_arg(p1)]) },
+			std.meta.ImplFn { name: "unpack_table", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "unpack_table", [std.meta.inout_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2), std.meta.read_arg(p3)]) },
+			std.meta.ImplFn { name: "table_chunk_hash", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "table_chunk_hash", [std.meta.read_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2)]) },
+			std.meta.ImplFn { name: "spawn_entity", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "spawn_entity", [std.meta.inout_arg(wf)]) },
+			std.meta.ImplFn { name: "is_entity_alive", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "is_entity_alive", [std.meta.read_arg(wf), std.meta.read_arg(p1)]) },
+			std.meta.ImplFn { name: "live_entities", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "live_entities", [std.meta.read_arg(wf)]) },
+			std.meta.ImplFn { name: "despawn_entity", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "despawn_entity", [std.meta.inout_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2)]) },
+			std.meta.ImplFn { name: "entity_mask", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "entity_mask", [std.meta.read_arg(wf), std.meta.read_arg(p1)]) },
+			std.meta.ImplFn { name: "world_schema", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "world_schema", [std.meta.read_arg(wf)]) },
+			std.meta.ImplFn { name: "snapshot_json", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "snapshot_json", [std.meta.read_arg(wf)]) },
+			std.meta.ImplFn { name: "restore_json", overflow: std.meta.OverflowMode.Default, body: std.meta.trait_call(mut b, u_reflect, "restore_json", [std.meta.inout_arg(wf), std.meta.read_arg(p1), std.meta.read_arg(p2)]) },
+		]
+	} else {
+		[
+			std.meta.ImplFn { name: "table_count", overflow: std.meta.OverflowMode.Default, body: std.meta.u64_lit(mut b, 0u64) },
+			std.meta.ImplFn { name: "table_info", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_empty_opt_tinfo, []) },
+			std.meta.ImplFn { name: "table_epoch", overflow: std.meta.OverflowMode.Default, body: std.meta.u64_lit(mut b, 0u64) },
+			std.meta.ImplFn { name: "entity_at", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_empty_opt_ent, []) },
+			std.meta.ImplFn { name: "has_entity", overflow: std.meta.OverflowMode.Default, body: std.meta.bool_lit(mut b, false) },
+			std.meta.ImplFn { name: "get_json", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_empty_opt_str, []) },
+			std.meta.ImplFn { name: "set_json", overflow: std.meta.OverflowMode.Default, body: std.meta.bool_lit(mut b, false) },
+			std.meta.ImplFn { name: "remove_row", overflow: std.meta.OverflowMode.Default, body: std.meta.bool_lit(mut b, false) },
+			std.meta.ImplFn { name: "pack_table", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_empty_bytes, []) },
+			std.meta.ImplFn { name: "unpack_table", overflow: std.meta.OverflowMode.Default, body: std.meta.bool_lit(mut b, false) },
+			std.meta.ImplFn { name: "table_chunk_hash", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_zero_h32, []) },
+			std.meta.ImplFn { name: "spawn_entity", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_invalid_ent, []) },
+			std.meta.ImplFn { name: "is_entity_alive", overflow: std.meta.OverflowMode.Default, body: std.meta.bool_lit(mut b, false) },
+			std.meta.ImplFn { name: "live_entities", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_empty_ents, []) },
+			std.meta.ImplFn { name: "despawn_entity", overflow: std.meta.OverflowMode.Default, body: std.meta.bool_lit(mut b, false) },
+			std.meta.ImplFn { name: "entity_mask", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_empty_mask, []) },
+			std.meta.ImplFn { name: "world_schema", overflow: std.meta.OverflowMode.Default, body: std.meta.fn_call(mut b, u_empty_schema, []) },
+			std.meta.ImplFn { name: "snapshot_json", overflow: std.meta.OverflowMode.Default, body: std.meta.str_lit(mut b, "{}") },
+			std.meta.ImplFn { name: "restore_json", overflow: std.meta.OverflowMode.Default, body: std.meta.bool_lit(mut b, false) },
+		]
+	}
+
+	let impl_reflect = std.meta.Item.Impl {
+		trait_def: u_reflect,
+		self_type: self_ty,
+		fns: refl_fns,
+	}
+
 	std.meta.items(
 		b,
 		[
@@ -494,6 +583,7 @@ priv fn build_app_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 			fn_dispatch,
 			fn_shutdown,
 			impl_runner,
+			impl_reflect,
 		],
 	)
 }

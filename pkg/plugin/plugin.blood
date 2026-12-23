@@ -2,8 +2,8 @@ namespace plugin;
 
 // ---------------------------------------------------------------------------
 // Bloody Compile-Time Plugin System (`pkg/plugin`, `caps: []`)
-// Zero-unsafe, zero-dyn-Trait plugin lifecycle, epoch-cached WorldView inside
-// PluginCtx, strict execution-order & dependency validator, stage_mask gating,
+// Zero-unsafe, zero-dyn-Trait plugin lifecycle, dirty/hash-aware WorldView
+// inside PluginCtx, cached stage_mask gating, strict execution-order validation,
 // and generic fixed-timestep `AppLoop` for `@derive(plugin.App)` apps.
 // ---------------------------------------------------------------------------
 
@@ -40,13 +40,17 @@ pub struct plugin.PluginMessage {
 	pub tick: u64 = 0u64
 }
 
-/// Epoch-cached reflection view of the game's `World`, synchronized automatically by
-/// `@derive(plugin.App)` before each stage so any plugin can read and mutate world tables.
+/// Reflection snapshot of the game's `World`, kept fresh across stages by checking
+/// `(table_epoch, row_count, chunk_hash)` plus explicit `dirty` invalidation so edits
+/// within the same tick or while paused are never missed.
 pub struct plugin.WorldView {
 	pub bound: bool
+	pub dirty: bool
 	pub schema: ecs.WorldSchema
 	pub entities: Vec<ecs.Entity>
 	pub table_epochs: Vec<u64>
+	pub table_row_counts: Vec<u64>
+	pub table_hashes: Vec<[u8; 32]>
 	pub tables: Map<str, Map<u64, str>>
 	pub table_entities: Map<str, Vec<ecs.Entity>>
 	pub synced_count: u64
@@ -55,37 +59,87 @@ pub struct plugin.WorldView {
 pub fn plugin.WorldView.empty() -> plugin.WorldView {
 	plugin.WorldView {
 		bound: false,
+		dirty: true,
 		schema: ecs.WorldSchema { name: "", tables: [] },
 		entities: [],
 		table_epochs: [],
+		table_row_counts: [],
+		table_hashes: [],
 		tables: Map.new<str, Map<u64, str>>(),
 		table_entities: Map.new<str, Vec<ecs.Entity>>(),
 		synced_count: 0u64,
 	}
 }
 
-/// Refreshes `view` from `w: W`, skipping any table whose `table_epoch` has not changed.
+/// Marks the cached `WorldView` dirty so the next sync refreshes all tables unconditionally.
+pub fn plugin.WorldView.mark_dirty(mut view: plugin.WorldView) {
+	view.dirty = true
+}
+
+priv fn hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+	for i in 0u64..32u64 {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	true
+}
+
+/// Refreshes `view` from `w: W`, detecting changes by `(table_epoch, row_count, chunk_hash_0)`
+/// or `view.dirty` so multiple writes in the same tick and edits while paused always refresh.
 pub fn plugin.sync_world_view<W: ecs.Reflect>(w: W, mut view: plugin.WorldView) {
 	view.bound = true
-	view.schema = ecs.Reflect.world_schema(w)
-	view.entities = ecs.Reflect.live_entities(w)
 	let tc = ecs.Reflect.table_count(w)
 	let needs_init = view.table_epochs.len() != tc
 	if needs_init {
 		view.table_epochs = Vec.with_capacity<u64>(tc)
+		view.table_row_counts = Vec.with_capacity<u64>(tc)
+		view.table_hashes = Vec.with_capacity<[u8; 32]>(tc)
 		for _ in 0u64..tc {
 			view.table_epochs.push(0xFFFF_FFFF_FFFF_FFFFu64)
+			view.table_row_counts.push(0xFFFF_FFFF_FFFF_FFFFu64)
+			view.table_hashes.push(ecs.zero_hash32())
 		}
 		view.tables = Map.new<str, Map<u64, str>>()
 		view.table_entities = Map.new<str, Vec<ecs.Entity>>()
 	}
+	let force_all = needs_init || view.dirty
+	let any_changed = force_all
+	if !any_changed {
+		for ti in 0u64..tc {
+			let ep = ecs.Reflect.table_epoch(w, ti)
+			let rc = match ecs.Reflect.table_info(w, ti) {
+				.Some(info) => info.row_count,
+				.None => 0u64,
+			}
+			let h0 = ecs.Reflect.table_chunk_hash(w, ti, 0u64)
+			if view.table_epochs[ti] != ep || view.table_row_counts[ti] != rc || !hash32_eq(view.table_hashes[ti], h0) {
+				any_changed = true
+				break
+			}
+		}
+	}
+	if !any_changed {
+		return ()
+	}
+
+	view.schema = ecs.Reflect.world_schema(w)
+	view.entities = ecs.Reflect.live_entities(w)
 	for ti in 0u64..tc {
 		let ep = ecs.Reflect.table_epoch(w, ti)
-		if !needs_init && view.table_epochs[ti] == ep {
+		let info_opt = ecs.Reflect.table_info(w, ti)
+		let rc = match info_opt {
+			.Some(info) => info.row_count,
+			.None => 0u64,
+		}
+		let h0 = ecs.Reflect.table_chunk_hash(w, ti, 0u64)
+		if !force_all && view.table_epochs[ti] == ep && view.table_row_counts[ti] == rc && hash32_eq(view.table_hashes[ti], h0) {
 			continue
 		}
 		view.table_epochs[ti] = ep
-		let tname = match ecs.Reflect.table_info(w, ti) {
+		view.table_row_counts[ti] = rc
+		view.table_hashes[ti] = h0
+		let tname = match info_opt {
 			.Some(info) => info.name,
 			.None => "table_${ti}",
 		}
@@ -101,6 +155,7 @@ pub fn plugin.sync_world_view<W: ecs.Reflect>(w: W, mut view: plugin.WorldView) 
 		let _ = view.tables.insert(tname.clone(), move row_map)
 		let _ = view.table_entities.insert(tname, move row_ents)
 	}
+	view.dirty = false
 	view.synced_count += 1u64
 }
 
@@ -115,6 +170,7 @@ pub struct plugin.PluginCtx {
 	pub input: input.InputFrame
 	pub hid: input.HidKeys
 	pub world: plugin.WorldView
+	pub stage_masks: Vec<u32>
 	pub commands: ecs.CommandBuffer
 	pub messages: Vec<plugin.PluginMessage>
 	pub next_messages: Vec<plugin.PluginMessage>
@@ -133,6 +189,7 @@ pub fn plugin.PluginCtx.new(fixed_dt: f32) -> plugin.PluginCtx {
 		input: input.InputFrame.empty(0u64),
 		hid: input.HidKeys.empty(),
 		world: plugin.WorldView.empty(),
+		stage_masks: [],
 		commands: ecs.CommandBuffer.new(),
 		messages: [],
 		next_messages: [],
@@ -141,17 +198,17 @@ pub fn plugin.PluginCtx.new(fixed_dt: f32) -> plugin.PluginCtx {
 	}
 }
 
-/// Returns live entity count in the bound game `World`.
+/// Returns live entity count in the synced `WorldView` (including newly spawned placeholders).
 pub fn plugin.PluginCtx.world_entity_count(ctx: plugin.PluginCtx) -> u64 {
 	ctx.world.entities.len()
 }
 
-/// Returns a copy of live entity handles in the bound game `World`.
+/// Returns a copy of live entity handles in the synced `WorldView`.
 pub fn plugin.PluginCtx.world_entities(ctx: plugin.PluginCtx) -> Vec<ecs.Entity> {
 	ctx.world.entities.clone()
 }
 
-/// Returns `true` if `table_name` exists in the bound `World`.
+/// Returns `true` if `table_name` exists in the synced `WorldView`.
 pub fn plugin.PluginCtx.world_has_table(ctx: plugin.PluginCtx, table_name: str) -> bool {
 	ctx.world.tables.lookup(table_name).is_some()
 }
@@ -164,7 +221,7 @@ pub fn plugin.PluginCtx.world_get_json(ctx: plugin.PluginCtx, table_name: str, e
 	}
 }
 
-/// Reads and decodes a typed component value `T` from the bound `World`.
+/// Reads and decodes a typed component value `T` from the synced `WorldView`.
 pub fn plugin.PluginCtx.world_get<T: std.Json>(ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity) -> Option<T> {
 	let .Some(js) = ctx.world_get_json(table_name, e) else { return .None }
 	try { .Some(std.json.decode<T>(js)?) } catch { std.json.Bad { .. } => .None }
@@ -184,8 +241,8 @@ pub fn plugin.PluginCtx.world_table_rows(ctx: plugin.PluginCtx, table_name: str)
 	out
 }
 
-/// Queues a JSON write to `(table_name, e)` AND updates `ctx.world` immediately so later plugins
-/// in the same stage observe the write right away.
+/// Queues a JSON write to `(table_name, e)` and updates `ctx.world` immediately so later plugins
+/// in the same stage observe the write before commands flush.
 pub fn plugin.PluginCtx.world_set_json(mut ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity, json: str) {
 	ctx.commands.set_json(table_name, e, json)
 	let row_map = match ctx.world.tables.remove(table_name) {
@@ -205,19 +262,43 @@ pub fn plugin.PluginCtx.world_set_json(mut ctx: plugin.PluginCtx, table_name: st
 	}
 }
 
-/// Encodes and writes a typed component value `T` into `(table_name, e)` with immediate read-after-write visibility.
+/// Encodes and queues a typed component value `T` into `(table_name, e)` with immediate read-after-write visibility.
 pub fn plugin.PluginCtx.world_set<T: std.Json>(mut ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity, val: T) {
 	ctx.world_set_json(table_name, e, std.json.encode(val))
 }
 
-/// Queues spawning a new entity in `app.world`, returning a placeholder `ecs.Entity` usable with `world_set`.
+/// Queues spawning a new entity in `app.world` and adds its placeholder to `ctx.world.entities` immediately.
 pub fn plugin.PluginCtx.world_spawn(mut ctx: plugin.PluginCtx) -> ecs.Entity {
-	ctx.commands.spawn()
+	let ph = ctx.commands.spawn()
+	ctx.world.entities.push(ph)
+	ph
 }
 
-/// Queues despawning `e` in `app.world`.
+/// Queues despawning `e` in `app.world` and strips `e` from `ctx.world` immediately for the rest of the stage.
 pub fn plugin.PluginCtx.world_despawn(mut ctx: plugin.PluginCtx, e: ecs.Entity) {
 	ctx.commands.despawn(e)
+	let kept_ents: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(ctx.world.entities.len())
+	for i in 0u64..ctx.world.entities.len() {
+		if ctx.world.entities[i] != e {
+			kept_ents.push(ctx.world.entities[i])
+		}
+	}
+	ctx.world.entities = kept_ents
+	let key = e.to_u64()
+	for ti in 0u64..ctx.world.schema.tables.len() {
+		let tname = ctx.world.schema.tables[ti].name
+		if ctx.world.tables.remove(tname) is .Some(row_map) {
+			let _ = row_map.remove(key)
+			let _ = ctx.world.tables.insert(tname.clone(), move row_map)
+		}
+		if ctx.world.table_entities.remove(tname) is .Some(tents) {
+			let kept_t: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(tents.len())
+			for j in 0u64..tents.len() {
+				if tents[j] != e { kept_t.push(tents[j]) }
+			}
+			let _ = ctx.world.table_entities.insert(tname.clone(), move kept_t)
+		}
+	}
 }
 
 /// Publishes a decoupled message visible to plugins on the next stage or tick.
@@ -298,7 +379,6 @@ pub fn plugin.validate_manifests(manifests: [plugin.PluginMeta]) -> plugin.Valid
 	let n = manifests.len()
 	let errors: Vec<str> = []
 
-	// 1. Check empty and duplicate IDs
 	for i in 0u64..n {
 		let id_i = manifests[i].id
 		if id_i.is_empty() {
@@ -311,7 +391,6 @@ pub fn plugin.validate_manifests(manifests: [plugin.PluginMeta]) -> plugin.Valid
 		}
 	}
 
-	// 2. Check missing required dependencies and declared conflicts
 	for i in 0u64..n {
 		let m = manifests[i]
 		for ri in 0u64..m.deps.len() {
@@ -330,7 +409,6 @@ pub fn plugin.validate_manifests(manifests: [plugin.PluginMeta]) -> plugin.Valid
 		}
 	}
 
-	// 3. Build directed edges: dep -> dependent (from `deps` and present `after`)
 	let indeg: Vec<u64> = Vec.with_capacity<u64>(n)
 	let adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
 	for _ in 0u64..n {
@@ -368,7 +446,6 @@ pub fn plugin.validate_manifests(manifests: [plugin.PluginMeta]) -> plugin.Valid
 		}
 	}
 
-	// Deterministic Kahn's topological sort
 	let emitted: Vec<bool> = Vec.with_capacity<bool>(n)
 	for _ in 0u64..n { emitted.push(false) }
 	let order: Vec<str> = Vec.with_capacity<str>(n)
@@ -439,12 +516,22 @@ pub fn plugin.stage_enabled(meta: plugin.PluginMeta, stage_bit: u64) -> bool {
 	(meta.stage_mask.to_u64() & stage_bit) != 0u64
 }
 
+/// Zero-allocation cached stage-mask lookup populated once in `AppLoop.startup`.
+/// Falls back to `true` when `ctx.stage_masks` is empty (direct manual calls).
+pub fn plugin.stage_enabled_cached(ctx: plugin.PluginCtx, plugin_idx: u64, stage_bit: u64) -> bool {
+	if plugin_idx < ctx.stage_masks.len() {
+		(ctx.stage_masks[plugin_idx].to_u64() & stage_bit) != 0u64
+	} else {
+		true
+	}
+}
+
 /// Helper invoked by `@derive(plugin.App)` to flush deferred `ctx.commands` into the app's `World`
-/// and refresh the `WorldView` epochs.
+/// and force-mark `ctx.world` dirty so subsequent stages observe all same-tick or paused writes.
 pub fn plugin.flush_world_commands<W: ecs.Reflect>(mut w: W, mut ctx: plugin.PluginCtx) {
 	if !ctx.commands.is_empty() {
 		let _ = ecs.apply_commands(mut w, mut ctx.commands, ctx.tick)
-		plugin.sync_world_view(w, mut ctx.world)
+		ctx.world.mark_dirty()
 	}
 }
 
@@ -510,10 +597,15 @@ pub fn plugin.AppLoop.new(fixed_hz: u32) -> plugin.AppLoop {
 	}
 }
 
-/// Validates execution order and dependencies, then initializes all plugins on `app`.
+/// Validates execution order and dependencies, caches `stage_masks` once, and initializes all plugins.
 pub fn plugin.AppLoop.startup<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut app: A) -> plugin.ValidationReport {
 	let report = plugin.AppRunner.validate(app)
 	if report.ok {
+		let mans = plugin.AppRunner.manifests(app)
+		lp.ctx.stage_masks = Vec.with_capacity<u32>(mans.len())
+		for i in 0u64..mans.len() {
+			lp.ctx.stage_masks.push(mans[i].stage_mask)
+		}
 		plugin.AppRunner.init_all(mut app, mut lp.ctx)
 		lp.ctx.swap_messages()
 		lp.initialized = true
@@ -521,9 +613,20 @@ pub fn plugin.AppLoop.startup<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut a
 	report
 }
 
-/// Advances one variable-timestep frame: drains pending Studio events, runs fixed steps via `FixedClock`
-/// when unpaused, always runs `update` and `post_update` (so cameras, UI, and gizmos stay alive while
-/// paused), and returns the number of fixed steps executed.
+/// Runs `steps` explicit fixed ticks in lockstep with `lp.clock.tick` (used by Studio `sim.step`).
+pub fn plugin.AppLoop.step_fixed_n<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut app: A, steps: u64) {
+	for _ in 0u64..steps {
+		lp.clock.tick += 1u64
+		lp.ctx.tick = lp.clock.tick
+		lp.ctx.elapsed_s += lp.ctx.fixed_dt.to_f64()
+		plugin.AppRunner.step_fixed_all(mut app, mut lp.ctx)
+		lp.ctx.swap_messages()
+	}
+	lp.ctx.alpha = lp.clock.alpha()
+}
+
+/// Advances one variable-timestep frame: drains pending in-process events, runs fixed steps via
+/// `FixedClock` when unpaused, always runs `update` and `post_update`, and returns fixed step count.
 pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
 	mut lp: plugin.AppLoop,
 	mut app: A,
@@ -535,7 +638,7 @@ pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
 	lp.ctx.input = frame_input.clone()
 	lp.ctx.hid = hid
 
-	// Deliver queued Studio/agent events before stepping simulation
+	// Deliver any queued in-process events before stepping
 	let pending = lp.extensions.drain_plugin_events()
 	if !pending.is_empty() {
 		let _ = plugin.AppRunner.dispatch_events_all(mut app, pending.view_of(), mut lp.ctx)
@@ -556,7 +659,7 @@ pub fn plugin.AppLoop.step_frame<A: plugin.AppRunner>(
 	}
 	lp.ctx.alpha = lp.clock.alpha()
 
-	// Always run variable-timestep update & post_update so cameras, UI, and diagnostics stay responsive when paused.
+	// Always run variable-timestep update & post_update so cameras, UI, and diagnostics stay live when paused.
 	plugin.AppRunner.step_update_all(mut app, mut lp.ctx)
 	lp.ctx.swap_messages()
 	plugin.AppRunner.step_post_update_all(mut app, mut lp.ctx)
@@ -599,4 +702,41 @@ pub fn plugin.vec_push_meta(mut v: Vec<plugin.PluginMeta>, move item: plugin.Plu
 
 pub fn plugin.validate_meta_vec(v: Vec<plugin.PluginMeta>) -> plugin.ValidationReport {
 	plugin.validate_execution_order(v.view_of())
+}
+
+// Fallback helpers for `impl ecs.Reflect` on worldless `@derive(plugin.App)` structs
+pub fn plugin.empty_schema() -> ecs.WorldSchema {
+	ecs.WorldSchema { name: "WorldlessApp", tables: [] }
+}
+
+pub fn plugin.empty_entities() -> Vec<ecs.Entity> {
+	[]
+}
+
+pub fn plugin.empty_bytes() -> Vec<u8> {
+	[]
+}
+
+pub fn plugin.empty_opt_tinfo() -> Option<ecs.TableInfo> {
+	.None
+}
+
+pub fn plugin.empty_opt_entity() -> Option<ecs.Entity> {
+	.None
+}
+
+pub fn plugin.empty_opt_str() -> Option<str> {
+	.None
+}
+
+pub fn plugin.empty_mask() -> ecs.Mask {
+	ecs.Mask.empty()
+}
+
+pub fn plugin.invalid_entity() -> ecs.Entity {
+	ecs.Entity { index: 0xFFFF_FFFFu32, gen: 0u32 }
+}
+
+pub fn plugin.zero_hash32() -> [u8; 32] {
+	ecs.zero_hash32()
 }
