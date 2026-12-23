@@ -1,0 +1,893 @@
+namespace assets;
+
+// ---------------------------------------------------------------------------
+// Creative Media Catalog & Pure-Blood Preview Utilities (`caps: []`)
+// Supports models, textures, images, audio waveforms, video sequences,
+// animations, scenes, fonts, and shaders for Bloody Studio and coding agents.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum assets.MediaKind {
+	Model
+	Texture
+	Image
+	Audio
+	Video
+	Animation
+	Scene
+	Font
+	Shader
+	Other
+}
+
+/// Returns a short display label for a `MediaKind`.
+pub fn assets.media_kind_label(kind: assets.MediaKind) -> str {
+	match kind {
+		assets.MediaKind.Model => "Model",
+		assets.MediaKind.Texture => "Texture",
+		assets.MediaKind.Image => "Image",
+		assets.MediaKind.Audio => "Audio",
+		assets.MediaKind.Video => "Video",
+		assets.MediaKind.Animation => "Animation",
+		assets.MediaKind.Scene => "Scene",
+		assets.MediaKind.Font => "Font",
+		assets.MediaKind.Shader => "Shader",
+		assets.MediaKind.Other => "Other",
+	}
+}
+
+priv fn ascii_lower(s: str) -> str {
+	let raw = std.bytes.of_str(s)
+	let v = raw.view_of()
+	let out = std.bytes.Bytes.with_capacity(v.len())
+	for i in 0..v.len() {
+		let c = v[i]
+		if c >= 65u8 && c <= 90u8 {
+			out.push_byte(c + 32u8)
+		} else {
+			out.push_byte(c)
+		}
+	}
+	try {
+		out.to_str()?
+	} catch {
+		std.Malformed { .. } => s.clone(),
+	}
+}
+
+/// Detects the `assets.MediaKind` from a file path or asset URI extension (case-insensitive).
+pub fn assets.detect_media_kind(path: str) -> assets.MediaKind {
+	let base = assets.AssetPath.parse(path).path
+	let low = ascii_lower(base.trim())
+	if low.ends_with(".glb") || low.ends_with(".gltf") {
+		return assets.MediaKind.Model
+	}
+	if low.ends_with(".png") || low.ends_with(".tga") || low.ends_with(".bmp") || low.ends_with(".hdr") {
+		return assets.MediaKind.Texture
+	}
+	if low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") {
+		return assets.MediaKind.Image
+	}
+	if low.ends_with(".wav") || low.ends_with(".ogg") || low.ends_with(".mp3") || low.ends_with(".flac") {
+		return assets.MediaKind.Audio
+	}
+	if low.ends_with(".mp4") || low.ends_with(".webm") || low.ends_with(".mov") || low.ends_with(".gif") || low.ends_with(".bvid") {
+		return assets.MediaKind.Video
+	}
+	if low.ends_with(".anim") || low.ends_with(".anim.json") {
+		return assets.MediaKind.Animation
+	}
+	if low.ends_with(".scene") || low.ends_with(".json") {
+		return assets.MediaKind.Scene
+	}
+	if low.ends_with(".ttf") || low.ends_with(".otf") {
+		return assets.MediaKind.Font
+	}
+	if low.ends_with(".wgsl") {
+		return assets.MediaKind.Shader
+	}
+	assets.MediaKind.Other
+}
+
+/// Catalog metadata entry for any engine media asset shared between runtime, Studio, and agents.
+@derive(std.Eq, std.Show, std.Json)
+pub struct assets.MediaAssetEntry {
+	pub id: str = ""
+	pub name: str = ""
+	pub path: str = ""
+	pub kind: assets.MediaKind = assets.MediaKind.Other
+	pub format: str = ""
+	pub byte_size: u64 = 0u64
+	pub width: u32 = 0u32
+	pub height: u32 = 0u32
+	pub channels: u16 = 0u16
+	pub sample_rate: u32 = 0u32
+	pub duration_s: f32 = 0.0f32
+	pub fps: f32 = 0.0f32
+	pub frame_count: u32 = 0u32
+	pub vertex_count: u32 = 0u32
+	pub triangle_count: u32 = 0u32
+	pub bone_count: u32 = 0u32
+	pub clip_count: u32 = 0u32
+	pub morph_count: u32 = 0u32
+	pub load_state: str = "loaded"
+	pub tags: Vec<str> = []
+	pub waveform_peaks: Vec<f32> = []
+}
+
+// ---------------------------------------------------------------------------
+// 1. Audio Waveform Peak Envelope Utility
+// ---------------------------------------------------------------------------
+
+/// Computes normalized `0.0..1.0` peak amplitude envelopes per bucket from interleaved PCM samples.
+pub fn assets.compute_waveform_peaks(pcm: [f32], channels: u16, buckets: u64) -> Vec<f32> {
+	if buckets == 0u64 {
+		return []
+	}
+	let out: Vec<f32> = Vec.with_capacity<f32>(buckets)
+	let ch = if channels == 0u16 { 1u64 } else { channels.to_u64() }
+	let total_frames = pcm.len() / ch
+	if total_frames == 0u64 {
+		for _ in 0..buckets {
+			out.push(0.0f32)
+		}
+		return out
+	}
+	for b in 0..buckets {
+		let f_start = (b * total_frames) / buckets
+		let raw_end = ((b + 1u64) * total_frames) / buckets
+		let f_end = if raw_end <= f_start {
+			if f_start < total_frames { f_start + 1u64 } else { total_frames }
+		} else {
+			raw_end
+		}
+		let peak = 0.0f32
+		for f in f_start..f_end {
+			let base = f * ch
+			for c in 0..ch {
+				let v = std.f32.abs(pcm[base + c])
+				if v > peak {
+					peak = v
+				}
+			}
+		}
+		out.push(std.f32.clamp(peak, 0.0f32, 1.0f32))
+	}
+	out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Texture Channel Filter & Luminance Statistics
+// ---------------------------------------------------------------------------
+
+pub const assets.CH_RGBA: u32 = 0u32
+pub const assets.CH_RGB: u32 = 1u32
+pub const assets.CH_R: u32 = 2u32
+pub const assets.CH_G: u32 = 3u32
+pub const assets.CH_B: u32 = 4u32
+pub const assets.CH_ALPHA: u32 = 5u32
+
+/// Filters or visualizes RGBA8 texture channels for Studio inspection.
+/// When `mode == assets.CH_RGBA` and `checker_bg` is true, translucent pixels are
+/// alpha-composited over an 8x8 checkerboard backdrop.
+pub fn assets.filter_texture_channels(
+	rgba: [u8],
+	width: u32,
+	height: u32,
+	mode: u32,
+	checker_bg: bool,
+) -> Vec<u8> {
+	let total_px = width.to_u64() * height.to_u64()
+	let out: Vec<u8> = Vec.with_capacity<u8>(total_px * 4u64)
+	for y in 0..height {
+		for x in 0..width {
+			let off = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+			let r = if off < rgba.len() { rgba[off] } else { 0u8 }
+			let g = if off + 1u64 < rgba.len() { rgba[off + 1u64] } else { 0u8 }
+			let b = if off + 2u64 < rgba.len() { rgba[off + 2u64] } else { 0u8 }
+			let a = if off + 3u64 < rgba.len() { rgba[off + 3u64] } else { 255u8 }
+			if mode == assets.CH_RGB {
+				out.push(r)
+				out.push(g)
+				out.push(b)
+				out.push(255u8)
+			} else if mode == assets.CH_R {
+				out.push(r)
+				out.push(r)
+				out.push(r)
+				out.push(255u8)
+			} else if mode == assets.CH_G {
+				out.push(g)
+				out.push(g)
+				out.push(g)
+				out.push(255u8)
+			} else if mode == assets.CH_B {
+				out.push(b)
+				out.push(b)
+				out.push(b)
+				out.push(255u8)
+			} else if mode == assets.CH_ALPHA {
+				out.push(a)
+				out.push(a)
+				out.push(a)
+				out.push(255u8)
+			} else if checker_bg {
+				let odd = (((x / 8u32) + (y / 8u32)) & 1u32) == 1u32
+				let bg = if odd { 184.0f32 } else { 112.0f32 }
+				let af = a.to_f32() / 255.0f32
+				let inv = 1.0f32 - af
+				let cr = std.f32.clamp(r.to_f32() * af + bg * inv, 0.0f32, 255.0f32).to_u8()
+				let cg = std.f32.clamp(g.to_f32() * af + bg * inv, 0.0f32, 255.0f32).to_u8()
+				let cb = std.f32.clamp(b.to_f32() * af + bg * inv, 0.0f32, 255.0f32).to_u8()
+				out.push(cr)
+				out.push(cg)
+				out.push(cb)
+				out.push(255u8)
+			} else {
+				out.push(r)
+				out.push(g)
+				out.push(b)
+				out.push(a)
+			}
+		}
+	}
+	out
+}
+
+/// Per-channel summary statistics and a 16-bin Rec.709 luminance histogram (`0.0..1.0`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct assets.TextureChannelStats {
+	pub pixel_count: u64 = 0u64
+	pub mean_r: f32 = 0.0f32
+	pub mean_g: f32 = 0.0f32
+	pub mean_b: f32 = 0.0f32
+	pub mean_a: f32 = 0.0f32
+	pub min_luma: f32 = 0.0f32
+	pub max_luma: f32 = 0.0f32
+	pub has_transparency: bool = false
+	pub luma_hist: Vec<f32> = []
+}
+
+/// Computes mean R/G/B/A (`0.0..1.0`), luminance bounds, alpha flag, and a 16-bin luminance histogram.
+pub fn assets.compute_texture_channel_stats(rgba: [u8]) -> assets.TextureChannelStats {
+	let bins: Vec<u64> = Vec.with_capacity<u64>(16u64)
+	for _ in 0..16u64 {
+		bins.push(0u64)
+	}
+	let px = rgba.len() / 4u64
+	if px == 0u64 {
+		let empty_hist: Vec<f32> = Vec.with_capacity<f32>(16u64)
+		for _ in 0..16u64 {
+			empty_hist.push(0.0f32)
+		}
+		return assets.TextureChannelStats {
+			pixel_count: 0u64,
+			mean_r: 0.0f32,
+			mean_g: 0.0f32,
+			mean_b: 0.0f32,
+			mean_a: 0.0f32,
+			min_luma: 0.0f32,
+			max_luma: 0.0f32,
+			has_transparency: false,
+			luma_hist: empty_hist,
+		}
+	}
+	let sum_r = 0.0
+	let sum_g = 0.0
+	let sum_b = 0.0
+	let sum_a = 0.0
+	let min_l = 1.0f32
+	let max_l = 0.0f32
+	let has_alpha = false
+	for i in 0..px {
+		let off = i * 4u64
+		let r = rgba[off].to_f32() / 255.0f32
+		let g = rgba[off + 1u64].to_f32() / 255.0f32
+		let b = rgba[off + 2u64].to_f32() / 255.0f32
+		let a_u8 = rgba[off + 3u64]
+		let a = a_u8.to_f32() / 255.0f32
+		if a_u8 < 255u8 {
+			has_alpha = true
+		}
+		sum_r += r.to_f64()
+		sum_g += g.to_f64()
+		sum_b += b.to_f64()
+		sum_a += a.to_f64()
+		let luma = std.f32.clamp(0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b, 0.0f32, 1.0f32)
+		if luma < min_l { min_l = luma }
+		if luma > max_l { max_l = luma }
+		let raw_bin = std.f32.floor(luma * 16.0f32).to_u64()
+		let bin = if raw_bin >= 16u64 { 15u64 } else { raw_bin }
+		bins[bin] = bins[bin] + 1u64
+	}
+	let denom = px.to_f64()
+	let hist: Vec<f32> = Vec.with_capacity<f32>(16u64)
+	for b in 0..16u64 {
+		hist.push((bins[b].to_f64() / denom).to_f32())
+	}
+	assets.TextureChannelStats {
+		pixel_count: px,
+		mean_r: (sum_r / denom).to_f32(),
+		mean_g: (sum_g / denom).to_f32(),
+		mean_b: (sum_b / denom).to_f32(),
+		mean_a: (sum_a / denom).to_f32(),
+		min_luma: min_l,
+		max_luma: max_l,
+		has_transparency: has_alpha,
+		luma_hist: hist,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 3. Video Sequence & Procedural Animated Demo Generator
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct assets.VideoCue {
+	pub time_s: f32 = 0.0f32
+	pub label: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct assets.VideoSequence {
+	pub name: str = ""
+	pub width: u32 = 0u32
+	pub height: u32 = 0u32
+	pub fps: f32 = 24.0f32
+	pub frames: Vec<assets.TextureData> = []
+	pub cues: Vec<assets.VideoCue> = []
+}
+
+/// Returns total playback duration in seconds (`frames.len() / fps`).
+pub fn assets.VideoSequence.duration_s(seq: assets.VideoSequence) -> f32 {
+	if seq.frames.is_empty() || seq.fps <= 0.0f32 {
+		return 0.0f32
+	}
+	seq.frames.len().to_f32() / seq.fps
+}
+
+/// Maps a playback timestamp in seconds to a clamped frame index.
+pub fn assets.VideoSequence.frame_index_at(seq: assets.VideoSequence, time_s: f32) -> u64 {
+	if seq.frames.is_empty() || time_s <= 0.0f32 || seq.fps <= 0.0f32 {
+		return 0u64
+	}
+	let raw = std.f32.floor(time_s * seq.fps).to_u64()
+	let last = seq.frames.len() - 1u64
+	if raw > last { last } else { raw }
+}
+
+/// Returns a cloned frame texture at timestamp `time_s`, or `.None` if empty.
+pub fn assets.VideoSequence.frame_at(seq: assets.VideoSequence, time_s: f32) -> Option<assets.TextureData> {
+	if seq.frames.is_empty() {
+		return .None
+	}
+	let idx = seq.frame_index_at(time_s)
+	.Some(seq.frames[idx].clone())
+}
+
+/// Generates a clean procedural animated RGBA8 video sequence with an orbiting beacon,
+/// flowing gradient waves, and a bottom scrub progress bar for live Studio video preview.
+pub fn assets.gen_demo_video_sequence(
+	width: u32,
+	height: u32,
+	frame_count: u32,
+	fps: f32,
+) -> assets.VideoSequence {
+	let w = if width == 0u32 { 32u32 } else { width }
+	let h = if height == 0u32 { 18u32 } else { height }
+	let eff_fps = if fps <= 0.0f32 { 24.0f32 } else { fps }
+	let frames: Vec<assets.TextureData> = Vec.with_capacity<assets.TextureData>(frame_count.to_u64())
+	let bar_h = if h >= 8u32 { 2u32 } else { 1u32 }
+
+	for f in 0..frame_count {
+		let progress = if frame_count > 1u32 {
+			f.to_f32() / (frame_count - 1u32).to_f32()
+		} else {
+			0.0f32
+		}
+		let phase = progress * std.f32.TAU
+		let orb_x = 0.5f32 + 0.30f32 * std.f32.cos(phase)
+		let orb_y = 0.46f32 + 0.24f32 * std.f32.sin(phase * 2.0f32)
+		let rgba: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+
+		for y in 0..h {
+			let v = (y.to_f32() + 0.5f32) / h.to_f32()
+			let in_bar = y >= h - bar_h
+			for x in 0..w {
+				let u = (x.to_f32() + 0.5f32) / w.to_f32()
+				if in_bar {
+					if u <= progress {
+						rgba.push(64u8)
+						rgba.push(228u8)
+						rgba.push(255u8)
+						rgba.push(255u8)
+					} else {
+						rgba.push(26u8)
+						rgba.push(32u8)
+						rgba.push(48u8)
+						rgba.push(255u8)
+					}
+				} else {
+					let wave = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 2.0f32 + phase + v * 3.0f32)
+					let dx = u - orb_x
+					let dy = v - orb_y
+					let dist = std.f32.sqrt(dx * dx + dy * dy)
+					let glow = std.f32.clamp(1.0f32 - dist * 4.2f32, 0.0f32, 1.0f32)
+					let glow2 = glow * glow
+					let rf = 24.0f32 + 62.0f32 * wave + 168.0f32 * glow2
+					let gf = 34.0f32 + 94.0f32 * (1.0f32 - v) + 120.0f32 * glow2
+					let bf = 68.0f32 + 128.0f32 * wave + 80.0f32 * glow2
+					rgba.push(std.f32.clamp(rf, 0.0f32, 255.0f32).to_u8())
+					rgba.push(std.f32.clamp(gf, 0.0f32, 255.0f32).to_u8())
+					rgba.push(std.f32.clamp(bf, 0.0f32, 255.0f32).to_u8())
+					rgba.push(255u8)
+				}
+			}
+		}
+		frames.push(assets.TextureData { width: w, height: h, rgba: rgba })
+	}
+
+	let dur = if frame_count > 0u32 { frame_count.to_f32() / eff_fps } else { 0.0f32 }
+	let cues: Vec<assets.VideoCue> = if frame_count > 0u32 {
+		[
+			assets.VideoCue { time_s: 0.0f32, label: "Intro" },
+			assets.VideoCue { time_s: dur * 0.5f32, label: "Midpoint" },
+			assets.VideoCue { time_s: dur * 0.9f32, label: "Loop" },
+		]
+	} else {
+		[]
+	}
+	assets.VideoSequence {
+		name: "studio_demo.bvid",
+		width: w,
+		height: h,
+		fps: eff_fps,
+		frames: frames,
+		cues: cues,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 4. MediaCatalog Collection, Filtering, Search & Default Engine Catalog
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct assets.MediaCatalog {
+	pub entries: Vec<assets.MediaAssetEntry> = []
+}
+
+pub fn assets.MediaCatalog.new() -> assets.MediaCatalog {
+	assets.MediaCatalog { entries: [] }
+}
+
+/// Inserts a media entry or replaces an existing entry with the same `id`.
+pub fn assets.MediaCatalog.upsert(mut cat: assets.MediaCatalog, entry: assets.MediaAssetEntry) {
+	for i in 0..cat.entries.len() {
+		if cat.entries[i].id == entry.id {
+			cat.entries[i] = entry.clone()
+			return ()
+		}
+	}
+	cat.entries.push(entry.clone())
+}
+
+/// Removes the entry with matching `id`, preserving order of remaining entries.
+pub fn assets.MediaCatalog.remove(mut cat: assets.MediaCatalog, id: str) -> bool {
+	let found = false
+	let kept: Vec<assets.MediaAssetEntry> = Vec.with_capacity<assets.MediaAssetEntry>(cat.entries.len())
+	for i in 0..cat.entries.len() {
+		if !found && cat.entries[i].id == id {
+			found = true
+		} else {
+			kept.push(cat.entries[i].clone())
+		}
+	}
+	if found {
+		cat.entries = kept
+	}
+	found
+}
+
+/// Finds a catalog entry by `id`.
+pub fn assets.MediaCatalog.find(cat: assets.MediaCatalog, id: str) -> Option<assets.MediaAssetEntry> {
+	for i in 0..cat.entries.len() {
+		if cat.entries[i].id == id {
+			return .Some(cat.entries[i].clone())
+		}
+	}
+	.None
+}
+
+/// Returns all entries matching `kind`.
+pub fn assets.MediaCatalog.filter_by_kind(
+	cat: assets.MediaCatalog,
+	kind: assets.MediaKind,
+) -> Vec<assets.MediaAssetEntry> {
+	let out: Vec<assets.MediaAssetEntry> = []
+	for i in 0..cat.entries.len() {
+		if cat.entries[i].kind == kind {
+			out.push(cat.entries[i].clone())
+		}
+	}
+	out
+}
+
+priv fn entry_matches_query(entry: assets.MediaAssetEntry, q_low: str) -> bool {
+	if q_low.is_empty() {
+		return true
+	}
+	if ascii_lower(entry.name).contains(q_low)
+		|| ascii_lower(entry.path).contains(q_low)
+		|| ascii_lower(entry.id).contains(q_low)
+		|| ascii_lower(entry.format).contains(q_low)
+	{
+		return true
+	}
+	for i in 0..entry.tags.len() {
+		if ascii_lower(entry.tags[i]).contains(q_low) {
+			return true
+		}
+	}
+	false
+}
+
+/// Case-insensitive search across entry names, paths, IDs, formats, and tags,
+/// optionally restricted to `kind_filter`.
+pub fn assets.MediaCatalog.search(
+	cat: assets.MediaCatalog,
+	query: str,
+	kind_filter: Option<assets.MediaKind>,
+) -> Vec<assets.MediaAssetEntry> {
+	let q_low = ascii_lower(query.trim())
+	let out: Vec<assets.MediaAssetEntry> = []
+	for i in 0..cat.entries.len() {
+		let entry = cat.entries[i]
+		let kind_ok = match kind_filter {
+			.Some(k) => entry.kind == k,
+			.None => true,
+		}
+		if kind_ok && entry_matches_query(entry, q_low) {
+			out.push(entry.clone())
+		}
+	}
+	out
+}
+
+/// Counts how many entries in the catalog have `kind`.
+pub fn assets.MediaCatalog.count_by_kind(cat: assets.MediaCatalog, kind: assets.MediaKind) -> u64 {
+	let n: u64 = 0u64
+	for i in 0..cat.entries.len() {
+		if cat.entries[i].kind == kind {
+			n += 1u64
+		}
+	}
+	n
+}
+
+priv fn synth_demo_pcm(sample_count: u64, freq_hz: f32, sample_rate: u32, decay: f32) -> Vec<f32> {
+	let out: Vec<f32> = Vec.with_capacity<f32>(sample_count)
+	let sr = sample_rate.to_f32()
+	for i in 0..sample_count {
+		let t = i.to_f32() / sr
+		let env = std.f32.clamp(1.0f32 - t * decay, 0.05f32, 1.0f32)
+		let s = (0.72f32 * std.f32.sin(std.f32.TAU * freq_hz * t)
+			+ 0.28f32 * std.f32.sin(std.f32.TAU * freq_hz * 2.0f32 * t)) * env
+		out.push(std.f32.clamp(s, -1.0f32, 1.0f32))
+	}
+	out
+}
+
+/// Builds a default media catalog populated with Bloody's built-in procedural models,
+/// procedural textures, images, synthesized audio clips with computed waveform peaks,
+/// demo video sequence, animation clips, bitmap font atlas, shaders, and scenes.
+pub fn assets.MediaCatalog.default_engine_catalog() -> assets.MediaCatalog {
+	let cat = assets.MediaCatalog.new()
+
+	// Built-in procedural 3D models
+	let cube = assets.gen_cube_mesh()
+	cat.upsert(assets.MediaAssetEntry {
+		id: "mesh:cube",
+		name: "Unit Cube",
+		path: "builtin/models/cube.glb",
+		kind: assets.MediaKind.Model,
+		format: "GLB",
+		byte_size: cube.vertices.len() * 32u64 + cube.indices.len() * 4u64,
+		vertex_count: cube.vertices.len().to_u32(),
+		triangle_count: (cube.indices.len() / 3u64).to_u32(),
+		load_state: "loaded",
+		tags: ["procedural", "primitive", "3d"],
+	})
+
+	let sphere = assets.gen_uv_sphere_mesh(16u32, 24u32)
+	cat.upsert(assets.MediaAssetEntry {
+		id: "mesh:uv_sphere",
+		name: "UV Sphere",
+		path: "builtin/models/uv_sphere.glb",
+		kind: assets.MediaKind.Model,
+		format: "GLB",
+		byte_size: sphere.vertices.len() * 32u64 + sphere.indices.len() * 4u64,
+		vertex_count: sphere.vertices.len().to_u32(),
+		triangle_count: (sphere.indices.len() / 3u64).to_u32(),
+		load_state: "loaded",
+		tags: ["procedural", "primitive", "pbr"],
+	})
+
+	let torus = assets.gen_torus_mesh(24u32, 12u32, 0.35f32, 0.14f32)
+	cat.upsert(assets.MediaAssetEntry {
+		id: "mesh:torus",
+		name: "Torus Knot Ring",
+		path: "builtin/models/torus.glb",
+		kind: assets.MediaKind.Model,
+		format: "GLB",
+		byte_size: torus.vertices.len() * 32u64 + torus.indices.len() * 4u64,
+		vertex_count: torus.vertices.len().to_u32(),
+		triangle_count: (torus.indices.len() / 3u64).to_u32(),
+		load_state: "loaded",
+		tags: ["procedural", "primitive", "3d"],
+	})
+
+	let terrain = assets.gen_terrain_mesh(16u32, 16u32, 20.0f32, 20.0f32, 1.5f32)
+	cat.upsert(assets.MediaAssetEntry {
+		id: "mesh:terrain",
+		name: "Heightmap Terrain",
+		path: "builtin/models/terrain.glb",
+		kind: assets.MediaKind.Model,
+		format: "GLB",
+		byte_size: terrain.vertices.len() * 32u64 + terrain.indices.len() * 4u64,
+		vertex_count: terrain.vertices.len().to_u32(),
+		triangle_count: (terrain.indices.len() / 3u64).to_u32(),
+		load_state: "loaded",
+		tags: ["procedural", "environment", "terrain"],
+	})
+
+	cat.upsert(assets.MediaAssetEntry {
+		id: "model:arena_hero",
+		name: "Arena Hero Rig",
+		path: "models/arena_hero.glb",
+		kind: assets.MediaKind.Model,
+		format: "GLB",
+		byte_size: 48200u64,
+		vertex_count: 1024u32,
+		triangle_count: 1680u32,
+		bone_count: 24u32,
+		clip_count: 3u32,
+		morph_count: 4u32,
+		load_state: "loaded",
+		tags: ["character", "skinned", "rigged"],
+	})
+
+	// Built-in procedural textures
+	cat.upsert(assets.MediaAssetEntry {
+		id: "tex:checker",
+		name: "UV Checkerboard",
+		path: "builtin/textures/checker.png",
+		kind: assets.MediaKind.Texture,
+		format: "RGBA8",
+		byte_size: 128u64 * 128u64 * 4u64,
+		width: 128u32,
+		height: 128u32,
+		channels: 4u16,
+		load_state: "loaded",
+		tags: ["procedural", "uv", "debug"],
+	})
+
+	cat.upsert(assets.MediaAssetEntry {
+		id: "tex:brick",
+		name: "Procedural Brick Albedo",
+		path: "builtin/textures/brick.png",
+		kind: assets.MediaKind.Texture,
+		format: "RGBA8",
+		byte_size: 128u64 * 128u64 * 4u64,
+		width: 128u32,
+		height: 128u32,
+		channels: 4u16,
+		load_state: "loaded",
+		tags: ["procedural", "albedo", "material"],
+	})
+
+	cat.upsert(assets.MediaAssetEntry {
+		id: "tex:neon_grid",
+		name: "Neon Grid Surface",
+		path: "builtin/textures/neon_grid.png",
+		kind: assets.MediaKind.Texture,
+		format: "RGBA8",
+		byte_size: 128u64 * 128u64 * 4u64,
+		width: 128u32,
+		height: 128u32,
+		channels: 4u16,
+		load_state: "loaded",
+		tags: ["procedural", "emissive", "grid"],
+	})
+
+	cat.upsert(assets.MediaAssetEntry {
+		id: "tex:radial_glow",
+		name: "Soft Radial Glow",
+		path: "builtin/textures/radial_glow.png",
+		kind: assets.MediaKind.Texture,
+		format: "RGBA8",
+		byte_size: 64u64 * 64u64 * 4u64,
+		width: 64u32,
+		height: 64u32,
+		channels: 4u16,
+		load_state: "loaded",
+		tags: ["procedural", "alpha", "vfx"],
+	})
+
+	// Reference raster image
+	cat.upsert(assets.MediaAssetEntry {
+		id: "img:planet_backdrop",
+		name: "Planet Bands Backdrop",
+		path: "builtin/images/planet_backdrop.jpg",
+		kind: assets.MediaKind.Image,
+		format: "JPEG",
+		byte_size: 256u64 * 128u64 * 4u64,
+		width: 256u32,
+		height: 128u32,
+		channels: 4u16,
+		load_state: "loaded",
+		tags: ["backdrop", "sky", "preview"],
+	})
+
+	// Synthesized audio clips with computed waveform peaks
+	let pulse_pcm = synth_demo_pcm(2400u64, 520.0f32, 24000u32, 7.5f32)
+	cat.upsert(assets.MediaAssetEntry {
+		id: "sfx:laser_pulse",
+		name: "Laser Pulse SFX",
+		path: "builtin/audio/laser_pulse.wav",
+		kind: assets.MediaKind.Audio,
+		format: "WAV PCM16",
+		byte_size: 44u64 + pulse_pcm.len() * 2u64,
+		channels: 1u16,
+		sample_rate: 24000u32,
+		duration_s: 0.1f32,
+		load_state: "loaded",
+		tags: ["sfx", "synth", "weapon"],
+		waveform_peaks: assets.compute_waveform_peaks(pulse_pcm.view_of(), 1u16, 32u64),
+	})
+
+	let chime_pcm = synth_demo_pcm(4800u64, 880.0f32, 24000u32, 3.8f32)
+	cat.upsert(assets.MediaAssetEntry {
+		id: "sfx:ui_chime",
+		name: "Studio UI Chime",
+		path: "builtin/audio/ui_chime.wav",
+		kind: assets.MediaKind.Audio,
+		format: "WAV PCM16",
+		byte_size: 44u64 + chime_pcm.len() * 2u64,
+		channels: 1u16,
+		sample_rate: 24000u32,
+		duration_s: 0.2f32,
+		load_state: "loaded",
+		tags: ["sfx", "ui", "chime"],
+		waveform_peaks: assets.compute_waveform_peaks(chime_pcm.view_of(), 1u16, 32u64),
+	})
+
+	let pad_pcm = synth_demo_pcm(9600u64, 165.0f32, 24000u32, 0.8f32)
+	cat.upsert(assets.MediaAssetEntry {
+		id: "audio:ambient_pad",
+		name: "Ambient Synth Pad",
+		path: "builtin/audio/ambient_pad.wav",
+		kind: assets.MediaKind.Audio,
+		format: "WAV PCM16",
+		byte_size: 44u64 + pad_pcm.len() * 2u64,
+		channels: 1u16,
+		sample_rate: 24000u32,
+		duration_s: 0.4f32,
+		load_state: "loaded",
+		tags: ["music", "ambient", "loop"],
+		waveform_peaks: assets.compute_waveform_peaks(pad_pcm.view_of(), 1u16, 32u64),
+	})
+
+	// Procedural demo video sequence
+	cat.upsert(assets.MediaAssetEntry {
+		id: "video:studio_demo",
+		name: "Studio Demo Reel",
+		path: "builtin/video/studio_demo.bvid",
+		kind: assets.MediaKind.Video,
+		format: "BVID RGBA8",
+		byte_size: 64u64 * 36u64 * 4u64 * 24u64,
+		width: 64u32,
+		height: 36u32,
+		channels: 4u16,
+		duration_s: 2.0f32,
+		fps: 12.0f32,
+		frame_count: 24u32,
+		load_state: "loaded",
+		tags: ["procedural", "video", "preview"],
+	})
+
+	// Animation clips
+	cat.upsert(assets.MediaAssetEntry {
+		id: "anim:hero_idle",
+		name: "Hero Idle Loop",
+		path: "builtin/animations/hero_idle.anim",
+		kind: assets.MediaKind.Animation,
+		format: "BLOODY ANIM",
+		byte_size: 4096u64,
+		duration_s: 2.0f32,
+		fps: 30.0f32,
+		frame_count: 60u32,
+		bone_count: 24u32,
+		clip_count: 1u32,
+		load_state: "loaded",
+		tags: ["skeletal", "loop", "idle"],
+	})
+
+	cat.upsert(assets.MediaAssetEntry {
+		id: "anim:hero_run",
+		name: "Hero Run Cycle",
+		path: "builtin/animations/hero_run.anim",
+		kind: assets.MediaKind.Animation,
+		format: "BLOODY ANIM",
+		byte_size: 5120u64,
+		duration_s: 0.8f32,
+		fps: 60.0f32,
+		frame_count: 48u32,
+		bone_count: 24u32,
+		clip_count: 1u32,
+		load_state: "loaded",
+		tags: ["skeletal", "locomotion", "run"],
+	})
+
+	// Bitmap font atlas
+	cat.upsert(assets.MediaAssetEntry {
+		id: "font:bitmap_5x7",
+		name: "Bloody 5x7 Outlined Atlas",
+		path: "builtin/fonts/bloody_5x7.ttf",
+		kind: assets.MediaKind.Font,
+		format: "ATLAS RGBA8",
+		byte_size: 256u64 * 96u64 * 4u64,
+		width: 256u32,
+		height: 96u32,
+		channels: 4u16,
+		load_state: "loaded",
+		tags: ["font", "hud", "atlas"],
+	})
+
+	// Shaders
+	cat.upsert(assets.MediaAssetEntry {
+		id: "shader:pbr_ggx",
+		name: "PBR GGX Lit Shader",
+		path: "builtin/shaders/pbr_ggx.wgsl",
+		kind: assets.MediaKind.Shader,
+		format: "WGSL",
+		byte_size: 8192u64,
+		load_state: "loaded",
+		tags: ["shader", "pbr", "wgsl"],
+	})
+
+	cat.upsert(assets.MediaAssetEntry {
+		id: "shader:post_bloom",
+		name: "HDR Bloom Postpass",
+		path: "builtin/shaders/post_bloom.wgsl",
+		kind: assets.MediaKind.Shader,
+		format: "WGSL",
+		byte_size: 3584u64,
+		load_state: "loaded",
+		tags: ["shader", "postprocess", "bloom"],
+	})
+
+	// Scenes
+	cat.upsert(assets.MediaAssetEntry {
+		id: "scene:active_world",
+		name: "Active World Scene",
+		path: "scenes/active_world.json",
+		kind: assets.MediaKind.Scene,
+		format: "JSON SCENE",
+		byte_size: 6144u64,
+		load_state: "loaded",
+		tags: ["scene", "world", "default"],
+	})
+
+	cat.upsert(assets.MediaAssetEntry {
+		id: "scene:arena3d_main",
+		name: "Arena 3D Showcase",
+		path: "scenes/arena3d_main.scene",
+		kind: assets.MediaKind.Scene,
+		format: "BLOODY SCENE",
+		byte_size: 14336u64,
+		load_state: "loaded",
+		tags: ["scene", "arena3d", "3d"],
+	})
+
+	cat
+}

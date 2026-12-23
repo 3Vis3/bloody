@@ -44,6 +44,7 @@ pub linear struct agent_native.RpcServer {
 	pub viewport_h: u32
 	pub viewport_seq: u64
 	pub viewport_data_b64: str
+	pub media_catalog: assets.MediaCatalog
 }
 
 priv fn parse_rpc_ipv4(host: str) -> std.sys.Ipv4Addr {
@@ -81,6 +82,7 @@ pub fn agent_native.RpcServer.bind(listen_addr: str, port: u16, app_title: str) 
 		viewport_h: 0u32,
 		viewport_seq: 0u64,
 		viewport_data_b64: "",
+		media_catalog: assets.MediaCatalog.new(),
 	}
 }
 
@@ -129,6 +131,11 @@ pub fn agent_native.RpcServer.set_viewport_rgba(mut srv: agent_native.RpcServer,
 	srv.viewport_seq += 1u64
 }
 
+/// Replaces the media catalog served to Bloody Studio and coding agents over `studio.media_catalog`.
+pub fn agent_native.RpcServer.set_media_catalog(mut srv: agent_native.RpcServer, cat: assets.MediaCatalog) {
+	srv.media_catalog = cat.clone()
+}
+
 /// Registers or updates a pluggable module's Studio extension on this live RPC server.
 pub fn agent_native.RpcServer.register_extension(mut srv: agent_native.RpcServer, move ext: agent.StudioExtension) {
 	srv.extensions.upsert(move ext)
@@ -165,6 +172,7 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 	srv_title: str,
 	bearer_token: str,
 	vp_frame: agent.ViewportFrameResult,
+	media_catalog: assets.MediaCatalog,
 	mut paused: bool,
 	mut extensions: agent.ExtensionRegistry,
 	frame_us: u64,
@@ -201,6 +209,13 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 	if req.method == "studio.viewport_frame" {
 		return agent.RpcDispatchOut {
 			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(vp_frame), error: "" }),
+			control: .None,
+		}
+	}
+
+	if req.method == "studio.media_catalog" {
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(media_catalog), error: "" }),
 			control: .None,
 		}
 	}
@@ -340,6 +355,7 @@ pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
 						srv.app_title,
 						srv.bearer_token,
 						vp_res,
+						srv.media_catalog,
 						mut p_flag,
 						mut srv.extensions,
 						frame_us,
@@ -556,6 +572,12 @@ pub fn agent_native.RpcClient.fetch_viewport_frame(mut cli: agent_native.RpcClie
 	try { .Some(std.json.decode<agent.ViewportFrameResult>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
 }
 
+pub fn agent_native.RpcClient.fetch_media_catalog(mut cli: agent_native.RpcClient) -> Option<assets.MediaCatalog> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.media_catalog", "{}") else { return .None }
+	if !resp.ok { return .None }
+	try { .Some(std.json.decode<assets.MediaCatalog>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
+}
+
 pub fn agent_native.RpcClient.fetch_hierarchy(mut cli: agent_native.RpcClient) -> Vec<agent.HierarchyLink> needs { std.sys.Net } {
 	let .Some(resp) = cli.call("studio.hierarchy", "{}") else { return [] }
 	if !resp.ok { return [] }
@@ -702,5 +724,59 @@ test "agent_native RpcServer supports configurable bind address, bearer token au
 		assert(frame.has_frame && frame.format == "png" && frame.width == 320u32 && frame.height == 180u32 && frame.seq == 1u64)
 		let decoded = std.enc.base64_decode_vec(frame.data_b64, std.enc.Base64.Standard)?
 		assert(decoded == fake_png)
+	}
+}
+
+test "agent_native studio.media_catalog RPC serves MediaCatalog with bearer auth and RpcClient.fetch_media_catalog" {
+	provide { std.sys.Net.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "MediaStudioGame")?
+		defer agent_native.RpcServer.close(move srv)
+		assert(srv.media_catalog.entries.is_empty())
+
+		let catalog = assets.MediaCatalog.default_engine_catalog()
+		srv.set_media_catalog(catalog)
+		srv.set_bearer_token("media-secret")
+
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let session = agent.AgentSession.new()
+		let tick: u64 = 1u64
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		// 1. Unauthorized studio.media_catalog request is rejected
+		let unauth_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.media_catalog" })}\n"
+		std.sys.Net.send(cli.fd, unauth_req)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut session, mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 1u64 { break }
+		}
+		let b1 = std.bytes.Bytes.new()
+		let _ = std.sys.Net.recv(cli.fd, mut b1)?
+		let r1 = std.json.decode<agent.RpcResponse>(b1.to_str()?.trim())?
+		assert(!r1.ok && r1.error == "unauthorized")
+
+		// 2. Authorized studio.media_catalog request returns the full catalog via RpcClient.fetch_media_catalog
+		let auth_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.media_catalog", auth_token: "Bearer media-secret" })}\n"
+		std.sys.Net.send(cli.fd, auth_req)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut session, mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 2u64 { break }
+		}
+		cli.set_bearer_token("media-secret")
+		let .Some(fetched) = cli.fetch_media_catalog() else {
+			assert(false)
+			return ()
+		}
+		assert(fetched == catalog)
+		assert(fetched.count_by_kind(assets.MediaKind.Model) >= 4u64)
+		assert(fetched.count_by_kind(assets.MediaKind.Audio) >= 3u64)
+		assert(fetched.count_by_kind(assets.MediaKind.Video) >= 1u64)
+
+		// Drain the follow-up request sent by fetch_media_catalog
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut session, mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 3u64 { break }
+		}
+		assert(srv.requests_served == 3u64)
 	}
 }

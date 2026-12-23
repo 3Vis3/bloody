@@ -150,6 +150,56 @@ pub fn agent.ExtensionRegistry.handle_rpc(
 	.None
 }
 
+/// Builds a declarative Bloody Studio extension summarizing a `MediaCatalog`'s creative assets
+/// across models, textures/images, audio, video, animations, and scenes.
+pub fn agent.assets_studio_extension(catalog: assets.MediaCatalog) -> agent.StudioExtension {
+	let total = catalog.entries.len()
+	let models = catalog.count_by_kind(assets.MediaKind.Model)
+	let textures = catalog.count_by_kind(assets.MediaKind.Texture)
+	let images = catalog.count_by_kind(assets.MediaKind.Image)
+	let tex_img = textures + images
+	let audio = catalog.count_by_kind(assets.MediaKind.Audio)
+	let video = catalog.count_by_kind(assets.MediaKind.Video)
+	let anims = catalog.count_by_kind(assets.MediaKind.Animation)
+	let scenes = catalog.count_by_kind(assets.MediaKind.Scene)
+
+	let overlays: Vec<agent.ExtOverlay> = [
+		agent.ExtOverlay {
+			kind: "badge",
+			x0: 0.03f32,
+			y0: 0.92f32,
+			x1: 0.03f32,
+			y1: 0.92f32,
+			label: "MEDIA: ${total} (${models} 3D / ${tex_img} TEX / ${audio} SFX / ${video} VID / ${anims} ANIM / ${scenes} SCN)",
+			r: 0.34f32,
+			g: 0.86f32,
+			b: 0.96f32,
+			a: 0.92f32,
+		},
+	]
+
+	agent.StudioExtension {
+		id: "bloody.assets",
+		name: "Assets",
+		version: "0.1",
+		dock: "inspector",
+		commands: [
+			agent.ExtCommand { id: "rescan_assets", label: "RESCAN ASSETS", accent: "blue" },
+			agent.ExtCommand { id: "gc_unused", label: "GC UNUSED", accent: "amber" },
+		],
+		metrics: [
+			agent.ExtMetric { label: "total_assets", value: "${total}", status: if total > 0u64 { "ok" } else { "warn" } },
+			agent.ExtMetric { label: "models", value: "${models}", status: "info" },
+			agent.ExtMetric { label: "textures_images", value: "${tex_img}", status: "info" },
+			agent.ExtMetric { label: "audio", value: "${audio}", status: "info" },
+			agent.ExtMetric { label: "video", value: "${video}", status: "info" },
+			agent.ExtMetric { label: "animations", value: "${anims}", status: "info" },
+			agent.ExtMetric { label: "scenes", value: "${scenes}", status: "info" },
+		],
+		overlays: overlays,
+	}
+}
+
 test "agent StudioExtension registry upsert, JSON-RPC discovery, and command invocation" {
 	let reg = agent.ExtensionRegistry.new()
 	reg.upsert(agent.StudioExtension {
@@ -188,4 +238,33 @@ test "agent StudioExtension registry upsert, JSON-RPC discovery, and command inv
 	let drained = reg.drain_invocations()
 	assert(drained.len() == 1u64 && drained[0].command_id == "toggle_bvh" && drained[0].tick == 6u64)
 	assert(reg.drain_invocations().is_empty())
+}
+
+test "agent assets_studio_extension reports media catalog counts, commands, and badge overlay" {
+	let empty_ext = agent.assets_studio_extension(assets.MediaCatalog.new())
+	assert(empty_ext.id == "bloody.assets")
+	assert(empty_ext.metrics[0].value == "0" && empty_ext.metrics[0].status == "warn")
+	assert(empty_ext.commands.len() == 2u64)
+	assert(empty_ext.commands[0].id == "rescan_assets")
+	assert(empty_ext.commands[1].id == "gc_unused")
+	assert(empty_ext.overlays.len() == 1u64 && empty_ext.overlays[0].kind == "badge")
+
+	let cat = assets.MediaCatalog.default_engine_catalog()
+	let ext = agent.assets_studio_extension(cat)
+	assert(ext.metrics[0].status == "ok")
+	assert(ext.metrics[1].label == "models" && ext.metrics[1].value == "${cat.count_by_kind(assets.MediaKind.Model)}")
+	assert(ext.metrics[2].label == "textures_images" && ext.metrics[2].value == "${cat.count_by_kind(assets.MediaKind.Texture) + cat.count_by_kind(assets.MediaKind.Image)}")
+	assert(ext.metrics[3].label == "audio" && ext.metrics[3].value == "${cat.count_by_kind(assets.MediaKind.Audio)}")
+	assert(ext.metrics[4].label == "video" && ext.metrics[4].value == "${cat.count_by_kind(assets.MediaKind.Video)}")
+	assert(ext.metrics[5].label == "animations" && ext.metrics[5].value == "${cat.count_by_kind(assets.MediaKind.Animation)}")
+	assert(ext.metrics[6].label == "scenes" && ext.metrics[6].value == "${cat.count_by_kind(assets.MediaKind.Scene)}")
+
+	let reg = agent.ExtensionRegistry.new()
+	reg.upsert(move ext)
+	let inv_p = std.json.encode(agent.ExtInvokeParams { ext_id: "bloody.assets", command_id: "rescan_assets", params_json: "{}" })
+	let inv_req = agent.RpcRequest { jsonrpc: "2.0", id: 9u64, method: "studio.ext_invoke", params_json: inv_p }
+	let .Some(resp) = reg.handle_rpc(inv_req, 12u64) else { assert(false); return () }
+	assert(resp.ok)
+	let drained = reg.drain_invocations()
+	assert(drained.len() == 1u64 && drained[0].ext_id == "bloody.assets" && drained[0].command_id == "rescan_assets")
 }
