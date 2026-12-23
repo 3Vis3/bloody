@@ -141,19 +141,39 @@ pub fn gpu_native.device_error_count(dev: u64) -> u32 needs { gpu_native.NativeS
 	gpu_native.NativeShim.error_count(dev)
 }
 
-/// Attaches a live X11 window (`Display*`, `Window`) as the wgpu presentation surface.
-pub fn gpu_native.attach_surface_x11(dev: u64, display: u64, window: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
-	gpu_native.NativeShim.attach_surface(dev, 1u32, display, window, width, height) != 0u32
+/// Attaches a live Wayland surface (`wl_display*`, `wl_surface*`) as the wgpu presentation surface.
+pub fn gpu_native.attach_wayland_surface(dev: u64, display: u64, surface: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.attach_surface(dev, 1u32, display, surface, width, height) != 0u32
 }
 
-/// Attaches a live Wayland surface (`wl_display*`, `wl_surface*`) as the wgpu presentation surface.
-pub fn gpu_native.attach_surface_wayland(dev: u64, display: u64, surface: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
-	gpu_native.NativeShim.attach_surface(dev, 2u32, display, surface, width, height) != 0u32
+/// Attaches a live X11 window (`Display*`, `Window`) as the wgpu presentation surface.
+pub fn gpu_native.attach_x11_surface(dev: u64, display: u64, window: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.attach_surface(dev, 2u32, display, window, width, height) != 0u32
 }
 
 /// Attaches a live macOS `CAMetalLayer*` as the wgpu presentation surface.
-pub fn gpu_native.attach_surface_metal(dev: u64, metal_layer: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+pub fn gpu_native.attach_metal_surface(dev: u64, metal_layer: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
 	gpu_native.NativeShim.attach_surface(dev, 3u32, metal_layer, 0u64, width, height) != 0u32
+}
+
+/// Attaches a live Windows Win32 window (`HINSTANCE`, `HWND`) as the wgpu presentation surface.
+pub fn gpu_native.attach_win32_surface(dev: u64, hinstance: u64, hwnd: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.NativeShim.attach_surface(dev, 4u32, hinstance, hwnd, width, height) != 0u32
+}
+
+/// Compatibility alias for `attach_x11_surface`.
+pub fn gpu_native.attach_surface_x11(dev: u64, display: u64, window: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.attach_x11_surface(dev, display, window, width, height)
+}
+
+/// Compatibility alias for `attach_wayland_surface`.
+pub fn gpu_native.attach_surface_wayland(dev: u64, display: u64, surface: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.attach_wayland_surface(dev, display, surface, width, height)
+}
+
+/// Compatibility alias for `attach_metal_surface`.
+pub fn gpu_native.attach_surface_metal(dev: u64, metal_layer: u64, width: u32, height: u32) -> bool needs { gpu_native.NativeShim } {
+	gpu_native.attach_metal_surface(dev, metal_layer, width, height)
 }
 
 pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
@@ -551,5 +571,10 @@ fn cs_double(@builtin(global_invocation_id) gid: vec3<u32>) {
 			assert(std.bytes.load_u32_le(out.view_of(), 12u64) == 61u32)
 		}
 		assert(gpu_native.device_error_count(dev) == 0u32)
+		// Null handles cleanly reject surface attachment across all 4 backends without GPU errors
+		assert(!gpu_native.attach_wayland_surface(dev, 0u64, 0u64, 640u32, 480u32))
+		assert(!gpu_native.attach_x11_surface(dev, 0u64, 0u64, 640u32, 480u32))
+		assert(!gpu_native.attach_metal_surface(dev, 0u64, 640u32, 480u32))
+		assert(!gpu_native.attach_win32_surface(dev, 0u64, 0u64, 640u32, 480u32))
 	}
 }

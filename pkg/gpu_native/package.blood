@@ -22,5 +22,10 @@ Package {
 			ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
 			frameworks: ["Metal", "QuartzCore", "Foundation", "CoreGraphics"]
 		}
+		windows: Link {
+			c_sources: ["csrc/gpu_native_shim.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+			libs: ["wgpu_native"]
+		}
 	}
 }

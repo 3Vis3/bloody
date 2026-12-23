@@ -2,20 +2,40 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <math.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <mmsystem.h>
+#else
 #include <pthread.h>
+#endif
 
 #ifdef __linux__
+#include <dlfcn.h>
+#include <unistd.h>
 #include <alsa/asoundlib.h>
+#elif defined(__APPLE__)
+#include <AudioToolbox/AudioToolbox.h>
 #endif
 
 /*
- * Real-time polyphonic native audio backend for Bloody (ALSA on Linux, headless-safe fallback).
- * Implements audio_api.Audio with 64 voices, oscillator + sampled PCM clip playback (up to 64 clips),
- * linear pitch resampling, stereo panning, ADSR envelopes, 4 bus volumes, per-bus DSP effects
- * (1-pole low-pass and delay), and live PCM output.
+ * Cross-platform real-time polyphonic native audio backend for Bloody.
+ * Backends:
+ *   0 = headless (software mix_block only)
+ *   1 = Linux PipeWire / PulseAudio (runtime-loaded libpulse-simple.so.0)
+ *   2 = Linux ALSA (snd_pcm)
+ *   3 = macOS CoreAudio (AudioQueue)
+ *   4 = Windows waveOut / WASAPI
+ *
+ * Implements audio_api.Audio with 64 voices, sampled PCM clips (up to 64 clips),
+ * persistent per-bus looping tracks (set_track), linear pitch resampling, stereo
+ * panning, ADSR envelopes, 4 bus volumes, and per-bus DSP effects (low-pass, delay).
  */
 
 #define BAN_MAX_VOICES 64
@@ -29,6 +49,61 @@
 #define BAN_FX_NONE 0u
 #define BAN_FX_LOWPASS 1u
 #define BAN_FX_DELAY 2u
+
+#define BAN_BACKEND_HEADLESS  0u
+#define BAN_BACKEND_PIPEWIRE  1u
+#define BAN_BACKEND_ALSA      2u
+#define BAN_BACKEND_COREAUDIO 3u
+#define BAN_BACKEND_WASAPI    4u
+
+#ifdef _WIN32
+typedef CRITICAL_SECTION BanMutex;
+static void ban_mutex_init(BanMutex *m) { InitializeCriticalSection(m); }
+static void ban_mutex_destroy(BanMutex *m) { DeleteCriticalSection(m); }
+static void ban_mutex_lock(BanMutex *m) { EnterCriticalSection(m); }
+static void ban_mutex_unlock(BanMutex *m) { LeaveCriticalSection(m); }
+#else
+typedef pthread_mutex_t BanMutex;
+static void ban_mutex_init(BanMutex *m) { pthread_mutex_init(m, NULL); }
+static void ban_mutex_destroy(BanMutex *m) { pthread_mutex_destroy(m); }
+static void ban_mutex_lock(BanMutex *m) { pthread_mutex_lock(m); }
+static void ban_mutex_unlock(BanMutex *m) { pthread_mutex_unlock(m); }
+#endif
+
+#ifdef __linux__
+/* Minimal PulseAudio simple API ABI (compatible with PipeWire pipewire-pulse). */
+typedef struct ban_pa_simple ban_pa_simple;
+
+typedef struct ban_pa_sample_spec {
+    int format;
+    uint32_t rate;
+    uint8_t channels;
+} ban_pa_sample_spec;
+
+typedef struct ban_pa_buffer_attr {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+} ban_pa_buffer_attr;
+
+typedef struct BanPulseApi {
+    void *lib;
+    ban_pa_simple *(*simple_new)(
+        const char *server,
+        const char *name,
+        int dir,
+        const char *dev,
+        const char *stream_name,
+        const ban_pa_sample_spec *ss,
+        const void *map,
+        const ban_pa_buffer_attr *attr,
+        int *error);
+    int (*simple_write)(ban_pa_simple *s, const void *data, size_t bytes, int *error);
+    void (*simple_free)(ban_pa_simple *s);
+} BanPulseApi;
+#endif
 
 typedef struct BanClip {
     uint32_t id;
@@ -57,6 +132,14 @@ typedef struct BanVoice {
     uint32_t wave_kind; /* 0 = tri, 1 = sine, 2 = saw, 3 = square */
 } BanVoice;
 
+typedef struct BanTrack {
+    uint32_t active;
+    uint32_t track_id;
+    float gain;
+    double phase;
+    double playhead_frames;
+} BanTrack;
+
 typedef struct BanBusFx {
     uint32_t kind;
     float p0;
@@ -70,12 +153,26 @@ typedef struct BanBusFx {
 } BanBusFx;
 
 typedef struct BanDevice {
-    pthread_mutex_t mu;
+    BanMutex mu;
+#ifndef _WIN32
     pthread_t thread;
+#else
+    HANDLE thread;
+    HANDLE wave_event;
+    HWAVEOUT wave_out;
+    WAVEHDR wave_hdrs[3];
+    int16_t wave_bufs[3][BAN_PERIOD_FRAMES * 2u];
+#endif
     volatile int running;
     int has_hw;
+    uint32_t backend_code;
 #ifdef __linux__
+    BanPulseApi pa;
+    ban_pa_simple *pa_stream;
     snd_pcm_t *pcm;
+#elif defined(__APPLE__)
+    AudioQueueRef aq;
+    AudioQueueBufferRef aq_bufs[3];
 #endif
     uint32_t sample_rate;
     uint32_t next_voice;
@@ -84,6 +181,7 @@ typedef struct BanDevice {
     float master_gain;
     float bus_gain[BAN_MAX_BUSES];
     BanBusFx bus_fx[BAN_MAX_BUSES];
+    BanTrack tracks[BAN_MAX_BUSES];
     BanVoice voices[BAN_MAX_VOICES];
     BanClip clips[BAN_MAX_CLIPS];
 } BanDevice;
@@ -107,6 +205,28 @@ static BanClip *ban_find_clip(BanDevice *d, uint32_t clip_id) {
     return NULL;
 }
 
+static void ban_sample_clip_frame(const BanClip *clip, double ph, uint32_t looping, float *out_l, float *out_r) {
+    size_t i0 = (size_t)ph;
+    if (i0 >= clip->num_frames) i0 = clip->num_frames - 1u;
+    float frac = (float)(ph - (double)i0);
+    size_t i1 = (i0 + 1u < clip->num_frames) ? (i0 + 1u) : (looping ? 0u : i0);
+    uint32_t ch = clip->channels > 0u ? clip->channels : 1u;
+    if (ch == 1u) {
+        float a = clip->samples[i0];
+        float b = clip->samples[i1];
+        float s = a + (b - a) * frac;
+        *out_l = s;
+        *out_r = s;
+    } else {
+        float a0 = clip->samples[i0 * ch];
+        float b0 = clip->samples[i1 * ch];
+        float a1 = clip->samples[i0 * ch + 1u];
+        float b1 = clip->samples[i1 * ch + 1u];
+        *out_l = a0 + (b0 - a0) * frac;
+        *out_r = a1 + (b1 - a1) * frac;
+    }
+}
+
 static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uint64_t frames) {
     memset(out_stereo, 0, (size_t)(frames * 2u) * sizeof(float));
     if (sr == 0 || frames == 0) return 0;
@@ -114,6 +234,10 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
 
     float bus_l[BAN_MAX_BUSES][BAN_SUBBLOCK_FRAMES];
     float bus_r[BAN_MAX_BUSES][BAN_SUBBLOCK_FRAMES];
+
+    static const float track_roots[8] = {
+        110.00f, 123.47f, 130.81f, 146.83f, 164.81f, 174.61f, 196.00f, 220.00f
+    };
 
     uint64_t done_frames = 0;
     while (done_frames < frames) {
@@ -125,6 +249,7 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
             memset(bus_r[b], 0, (size_t)chunk * sizeof(float));
         }
 
+        /* Mix active one-shot / looping voices */
         for (int i = 0; i < BAN_MAX_VOICES; ++i) {
             BanVoice *v = &d->voices[i];
             if (!v->active) continue;
@@ -161,7 +286,6 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
                 double step = ((double)clip->sample_rate / (double)sr) * (double)pitch;
                 double ph = v->playhead_frames;
                 double cf = (double)clip->num_frames;
-                uint32_t ch = clip->channels > 0u ? clip->channels : 1u;
                 int finished = 0;
 
                 for (uint64_t f = 0; f < chunk; ++f) {
@@ -173,23 +297,8 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
                             break;
                         }
                     }
-                    size_t i0 = (size_t)ph;
-                    float frac = (float)(ph - (double)i0);
-                    size_t i1 = (i0 + 1u < clip->num_frames) ? (i0 + 1u) : (v->looping ? 0u : i0);
                     float sl, sr_s;
-                    if (ch == 1u) {
-                        float a = clip->samples[i0];
-                        float b = clip->samples[i1];
-                        sl = a + (b - a) * frac;
-                        sr_s = sl;
-                    } else {
-                        float a0 = clip->samples[i0 * ch];
-                        float b0 = clip->samples[i1 * ch];
-                        float a1 = clip->samples[i0 * ch + 1u];
-                        float b1 = clip->samples[i1 * ch + 1u];
-                        sl = a0 + (b0 - a0) * frac;
-                        sr_s = a1 + (b1 - a1) * frac;
-                    }
+                    ban_sample_clip_frame(clip, ph, v->looping, &sl, &sr_s);
                     bus_l[bi][f] += sl * v->gain * pan_l;
                     bus_r[bi][f] += sr_s * v->gain * pan_r;
                     ph += step;
@@ -201,6 +310,48 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
             }
         }
 
+        /* Mix persistent per-bus tracks (uploaded clip loop or procedural harmonic bed) */
+        for (int b = 0; b < BAN_MAX_BUSES; ++b) {
+            BanTrack *tr = &d->tracks[b];
+            if (!tr->active || tr->track_id == 0u || tr->gain <= 0.0f) continue;
+
+            BanClip *clip = ban_find_clip(d, tr->track_id);
+            if (clip && clip->num_frames > 0u && clip->samples) {
+                double step = (double)clip->sample_rate / (double)sr;
+                double ph = tr->playhead_frames;
+                double cf = (double)clip->num_frames;
+                for (uint64_t f = 0; f < chunk; ++f) {
+                    while (ph >= cf) ph -= cf;
+                    float sl, sr_s;
+                    ban_sample_clip_frame(clip, ph, 1u, &sl, &sr_s);
+                    bus_l[b][f] += sl * tr->gain;
+                    bus_r[b][f] += sr_s * tr->gain;
+                    ph += step;
+                }
+                tr->playhead_frames = ph;
+            } else {
+                float f0 = track_roots[tr->track_id % 8u];
+                float f1 = f0 * 1.5f;
+                float f2 = f0 * 2.0f;
+                double t = tr->phase;
+                for (uint64_t f = 0; f < chunk; ++f) {
+                    float lfo = 0.75f + 0.25f * sinf((float)(t * 2.5));
+                    float amp = 0.25f * lfo * tr->gain;
+                    float sl = (0.50f * sinf((float)(t * (double)f0 * 6.283185307))
+                              + 0.30f * sinf((float)(t * (double)f1 * 6.283185307))
+                              + 0.20f * sinf((float)(t * (double)f2 * 6.283185307))) * amp;
+                    float sr_s = (0.50f * sinf((float)(t * (double)(f0 * 1.002f) * 6.283185307))
+                                + 0.30f * sinf((float)(t * (double)(f1 * 0.998f) * 6.283185307))
+                                + 0.20f * sinf((float)(t * (double)f2 * 6.283185307))) * amp;
+                    bus_l[b][f] += sl;
+                    bus_r[b][f] += sr_s;
+                    t += (double)dt;
+                }
+                tr->phase = t;
+            }
+        }
+
+        /* Apply per-bus gain + DSP effect chain and sum to master stereo output */
         for (int b = 0; b < BAN_MAX_BUSES; ++b) {
             float bg = d->bus_gain[b] * d->master_gain;
             BanBusFx *fx = &d->bus_fx[b];
@@ -258,23 +409,84 @@ static uint64_t ban_mix_locked(BanDevice *d, uint32_t sr, float *out_stereo, uin
     return frames;
 }
 
+#if defined(__linux__) || defined(_WIN32)
+static void ban_float_to_s16(const float *src, int16_t *dst, uint32_t sample_count) {
+    for (uint32_t i = 0; i < sample_count; ++i) {
+        float x = src[i];
+        if (x > 1.0f) x = 1.0f;
+        if (x < -1.0f) x = -1.0f;
+        dst[i] = (int16_t)(x * 32767.0f);
+    }
+}
+#endif
+
 #ifdef __linux__
+
+static int ban_should_try_pulse(void) {
+    const char *pw_dir = getenv("PIPEWIRE_RUNTIME_DIR");
+    if (pw_dir && pw_dir[0] != '\0') return 1;
+    const char *pa_srv = getenv("PULSE_SERVER");
+    if (pa_srv && pa_srv[0] != '\0') return 1;
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && xdg[0] != '\0') {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/pipewire-0", xdg);
+        if (access(path, F_OK) == 0) return 1;
+        snprintf(path, sizeof(path), "%s/pulse/native", xdg);
+        if (access(path, F_OK) == 0) return 1;
+    }
+    return 0;
+}
+
+static int ban_load_pulse_api(BanPulseApi *api) {
+    memset(api, 0, sizeof(*api));
+    api->lib = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!api->lib) return 0;
+
+    void *s_new = dlsym(api->lib, "pa_simple_new");
+    void *s_write = dlsym(api->lib, "pa_simple_write");
+    void *s_free = dlsym(api->lib, "pa_simple_free");
+    if (!s_new || !s_write || !s_free) {
+        dlclose(api->lib);
+        memset(api, 0, sizeof(*api));
+        return 0;
+    }
+    memcpy(&api->simple_new, &s_new, sizeof(api->simple_new));
+    memcpy(&api->simple_write, &s_write, sizeof(api->simple_write));
+    memcpy(&api->simple_free, &s_free, sizeof(api->simple_free));
+    return 1;
+}
+
+static void *ban_pulse_thread(void *arg) {
+    BanDevice *d = (BanDevice *)arg;
+    float fbuf[BAN_PERIOD_FRAMES * 2u];
+    int16_t sbuf[BAN_PERIOD_FRAMES * 2u];
+    int err = 0;
+
+    while (d->running) {
+        ban_mutex_lock(&d->mu);
+        ban_mix_locked(d, d->sample_rate, fbuf, BAN_PERIOD_FRAMES);
+        ban_mutex_unlock(&d->mu);
+
+        ban_float_to_s16(fbuf, sbuf, BAN_PERIOD_FRAMES * 2u);
+        if (d->pa.simple_write(d->pa_stream, sbuf, sizeof(sbuf), &err) < 0) {
+            break;
+        }
+    }
+    return NULL;
+}
+
 static void *ban_alsa_thread(void *arg) {
     BanDevice *d = (BanDevice *)arg;
     float fbuf[BAN_PERIOD_FRAMES * 2u];
     int16_t sbuf[BAN_PERIOD_FRAMES * 2u];
 
     while (d->running) {
-        pthread_mutex_lock(&d->mu);
+        ban_mutex_lock(&d->mu);
         ban_mix_locked(d, d->sample_rate, fbuf, BAN_PERIOD_FRAMES);
-        pthread_mutex_unlock(&d->mu);
+        ban_mutex_unlock(&d->mu);
 
-        for (uint32_t i = 0; i < BAN_PERIOD_FRAMES * 2u; ++i) {
-            float x = fbuf[i];
-            if (x > 1.0f) x = 1.0f;
-            if (x < -1.0f) x = -1.0f;
-            sbuf[i] = (int16_t)(x * 32767.0f);
-        }
+        ban_float_to_s16(fbuf, sbuf, BAN_PERIOD_FRAMES * 2u);
         snd_pcm_sframes_t written = snd_pcm_writei(d->pcm, sbuf, BAN_PERIOD_FRAMES);
         if (written < 0) {
             snd_pcm_recover(d->pcm, (int)written, 1);
@@ -282,12 +494,56 @@ static void *ban_alsa_thread(void *arg) {
     }
     return NULL;
 }
+
+#elif defined(__APPLE__)
+
+static void ban_coreaudio_cb(void *userdata, AudioQueueRef aq, AudioQueueBufferRef buf) {
+    BanDevice *d = (BanDevice *)userdata;
+    if (!d || !d->running) return;
+    float *out = (float *)buf->mAudioData;
+    uint64_t frames = buf->mAudioDataBytesCapacity / (2u * sizeof(float));
+    ban_mutex_lock(&d->mu);
+    ban_mix_locked(d, d->sample_rate, out, frames);
+    ban_mutex_unlock(&d->mu);
+    for (uint64_t i = 0; i < frames * 2u; ++i) {
+        if (out[i] > 1.0f) out[i] = 1.0f;
+        if (out[i] < -1.0f) out[i] = -1.0f;
+    }
+    buf->mAudioDataByteSize = (UInt32)(frames * 2u * sizeof(float));
+    AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
+}
+
+#elif defined(_WIN32)
+
+static DWORD WINAPI ban_win32_thread(LPVOID arg) {
+    BanDevice *d = (BanDevice *)arg;
+    float fbuf[BAN_PERIOD_FRAMES * 2u];
+
+    while (d->running) {
+        int submitted = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (!(d->wave_hdrs[i].dwFlags & WHDR_INQUEUE)) {
+                ban_mutex_lock(&d->mu);
+                ban_mix_locked(d, d->sample_rate, fbuf, BAN_PERIOD_FRAMES);
+                ban_mutex_unlock(&d->mu);
+                ban_float_to_s16(fbuf, d->wave_bufs[i], BAN_PERIOD_FRAMES * 2u);
+                waveOutWrite(d->wave_out, &d->wave_hdrs[i], sizeof(WAVEHDR));
+                submitted = 1;
+            }
+        }
+        if (!submitted) {
+            WaitForSingleObject(d->wave_event, 20);
+        }
+    }
+    return 0;
+}
+
 #endif
 
 uint64_t ban_init(uint32_t open_hw) {
     BanDevice *d = (BanDevice *)calloc(1, sizeof(BanDevice));
     if (!d) return 0;
-    pthread_mutex_init(&d->mu, NULL);
+    ban_mutex_init(&d->mu);
     d->sample_rate = BAN_SAMPLE_RATE;
     d->next_voice = 1u;
     d->next_clip = 1u;
@@ -296,30 +552,142 @@ uint64_t ban_init(uint32_t open_hw) {
     d->bus_gain[1] = 0.7f;
     d->bus_gain[2] = 1.0f;
     d->bus_gain[3] = 1.0f;
+    d->backend_code = BAN_BACKEND_HEADLESS;
 
-#ifdef __linux__
     if (open_hw) {
-        snd_pcm_t *pcm = NULL;
-        if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) == 0) {
-            if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
-                                   2, BAN_SAMPLE_RATE, 1, 50000) == 0) {
-                d->pcm = pcm;
+#ifdef __linux__
+        /* Prefer PipeWire / PulseAudio via runtime-loaded libpulse-simple.so.0 */
+        if (ban_should_try_pulse() && ban_load_pulse_api(&d->pa)) {
+            ban_pa_sample_spec ss;
+            ss.format = 3; /* PA_SAMPLE_S16LE */
+            ss.rate = BAN_SAMPLE_RATE;
+            ss.channels = 2u;
+            ban_pa_buffer_attr attr;
+            attr.maxlength = (uint32_t)-1;
+            attr.tlength = BAN_PERIOD_FRAMES * 2u * (uint32_t)sizeof(int16_t) * 2u;
+            attr.prebuf = (uint32_t)-1;
+            attr.minreq = (uint32_t)-1;
+            attr.fragsize = (uint32_t)-1;
+            int err = 0;
+            d->pa_stream = d->pa.simple_new(
+                NULL, "Bloody", 1 /* PA_STREAM_PLAYBACK */, NULL, "Audio",
+                &ss, NULL, &attr, &err);
+            if (d->pa_stream) {
                 d->has_hw = 1;
+                d->backend_code = BAN_BACKEND_PIPEWIRE;
                 d->running = 1;
-                if (pthread_create(&d->thread, NULL, ban_alsa_thread, d) != 0) {
+                if (pthread_create(&d->thread, NULL, ban_pulse_thread, d) != 0) {
                     d->running = 0;
                     d->has_hw = 0;
-                    snd_pcm_close(pcm);
-                    d->pcm = NULL;
+                    d->backend_code = BAN_BACKEND_HEADLESS;
+                    d->pa.simple_free(d->pa_stream);
+                    d->pa_stream = NULL;
                 }
-            } else {
-                snd_pcm_close(pcm);
+            }
+            if (!d->has_hw && d->pa.lib) {
+                dlclose(d->pa.lib);
+                memset(&d->pa, 0, sizeof(d->pa));
             }
         }
-    }
-#else
-    (void)open_hw;
+
+        /* Fallback to ALSA if PipeWire/PulseAudio was unavailable */
+        if (!d->has_hw) {
+            snd_pcm_t *pcm = NULL;
+            if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) == 0) {
+                if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
+                                       2, BAN_SAMPLE_RATE, 1, 50000) == 0) {
+                    d->pcm = pcm;
+                    d->has_hw = 1;
+                    d->backend_code = BAN_BACKEND_ALSA;
+                    d->running = 1;
+                    if (pthread_create(&d->thread, NULL, ban_alsa_thread, d) != 0) {
+                        d->running = 0;
+                        d->has_hw = 0;
+                        d->backend_code = BAN_BACKEND_HEADLESS;
+                        snd_pcm_close(pcm);
+                        d->pcm = NULL;
+                    }
+                } else {
+                    snd_pcm_close(pcm);
+                }
+            }
+        }
+
+#elif defined(__APPLE__)
+        AudioStreamBasicDescription fmt;
+        memset(&fmt, 0, sizeof(fmt));
+        fmt.mSampleRate = (Float64)BAN_SAMPLE_RATE;
+        fmt.mFormatID = kAudioFormatLinearPCM;
+        fmt.mFormatFlags = kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked;
+        fmt.mFramesPerPacket = 1;
+        fmt.mChannelsPerFrame = 2;
+        fmt.mBitsPerChannel = 32;
+        fmt.mBytesPerFrame = 8;
+        fmt.mBytesPerPacket = 8;
+
+        if (AudioQueueNewOutput(&fmt, ban_coreaudio_cb, d, NULL, NULL, 0, &d->aq) == noErr && d->aq) {
+            d->running = 1;
+            UInt32 buf_bytes = BAN_PERIOD_FRAMES * 2u * (UInt32)sizeof(float);
+            int ok = 1;
+            for (int i = 0; i < 3; ++i) {
+                if (AudioQueueAllocateBuffer(d->aq, buf_bytes, &d->aq_bufs[i]) != noErr) {
+                    ok = 0;
+                    break;
+                }
+                memset(d->aq_bufs[i]->mAudioData, 0, buf_bytes);
+                d->aq_bufs[i]->mAudioDataByteSize = buf_bytes;
+                AudioQueueEnqueueBuffer(d->aq, d->aq_bufs[i], 0, NULL);
+            }
+            if (ok && AudioQueueStart(d->aq, NULL) == noErr) {
+                d->has_hw = 1;
+                d->backend_code = BAN_BACKEND_COREAUDIO;
+            } else {
+                d->running = 0;
+                AudioQueueDispose(d->aq, true);
+                d->aq = NULL;
+            }
+        }
+
+#elif defined(_WIN32)
+        WAVEFORMATEX wfx;
+        memset(&wfx, 0, sizeof(wfx));
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = 2;
+        wfx.nSamplesPerSec = BAN_SAMPLE_RATE;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = 4;
+        wfx.nAvgBytesPerSec = BAN_SAMPLE_RATE * 4;
+
+        d->wave_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (d->wave_event &&
+            waveOutOpen(&d->wave_out, WAVE_MAPPER, &wfx, (DWORD_PTR)d->wave_event, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR) {
+            for (int i = 0; i < 3; ++i) {
+                memset(&d->wave_hdrs[i], 0, sizeof(WAVEHDR));
+                d->wave_hdrs[i].lpData = (LPSTR)d->wave_bufs[i];
+                d->wave_hdrs[i].dwBufferLength = sizeof(d->wave_bufs[i]);
+                waveOutPrepareHeader(d->wave_out, &d->wave_hdrs[i], sizeof(WAVEHDR));
+            }
+            d->running = 1;
+            d->thread = CreateThread(NULL, 0, ban_win32_thread, d, 0, NULL);
+            if (d->thread) {
+                d->has_hw = 1;
+                d->backend_code = BAN_BACKEND_WASAPI;
+            } else {
+                d->running = 0;
+                for (int i = 0; i < 3; ++i) {
+                    waveOutUnprepareHeader(d->wave_out, &d->wave_hdrs[i], sizeof(WAVEHDR));
+                }
+                waveOutClose(d->wave_out);
+                d->wave_out = NULL;
+                CloseHandle(d->wave_event);
+                d->wave_event = NULL;
+            }
+        } else if (d->wave_event) {
+            CloseHandle(d->wave_event);
+            d->wave_event = NULL;
+        }
 #endif
+    }
     return (uint64_t)(uintptr_t)d;
 }
 
@@ -331,10 +699,47 @@ void ban_shutdown(uint64_t dev_h) {
         d->running = 0;
         pthread_join(d->thread, NULL);
     }
+    if (d->pa_stream) {
+        d->pa.simple_free(d->pa_stream);
+        d->pa_stream = NULL;
+    }
+    if (d->pa.lib) {
+        dlclose(d->pa.lib);
+        memset(&d->pa, 0, sizeof(d->pa));
+    }
     if (d->pcm) {
         snd_pcm_drop(d->pcm);
         snd_pcm_close(d->pcm);
         d->pcm = NULL;
+    }
+#elif defined(__APPLE__)
+    if (d->aq) {
+        d->running = 0;
+        AudioQueueStop(d->aq, true);
+        AudioQueueDispose(d->aq, true);
+        d->aq = NULL;
+    }
+#elif defined(_WIN32)
+    if (d->running) {
+        d->running = 0;
+        if (d->wave_event) SetEvent(d->wave_event);
+        if (d->thread) {
+            WaitForSingleObject(d->thread, 2000);
+            CloseHandle(d->thread);
+            d->thread = NULL;
+        }
+    }
+    if (d->wave_out) {
+        waveOutReset(d->wave_out);
+        for (int i = 0; i < 3; ++i) {
+            waveOutUnprepareHeader(d->wave_out, &d->wave_hdrs[i], sizeof(WAVEHDR));
+        }
+        waveOutClose(d->wave_out);
+        d->wave_out = NULL;
+    }
+    if (d->wave_event) {
+        CloseHandle(d->wave_event);
+        d->wave_event = NULL;
     }
 #endif
     for (int i = 0; i < BAN_MAX_CLIPS; ++i) {
@@ -347,7 +752,7 @@ void ban_shutdown(uint64_t dev_h) {
         d->bus_fx[b].delay_l = NULL;
         d->bus_fx[b].delay_r = NULL;
     }
-    pthread_mutex_destroy(&d->mu);
+    ban_mutex_destroy(&d->mu);
     free(d);
 }
 
@@ -356,10 +761,15 @@ uint32_t ban_has_hardware(uint64_t dev_h) {
     return d ? (uint32_t)d->has_hw : 0u;
 }
 
+uint32_t ban_backend_code(uint64_t dev_h) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    return d ? d->backend_code : BAN_BACKEND_HEADLESS;
+}
+
 uint32_t ban_play(uint64_t dev_h, uint32_t sound_id, float freq_hz, float gain, float pan, float duration_sec, uint32_t looping) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d) return 0u;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     uint32_t id = d->next_voice++;
     d->total_played += 1u;
     int slot = -1;
@@ -381,7 +791,7 @@ uint32_t ban_play(uint64_t dev_h, uint32_t sound_id, float freq_hz, float gain, 
     v->elapsed_sec = 0.0f;
     v->looping = looping;
     v->wave_kind = sound_id % 4u;
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
     return id;
 }
 
@@ -393,18 +803,18 @@ uint32_t ban_upload_clip(uint64_t dev_h, const float *samples, size_t sample_len
     size_t num_frames = sample_len / (size_t)channels;
     if (num_frames == 0) return 0u;
 
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     int slot = -1;
     for (int i = 0; i < BAN_MAX_CLIPS; ++i) {
         if (!d->clips[i].in_use) { slot = i; break; }
     }
     if (slot < 0) {
-        pthread_mutex_unlock(&d->mu);
+        ban_mutex_unlock(&d->mu);
         return 0u;
     }
     float *copy = (float *)malloc(sample_len * sizeof(float));
     if (!copy) {
-        pthread_mutex_unlock(&d->mu);
+        ban_mutex_unlock(&d->mu);
         return 0u;
     }
     memcpy(copy, samples, sample_len * sizeof(float));
@@ -415,16 +825,16 @@ uint32_t ban_upload_clip(uint64_t dev_h, const float *samples, size_t sample_len
     d->clips[slot].channels = channels;
     d->clips[slot].num_frames = num_frames;
     d->clips[slot].samples = copy;
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
     return cid;
 }
 
 uint32_t ban_play_clip(uint64_t dev_h, uint32_t clip_id, float gain, float pan, float pitch, uint32_t bus, uint32_t looping) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d) return 0u;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     if (!ban_find_clip(d, clip_id)) {
-        pthread_mutex_unlock(&d->mu);
+        ban_mutex_unlock(&d->mu);
         return 0u;
     }
     uint32_t id = d->next_voice++;
@@ -446,14 +856,36 @@ uint32_t ban_play_clip(uint64_t dev_h, uint32_t clip_id, float gain, float pan, 
     v->pitch = pitch > 0.05f ? pitch : 0.05f;
     v->playhead_frames = 0.0;
     v->looping = looping;
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
     return id;
+}
+
+void ban_set_track(uint64_t dev_h, uint32_t bus, uint32_t track_id, float gain) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || bus >= BAN_MAX_BUSES) return;
+    ban_mutex_lock(&d->mu);
+    BanTrack *tr = &d->tracks[bus];
+    if (track_id == 0u || gain <= 0.0f) {
+        memset(tr, 0, sizeof(*tr));
+    } else {
+        if (gain > 2.0f) gain = 2.0f;
+        if (tr->active && tr->track_id == track_id) {
+            tr->gain = gain;
+        } else {
+            tr->active = 1u;
+            tr->track_id = track_id;
+            tr->gain = gain;
+            tr->phase = 0.0;
+            tr->playhead_frames = 0.0;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
 }
 
 void ban_set_bus_effect(uint64_t dev_h, uint32_t bus, uint32_t kind, float p0, float p1, float p2) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d || bus >= BAN_MAX_BUSES) return;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     BanBusFx *fx = &d->bus_fx[bus];
     fx->kind = kind;
     fx->p0 = p0;
@@ -474,19 +906,19 @@ void ban_set_bus_effect(uint64_t dev_h, uint32_t bus, uint32_t kind, float p0, f
             memset(fx->delay_r, 0, BAN_DELAY_BUF_FRAMES * sizeof(float));
         }
     }
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
 }
 
 void ban_stop(uint64_t dev_h, uint32_t voice_id) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d) return;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     for (int i = 0; i < BAN_MAX_VOICES; ++i) {
         if (d->voices[i].active && d->voices[i].id == voice_id) {
             d->voices[i].active = 0u;
         }
     }
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
 }
 
 void ban_set_master_gain(uint64_t dev_h, float gain) {
@@ -494,9 +926,9 @@ void ban_set_master_gain(uint64_t dev_h, float gain) {
     if (!d) return;
     if (gain < 0.0f) gain = 0.0f;
     if (gain > 2.0f) gain = 2.0f;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     d->master_gain = gain;
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
 }
 
 void ban_set_bus_gain(uint64_t dev_h, uint32_t bus, float gain) {
@@ -504,37 +936,37 @@ void ban_set_bus_gain(uint64_t dev_h, uint32_t bus, float gain) {
     if (!d || bus >= BAN_MAX_BUSES) return;
     if (gain < 0.0f) gain = 0.0f;
     if (gain > 2.0f) gain = 2.0f;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     d->bus_gain[bus] = gain;
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
 }
 
 uint64_t ban_active_voices(uint64_t dev_h) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d) return 0u;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     uint64_t c = 0u;
     for (int i = 0; i < BAN_MAX_VOICES; ++i) {
         if (d->voices[i].active) c += 1u;
     }
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
     return c;
 }
 
 uint64_t ban_total_played(uint64_t dev_h) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d) return 0u;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     uint64_t t = d->total_played;
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
     return t;
 }
 
 uint64_t ban_mix_block(uint64_t dev_h, uint32_t sample_rate, float *out_stereo, size_t out_len) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d || !out_stereo || out_len < 2) return 0u;
-    pthread_mutex_lock(&d->mu);
+    ban_mutex_lock(&d->mu);
     uint64_t frames = ban_mix_locked(d, sample_rate, out_stereo, (uint64_t)(out_len / 2u));
-    pthread_mutex_unlock(&d->mu);
+    ban_mutex_unlock(&d->mu);
     return frames;
 }

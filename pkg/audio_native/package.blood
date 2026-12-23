@@ -8,12 +8,18 @@ Package {
 		linux: Link {
 			c_sources: ["csrc/audio_native_shim.c"]
 			c_flags: ["-std=c11", "-Wall", "-Wextra"]
-			libs: ["asound", "pthread", "m"]
+			libs: ["asound", "pthread", "m", "dl"]
 		}
 		macos: Link {
 			c_sources: ["csrc/audio_native_shim.c"]
 			c_flags: ["-std=c11", "-Wall", "-Wextra"]
 			libs: ["pthread", "m"]
+			frameworks: ["AudioToolbox", "CoreAudio", "CoreFoundation"]
+		}
+		windows: Link {
+			c_sources: ["csrc/audio_native_shim.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+			libs: ["winmm", "ole32"]
 		}
 	}
 }

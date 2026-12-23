@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -14,15 +15,20 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <xinput.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
 #endif
 
 /*
- * Native Linux evdev Gamepad driver for Bloody platform_native.
- * Supports up to 4 simultaneous controllers, periodic hot-plug scanning of
- * /dev/input/event0..event63, per-axis EVIOCGABS normalization, standard
- * Xbox / DualSense / Switch Pro button mapping, and FF_RUMBLE force feedback.
- * On non-Linux hosts, compiles cleanly as a safe stub with synthetic injection
- * support for deterministic unit tests.
+ * Cross-platform Gamepad driver for Bloody platform_native.
+ * - Linux: evdev hot-plug scanning of /dev/input/event0..event63, per-axis
+ *   EVIOCGABS normalization, standard button mapping, and FF_RUMBLE force feedback.
+ * - Windows: XInput (XInputGetState + XInputSetState rumble) for slots 0..3.
+ * - macOS: CoreFoundation/IOKit-safe stub path with synthetic injection support.
  */
 
 #define BPN_MAX_PADS 4
@@ -56,6 +62,7 @@ typedef struct BpnPadSlot {
     int connected;
     int has_rumble;
     int ff_id;
+    int synthetic;
     uint32_t buttons;
     float lx;
     float ly;
@@ -74,6 +81,9 @@ typedef struct BpnPadSlot {
 typedef struct BpnGamepadMgr {
     BpnPadSlot slots[BPN_MAX_PADS];
     uint32_t scan_countdown;
+#ifdef __APPLE__
+    CFRunLoopRef run_loop;
+#endif
 } BpnGamepadMgr;
 
 static float norm_stick(int32_t raw, const BpnAxisCal *cal) {
@@ -259,6 +269,57 @@ static void scan_evdev_devices(BpnGamepadMgr *m) {
 }
 #endif
 
+#ifdef _WIN32
+static float norm_xinput_axis(SHORT raw) {
+    float v = raw < 0 ? ((float)raw / 32768.0f) : ((float)raw / 32767.0f);
+    if (v < -1.0f) v = -1.0f;
+    if (v > 1.0f) v = 1.0f;
+    return v;
+}
+
+static void poll_xinput_slots(BpnGamepadMgr *m) {
+    for (DWORD i = 0; i < BPN_MAX_PADS; ++i) {
+        BpnPadSlot *s = &m->slots[i];
+        if (s->synthetic) continue;
+        XINPUT_STATE st;
+        memset(&st, 0, sizeof(st));
+        if (XInputGetState(i, &st) == ERROR_SUCCESS) {
+            WORD b = st.Gamepad.wButtons;
+            uint32_t mask = 0u;
+            if (b & XINPUT_GAMEPAD_A)              mask |= BPN_PAD_SOUTH;
+            if (b & XINPUT_GAMEPAD_B)              mask |= BPN_PAD_EAST;
+            if (b & XINPUT_GAMEPAD_X)              mask |= BPN_PAD_WEST;
+            if (b & XINPUT_GAMEPAD_Y)              mask |= BPN_PAD_NORTH;
+            if (b & XINPUT_GAMEPAD_LEFT_SHOULDER)  mask |= BPN_PAD_LB;
+            if (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) mask |= BPN_PAD_RB;
+            if (b & XINPUT_GAMEPAD_BACK)           mask |= BPN_PAD_SELECT;
+            if (b & XINPUT_GAMEPAD_START)          mask |= BPN_PAD_START;
+            if (b & XINPUT_GAMEPAD_LEFT_THUMB)     mask |= BPN_PAD_LSTICK;
+            if (b & XINPUT_GAMEPAD_RIGHT_THUMB)    mask |= BPN_PAD_RSTICK;
+            if (b & XINPUT_GAMEPAD_DPAD_UP)        mask |= BPN_PAD_DPAD_UP;
+            if (b & XINPUT_GAMEPAD_DPAD_DOWN)      mask |= BPN_PAD_DPAD_DOWN;
+            if (b & XINPUT_GAMEPAD_DPAD_LEFT)      mask |= BPN_PAD_DPAD_LEFT;
+            if (b & XINPUT_GAMEPAD_DPAD_RIGHT)     mask |= BPN_PAD_DPAD_RIGHT;
+            s->connected = 1;
+            s->has_rumble = 1;
+            s->buttons = mask;
+            s->lx = norm_xinput_axis(st.Gamepad.sThumbLX);
+            /* Match Linux evdev convention: stick up = -1.0 */
+            s->ly = -norm_xinput_axis(st.Gamepad.sThumbLY);
+            s->rx = norm_xinput_axis(st.Gamepad.sThumbRX);
+            s->ry = -norm_xinput_axis(st.Gamepad.sThumbRY);
+            s->lt = (float)st.Gamepad.bLeftTrigger / 255.0f;
+            s->rt = (float)st.Gamepad.bRightTrigger / 255.0f;
+        } else {
+            s->connected = 0;
+            s->has_rumble = 0;
+            s->buttons = 0u;
+            s->lx = s->ly = s->rx = s->ry = s->lt = s->rt = 0.0f;
+        }
+    }
+}
+#endif
+
 uint64_t bpn_pad_init(void) {
     BpnGamepadMgr *m = (BpnGamepadMgr *)calloc(1, sizeof(BpnGamepadMgr));
     if (!m) return 0;
@@ -270,6 +331,10 @@ uint64_t bpn_pad_init(void) {
 #ifdef __linux__
     scan_evdev_devices(m);
     m->scan_countdown = 60u;
+#elif defined(_WIN32)
+    poll_xinput_slots(m);
+#elif defined(__APPLE__)
+    m->run_loop = CFRunLoopGetCurrent();
 #endif
     return (uint64_t)(uintptr_t)m;
 }
@@ -281,6 +346,17 @@ void bpn_pad_shutdown(uint64_t mgr_h) {
     for (int i = 0; i < BPN_MAX_PADS; i++) {
         close_slot(&m->slots[i]);
     }
+#elif defined(_WIN32)
+    for (DWORD i = 0; i < BPN_MAX_PADS; ++i) {
+        if (m->slots[i].connected && !m->slots[i].synthetic) {
+            XINPUT_VIBRATION vib;
+            vib.wLeftMotorSpeed = 0;
+            vib.wRightMotorSpeed = 0;
+            (void)XInputSetState(i, &vib);
+        }
+    }
+#elif defined(__APPLE__)
+    m->run_loop = NULL;
 #endif
     free(m);
 }
@@ -315,6 +391,12 @@ void bpn_pad_poll(uint64_t mgr_h) {
                 apply_evdev_event(s, evs[k].type, evs[k].code, evs[k].value);
             }
         }
+    }
+#elif defined(_WIN32)
+    poll_xinput_slots(m);
+#elif defined(__APPLE__)
+    if (m->run_loop) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
     }
 #endif
 }
@@ -376,6 +458,18 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
     play.value = 1;
     if (write(s->fd, &play, sizeof(play)) < 0) return 0u;
     return 1u;
+#elif defined(_WIN32)
+    BpnPadSlot *s = &m->slots[slot];
+    if (!s->connected || s->synthetic) return 0u;
+    (void)duration_ms;
+    if (low_freq < 0.0f) low_freq = 0.0f;
+    if (low_freq > 1.0f) low_freq = 1.0f;
+    if (high_freq < 0.0f) high_freq = 0.0f;
+    if (high_freq > 1.0f) high_freq = 1.0f;
+    XINPUT_VIBRATION vib;
+    vib.wLeftMotorSpeed = (WORD)(low_freq * 65535.0f);
+    vib.wRightMotorSpeed = (WORD)(high_freq * 65535.0f);
+    return XInputSetState((DWORD)slot, &vib) == ERROR_SUCCESS ? 1u : 0u;
 #else
     (void)low_freq; (void)high_freq; (void)duration_ms;
     return 0u;
@@ -389,11 +483,13 @@ void bpn_pad_inject_evdev(uint64_t mgr_h, uint32_t slot, uint32_t connected, uin
     BpnPadSlot *s = &m->slots[slot];
     if (!connected) {
         s->connected = 0;
+        s->synthetic = 0;
         s->buttons = 0u;
         s->lx = s->ly = s->rx = s->ry = s->lt = s->rt = 0.0f;
         return;
     }
     s->connected = 1;
+    s->synthetic = 1;
     if (ev_type != 0u) {
         apply_evdev_event(s, (uint16_t)ev_type, (uint16_t)ev_code, ev_value);
     }

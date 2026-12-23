@@ -283,9 +283,10 @@ void bgn_shutdown(uint64_t dev_h) {
 
 /*
  * Attaches an OS native window surface to the wgpu instance and configures its swapchain.
- * kind: 1 = Xlib (handle_a = Display*, handle_b = Window),
- *       2 = Wayland (handle_a = wl_display*, handle_b = wl_surface*),
- *       3 = MetalLayer (handle_a = CAMetalLayer*, handle_b = 0).
+ * kind: 1 = Wayland (handle_a = wl_display*, handle_b = wl_surface*),
+ *       2 = Xlib (handle_a = Display*, handle_b = Window),
+ *       3 = MetalLayer (handle_a = CAMetalLayer*, handle_b = 0),
+ *       4 = WindowsHWND (handle_a = HINSTANCE, handle_b = HWND).
  */
 uint32_t bgn_attach_surface(uint64_t dev_h, uint32_t kind, uint64_t handle_a, uint64_t handle_b, uint32_t width, uint32_t height) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
@@ -298,21 +299,26 @@ uint32_t bgn_attach_surface(uint64_t dev_h, uint32_t kind, uint64_t handle_a, ui
     }
 
     WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
-    WGPUSurfaceSourceXlibWindow xlib_src = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
     WGPUSurfaceSourceWaylandSurface wl_src = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+    WGPUSurfaceSourceXlibWindow xlib_src = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
     WGPUSurfaceSourceMetalLayer mtl_src = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
+    WGPUSurfaceSourceWindowsHWND hwnd_src = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
 
     if (kind == 1 && handle_a && handle_b) {
-        xlib_src.display = (void *)(uintptr_t)handle_a;
-        xlib_src.window = (uint64_t)handle_b;
-        sdesc.nextInChain = &xlib_src.chain;
-    } else if (kind == 2 && handle_a && handle_b) {
         wl_src.display = (void *)(uintptr_t)handle_a;
         wl_src.surface = (void *)(uintptr_t)handle_b;
         sdesc.nextInChain = &wl_src.chain;
+    } else if (kind == 2 && handle_a && handle_b) {
+        xlib_src.display = (void *)(uintptr_t)handle_a;
+        xlib_src.window = (uint64_t)handle_b;
+        sdesc.nextInChain = &xlib_src.chain;
     } else if (kind == 3 && handle_a) {
         mtl_src.layer = (void *)(uintptr_t)handle_a;
         sdesc.nextInChain = &mtl_src.chain;
+    } else if (kind == 4 && handle_a && handle_b) {
+        hwnd_src.hinstance = (void *)(uintptr_t)handle_a;
+        hwnd_src.hwnd = (void *)(uintptr_t)handle_b;
+        sdesc.nextInChain = &hwnd_src.chain;
     } else {
         return 0;
     }

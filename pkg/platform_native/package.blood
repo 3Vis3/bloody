@@ -16,6 +16,12 @@ Package {
 			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c", "csrc/gamepad_native.c"]
 			c_flags: ["-std=c11", "-Wall", "-Wextra"]
 			libs: ["png"]
+			frameworks: ["Cocoa", "QuartzCore", "Foundation", "CoreGraphics", "CoreFoundation"]
+		}
+		windows: Link {
+			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c", "csrc/gamepad_native.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+			libs: ["user32", "gdi32", "xinput"]
 		}
 	}
 }

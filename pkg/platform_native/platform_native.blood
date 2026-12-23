@@ -4,6 +4,9 @@ pub extern service WindowShim {
 	fn open(title: [u8], width: u32, height: u32) -> u64 = "bpn_window_open"
 	fn close(win: u64) = "bpn_window_close"
 	fn poll(win: u64) -> u32 = "bpn_window_poll"
+	fn backend_kind(win: u64) -> u32 = "bpn_window_backend_kind"
+	fn handle_a(win: u64) -> u64 = "bpn_window_handle_a"
+	fn handle_b(win: u64) -> u64 = "bpn_window_handle_b"
 	fn x11_display(win: u64) -> u64 = "bpn_window_x11_display"
 	fn x11_window(win: u64) -> u64 = "bpn_window_x11_window"
 	fn width(win: u64) -> u32 = "bpn_window_width"
@@ -30,6 +33,7 @@ pub enum platform_native.RawWindowHandle {
 	Wayland { display: u64, surface: u64, width: u32, height: u32 }
 	X11 { display: u64, window: u64, width: u32, height: u32 }
 	Metal { layer: u64, width: u32, height: u32 }
+	Win32 { hinstance: u64, hwnd: u64, width: u32, height: u32 }
 }
 
 @derive(std.Eq, std.Show)
@@ -51,29 +55,38 @@ pub fn platform_native.open_headless(width: u32, height: u32) -> platform_native
 	platform_native.RawWindowHandle.Headless { width: width, height: height }
 }
 
-/// Opens a live X11 window on Linux when `cfg.headless` is false and a display server is available;
-/// falls back cleanly to `RawWindowHandle.Headless` on headless hosts.
-pub fn platform_native.open_window(cfg: platform_native.WindowConfig) -> platform_native.NativeWindow needs { platform_native.WindowShim } {
-	if cfg.headless {
+/// Opens a native OS window (Wayland/X11 on Linux, Cocoa/Metal on macOS, Win32 on Windows)
+/// when `config.headless` is false and a display server is available; falls back cleanly to
+/// `RawWindowHandle.Headless` on headless hosts.
+pub fn platform_native.open_window(config: platform_native.WindowConfig) -> platform_native.NativeWindow needs { platform_native.WindowShim } {
+	if config.headless {
 		return platform_native.NativeWindow {
 			raw: 0u64,
-			handle: platform_native.RawWindowHandle.Headless { width: cfg.width, height: cfg.height },
+			handle: platform_native.RawWindowHandle.Headless { width: config.width, height: config.height },
 		}
 	}
-	let raw = platform_native.WindowShim.open(cfg.title, cfg.width, cfg.height)
+	let raw = platform_native.WindowShim.open(config.title, config.width, config.height)
 	if raw == 0u64 {
 		return platform_native.NativeWindow {
 			raw: 0u64,
-			handle: platform_native.RawWindowHandle.Headless { width: cfg.width, height: cfg.height },
+			handle: platform_native.RawWindowHandle.Headless { width: config.width, height: config.height },
 		}
 	}
-	let dpy = platform_native.WindowShim.x11_display(raw)
-	let wid = platform_native.WindowShim.x11_window(raw)
+	let kind = platform_native.WindowShim.backend_kind(raw)
+	let ha = platform_native.WindowShim.handle_a(raw)
+	let hb = platform_native.WindowShim.handle_b(raw)
 	let w = platform_native.WindowShim.width(raw)
 	let h = platform_native.WindowShim.height(raw)
+	let handle = match kind {
+		1u32 => platform_native.RawWindowHandle.Wayland { display: ha, surface: hb, width: w, height: h },
+		2u32 => platform_native.RawWindowHandle.X11 { display: ha, window: hb, width: w, height: h },
+		3u32 => platform_native.RawWindowHandle.Metal { layer: ha, width: w, height: h },
+		4u32 => platform_native.RawWindowHandle.Win32 { hinstance: ha, hwnd: hb, width: w, height: h },
+		_ => platform_native.RawWindowHandle.Headless { width: w, height: h },
+	}
 	platform_native.NativeWindow {
 		raw: raw,
-		handle: platform_native.RawWindowHandle.X11 { display: dpy, window: wid, width: w, height: h },
+		handle: handle,
 	}
 }
 
@@ -83,9 +96,8 @@ pub fn platform_native.close_window(win: platform_native.NativeWindow) needs { p
 	}
 }
 
-/// Grabs or releases the OS pointer for mouse-look. While grabbed on X11 the cursor
-/// is hidden, confined to the window, and warped back to center each motion event so
-/// `poll_input` reports relative `mouse_dx`/`mouse_dy` deltas instead of absolute positions.
+/// Grabs or releases the OS pointer for mouse-look. While grabbed the cursor is hidden
+/// and confined so `poll_input` reports relative `mouse_dx`/`mouse_dy` deltas.
 pub fn platform_native.set_cursor_grab(win: platform_native.NativeWindow, grabbed: bool) needs { platform_native.WindowShim } {
 	if win.raw != 0u64 {
 		platform_native.WindowShim.set_cursor_grab(win.raw, if grabbed { 1u32 } else { 0u32 })
@@ -207,8 +219,14 @@ pub fn platform_native.load_image_file(path: str) -> Option<assets.TextureData> 
 test "platform_native live window open/fallback, poll, and fs asset source" {
 	let h = platform_native.open_headless(640u32, 480u32)
 	assert(h == platform_native.RawWindowHandle.Headless { width: 640u32, height: 480u32 })
+	let w32 = platform_native.RawWindowHandle.Win32 { hinstance: 1u64, hwnd: 2u64, width: 800u32, height: 600u32 }
+	assert(w32 == platform_native.RawWindowHandle.Win32 { hinstance: 1u64, hwnd: 2u64, width: 800u32, height: 600u32 })
 
 	provide { platform_native.WindowShim } {
+		assert(platform_native.WindowShim.backend_kind(0u64) == 0u32)
+		assert(platform_native.WindowShim.handle_a(0u64) == 0u64)
+		assert(platform_native.WindowShim.handle_b(0u64) == 0u64)
+
 		let win = platform_native.open_window(platform_native.WindowConfig { title: "Bloody Test", width: 320u32, height: 240u32, headless: false })
 		let polled = platform_native.poll_input(win, 1u64)
 		assert(!polled.should_close)

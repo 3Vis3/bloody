@@ -4,9 +4,11 @@ pub extern service AudioShim {
 	fn init(open_hw: u32) -> u64 = "ban_init"
 	fn shutdown(dev: u64) = "ban_shutdown"
 	fn has_hardware(dev: u64) -> u32 = "ban_has_hardware"
+	fn backend_code(dev: u64) -> u32 = "ban_backend_code"
 	fn play(dev: u64, sound_id: u32, freq_hz: f32, gain: f32, pan: f32, duration_sec: f32, looping: u32) -> u32 = "ban_play"
 	fn upload_clip(dev: u64, samples: [f32], sample_rate: u32, channels: u32) -> u32 = "ban_upload_clip"
 	fn play_clip(dev: u64, clip_id: u32, gain: f32, pan: f32, pitch: f32, bus: u32, looping: u32) -> u32 = "ban_play_clip"
+	fn set_track(dev: u64, bus: u32, track_id: u32, gain: f32) = "ban_set_track"
 	fn set_bus_effect(dev: u64, bus: u32, kind: u32, p0: f32, p1: f32, p2: f32) = "ban_set_bus_effect"
 	fn stop(dev: u64, voice_id: u32) = "ban_stop"
 	fn set_master_gain(dev: u64, gain: f32) = "ban_set_master_gain"
@@ -33,6 +35,16 @@ pub fn audio_native.has_hardware_output(dev: u64) -> bool needs { audio_native.A
 	audio_native.AudioShim.has_hardware(dev) != 0u32
 }
 
+pub fn audio_native.backend_name(dev: u64) -> str needs { audio_native.AudioShim } {
+	match audio_native.AudioShim.backend_code(dev) {
+		1u32 => "pipewire/pulse",
+		2u32 => "alsa",
+		3u32 => "coreaudio",
+		4u32 => "wasapi",
+		_ => "headless",
+	}
+}
+
 pub fn audio_native.set_bus_gain(dev: u64, bus: u32, gain: f32) needs { audio_native.AudioShim } {
 	audio_native.AudioShim.set_bus_gain(dev, bus, gain)
 }
@@ -41,7 +53,7 @@ pub fn audio_native.total_played(dev: u64) -> u64 needs { audio_native.AudioShim
 	audio_native.AudioShim.total_played(dev)
 }
 
-/// Real-time native audio mixer layer (ALSA PCM thread on Linux with automatic headless fallback).
+/// Real-time native audio mixer layer (PipeWire/PulseAudio, ALSA, CoreAudio, WASAPI, or headless fallback).
 pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim } {
 	fn play(desc: audio_api.PlayDesc) -> audio_api.VoiceId {
 		let id = audio_native.AudioShim.play(
@@ -64,7 +76,9 @@ pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim
 	fn set_bus_gain(bus: u32, gain: f32) {
 		audio_native.AudioShim.set_bus_gain(dev, bus, gain)
 	}
-	fn set_track(_bus: u32, _track_id: u32, _gain: f32) {}
+	fn set_track(bus: u32, track_id: u32, gain: f32) {
+		audio_native.AudioShim.set_track(dev, bus, track_id, gain)
+	}
 	fn active_voices() -> u64 {
 		audio_native.AudioShim.active_voices(dev)
 	}
@@ -100,11 +114,12 @@ pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim
 	}
 }
 
-test "audio_native ALSA polyphonic mixer synthesizes stereo PCM and manages bus gains" {
+test "audio_native polyphonic mixer synthesizes stereo PCM and manages bus gains" {
 	provide { audio_native.AudioShim } {
 		let dev = audio_native.device_init(false)
 		assert(dev != 0u64)
 		defer audio_native.device_shutdown(dev)
+		assert(audio_native.backend_name(dev) == "headless")
 
 		audio_native.set_bus_gain(dev, audio_native.BUS_SFX, 0.9f32)
 		audio_native.set_bus_gain(dev, audio_native.BUS_MUSIC, 0.6f32)
@@ -209,5 +224,89 @@ test "audio_native mixes uploaded PCM clips with pitch, pan, and low-pass DSP" {
 			}
 		}
 		assert(lp_l > 0.1f32 && lp_l < dry_l * 0.25f32)
+	}
+}
+
+test "audio_native set_track streams uploaded PCM clip continuously and respects bus gain" {
+	let clip: Vec<f32> = Vec.with_capacity<f32>(128u64)
+	for _ in 0..128u32 {
+		clip.push(0.5f32)
+	}
+
+	provide { audio_native.AudioShim } {
+		let dev = audio_native.device_init(false)
+		assert(dev != 0u64)
+		defer audio_native.device_shutdown(dev)
+
+		provide { audio_native.Audio.Native(dev) } {
+			let clip_id = audio_api.Audio.upload_clip(clip.view_of(), 48000u32, 1u16)
+			assert(clip_id > 0u32)
+
+			audio_api.Audio.set_bus_gain(audio_native.BUS_MUSIC, 1.0f32)
+			audio_api.Audio.set_track(audio_native.BUS_MUSIC, clip_id, 0.8f32)
+
+			let pcm: Vec<f32> = Vec.with_capacity<f32>(512u64)
+			for _ in 0..512u64 { pcm.push(0.0f32) }
+
+			// First block loops the 128-frame clip twice across 256 frames (expected sample = 0.5 * 0.8 * 1.0 = 0.4)
+			let frames1 = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			assert(frames1 == 256u64)
+			let energy_full = 0.0f32
+			for i in 0..pcm.len() {
+				energy_full = energy_full + std.f32.abs(pcm[i])
+			}
+			assert(energy_full > 200.0f32 && energy_full < 210.0f32)
+
+			// Halving BUS_MUSIC gain halves the streamed track output energy
+			audio_api.Audio.set_bus_gain(audio_native.BUS_MUSIC, 0.5f32)
+			let frames2 = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			assert(frames2 == 256u64)
+			let energy_half = 0.0f32
+			for i in 0..pcm.len() {
+				energy_half = energy_half + std.f32.abs(pcm[i])
+			}
+			assert(energy_half > 100.0f32 && energy_half < 105.0f32)
+
+			// Stopping the track silences output cleanly
+			audio_api.Audio.set_track(audio_native.BUS_MUSIC, 0u32, 0.0f32)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+			for i in 0..pcm.len() {
+				assert(pcm[i] == 0.0f32)
+			}
+		}
+	}
+}
+
+test "audio_native set_track synthesizes procedural track when no clip matches and silences cleanly" {
+	provide { audio_native.AudioShim } {
+		let dev = audio_native.device_init(false)
+		assert(dev != 0u64)
+		defer audio_native.device_shutdown(dev)
+
+		provide { audio_native.Audio.Native(dev) } {
+			audio_api.Audio.set_bus_gain(audio_native.BUS_MUSIC, 1.0f32)
+			audio_api.Audio.set_track(audio_native.BUS_MUSIC, 99u32, 0.5f32)
+
+			let pcm: Vec<f32> = Vec.with_capacity<f32>(1024u64)
+			for _ in 0..1024u64 { pcm.push(0.0f32) }
+			let frames = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 1024u64))
+			assert(frames == 512u64)
+
+			let energy_l = 0.0f32
+			let energy_r = 0.0f32
+			for f in 0..512u64 {
+				energy_l = energy_l + std.f32.abs(pcm[f * 2u64])
+				energy_r = energy_r + std.f32.abs(pcm[f * 2u64 + 1u64])
+			}
+			assert(energy_l > 5.0f32)
+			assert(energy_r > 5.0f32)
+
+			// Clearing track silences PCM output to exact 0.0f32
+			audio_api.Audio.set_track(audio_native.BUS_MUSIC, 0u32, 0.0f32)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 1024u64))
+			for i in 0..pcm.len() {
+				assert(pcm[i] == 0.0f32)
+			}
+		}
 	}
 }
