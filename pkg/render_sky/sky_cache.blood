@@ -1,4 +1,4 @@
-namespace render;
+namespace render_sky;
 
 // ---------------------------------------------------------------------------
 // Persistent Linear SkyGpuCache: zero per-frame shader compiles, pipeline
@@ -6,7 +6,7 @@ namespace render;
 // warmup. All GPU resources live in the cache and are reused across frames.
 // ---------------------------------------------------------------------------
 
-pub linear struct render.SkyGpuCache {
+pub linear struct render_sky.SkyGpuCache {
 	pub shader_sky: gpu_api.Shader
 	pub shader_3d: gpu_api.Shader
 	pub shader_hud: gpu_api.Shader
@@ -61,13 +61,13 @@ priv fn sky_vertex_layout_2d() -> gpu_api.VertexLayoutDesc {
 	}
 }
 
-pub fn render.SkyGpuCache.init() -> render.SkyGpuCache needs { gpu_api.Gpu } fails { gpu_api.Error } {
+pub fn render_sky.SkyGpuCache.init() -> render_sky.SkyGpuCache needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let caps = gpu_api.Gpu.capabilities()
 	let sc_fmt = caps.swapchain_format
 
-	let shader_sky = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SKY_DOME_WGSL)?
+	let shader_sky = gpu_api.Gpu.compile_shader(.Wgsl, render_sky.SHADER_SKY_DOME_WGSL)?
 	errdefer gpu_api.Gpu.destroy_shader(move shader_sky)
-	let shader_3d = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_COLOR_3D_WGSL)?
+	let shader_3d = gpu_api.Gpu.compile_shader(.Wgsl, render_sky.SHADER_COLOR_3D_WGSL)?
 	errdefer gpu_api.Gpu.destroy_shader(move shader_3d)
 	let shader_hud = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
 	errdefer gpu_api.Gpu.destroy_shader(move shader_hud)
@@ -178,7 +178,7 @@ pub fn render.SkyGpuCache.init() -> render.SkyGpuCache needs { gpu_api.Gpu } fai
 	let bg_3d = gpu_api.Gpu.build_bind_group(move bgb_3d)
 	errdefer gpu_api.Gpu.destroy_bind_group(move bg_3d)
 
-	render.SkyGpuCache {
+	render_sky.SkyGpuCache {
 		shader_sky: move shader_sky,
 		shader_3d: move shader_3d,
 		shader_hud: move shader_hud,
@@ -210,8 +210,8 @@ pub fn render.SkyGpuCache.init() -> render.SkyGpuCache needs { gpu_api.Gpu } fai
 	}
 }
 
-pub fn render.SkyGpuCache.destroy(move cache: render.SkyGpuCache) needs { gpu_api.Gpu } {
-	let render.SkyGpuCache {
+pub fn render_sky.SkyGpuCache.destroy(move cache: render_sky.SkyGpuCache) needs { gpu_api.Gpu } {
+	let render_sky.SkyGpuCache {
 		shader_sky,
 		shader_3d,
 		shader_hud,
@@ -264,7 +264,7 @@ pub fn render.SkyGpuCache.destroy(move cache: render.SkyGpuCache) needs { gpu_ap
 // Cache maintenance helpers (use std.mem.replace for linear field swaps)
 // ---------------------------------------------------------------------------
 
-priv fn sky_cache_ensure_depth(mut cache: render.SkyGpuCache, width: u32, height: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+priv fn sky_cache_ensure_depth(mut cache: render_sky.SkyGpuCache, width: u32, height: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	if cache.depth_holder.len() > 0u64 && cache.depth_w >= width && cache.depth_h >= height {
 		return ()
 	}
@@ -280,7 +280,7 @@ priv fn sky_cache_ensure_depth(mut cache: render.SkyGpuCache, width: u32, height
 	cache.depth_h = height
 }
 
-priv fn sky_cache_ensure_vbuf_3d(mut cache: render.SkyGpuCache, needed: u64) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+priv fn sky_cache_ensure_vbuf_3d(mut cache: render_sky.SkyGpuCache, needed: u64) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	if cache.vbuf_3d_holder.len() > 0u64 && cache.vbuf_3d_cap >= needed {
 		return ()
 	}
@@ -295,7 +295,7 @@ priv fn sky_cache_ensure_vbuf_3d(mut cache: render.SkyGpuCache, needed: u64) -> 
 	cache.vbuf_3d_cap = cap
 }
 
-priv fn sky_cache_ensure_vbuf_2d(mut cache: render.SkyGpuCache, needed: u64) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+priv fn sky_cache_ensure_vbuf_2d(mut cache: render_sky.SkyGpuCache, needed: u64) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	if cache.vbuf_2d_holder.len() > 0u64 && cache.vbuf_2d_cap >= needed {
 		return ()
 	}
@@ -310,7 +310,7 @@ priv fn sky_cache_ensure_vbuf_2d(mut cache: render.SkyGpuCache, needed: u64) -> 
 	cache.vbuf_2d_cap = cap
 }
 
-priv fn sky_cache_hud_slot(mut cache: render.SkyGpuCache, rw: render.RenderWorld, tid: u32) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+priv fn sky_cache_hud_slot(mut cache: render_sky.SkyGpuCache, rw: render.RenderWorld, tid: u32) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	for i in 0..cache.hud_tex_ids.len() {
 		if cache.hud_tex_ids[i] == tid {
 			return i
@@ -338,8 +338,8 @@ priv fn sky_cache_hud_slot(mut cache: render.SkyGpuCache, rw: render.RenderWorld
 // ---------------------------------------------------------------------------
 
 priv fn sky_encode_scene_cached(
-	mut cache: render.SkyGpuCache,
-	scene: render.SkyScene,
+	mut cache: render_sky.SkyGpuCache,
+	scene: render_sky.SkyScene,
 	color_target: gpu_api.TargetRef,
 	is_surface: bool,
 	width: u32,
@@ -348,11 +348,11 @@ priv fn sky_encode_scene_cached(
 	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
 
 	// Pack all CPU-side data first
-	let u_sky_bytes = render.sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
-	let u_3d_bytes = render.sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
-	let op_bytes = render.sky_pack_verts(scene.opaque.verts)
-	let tr_bytes = render.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
-	let ad_bytes = render.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
+	let u_sky_bytes = render_sky.sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
+	let u_3d_bytes = render_sky.sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
+	let op_bytes = render_sky.sky_pack_verts(scene.opaque.verts)
+	let tr_bytes = render_sky.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
+	let ad_bytes = render_sky.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
 	let op_vcount = scene.opaque.verts.len().to_u32()
 	let tr_vcount = (scene.translucent.verts.len() / 3u64 * 3u64).to_u32()
 	let ad_vcount = (scene.additive.verts.len() / 3u64 * 3u64).to_u32()
@@ -360,11 +360,11 @@ priv fn sky_encode_scene_cached(
 	let (vbytes_2d, _) = render.build_2d_vertex_bytes(scene.hud.quads_2d)
 
 	// Ensure persistent resources have capacity
-	render.sky_cache_ensure_depth(mut cache, width, height)?
+	render_sky.sky_cache_ensure_depth(mut cache, width, height)?
 	let vb3d_needed = if total_3d_bytes > 0u64 { total_3d_bytes } else { 48u64 }
-	render.sky_cache_ensure_vbuf_3d(mut cache, vb3d_needed)?
+	render_sky.sky_cache_ensure_vbuf_3d(mut cache, vb3d_needed)?
 	let vb2d_needed = if vbytes_2d.len() > 0u64 { vbytes_2d.len() } else { 40u64 }
-	render.sky_cache_ensure_vbuf_2d(mut cache, vb2d_needed)?
+	render_sky.sky_cache_ensure_vbuf_2d(mut cache, vb2d_needed)?
 
 	// Build HUD run list and ensure textures are cached
 	let run_tex_slot: Vec<u64> = []
@@ -375,7 +375,7 @@ priv fn sky_encode_scene_cached(
 	for i in 0..scene.hud.quads_2d.len() {
 		let q = scene.hud.quads_2d[i]
 		let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
-		let slot = render.sky_cache_hud_slot(mut cache, scene.hud, tid)?
+		let slot = render_sky.sky_cache_hud_slot(mut cache, scene.hud, tid)?
 		let n_runs = run_tex_slot.len()
 		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive {
 			run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
@@ -514,9 +514,9 @@ priv fn sky_encode_scene_cached(
 }
 
 /// Renders a complete SkyScene offscreen to RGBA8 using persistent cached GPU resources.
-pub fn render.render_sky_scene_offscreen_cached(
-	mut cache: render.SkyGpuCache,
-	scene: render.SkyScene,
+pub fn render_sky.render_sky_scene_offscreen_cached(
+	mut cache: render_sky.SkyGpuCache,
+	scene: render_sky.SkyScene,
 	width: u32,
 	height: u32,
 ) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
@@ -534,7 +534,7 @@ pub fn render.render_sky_scene_offscreen_cached(
 	})?
 	defer gpu_api.Gpu.destroy_buffer(move readback)
 
-	render.sky_encode_scene_cached(mut cache, scene, color_tex.target(), false, width, height)?
+	render_sky.sky_encode_scene_cached(mut cache, scene, color_tex.target(), false, width, height)?
 
 	let enc = gpu_api.Gpu.begin_encoder()
 	gpu_api.Gpu.copy_tex_to_buf(mut enc, color_tex, readback, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
@@ -551,21 +551,21 @@ pub fn render.render_sky_scene_offscreen_cached(
 }
 
 /// Renders a complete SkyScene directly onto the live OS window swapchain using persistent cached resources.
-pub fn render.render_sky_scene_to_surface_cached(
-	mut cache: render.SkyGpuCache,
-	scene: render.SkyScene,
+pub fn render_sky.render_sky_scene_to_surface_cached(
+	mut cache: render_sky.SkyGpuCache,
+	scene: render_sky.SkyScene,
 	width: u32,
 	height: u32,
 ) needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let sc = gpu_api.Gpu.acquire_swapchain_texture()?
 	defer gpu_api.Gpu.present_swapchain_texture(move sc)
-	render.sky_encode_scene_cached(mut cache, scene, sc.target(), true, width, height)?
+	render_sky.sky_encode_scene_cached(mut cache, scene, sc.target(), true, width, height)?
 }
 
 /// Renders a grid of independent SkyScene panels into a single RGBA8 contact sheet using the persistent cache.
-pub fn render.render_sky_grid_offscreen_cached(
-	mut cache: render.SkyGpuCache,
-	scenes: Vec<render.SkyScene>,
+pub fn render_sky.render_sky_grid_offscreen_cached(
+	mut cache: render_sky.SkyGpuCache,
+	scenes: Vec<render_sky.SkyScene>,
 	cols: u32,
 	rows: u32,
 	width: u32,
@@ -586,7 +586,7 @@ pub fn render.render_sky_grid_offscreen_cached(
 		let col = (idx.to_u32()) % c
 		let row = (idx.to_u32()) / c
 		if row >= r { break }
-		let panel = render.render_sky_scene_offscreen_cached(mut cache, scenes[idx], cell_w, cell_h)?
+		let panel = render_sky.render_sky_scene_offscreen_cached(mut cache, scenes[idx], cell_w, cell_h)?
 		let ox = gap + col * (cell_w + gap)
 		let oy = gap + row * (cell_h + gap)
 		for py in 0..cell_h {

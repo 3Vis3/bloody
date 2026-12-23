@@ -1,4 +1,4 @@
-namespace render;
+namespace render_sky;
 
 // ---------------------------------------------------------------------------
 // Tests for Persistent SkyGpuCache and SKY3 Wasm Pull-ABI Encoder
@@ -9,11 +9,11 @@ test "SkyGpuCache init, 5 cached offscreen frames on Gpu.Sim, destroy cleanly" {
 	defer gpu_api.sim_state_drop(gbox)
 
 	provide { gpu_api.Gpu.Sim(gbox) } {
-		let cache = render.SkyGpuCache.init()?
-		defer render.SkyGpuCache.destroy(move cache)
+		let cache = render_sky.SkyGpuCache.init()?
+		defer render_sky.SkyGpuCache.destroy(move cache)
 
 		// Build a scene with opaque, translucent, additive, and HUD content
-		let scene = render.SkyScene.new()
+		let scene = render_sky.SkyScene.new()
 		scene.camera = render.Camera3D {
 			origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
 			eye: spatial.Vec3.new(0.0f32, 3.0f32, 6.0f32),
@@ -53,7 +53,7 @@ test "SkyGpuCache init, 5 cached offscreen frames on Gpu.Sim, destroy cleanly" {
 		// Render 5 frames, reusing the same cache
 		for frame in 0..5u64 {
 			scene.sky.clock = frame.to_f32() * 0.16f32
-			let rgba = render.render_sky_scene_offscreen_cached(mut cache, scene, 64u32, 36u32)?
+			let rgba = render_sky.render_sky_scene_offscreen_cached(mut cache, scene, 64u32, 36u32)?
 			assert(rgba.len() == 64u64 * 36u64 * 4u64)
 		}
 
@@ -68,7 +68,7 @@ test "SkyGpuCache init, 5 cached offscreen frames on Gpu.Sim, destroy cleanly" {
 
 test "SKY3 wasm encoder: header, counts, byte length, and buffer reuse" {
 	// Build a scene with known geometry counts
-	let scene = render.SkyScene.new()
+	let scene = render_sky.SkyScene.new()
 	let red = render.Color.rgb(0.9f32, 0.3f32, 0.2f32)
 	let cyan = render.Color.rgb(0.2f32, 0.8f32, 0.9f32)
 	let gold = render.Color.rgb(1.0f32, 0.8f32, 0.3f32)
@@ -114,7 +114,7 @@ test "SKY3 wasm encoder: header, counts, byte length, and buffer reuse" {
 
 	// Encode frame 1
 	let buf: Vec<u8> = []
-	let stats1 = render.encode_sky_scene_wasm_stats(scene, 320u32, 240u32, mut buf)
+	let stats1 = render_sky.encode_sky_scene_wasm_stats(scene, 320u32, 240u32, mut buf)
 
 	// Verify magic and version
 	assert(std.bytes.load_u32_le(buf.view_of(), 0u64) == 0x33594B53u32)
@@ -163,19 +163,19 @@ test "SKY3 wasm encoder: header, counts, byte length, and buffer reuse" {
 
 	// Encode frame 2 into the same buffer (reuse)
 	scene.sky.clock = 1.0f32
-	let stats2 = render.encode_sky_scene_wasm_stats(scene, 320u32, 240u32, mut buf)
+	let stats2 = render_sky.encode_sky_scene_wasm_stats(scene, 320u32, 240u32, mut buf)
 	assert(buf.len() == expected_total)
 	assert(stats2.total_bytes == expected_total.to_u32())
 	assert(std.bytes.load_u32_le(buf.view_of(), 0u64) == 0x33594B53u32)
 
 	// Also verify encode_sky_scene_wasm produces identical output
-	let fresh = render.encode_sky_scene_wasm(scene, 320u32, 240u32)
+	let fresh = render_sky.encode_sky_scene_wasm(scene, 320u32, 240u32)
 	assert(fresh.len() == expected_total)
 	assert(std.bytes.load_u32_le(fresh.view_of(), 0u64) == 0x33594B53u32)
 }
 
 test "default_font_atlas_rgba8 returns valid texture data" {
-	let tex = render.default_font_atlas_rgba8()
+	let tex = render_sky.default_font_atlas_rgba8()
 	assert(tex.width > 0u32)
 	assert(tex.height > 0u32)
 	assert(tex.rgba.len() == tex.width.to_u64() * tex.height.to_u64() * 4u64)

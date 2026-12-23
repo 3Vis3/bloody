@@ -1,0 +1,11 @@
+Package {
+	name: "render_sky"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "gpu_api" }
+		Dep { name: "assets" }
+		Dep { name: "render" }
+	]
+}

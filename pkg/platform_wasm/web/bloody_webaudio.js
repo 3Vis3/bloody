@@ -132,9 +132,8 @@ export class BloodyWebAudio {
     }
     if (trackId === 0) return;
     const buffer = this.tracks.get(trackId);
-    const track = buffer
-      ? this._startBufferTrack(bus, trackId, buffer, clampedGain, now)
-      : this._startProceduralTrack(bus, trackId, clampedGain, now);
+    if (!buffer) return;
+    const track = this._startBufferTrack(bus, trackId, buffer, clampedGain, now);
     this.busTracks.set(bus, track);
   }
 
@@ -166,7 +165,7 @@ export class BloodyWebAudio {
     }
   }
 
-  _playTone(dv, off) {
+  _playTone(dv, off, plen) {
     const soundId = dv.getUint32(off, true);
     const freqHz = dv.getFloat32(off + 4, true);
     const gain = dv.getFloat32(off + 8, true);
@@ -174,6 +173,7 @@ export class BloodyWebAudio {
     const durationSec = dv.getFloat32(off + 16, true);
     const looping = dv.getUint32(off + 20, true) !== 0;
     const voiceId = dv.getUint32(off + 24, true);
+    const bus = plen >= 32 ? dv.getUint32(off + 28, true) : BUS_SFX;
 
     if (this.polyphony >= MAX_POLYPHONY) return;
 
@@ -187,28 +187,16 @@ export class BloodyWebAudio {
     const panner = ctx.createStereoPanner();
     panner.pan.value = clampedPan;
 
-    // Punchy procedural synthesis based on soundId
     const toneType = soundId % 4;
-    if (toneType === 0) {
-      osc.type = "square";
-    } else if (toneType === 1) {
-      osc.type = "sawtooth";
-    } else if (toneType === 2) {
-      osc.type = "triangle";
-    } else {
-      osc.type = "sine";
-    }
+    osc.type = toneType === 0 ? "triangle" : toneType === 1 ? "sawtooth" : toneType === 2 ? "square" : "sine";
 
-    // Pitch sweep: start slightly higher, drop to target
     const baseFreq = Math.max(20, freqHz);
-    osc.frequency.setValueAtTime(baseFreq * 1.5, now);
-    osc.frequency.exponentialRampToValueAtTime(baseFreq, now + 0.03);
+    osc.frequency.setValueAtTime(baseFreq, now);
 
-    // Crisp ADSR envelope
     const attack = 0.005;
-    const decay = Math.min(0.08, durationSec * 0.3);
-    const sustain = 0.6;
-    const release = Math.min(0.12, durationSec * 0.4);
+    const decay = Math.min(0.06, durationSec * 0.25);
+    const sustain = 0.65;
+    const release = Math.min(0.08, durationSec * 0.35);
 
     gainNode.gain.setValueAtTime(0, now);
     gainNode.gain.linearRampToValueAtTime(normGain, now + attack);
@@ -218,41 +206,9 @@ export class BloodyWebAudio {
       gainNode.gain.linearRampToValueAtTime(0, now + durationSec);
     }
 
-    // Subtle harmonic burst for punch
-    if (soundId % 3 === 0) {
-      const harmonic = ctx.createOscillator();
-      const hGain = ctx.createGain();
-      harmonic.type = "sine";
-      harmonic.frequency.value = baseFreq * 2.01;
-      hGain.gain.setValueAtTime(normGain * 0.3, now);
-      hGain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
-      harmonic.connect(hGain);
-      hGain.connect(panner);
-      harmonic.start(now);
-      harmonic.stop(now + 0.05);
-    }
-
-    // Subtle noise burst for percussive sounds
-    if (soundId % 5 === 0) {
-      const noiseLen = Math.floor(ctx.sampleRate * 0.03);
-      const noiseBuf = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
-      const noiseData = noiseBuf.getChannelData(0);
-      for (let i = 0; i < noiseLen; i++) {
-        noiseData[i] = (Math.random() * 2 - 1) * (1 - i / noiseLen);
-      }
-      const noise = ctx.createBufferSource();
-      noise.buffer = noiseBuf;
-      const nGain = ctx.createGain();
-      nGain.gain.value = normGain * 0.25;
-      noise.connect(nGain);
-      nGain.connect(panner);
-      noise.start(now);
-    }
-
     osc.connect(gainNode);
     gainNode.connect(panner);
-    // Match Audio.Sim bus assignment: music >= 200, voice >= 100, else SFX.
-    const busIdx = soundId >= 200 ? BUS_MUSIC : soundId >= 100 ? BUS_VOICE : BUS_SFX;
+    const busIdx = bus < BUS_COUNT ? bus : BUS_SFX;
     panner.connect(this.busInputs[busIdx]);
 
     osc.start(now);
@@ -412,117 +368,6 @@ export class BloodyWebAudio {
     };
   }
 
-  _startProceduralTrack(bus, trackId, gain, now) {
-    const ctx = this.ctx;
-    const out = ctx.createGain();
-    out.gain.setValueAtTime(0, now);
-    out.gain.setTargetAtTime(gain, now, 0.4);
-    out.connect(this.busInputs[bus]);
-
-    // All roots sit in the same pentatonic family so any track_id is consonant.
-    const roots = [55.0, 65.41, 73.42, 82.41, 98.0];
-    const penta = [0, 3, 5, 7, 10];
-    const root = roots[trackId % roots.length];
-    const bpm = 72 + (trackId % 5) * 6;
-    const beatSec = 60 / bpm;
-    const oscs = [];
-
-    // Bass pulse: low sine chopped by an LFO on its gain.
-    const bass = ctx.createOscillator();
-    bass.type = "sine";
-    bass.frequency.value = root;
-    const bassGain = ctx.createGain();
-    bassGain.gain.value = 0.28;
-    const lfo = ctx.createOscillator();
-    lfo.type = "sine";
-    lfo.frequency.value = bpm / 60 / 2;
-    const lfoDepth = ctx.createGain();
-    lfoDepth.gain.value = 0.24;
-    lfo.connect(lfoDepth);
-    lfoDepth.connect(bassGain.gain);
-    bass.connect(bassGain);
-    bassGain.connect(out);
-    bass.start(now);
-    lfo.start(now);
-    oscs.push(bass, lfo);
-
-    // Pad: detuned root and fifth through a lowpass, kept very quiet.
-    const padFilter = ctx.createBiquadFilter();
-    padFilter.type = "lowpass";
-    padFilter.frequency.value = 600 + (trackId % 3) * 300;
-    const padGain = ctx.createGain();
-    padGain.gain.value = 0.045;
-    padFilter.connect(padGain);
-    padGain.connect(out);
-    const padMults = [2, 2 * Math.pow(2, 7 / 12)];
-    const padDetunes = [-4, 4];
-    for (let i = 0; i < 2; i++) {
-      const o = ctx.createOscillator();
-      o.type = "triangle";
-      o.frequency.value = root * padMults[i];
-      o.detune.value = padDetunes[i];
-      o.connect(padFilter);
-      o.start(now);
-      oscs.push(o);
-    }
-
-    // Pentatonic arpeggio: lookahead scheduler, one short-lived osc per note.
-    const patterns = [
-      [0, 1, 2, 3, 4, 3, 2, 1],
-      [0, 2, 4, 5, 7, 4, 2, 1],
-      [0, 4, 2, 3, 1, 4, 2, 0],
-    ];
-    const pattern = patterns[trackId % patterns.length];
-    const arpType = trackId % 2 === 0 ? "triangle" : "sine";
-    const stepSec = beatSec / 2;
-    let step = 0;
-    let nextTime = now + 0.1;
-    const scheduleNote = (idx, t) => {
-      const deg = pattern[idx % pattern.length];
-      const semi = penta[deg % penta.length] + 12 * Math.floor(deg / penta.length);
-      const osc = ctx.createOscillator();
-      osc.type = arpType;
-      osc.frequency.value = root * 4 * Math.pow(2, semi / 12);
-      const g = ctx.createGain();
-      const dur = stepSec * 1.8;
-      g.gain.setValueAtTime(0, t);
-      g.gain.linearRampToValueAtTime(0.09, t + 0.008);
-      g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
-      osc.connect(g);
-      g.connect(out);
-      osc.start(t);
-      osc.stop(t + dur + 0.02);
-      osc.onended = () => { osc.disconnect(); g.disconnect(); };
-    };
-    const timer = setInterval(() => {
-      while (nextTime < ctx.currentTime + 0.25) {
-        scheduleNote(step, nextTime);
-        step++;
-        nextTime += stepSec;
-      }
-    }, 120);
-
-    return {
-      trackId,
-      bus,
-      out,
-      stop: (t) => {
-        clearInterval(timer);
-        out.gain.setTargetAtTime(0, t, 0.25);
-        for (const o of oscs) {
-          try { o.stop(t + 1.2); } catch (e) {}
-        }
-        setTimeout(() => {
-          out.disconnect();
-          bassGain.disconnect();
-          lfoDepth.disconnect();
-          padFilter.disconnect();
-          padGain.disconnect();
-        }, 1600);
-      },
-    };
-  }
-
   _defineClip(dv, off, plen) {
     const clipId = dv.getUint32(off, true);
     const sampleRate = dv.getUint32(off + 4, true);
@@ -559,7 +404,7 @@ export class BloodyWebAudio {
       const plen = dv.getUint32(off + 4, true);
       off += 8;
       switch (op) {
-        case OP_PLAY_TONE: this._playTone(dv, off); break;
+        case OP_PLAY_TONE: this._playTone(dv, off, plen); break;
         case OP_PLAY_CLIP: this._playClip(dv, off); break;
         case OP_STOP_VOICE: this._stopVoice(dv, off); break;
         case OP_SET_MASTER: this._setMaster(dv, off); break;

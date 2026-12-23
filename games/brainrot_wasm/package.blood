@@ -12,6 +12,8 @@ Package {
 	ffi: Ffi {
 		symbols: [
 			"init",
+			"step_sim",
+			"render_frame",
 			"step_frame",
 			"set_pointer",
 			"set_canvas",

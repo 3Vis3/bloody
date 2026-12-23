@@ -24,6 +24,7 @@ pub const render.SHAPE_RING: u32 = 2u32
 pub const render.SHAPE_DIAMOND: u32 = 3u32
 pub const render.SHAPE_TEXTURED: u32 = 4u32
 pub const render.SHAPE_DASHED_RING: u32 = 5u32
+pub const render.SHAPE_PIE: u32 = 6u32
 
 // ---------------------------------------------------------------------------
 // 1. Data-only RenderGraph planner (zero dyn Trait, zero stored closures)
@@ -741,6 +742,14 @@ fn fs_2d(in: VsOut) -> @location(0) vec4<f32> {
 		let c = texel * in.color;
 		if (c.a <= 0.01) { discard; }
 		return c;
+	} else if (in.shape >= 5.5 && in.shape < 6.5) {
+		// Clockwise radial pie wedge from 12 o'clock (param = fraction in [0, 1])
+		let ang = atan2(p.x, -p.y);
+		let normalized = select(ang, ang + 6.2831853, ang < 0.0) / 6.2831853;
+		if (normalized > in.param) { discard; }
+		let mask = 1.0 - smoothstep(0.92, 1.0, r);
+		if (mask <= 0.01) { discard; }
+		return vec4<f32>(in.color.rgb, alpha * mask);
 	}
 	return vec4<f32>(in.color.rgb * texel.rgb, alpha * texel.a);
 }

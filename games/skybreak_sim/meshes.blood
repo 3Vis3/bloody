@@ -23,7 +23,7 @@ priv fn xf_pt(ox: f32, oy: f32, oz: f32, yaw: f32, lx: f32, ly: f32, lz: f32) ->
 }
 
 priv fn push_local_box(
-	mut m: render.ColorMesh,
+	mut m: render_sky.ColorMesh,
 	ox: f32, oy: f32, oz: f32, yaw: f32,
 	lx: f32, ly: f32, lz: f32,
 	sx: f32, sy: f32, sz: f32,
@@ -35,7 +35,7 @@ priv fn push_local_box(
 	m.push_box_rot_colored(p.x, p.y, p.z, sx, sy, sz, yaw + lyaw, pitch, roll, col, emissive)
 }
 
-priv fn push_ground_shadow(mut tr: render.ColorMesh, cx: f32, cy: f32, cz: f32, rx: f32, rz: f32) {
+priv fn push_ground_shadow(mut tr: render_sky.ColorMesh, cx: f32, cy: f32, cz: f32, rx: f32, rz: f32) {
 	let col = skybreak_sim.rgba(0.08f32, 0.11f32, 0.14f32, 0.42f32)
 	let center = v3(cx, cy + 0.035f32, cz)
 	let n: u32 = 12u32
@@ -53,8 +53,8 @@ priv fn push_ground_shadow(mut tr: render.ColorMesh, cx: f32, cy: f32, cz: f32, 
 /// white fox-eared helmet + headphones + visor, white/red armor jacket, dark backpack with glowing
 /// gold V-emblem, dark tactical legs & chunky white/red sneakers, and multi-segment flowing crimson scarf.
 pub fn skybreak_sim.push_kitsune_runner(
-	mut op: render.ColorMesh,
-	mut tr: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut tr: render_sky.ColorMesh,
 	x: f32, y: f32, z: f32,
 	yaw: f32,
 	scale: f32,
@@ -217,9 +217,9 @@ pub struct skybreak_sim.LiveRunnerVisual {
 
 /// Builds a runner from live movement and combat state.
 pub fn skybreak_sim.push_live_runner(
-	mut op: render.ColorMesh,
-	mut tr: render.ColorMesh,
-	mut ad: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut tr: render_sky.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	x: f32, y: f32, z: f32,
 	yaw: f32,
 	scarf_phase: f32,
@@ -251,7 +251,7 @@ pub fn skybreak_sim.push_live_runner(
 
 /// Builds a low-cost hostile runner for live matches with several bots.
 pub fn skybreak_sim.push_simple_bot(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	x: f32, y: f32, z: f32,
 	yaw: f32,
 	scarf_phase: f32,
@@ -293,8 +293,8 @@ pub fn skybreak_sim.push_simple_bot(
 
 /// Builds a low-cost live Dunefox with the same seat and wheel silhouette.
 pub fn skybreak_sim.push_live_buggy(
-	mut op: render.ColorMesh,
-	mut tr: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut tr: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	scale: f32,
@@ -326,7 +326,7 @@ pub fn skybreak_sim.push_live_buggy(
 
 /// Builds a crossed-quad weapon beam and a small muzzle flash.
 pub fn skybreak_sim.push_tracer_beam(
-	mut ad: render.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	a: spatial.Vec3,
 	b: spatial.Vec3,
 	width: f32,
@@ -348,7 +348,7 @@ pub fn skybreak_sim.push_tracer_beam(
 /// glowing golden gridded floor + translucent cyan gridded walls with front doorway & rear window +
 /// pitched pyramid roof + crisp glowing cyan/gold wireframe edges.
 pub fn skybreak_sim.push_shelter_hologram(
-	mut tr: render.ColorMesh,
+	mut tr: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	w: f32, h: f32, d: f32,
@@ -436,7 +436,7 @@ pub fn skybreak_sim.push_shelter_hologram(
 
 /// Builds a live build preview in cyan when valid and red when blocked.
 pub fn skybreak_sim.push_build_preview(
-	mut tr: render.ColorMesh,
+	mut tr: render_sky.ColorMesh,
 	kind: u32,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
@@ -496,7 +496,7 @@ pub fn skybreak_sim.push_build_preview(
 
 /// Builds a solid placed quick-build structure (Alloy / Timber / Stone).
 pub fn skybreak_sim.push_placed_build(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	kind: u32,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
@@ -543,7 +543,7 @@ pub fn skybreak_sim.push_placed_build(
 
 /// Builds the teal-navy Launch Gate Arch with gold diamond crest and glowing cyan launch pad.
 pub fn skybreak_sim.push_launch_gate(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	scale: f32,
@@ -574,7 +574,7 @@ pub fn skybreak_sim.push_launch_gate(
 
 /// Builds a sweeping curved Skyrail aerial track along a quadratic Bezier curve `p0 -> p1 -> p2`.
 pub fn skybreak_sim.push_skyrail_arc(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	p0: spatial.Vec3,
 	p1: spatial.Vec3,
 	p2: spatial.Vec3,
@@ -603,8 +603,8 @@ pub fn skybreak_sim.push_skyrail_arc(
 
 /// Builds the sleek orange-and-dark Dunefox hover-buggy with glowing cyan wheels & side telemetry bars.
 pub fn skybreak_sim.push_dunefox_buggy(
-	mut op: render.ColorMesh,
-	mut tr: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut tr: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	scale: f32,
@@ -666,8 +666,8 @@ pub fn skybreak_sim.push_dunefox_buggy(
 
 /// Builds a gleaming amber-gold Skybreak treasure loot chest with bright diamond clasp.
 pub fn skybreak_sim.push_loot_chest(
-	mut op: render.ColorMesh,
-	mut ad: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	scale: f32,
@@ -702,8 +702,8 @@ pub fn skybreak_sim.push_loot_chest(
 
 /// Builds a chest from its live opened state. Opened chests have a raised lid and no gold aura.
 pub fn skybreak_sim.push_live_loot_chest(
-	mut op: render.ColorMesh,
-	mut ad: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	scale: f32,
@@ -727,7 +727,7 @@ pub fn skybreak_sim.push_live_loot_chest(
 /// Builds a curved ringed coastal palm tree with flared buttress roots, orange coconuts,
 /// and arched emerald-green layered fronds matching `jade-coast.jpg`.
 pub fn skybreak_sim.push_palm_tree(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	bx: f32, by: f32, bz: f32,
 	height: f32,
 	lean_x: f32,
@@ -809,7 +809,7 @@ pub fn skybreak_sim.push_palm_tree(
 
 /// Builds a stylized tiered conifer pine tree (green/teal for Duskfall, or snow-capped amber/blue for Frostbell).
 pub fn skybreak_sim.push_pine_tree(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	bx: f32, by: f32, bz: f32,
 	scale: f32,
 	c_dark: render.Color,
@@ -825,7 +825,7 @@ pub fn skybreak_sim.push_pine_tree(
 
 /// Builds a stylized cherry-blossom / autumn broadleaf tree.
 pub fn skybreak_sim.push_blossom_tree(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	bx: f32, by: f32, bz: f32,
 	scale: f32,
 	c_lo: render.Color,
@@ -842,7 +842,7 @@ pub fn skybreak_sim.push_blossom_tree(
 /// raised plinth, cream plaster walls, crimson-brown pillars & shutters, upturned dark teal roof,
 /// dark signboard with 3 gold stars, and warm glowing hanging paper lanterns.
 pub fn skybreak_sim.push_coastal_pavilion(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	scale: f32,
@@ -904,7 +904,7 @@ pub fn skybreak_sim.push_coastal_pavilion(
 
 /// Builds a cozy snow-roofed timber alpine lodge with glowing golden windows matching `frostbell-peaks.jpg`.
 pub fn skybreak_sim.push_alpine_lodge(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	w: f32, h: f32, d: f32,
@@ -948,9 +948,9 @@ pub fn skybreak_sim.push_alpine_lodge(
 /// Builds the jagged Cinder Crown stratovolcano with incandescent magma veins, glowing crater rim,
 /// drifting volcanic ash plume, and erupting glowing embers matching `cinder-crown.jpg`.
 pub fn skybreak_sim.push_volcano(
-	mut op: render.ColorMesh,
-	mut tr: render.ColorMesh,
-	mut ad: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut tr: render_sky.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	radius: f32,
 	height: f32,
@@ -1065,8 +1065,8 @@ pub fn skybreak_sim.push_volcano(
 /// Builds a dark obsidian volcanic citadel tower with glowing amber trim, crystal clusters,
 /// and optional vertical golden light beam matching `cinder-crown.jpg`.
 pub fn skybreak_sim.push_obsidian_tower(
-	mut op: render.ColorMesh,
-	mut ad: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	w: f32, h: f32, d: f32,
 	yaw: f32,
@@ -1118,8 +1118,8 @@ priv fn sb_pt(cx: f32, cy: f32, cz: f32, yaw: f32, bank: f32, sc: f32, lx: f32, 
 /// Builds the fiery winged Sunbird Glider with layered gold/orange/crimson/cyan feathers
 /// and twin curved glowing orange + electric-cyan ribbon trails matching `cinder-crown.jpg`.
 pub fn skybreak_sim.push_sunbird_glider(
-	mut op: render.ColorMesh,
-	mut ad: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	bank: f32,
@@ -1200,7 +1200,7 @@ pub fn skybreak_sim.push_sunbird_glider(
 
 /// Builds a multi-ridge stylized background mountain mass (clustered facets, never a lone pyramid).
 pub fn skybreak_sim.push_mountain_peak(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	rx: f32, rz: f32, h: f32,
 	yaw: f32,
@@ -1236,7 +1236,7 @@ pub fn skybreak_sim.push_mountain_peak(
 
 /// Builds a terraced multi-tier Japanese pagoda silhouette (background landmark on Duskfall & Cinder Crown).
 pub fn skybreak_sim.push_pagoda(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	scale: f32,
 	c_wall: render.Color,
@@ -1255,7 +1255,7 @@ pub fn skybreak_sim.push_pagoda(
 
 /// Builds a stylized angular grass tuft or wildflower clump for Jade Coast / Duskfall hillsides.
 pub fn skybreak_sim.push_grass_tuft(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	scale: f32,
 	c_base: render.Color,
@@ -1279,7 +1279,7 @@ pub fn skybreak_sim.push_grass_tuft(
 
 /// Builds a curved rocky basalt sea-arch (seen on the right horizon of `cinder-crown.jpg`).
 pub fn skybreak_sim.push_basalt_arch(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	span: f32,
 	height: f32,
@@ -1304,7 +1304,7 @@ pub fn skybreak_sim.push_basalt_arch(
 
 /// Builds a Frostbell alpine ski gate pennant flag on a snow post.
 pub fn skybreak_sim.push_ski_flag(
-	mut op: render.ColorMesh,
+	mut op: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	yaw: f32,
 	flag_col: render.Color,
@@ -1323,7 +1323,7 @@ pub fn skybreak_sim.push_ski_flag(
 
 /// Builds a circular flat annulus with two triangles per segment.
 pub fn skybreak_sim.push_flat_ring(
-	mut m: render.ColorMesh,
+	mut m: render_sky.ColorMesh,
 	cx: f32,
 	y: f32,
 	cz: f32,
@@ -1338,7 +1338,7 @@ pub fn skybreak_sim.push_flat_ring(
 
 /// Builds an elliptical flat annulus with two triangles per segment.
 pub fn skybreak_sim.push_flat_ring_ellipse(
-	mut m: render.ColorMesh,
+	mut m: render_sky.ColorMesh,
 	cx: f32,
 	y: f32,
 	cz: f32,
@@ -1367,8 +1367,8 @@ pub fn skybreak_sim.push_flat_ring_ellipse(
 
 /// Builds the live violet storm wall and its two glowing boundary rings.
 pub fn skybreak_sim.push_storm_curtain(
-	mut tr: render.ColorMesh,
-	mut ad: render.ColorMesh,
+	mut tr: render_sky.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	cx: f32,
 	cz: f32,
 	radius: f32,
@@ -1398,7 +1398,7 @@ pub fn skybreak_sim.push_storm_curtain(
 
 /// Builds an animated Cinder Crown thermal updraft column.
 pub fn skybreak_sim.push_thermal_updraft(
-	mut ad: render.ColorMesh,
+	mut ad: render_sky.ColorMesh,
 	cx: f32, cy: f32, cz: f32,
 	radius: f32,
 	height: f32,

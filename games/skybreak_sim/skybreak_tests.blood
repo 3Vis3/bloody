@@ -87,7 +87,7 @@ test "render_sky_scene_offscreen runs cleanly on Gpu.Sim with zero errors" {
 		try {
 			let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
 			let sc = skybreak_sim.build_scene_quickbuild(w)
-			let rgba = render.render_sky_scene_offscreen(sc, 64u32, 36u32)?
+			let rgba = render_sky.render_sky_scene_offscreen(sc, 64u32, 36u32)?
 			assert(rgba.len() == 64u64 * 36u64 * 4u64)
 			let (draws, submits) = gpu_api.sim_stats(gbox)
 			assert(draws >= 3u64)
@@ -417,7 +417,7 @@ test "all live island scenes render offscreen on Gpu.Sim" {
 				skybreak_sim.spawn_lobby_bots(mut w, 6u32, 1u64)
 				w.match_state.clock[0] = skybreak_sim.STEP
 				let sc = skybreak_sim.extract_sky_scene(w)
-				let rgba = render.render_sky_scene_offscreen(sc, 64u32, 36u32)?
+				let rgba = render_sky.render_sky_scene_offscreen(sc, 64u32, 36u32)?
 				assert(rgba.len() == 64u64 * 36u64 * 4u64)
 				assert(gpu_api.Gpu.poll_error().is_none())
 			}

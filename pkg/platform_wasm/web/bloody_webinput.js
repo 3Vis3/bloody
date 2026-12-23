@@ -208,6 +208,9 @@ export function setCursorStyle(canvas, cursorId) {
 
 /**
  * Fixed-timestep game loop with dt clamping and interpolation alpha.
+ * Keep `onStep` simulation-only (no GPU command buffer reset) and encode/execute
+ * GPU commands exclusively in `onRender` so one-shot RT bakes and texture uploads
+ * are never overwritten when multiple fixed steps run in a single animation frame.
  *
  * createFixedLoop({
  *   stepHz: 60,

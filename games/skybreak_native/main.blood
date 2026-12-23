@@ -184,8 +184,8 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							}
 							provide { audio_native.Audio.Native(adev) } {
 								provide { gpu_native.Gpu.Native(dev) } {
-									let sky_cache = render.SkyGpuCache.init()?
-									defer render.SkyGpuCache.destroy(move sky_cache)
+									let sky_cache = render_sky.SkyGpuCache.init()?
+									defer render_sky.SkyGpuCache.destroy(move sky_cache)
 									let w = spawn_live_island(skybreak_sim.ISLAND_DUSKFALL)
 									if attached {
 										let pads = platform_native.gamepad_init()
@@ -300,14 +300,14 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 											}
 											skybreak_sim.step_tick(mut w, f, skybreak_sim.STEP, tick)
 											let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
-											render.render_sky_scene_to_surface_cached(mut sky_cache, sc, win_w, win_h)?
+											render_sky.render_sky_scene_to_surface_cached(mut sky_cache, sc, win_w, win_h)?
 											tick += 1u64
 										}
 										platform_native.set_cursor_grab(win, false)
 										return 0u8
 									}
 									let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
-									let rgba = render.render_sky_scene_offscreen_cached(mut sky_cache, sc, 1280u32, 720u32)?
+									let rgba = render_sky.render_sky_scene_offscreen_cached(mut sky_cache, sc, 1280u32, 720u32)?
 									let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
 									std.sys.Fs.write(out_path, png)?
 									let errs = gpu_native.device_error_count(dev)
@@ -320,11 +320,11 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 						provide { audio_native.Audio.Native(adev) } {
 							provide { gpu_native.Gpu.Native(dev) } {
 								let caps = gpu_api.Gpu.capabilities()
-								let sky_cache = render.SkyGpuCache.init()?
-								defer render.SkyGpuCache.destroy(move sky_cache)
+								let sky_cache = render_sky.SkyGpuCache.init()?
+								defer render_sky.SkyGpuCache.destroy(move sky_cache)
 								if cmd == "render-fixtures" {
 									let panels = skybreak_sim.build_fixture_panels_with_fonts(font_pack)
-									let rgba = render.render_sky_grid_offscreen_cached(mut sky_cache, panels, 3u32, 2u32, 1280u32, 720u32)?
+									let rgba = render_sky.render_sky_grid_offscreen_cached(mut sky_cache, panels, 3u32, 2u32, 1280u32, 720u32)?
 									let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
 									std.sys.Fs.write(out_path, png)?
 									let errs = gpu_native.device_error_count(dev)
@@ -348,7 +348,7 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								let tr_tris = sc.translucent.tri_count()
 								let ad_tris = sc.additive.tri_count()
 								let hud_q = sc.hud.quads_2d.len()
-								let rgba = render.render_sky_scene_offscreen_cached(mut sky_cache, sc, 1280u32, 720u32)?
+								let rgba = render_sky.render_sky_scene_offscreen_cached(mut sky_cache, sc, 1280u32, 720u32)?
 								let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
 								std.sys.Fs.write(out_path, png)?
 								let errs = gpu_native.device_error_count(dev)

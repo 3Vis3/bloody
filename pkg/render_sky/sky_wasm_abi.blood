@@ -1,4 +1,4 @@
-namespace render;
+namespace render_sky;
 
 // ---------------------------------------------------------------------------
 // SKY3 v1 Binary Pull-ABI Encoder (game-agnostic, little-endian)
@@ -27,13 +27,13 @@ namespace render;
 //   7. hud_run_count * 16 bytes: merged HUD runs (first_vert, vert_count, tex_id, additive)
 // ---------------------------------------------------------------------------
 
-pub const render.SKY3_MAGIC: u32 = 0x33594B53u32
-pub const render.SKY3_VERSION: u32 = 1u32
-pub const render.SKY3_FLAG_UPLOAD_STATIC: u32 = 1u32
-pub const render.SKY3_FLAG_DRAW_STATIC: u32 = 2u32
+pub const render_sky.SKY3_MAGIC: u32 = 0x33594B53u32
+pub const render_sky.SKY3_VERSION: u32 = 1u32
+pub const render_sky.SKY3_FLAG_UPLOAD_STATIC: u32 = 1u32
+pub const render_sky.SKY3_FLAG_DRAW_STATIC: u32 = 2u32
 
 @derive(Copy, std.Show)
-pub struct render.SkyWasmFrameStats {
+pub struct render_sky.SkyWasmFrameStats {
 	pub total_bytes: u32
 	pub opaque_tris: u32
 	pub translucent_tris: u32
@@ -44,7 +44,7 @@ pub struct render.SkyWasmFrameStats {
 }
 
 /// Returns the built-in font atlas as RGBA8 texture data for Wasm HUD text rendering.
-pub fn render.default_font_atlas_rgba8() -> assets.TextureData {
+pub fn render_sky.default_font_atlas_rgba8() -> assets.TextureData {
 	assets.gen_font_atlas_texture()
 }
 
@@ -73,64 +73,64 @@ priv fn sky_compute_hud_runs(quads: Vec<render.Quad2D>) -> (Vec<u32>, Vec<u32>, 
 }
 
 /// Encodes a SkyScene into the SKY3 v1 binary pull-ABI format. Returns a fresh buffer.
-pub fn render.encode_sky_scene_wasm(scene: render.SkyScene, width: u32, height: u32) -> Vec<u8> {
+pub fn render_sky.encode_sky_scene_wasm(scene: render_sky.SkyScene, width: u32, height: u32) -> Vec<u8> {
 	let out: Vec<u8> = []
-	render.encode_sky_scene_wasm_stats(scene, width, height, mut out)
+	render_sky.encode_sky_scene_wasm_stats(scene, width, height, mut out)
 	out
 }
 
 /// Encodes a SkyScene into the SKY3 v1 binary pull-ABI format, writing into `out`.
 /// Clears `out` first so callers can reuse one buffer across frames with zero heap churn.
 /// Returns frame statistics for the encoded scene.
-pub fn render.encode_sky_scene_wasm_stats(
-	scene: render.SkyScene,
+pub fn render_sky.encode_sky_scene_wasm_stats(
+	scene: render_sky.SkyScene,
 	width: u32,
 	height: u32,
 	mut out: Vec<u8>,
-) -> render.SkyWasmFrameStats {
-	render.encode_sky_scene_wasm_split(scene, render.ColorMesh.new(), 0u32, width, height, mut out)
+) -> render_sky.SkyWasmFrameStats {
+	render_sky.encode_sky_scene_wasm_split(scene, render_sky.ColorMesh.new(), 0u32, width, height, mut out)
 }
 
 /// Encodes a SkyScene with an optional retained static opaque 3D mesh buffer.
 /// Bit flags in `static_flags` combine `SKY3_FLAG_UPLOAD_STATIC` (append `static_opaque`
 /// once for the host to upload to a persistent GPU VBO) and `SKY3_FLAG_DRAW_STATIC`
 /// (draw the persistent static VBO alongside `scene.opaque` on every frame).
-pub fn render.encode_sky_scene_wasm_split(
-	scene: render.SkyScene,
-	static_opaque: render.ColorMesh,
+pub fn render_sky.encode_sky_scene_wasm_split(
+	scene: render_sky.SkyScene,
+	static_opaque: render_sky.ColorMesh,
 	static_flags: u32,
 	width: u32,
 	height: u32,
 	mut out: Vec<u8>,
-) -> render.SkyWasmFrameStats {
+) -> render_sky.SkyWasmFrameStats {
 	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
-	let upload_static = (static_flags & render.SKY3_FLAG_UPLOAD_STATIC) != 0u32
-	let draw_static = (static_flags & render.SKY3_FLAG_DRAW_STATIC) != 0u32
+	let upload_static = (static_flags & render_sky.SKY3_FLAG_UPLOAD_STATIC) != 0u32
+	let draw_static = (static_flags & render_sky.SKY3_FLAG_DRAW_STATIC) != 0u32
 
 	// Pack all body sections
-	let dome_bytes = render.sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
-	let u3d_bytes = render.sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
-	let op_bytes = render.sky_pack_verts(scene.opaque.verts)
-	let tr_bytes = render.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
-	let ad_bytes = render.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
+	let dome_bytes = render_sky.sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
+	let u3d_bytes = render_sky.sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
+	let op_bytes = render_sky.sky_pack_verts(scene.opaque.verts)
+	let tr_bytes = render_sky.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
+	let ad_bytes = render_sky.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
 	let (hud_bytes, hud_vcount) = render.build_2d_vertex_bytes(scene.hud.quads_2d)
 	let (run_first, run_count, run_tex, run_add) = sky_compute_hud_runs(scene.hud.quads_2d)
-	let st_bytes = if upload_static { render.sky_pack_verts(static_opaque.verts) } else { [] }
+	let st_bytes = if upload_static { render_sky.sky_pack_verts(static_opaque.verts) } else { [] }
 
 	let op_vcount = scene.opaque.verts.len().to_u32()
 	let tr_vcount = (scene.translucent.verts.len() / 3u64 * 3u64).to_u32()
 	let ad_vcount = (scene.additive.verts.len() / 3u64 * 3u64).to_u32()
 	let hud_run_count = run_first.len().to_u32()
 	let st_vcount = if upload_static { static_opaque.verts.len().to_u32() } else { 0u32 }
-	let flags = (if upload_static { render.SKY3_FLAG_UPLOAD_STATIC } else { 0u32 }) | (if draw_static { render.SKY3_FLAG_DRAW_STATIC } else { 0u32 })
+	let flags = (if upload_static { render_sky.SKY3_FLAG_UPLOAD_STATIC } else { 0u32 }) | (if draw_static { render_sky.SKY3_FLAG_DRAW_STATIC } else { 0u32 })
 
 	// Build the complete frame in a Bytes buffer
 	let total = 48u64 + dome_bytes.len() + u3d_bytes.len() + op_bytes.len() + tr_bytes.len() + ad_bytes.len() + hud_bytes.len() + run_first.len() * 16u64 + st_bytes.len()
 	let buf = std.bytes.Bytes.with_capacity(total)
 
 	// Header (48 bytes = 12 x u32 LE)
-	buf.push_u32_le(render.SKY3_MAGIC)
-	buf.push_u32_le(render.SKY3_VERSION)
+	buf.push_u32_le(render_sky.SKY3_MAGIC)
+	buf.push_u32_le(render_sky.SKY3_VERSION)
 	buf.push_u32_le(width)
 	buf.push_u32_le(height)
 	buf.push_u32_le(op_vcount)
@@ -167,7 +167,7 @@ pub fn render.encode_sky_scene_wasm_split(
 		out.push(frame[i])
 	}
 
-	render.SkyWasmFrameStats {
+	render_sky.SkyWasmFrameStats {
 		total_bytes: frame.len().to_u32(),
 		opaque_tris: op_vcount / 3u32,
 		translucent_tris: tr_vcount / 3u32,

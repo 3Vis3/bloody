@@ -116,7 +116,7 @@ pub fn skybreak_sim.push_workshop_hud(
 // Live chase camera, ECS entity extraction, and data-driven HUD
 // ---------------------------------------------------------------------------
 
-priv fn push_cindercrown_live_terrain(mut sc: render.SkyScene) {
+priv fn push_cindercrown_live_terrain(mut sc: render_sky.SkyScene) {
 	let step = 4.0f32
 	for ix in -18i32..18i32 {
 		for iz in -14i32..14i32 {
@@ -148,7 +148,7 @@ priv fn push_cindercrown_live_terrain(mut sc: render.SkyScene) {
 	}
 }
 
-priv fn apply_live_camera(mut sc: render.SkyScene, w: skybreak_sim.SkybreakWorld) {
+priv fn apply_live_camera(mut sc: render_sky.SkyScene, w: skybreak_sim.SkybreakWorld) {
 	if w.runners.len() == 0u64 || w.match_state.len() == 0u64 { return () }
 	let island = w.match_state.island[0]
 	let rx = w.runners.x[0]
@@ -203,7 +203,7 @@ priv fn apply_live_camera(mut sc: render.SkyScene, w: skybreak_sim.SkybreakWorld
 	}
 }
 
-priv fn push_live_entities(mut sc: render.SkyScene, w: skybreak_sim.SkybreakWorld) {
+priv fn push_live_entities(mut sc: render_sky.SkyScene, w: skybreak_sim.SkybreakWorld) {
 	if w.runners.len() == 0u64 { return () }
 	skybreak_sim.apply_live_camera(mut sc, w)
 	let island = if w.match_state.len() > 0u64 { w.match_state.island[0] } else { 0u32 }
@@ -471,12 +471,12 @@ priv fn push_live_hud_styled(
 // Scene 1: Duskfall Workshop (`quick-build.jpg`)
 // ---------------------------------------------------------------------------
 
-pub fn skybreak_sim.build_scene_quickbuild_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render.SkyScene {
-	let sc = render.SkyScene.new()
+pub fn skybreak_sim.build_scene_quickbuild_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render_sky.SkyScene {
+	let sc = render_sky.SkyScene.new()
 	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
 
 	// Sunset golden-pink-magenta sky with HUGE luminous cream sun in upper-right!
-	sc.sky = render.SkyConfig {
+	sc.sky = render_sky.SkyConfig {
 		zenith_r: 0.72f32, zenith_g: 0.28f32, zenith_b: 0.56f32,
 		mid_r: 0.94f32, mid_g: 0.45f32, mid_b: 0.50f32,
 		horizon_r: 1.0f32, horizon_g: 0.73f32, horizon_b: 0.46f32,
@@ -642,7 +642,7 @@ pub fn skybreak_sim.build_scene_quickbuild_with_fonts(w: skybreak_sim.SkybreakWo
 	sc
 }
 
-pub fn skybreak_sim.build_scene_quickbuild(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+pub fn skybreak_sim.build_scene_quickbuild(w: skybreak_sim.SkybreakWorld) -> render_sky.SkyScene {
 	skybreak_sim.build_scene_quickbuild_with_fonts(w, skybreak_sim.HudFontPack.fallback())
 }
 
@@ -650,12 +650,12 @@ pub fn skybreak_sim.build_scene_quickbuild(w: skybreak_sim.SkybreakWorld) -> ren
 // Scene 2: Jade Coast (`jade-coast.jpg`)
 // ---------------------------------------------------------------------------
 
-pub fn skybreak_sim.build_scene_jadecoast_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render.SkyScene {
-	let sc = render.SkyScene.new()
+pub fn skybreak_sim.build_scene_jadecoast_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render_sky.SkyScene {
+	let sc = render_sky.SkyScene.new()
 	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
 
 	// Bright azure sky with crisp white clouds matching `jade-coast.jpg`
-	sc.sky = render.SkyConfig {
+	sc.sky = render_sky.SkyConfig {
 		zenith_r: 0.16f32, zenith_g: 0.45f32, zenith_b: 0.86f32,
 		mid_r: 0.34f32, mid_g: 0.78f32, mid_b: 0.99f32,
 		horizon_r: 0.74f32, horizon_g: 0.93f32, horizon_b: 1.0f32,
@@ -795,7 +795,7 @@ pub fn skybreak_sim.build_scene_jadecoast_with_fonts(w: skybreak_sim.SkybreakWor
 	sc
 }
 
-pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> render_sky.SkyScene {
 	skybreak_sim.build_scene_jadecoast_with_fonts(w, skybreak_sim.HudFontPack.fallback())
 }
 
@@ -803,12 +803,12 @@ pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> rend
 // Scene 3: Cinder Crown (`cinder-crown.jpg`)
 // ---------------------------------------------------------------------------
 
-pub fn skybreak_sim.build_scene_cindercrown_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render.SkyScene {
-	let sc = render.SkyScene.new()
+pub fn skybreak_sim.build_scene_cindercrown_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render_sky.SkyScene {
+	let sc = render_sky.SkyScene.new()
 	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
 
 	// Dramatic golden-orange-to-magenta volcanic sunset sky with huge luminous sun!
-	sc.sky = render.SkyConfig {
+	sc.sky = render_sky.SkyConfig {
 		zenith_r: 0.68f32, zenith_g: 0.22f32, zenith_b: 0.50f32,
 		mid_r: 0.95f32, mid_g: 0.45f32, mid_b: 0.42f32,
 		horizon_r: 1.0f32, horizon_g: 0.78f32, horizon_b: 0.36f32,
@@ -962,7 +962,7 @@ pub fn skybreak_sim.build_scene_cindercrown_with_fonts(w: skybreak_sim.SkybreakW
 	sc
 }
 
-pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> render_sky.SkyScene {
 	skybreak_sim.build_scene_cindercrown_with_fonts(w, skybreak_sim.HudFontPack.fallback())
 }
 
@@ -970,12 +970,12 @@ pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> re
 // Scene 4: Frostbell Peaks (`frostbell-peaks.jpg`)
 // ---------------------------------------------------------------------------
 
-pub fn skybreak_sim.build_scene_frostbell_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render.SkyScene {
-	let sc = render.SkyScene.new()
+pub fn skybreak_sim.build_scene_frostbell_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render_sky.SkyScene {
+	let sc = render_sky.SkyScene.new()
 	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
 
 	// Crisp deep indigo-violet twilight alpine sky with stars & glowing emerald-teal polar aurora!
-	sc.sky = render.SkyConfig {
+	sc.sky = render_sky.SkyConfig {
 		zenith_r: 0.14f32, zenith_g: 0.10f32, zenith_b: 0.36f32,
 		mid_r: 0.27f32, mid_g: 0.18f32, mid_b: 0.50f32,
 		horizon_r: 0.47f32, horizon_g: 0.36f32, horizon_b: 0.66f32,
@@ -1142,12 +1142,12 @@ pub fn skybreak_sim.build_scene_frostbell_with_fonts(w: skybreak_sim.SkybreakWor
 	sc
 }
 
-pub fn skybreak_sim.build_scene_frostbell(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+pub fn skybreak_sim.build_scene_frostbell(w: skybreak_sim.SkybreakWorld) -> render_sky.SkyScene {
 	skybreak_sim.build_scene_frostbell_with_fonts(w, skybreak_sim.HudFontPack.fallback())
 }
 
 /// Dispatches to the active island's full 3D+HUD SkyScene using optional TrueType fonts.
-pub fn skybreak_sim.extract_sky_scene_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render.SkyScene {
+pub fn skybreak_sim.extract_sky_scene_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render_sky.SkyScene {
 	let island = if w.match_state.len() > 0u64 { w.match_state.island[0] } else { 0u32 }
 	match island {
 		0u32 => skybreak_sim.build_scene_quickbuild_with_fonts(w, font_pack),
@@ -1158,13 +1158,13 @@ pub fn skybreak_sim.extract_sky_scene_with_fonts(w: skybreak_sim.SkybreakWorld, 
 }
 
 /// Dispatches to the active island's full 3D+HUD SkyScene for interactive play & offscreen renders.
-pub fn skybreak_sim.extract_sky_scene(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+pub fn skybreak_sim.extract_sky_scene(w: skybreak_sim.SkybreakWorld) -> render_sky.SkyScene {
 	skybreak_sim.extract_sky_scene_with_fonts(w, skybreak_sim.HudFontPack.fallback())
 }
 
 /// Extracts ONLY the static island environment (terrain, water, mountains, trees, landmarks, sky config)
 /// once per island so hosts can retain the static opaque VBO on the GPU without re-generating it every frame.
-pub fn skybreak_sim.extract_island_static_scene(island: u32) -> render.SkyScene {
+pub fn skybreak_sim.extract_island_static_scene(island: u32) -> render_sky.SkyScene {
 	let w = skybreak_sim.SkybreakWorld {
 		entities: ecs.Entities.new(),
 		runners: skybreak_sim.Runner.Columns.new(),
@@ -1187,10 +1187,10 @@ pub fn skybreak_sim.extract_island_static_scene(island: u32) -> render.SkyScene 
 /// tracers, storm curtain, updrafts) and HUD using a cached island `base_sky`.
 pub fn skybreak_sim.extract_live_dynamic_scene(
 	w: skybreak_sim.SkybreakWorld,
-	base_sky: render.SkyConfig,
+	base_sky: render_sky.SkyConfig,
 	font_pack: skybreak_sim.HudFontPack,
-) -> render.SkyScene {
-	let sc = render.SkyScene.new()
+) -> render_sky.SkyScene {
+	let sc = render_sky.SkyScene.new()
 	sc.sky = base_sky.clone()
 	if w.match_state.len() > 0u64 {
 		sc.sky.clock = w.match_state.clock[0]

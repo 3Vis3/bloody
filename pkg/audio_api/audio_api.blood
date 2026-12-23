@@ -10,6 +10,11 @@ pub struct audio_api.VoiceId {
 	pub id: u32
 }
 
+pub const audio_api.BUS_SFX: u32 = 0u32
+pub const audio_api.BUS_MUSIC: u32 = 1u32
+pub const audio_api.BUS_VOICE: u32 = 2u32
+pub const audio_api.BUS_AMBIENT: u32 = 3u32
+
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct audio_api.PlayDesc {
 	pub sound: audio_api.SoundId
@@ -18,6 +23,7 @@ pub struct audio_api.PlayDesc {
 	pub pan: f32 = 0.0f32
 	pub duration_sec: f32 = 0.1f32
 	pub looping: bool = false
+	pub bus: u32 = 0u32
 }
 
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
@@ -60,6 +66,9 @@ pub struct audio_api.ActiveClipVoice {
 
 pub struct audio_api.BusDspState {
 	pub effect: audio_api.DspEffect
+	pub gain: f32 = 1.0f32
+	pub active_track: u32 = 0u32
+	pub track_gain: f32 = 1.0f32
 	pub lp_l: f32 = 0.0f32
 	pub lp_r: f32 = 0.0f32
 	pub delay_l: Vec<f32> = []
@@ -71,6 +80,8 @@ pub service Audio {
 	fn play(desc: audio_api.PlayDesc) -> audio_api.VoiceId
 	fn stop(voice: audio_api.VoiceId)
 	fn set_master_gain(gain: f32)
+	fn set_bus_gain(bus: u32, gain: f32)
+	fn set_track(bus: u32, track_id: u32, gain: f32)
 	fn active_voices() -> u64
 	fn mix_block(sample_rate: u32, mut out_stereo: [f32]) -> u64
 	fn upload_clip(samples: [f32], sample_rate: u32, channels: u16) -> u32
@@ -209,6 +220,25 @@ pub layer Audio.Sim(state_box: u64): Audio {
 			0u64
 		}
 	}
+	fn set_bus_gain(bus: u32, gain: f32) {
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			let bi = bus.to_u64()
+			if bi < st.buses.len() {
+				st.buses[bi].gain = std.f32.clamp(gain, 0.0f32, 2.0f32)
+			}
+			0u64
+		}
+	}
+	fn set_track(bus: u32, track_id: u32, gain: f32) {
+		let _ = std.hot.with_box_mut<audio_api.AudioSimState, u64>(state_box) { mut st =>
+			let bi = bus.to_u64()
+			if bi < st.buses.len() {
+				st.buses[bi].active_track = track_id
+				st.buses[bi].track_gain = std.f32.clamp(gain, 0.0f32, 2.0f32)
+			}
+			0u64
+		}
+	}
 	fn active_voices() -> u64 {
 		std.hot.with_box<audio_api.AudioSimState, u64>(state_box) { st =>
 			st.voices.len() + st.clip_voices.len()
@@ -304,7 +334,8 @@ pub layer Audio.Sim(state_box: u64): Audio {
 				let pan_l = if desc.pan > 0.0f32 { 1.0f32 - desc.pan } else { 1.0f32 }
 				let pan_r = if desc.pan < 0.0f32 { 1.0f32 + desc.pan } else { 1.0f32 }
 				let amp = desc.gain
-				let b_off = osc_bus_of(desc.sound.id) * frames * 2u64
+				let bi = if desc.bus < 4u32 { desc.bus.to_u64() } else { 0u64 }
+				let b_off = bi * frames * 2u64
 				for f in 0..frames {
 					if !desc.looping && t >= desc.duration_sec {
 						// Finished voice
@@ -398,15 +429,16 @@ pub layer Audio.Sim(state_box: u64): Audio {
 				}
 			}
 
-			// Apply per-bus DSP effects and sum into master output
+			// Apply per-bus gain + DSP effects and sum into master output
 			for bi in 0..4u64 {
 				let b_off = bi * frames * 2u64
+				let bg = st.buses[bi].gain * mg
 				let fx = st.buses[bi].effect
 				match fx {
 					audio_api.DspEffect.None => {
 						for f in 0..frames {
-							out_stereo[f * 2u64] = out_stereo[f * 2u64] + bus_pcm[b_off + f * 2u64] * mg
-							out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + bus_pcm[b_off + f * 2u64 + 1u64] * mg
+							out_stereo[f * 2u64] = out_stereo[f * 2u64] + bus_pcm[b_off + f * 2u64] * bg
+							out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + bus_pcm[b_off + f * 2u64 + 1u64] * bg
 						}
 					},
 					audio_api.DspEffect.LowPass { cutoff_hz } => {
@@ -421,8 +453,8 @@ pub layer Audio.Sim(state_box: u64): Audio {
 							let in_r = bus_pcm[b_off + f * 2u64 + 1u64]
 							lp_l = lp_l + alpha * (in_l - lp_l)
 							lp_r = lp_r + alpha * (in_r - lp_r)
-							out_stereo[f * 2u64] = out_stereo[f * 2u64] + lp_l * mg
-							out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + lp_r * mg
+							out_stereo[f * 2u64] = out_stereo[f * 2u64] + lp_l * bg
+							out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + lp_r * bg
 						}
 						st.buses[bi].lp_l = lp_l
 						st.buses[bi].lp_r = lp_r
@@ -431,8 +463,8 @@ pub layer Audio.Sim(state_box: u64): Audio {
 						let buf_len = st.buses[bi].delay_l.len()
 						if buf_len == 0u64 {
 							for f in 0..frames {
-								out_stereo[f * 2u64] = out_stereo[f * 2u64] + bus_pcm[b_off + f * 2u64] * mg
-								out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + bus_pcm[b_off + f * 2u64 + 1u64] * mg
+								out_stereo[f * 2u64] = out_stereo[f * 2u64] + bus_pcm[b_off + f * 2u64] * bg
+								out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + bus_pcm[b_off + f * 2u64 + 1u64] * bg
 							}
 						} else {
 							let d_frames_raw = ((delay_ms * 0.001f32) * sample_rate.to_f32()).to_u64()
@@ -457,8 +489,8 @@ pub layer Audio.Sim(state_box: u64): Audio {
 								st.buses[bi].delay_r[pos] = in_r + dr * fb
 								let ol = in_l * dry + dl * wet
 								let or_s = in_r * dry + dr * wet
-								out_stereo[f * 2u64] = out_stereo[f * 2u64] + ol * mg
-								out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + or_s * mg
+								out_stereo[f * 2u64] = out_stereo[f * 2u64] + ol * bg
+								out_stereo[f * 2u64 + 1u64] = out_stereo[f * 2u64 + 1u64] + or_s * bg
 								pos = (pos + 1u64) % buf_len
 							}
 							st.buses[bi].delay_pos = pos

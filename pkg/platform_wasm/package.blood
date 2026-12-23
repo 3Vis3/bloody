@@ -23,6 +23,8 @@ Package {
 				"bloody_wasm_pointer_x",
 				"bloody_wasm_pointer_y",
 				"bloody_wasm_pointer_buttons",
+				"bloody_wasm_pointer_down_edges",
+				"bloody_wasm_pointer_up_edges",
 				"bloody_wasm_pointer_wheel",
 				"bloody_wasm_canvas_set",
 				"bloody_wasm_canvas_width",

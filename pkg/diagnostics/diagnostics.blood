@@ -176,10 +176,10 @@ pub fn diagnostics.inspect_world_memory<W: ecs.Reflect>(w: W) -> diagnostics.Wor
 }
 
 // ---------------------------------------------------------------------------
-// 2. 3D Wireframe Debug Gizmos Emitting Directly Into `render.ColorMesh`
+// 2. 3D Wireframe Debug Gizmos Emitting Directly Into `render_sky.ColorMesh`
 // ---------------------------------------------------------------------------
 
-/// Emits glowing 3D wireframe debug primitives directly into a `render.ColorMesh`.
+/// Emits glowing 3D wireframe debug primitives directly into a `render_sky.ColorMesh`.
 @derive(Copy, ecs.CanonicalEq, std.Show)
 pub struct diagnostics.DebugGizmos {
 	pub line_radius: f32 = 0.025f32
@@ -198,7 +198,7 @@ pub fn diagnostics.DebugGizmos.with_style(line_radius: f32, emissive: f32) -> di
 
 pub fn diagnostics.DebugGizmos.draw_line(
 	mut g: diagnostics.DebugGizmos,
-	mut mesh: render.ColorMesh,
+	mut mesh: render_sky.ColorMesh,
 	a: spatial.Vec3,
 	b: spatial.Vec3,
 	color: render.Color,
@@ -209,7 +209,7 @@ pub fn diagnostics.DebugGizmos.draw_line(
 
 pub fn diagnostics.DebugGizmos.draw_aabb(
 	mut g: diagnostics.DebugGizmos,
-	mut mesh: render.ColorMesh,
+	mut mesh: render_sky.ColorMesh,
 	bounds: spatial.Aabb3D,
 	origin: spatial.WorldPos,
 	color: render.Color,
@@ -242,7 +242,7 @@ pub fn diagnostics.DebugGizmos.draw_aabb(
 
 pub fn diagnostics.DebugGizmos.draw_sphere(
 	mut g: diagnostics.DebugGizmos,
-	mut mesh: render.ColorMesh,
+	mut mesh: render_sky.ColorMesh,
 	center: spatial.Vec3,
 	radius: f32,
 	segments: u32,
@@ -283,7 +283,7 @@ pub fn diagnostics.DebugGizmos.draw_sphere(
 
 pub fn diagnostics.DebugGizmos.draw_axes(
 	mut g: diagnostics.DebugGizmos,
-	mut mesh: render.ColorMesh,
+	mut mesh: render_sky.ColorMesh,
 	origin: spatial.Vec3,
 	length: f32,
 ) {
@@ -295,7 +295,7 @@ pub fn diagnostics.DebugGizmos.draw_axes(
 
 pub fn diagnostics.DebugGizmos.draw_ray(
 	mut g: diagnostics.DebugGizmos,
-	mut mesh: render.ColorMesh,
+	mut mesh: render_sky.ColorMesh,
 	origin: spatial.Vec3,
 	dir: spatial.Vec3,
 	length: f32,
@@ -322,7 +322,7 @@ pub fn diagnostics.DebugGizmos.draw_ray(
 
 pub fn diagnostics.DebugGizmos.draw_frustum(
 	mut g: diagnostics.DebugGizmos,
-	mut mesh: render.ColorMesh,
+	mut mesh: render_sky.ColorMesh,
 	cam: render.Camera3D,
 	aspect: f32,
 	color: render.Color,

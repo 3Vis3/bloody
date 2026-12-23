@@ -244,9 +244,6 @@ async function boot() {
   }
 
   let wheelDelta = 0;
-  let latchedPointerButtons = 0;
-  let latchedPtrX = 0.5;
-  let latchedPtrY = 0.5;
   const latchedKeys = new Set();
 
   const inputMgr = attachWebInput(canvas, {
@@ -256,26 +253,23 @@ async function boot() {
     },
     onPointerMove(x, y) {
       const rect = canvas.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0 && latchedPointerButtons === 0) {
+      if (rect.width > 0 && rect.height > 0) {
         const p = inputMgr.getPointer();
         exp.set_pointer(x / rect.width, y / rect.height, p.buttons, 0);
       }
     },
-    onPointerDown(x, y, bit) {
+    onPointerDown(x, y) {
       ensureAudio();
       canvas.focus();
       const rect = canvas.getBoundingClientRect();
       const nx = rect.width > 0 ? x / rect.width : 0.5;
       const ny = rect.height > 0 ? y / rect.height : 0.5;
       const p = inputMgr.getPointer();
-      latchedPointerButtons |= (p.buttons || bit || 1);
-      latchedPtrX = nx;
-      latchedPtrY = ny;
-      exp.set_pointer(nx, ny, p.buttons | latchedPointerButtons, 0);
+      exp.set_pointer(nx, ny, p.buttons, 0);
     },
     onPointerUp(x, y) {
       const rect = canvas.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0 && latchedPointerButtons === 0) {
+      if (rect.width > 0 && rect.height > 0) {
         const p = inputMgr.getPointer();
         exp.set_pointer(x / rect.width, y / rect.height, p.buttons, 0);
       }
@@ -332,13 +326,8 @@ async function boot() {
       }
     }
 
-    // Flush latched pointer clicks and accumulated wheel delta into pointer state
-    const hadLatchedClick = latchedPointerButtons !== 0;
-    if (hadLatchedClick) {
-      const p = inputMgr.getPointer();
-      exp.set_pointer(latchedPtrX, latchedPtrY, p.buttons | latchedPointerButtons, wheelDelta);
-      wheelDelta = 0;
-    } else if (wheelDelta !== 0) {
+    // Flush accumulated wheel delta into pointer state
+    if (wheelDelta !== 0) {
       const p = inputMgr.getPointer();
       const rect = canvas.getBoundingClientRect();
       const nx = rect.width > 0 ? p.x / rect.width : 0.5;
@@ -347,17 +336,7 @@ async function boot() {
       wheelDelta = 0;
     }
 
-    lastCmdLen = exp.step_frame(ax, ay, btns >>> 0) >>> 0;
-    lastCmdPtr = exp.cmd_ptr() >>> 0;
-
-    if (hadLatchedClick) {
-      latchedPointerButtons = 0;
-      const p = inputMgr.getPointer();
-      const rect = canvas.getBoundingClientRect();
-      const nx = rect.width > 0 ? p.x / rect.width : 0.5;
-      const ny = rect.height > 0 ? p.y / rect.height : 0.5;
-      exp.set_pointer(nx, ny, p.buttons, 0);
-    }
+    exp.step_sim(ax, ay, btns >>> 0);
 
     // Drain audio events
     const alen = exp.audio_len() >>> 0;
@@ -381,6 +360,8 @@ async function boot() {
   }
 
   function renderOnce() {
+    lastCmdLen = exp.render_frame() >>> 0;
+    lastCmdPtr = exp.cmd_ptr() >>> 0;
     if (lastCmdLen > 0) {
       web2d.executeFrame(exp.memory, lastCmdPtr, lastCmdLen);
     }

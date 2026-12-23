@@ -55,32 +55,6 @@ priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
 	out.push_u32_le(std.f32.to_bits(v))
 }
 
-/// Pushes a SET_BUS_GAIN event (payload 8 bytes: `bus: u32, gain: f32`) onto the event ring.
-/// Standalone helper: does not extend the `Audio` service trait.
-pub fn audio_api.wasm_audio_set_bus_gain(box_id: u64, bus: u32, gain: f32) {
-	let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
-		st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SET_BUS_GAIN)
-		st.events.push_u32_le(8u32)
-		st.events.push_u32_le(bus)
-		push_f32_le(mut st.events, gain)
-		0u64
-	}
-}
-
-/// Pushes a SET_TRACK event (payload 12 bytes: `bus: u32, track_id: u32, gain: f32`) onto the
-/// event ring. `track_id == 0` stops the current track on that bus.
-/// Standalone helper: does not extend the `Audio` service trait.
-pub fn audio_api.wasm_audio_set_track(box_id: u64, bus: u32, track_id: u32, gain: f32) {
-	let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
-		st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SET_TRACK)
-		st.events.push_u32_le(12u32)
-		st.events.push_u32_le(bus)
-		st.events.push_u32_le(track_id)
-		push_f32_le(mut st.events, gain)
-		0u64
-	}
-}
-
 /// Pull-ABI audio layer: encodes all `Audio` service calls as binary events into a ring
 /// buffer that the browser host drains and executes via WebAudio. No mixing happens here.
 pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
@@ -90,7 +64,7 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			st.next_voice += 1u32
 			st.total_played += 1u64
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_PLAY_TONE)
-			st.events.push_u32_le(28u32)
+			st.events.push_u32_le(32u32)
 			st.events.push_u32_le(desc.sound.id)
 			push_f32_le(mut st.events, desc.freq_hz)
 			push_f32_le(mut st.events, desc.gain)
@@ -98,6 +72,7 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			push_f32_le(mut st.events, desc.duration_sec)
 			st.events.push_u32_le(if desc.looping { 1u32 } else { 0u32 })
 			st.events.push_u32_le(vid)
+			st.events.push_u32_le(desc.bus)
 			audio_api.VoiceId { id: vid }
 		}
 	}
@@ -114,6 +89,25 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			st.master_gain = gain
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SET_MASTER)
 			st.events.push_u32_le(4u32)
+			push_f32_le(mut st.events, gain)
+			0u64
+		}
+	}
+	fn set_bus_gain(bus: u32, gain: f32) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SET_BUS_GAIN)
+			st.events.push_u32_le(8u32)
+			st.events.push_u32_le(bus)
+			push_f32_le(mut st.events, gain)
+			0u64
+		}
+	}
+	fn set_track(bus: u32, track_id: u32, gain: f32) {
+		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_SET_TRACK)
+			st.events.push_u32_le(12u32)
+			st.events.push_u32_le(bus)
+			st.events.push_u32_le(track_id)
 			push_f32_le(mut st.events, gain)
 			0u64
 		}
@@ -254,7 +248,7 @@ test "audio wasm encodes all opcodes cleanly and begin_frame clears ring without
 			off += 8u64
 			if op == audio_api.WASM_AUDIO_OP_PLAY_TONE {
 				found_play_tone = true
-				assert(plen == 28u64)
+				assert(plen == 32u64)
 				assert(read_u32_le_at(bytes, off) == 5u32)
 			} else if op == audio_api.WASM_AUDIO_OP_PLAY_CLIP {
 				found_play_clip = true
@@ -297,9 +291,11 @@ test "audio wasm encodes SET_BUS_GAIN and SET_TRACK opcodes with exact payloads"
 	let box_id = audio_api.wasm_audio_state_new()
 	defer audio_api.wasm_audio_state_drop(box_id)
 
-	audio_api.wasm_audio_set_bus_gain(box_id, 1u32, 0.75f32)
-	audio_api.wasm_audio_set_track(box_id, 1u32, 3u32, 0.5f32)
-	audio_api.wasm_audio_set_track(box_id, 0u32, 0u32, 0.0f32)
+	provide { audio_api.Audio.Wasm(box_id) } {
+		audio_api.Audio.set_bus_gain(1u32, 0.75f32)
+		audio_api.Audio.set_track(1u32, 3u32, 0.5f32)
+		audio_api.Audio.set_track(0u32, 0u32, 0.0f32)
+	}
 
 	// 8-byte header + payload per event: (8+8) + (8+12) + (8+12) = 56 bytes
 	let len = audio_api.wasm_audio_event_len(box_id)

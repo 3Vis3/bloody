@@ -5,14 +5,14 @@ priv struct skybreak_wasm.WasmApp {
 	pub audio_box: u64
 	pub frame_buf: Vec<u8>
 	pub font_atlas: assets.TextureData
-	pub stats: render.SkyWasmFrameStats
+	pub stats: render_sky.SkyWasmFrameStats
 	pub prev_pad_buttons: u32
 	pub tick: u64
 	pub cached_island: u32
 	pub cached_static_tris: u32
-	pub cached_sky: render.SkyConfig
-	pub cached_static_tr: Vec<render.ColorVert3D>
-	pub cached_static_ad: Vec<render.ColorVert3D>
+	pub cached_sky: render_sky.SkyConfig
+	pub cached_static_tr: Vec<render_sky.ColorVert3D>
+	pub cached_static_ad: Vec<render_sky.ColorVert3D>
 }
 
 priv fn make_live_world(island: u32) -> skybreak_sim.SkybreakWorld {
@@ -29,13 +29,13 @@ pub fn skybreak_wasm.init() -> u32 {
 		}
 		let w = make_live_world(skybreak_sim.ISLAND_DUSKFALL)
 		let abox = audio_api.sim_state_new()
-		let atlas = render.default_font_atlas_rgba8()
+		let atlas = render_sky.default_font_atlas_rgba8()
 		let app = skybreak_wasm.WasmApp {
 			world: move w,
 			audio_box: abox,
 			frame_buf: Vec.with_capacity<u8>(1048576u64),
 			font_atlas: move atlas,
-			stats: render.SkyWasmFrameStats {
+			stats: render_sky.SkyWasmFrameStats {
 				total_bytes: 0u32,
 				opaque_tris: 0u32,
 				translucent_tris: 0u32,
@@ -47,7 +47,7 @@ pub fn skybreak_wasm.init() -> u32 {
 			tick: 0u64,
 			cached_island: 99u32,
 			cached_static_tris: 0u32,
-			cached_sky: render.SkyConfig.default(),
+			cached_sky: render_sky.SkyConfig.default(),
 			cached_static_tr: [],
 			cached_static_ad: [],
 		}
@@ -150,7 +150,7 @@ priv fn step_and_encode_3d(
 		app.cached_static_ad = static_sc.additive.verts
 		static_sc.opaque
 	} else {
-		render.ColorMesh.new()
+		render_sky.ColorMesh.new()
 	}
 	let sc = skybreak_sim.extract_live_dynamic_scene(app.world, app.cached_sky, skybreak_sim.HudFontPack.fallback())
 	for ti in 0..app.cached_static_tr.len() {
@@ -159,8 +159,8 @@ priv fn step_and_encode_3d(
 	for ai in 0..app.cached_static_ad.len() {
 		sc.additive.verts.push(app.cached_static_ad[ai])
 	}
-	let static_flags = render.SKY3_FLAG_DRAW_STATIC | (if upload_static { render.SKY3_FLAG_UPLOAD_STATIC } else { 0u32 })
-	let st = render.encode_sky_scene_wasm_split(sc, static_opaque, static_flags, vw, vh, mut app.frame_buf)
+	let static_flags = render_sky.SKY3_FLAG_DRAW_STATIC | (if upload_static { render_sky.SKY3_FLAG_UPLOAD_STATIC } else { 0u32 })
+	let st = render_sky.encode_sky_scene_wasm_split(sc, static_opaque, static_flags, vw, vh, mut app.frame_buf)
 	app.stats = st
 	st.total_bytes
 }

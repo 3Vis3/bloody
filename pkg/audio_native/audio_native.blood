@@ -61,6 +61,10 @@ pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim
 	fn set_master_gain(gain: f32) {
 		audio_native.AudioShim.set_master_gain(dev, gain)
 	}
+	fn set_bus_gain(bus: u32, gain: f32) {
+		audio_native.AudioShim.set_bus_gain(dev, bus, gain)
+	}
+	fn set_track(_bus: u32, _track_id: u32, _gain: f32) {}
 	fn active_voices() -> u64 {
 		audio_native.AudioShim.active_voices(dev)
 	}

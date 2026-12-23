@@ -89,9 +89,15 @@ float bloody_wasm_rumble_high(uint32_t slot) {
 static float g_pointer_x = 0.0f;
 static float g_pointer_y = 0.0f;
 static uint32_t g_pointer_buttons = 0u;
+static uint32_t g_pointer_down_edges = 0u;
+static uint32_t g_pointer_up_edges = 0u;
 static float g_pointer_wheel = 0.0f;
 
 void bloody_wasm_pointer_set(float x, float y, uint32_t buttons, float wheel) {
+    uint32_t newly_down = buttons & ~g_pointer_buttons;
+    uint32_t newly_up = g_pointer_buttons & ~buttons;
+    g_pointer_down_edges |= newly_down;
+    g_pointer_up_edges |= newly_up;
     g_pointer_x = x;
     g_pointer_y = y;
     g_pointer_buttons = buttons;
@@ -108,6 +114,18 @@ float bloody_wasm_pointer_y(void) {
 
 uint32_t bloody_wasm_pointer_buttons(void) {
     return g_pointer_buttons;
+}
+
+uint32_t bloody_wasm_pointer_down_edges(void) {
+    uint32_t e = g_pointer_down_edges;
+    g_pointer_down_edges = 0u;
+    return e;
+}
+
+uint32_t bloody_wasm_pointer_up_edges(void) {
+    uint32_t e = g_pointer_up_edges;
+    g_pointer_up_edges = 0u;
+    return e;
 }
 
 float bloody_wasm_pointer_wheel(void) {

@@ -806,6 +806,7 @@ export async function createBloodyWeb2D(canvas, textureMap) {
               inRt = false;
             }
             uploadedVerts = false;
+            pendingVertLen = 0;
             break;
           }
           case OP_CLEAR: {
@@ -870,8 +871,27 @@ export async function createBloodyWeb2D(canvas, textureMap) {
             }
             break;
           }
-          case OP_DEFINE_TEX:
-          case OP_DRAW_INDEXED:
+          case OP_DEFINE_TEX: {
+            const texId = dv.getUint32(off, true);
+            const w = Math.max(1, dv.getUint32(off + 4, true));
+            const h = Math.max(1, dv.getUint32(off + 8, true));
+            backend.uploadTexture(texId, { width: w, height: h, data: new Uint8Array(w * h * 4) });
+            break;
+          }
+          case OP_DRAW_INDEXED: {
+            const idxCount = dv.getUint32(off, true);
+            const firstIdx = dv.getUint32(off + 8, true);
+            if (!uploadedVerts && pendingVertLen > 0) {
+              backend.writeVertices(u8.subarray(pendingVertOff, pendingVertOff + pendingVertLen), pendingVertLen);
+              uploadedVerts = true;
+            }
+            backend.draw(idxCount, firstIdx);
+            if (!inRt) {
+              verts += idxCount;
+              draws++;
+            }
+            break;
+          }
           default:
             break;
         }

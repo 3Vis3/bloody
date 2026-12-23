@@ -185,6 +185,7 @@ pub struct gpu_api.TextureDesc {
 	pub usage: u64
 	pub mip_levels: u32 = 1u32
 	pub sample_count: u32 = 1u32
+	pub slot_hint: u32 = 0u32
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -262,6 +263,10 @@ pub fn gpu_api.readback_finish(move poll: gpu_api.ReadbackPoll) -> Option<u64> n
 
 pub fn gpu_api.Texture.target(t: gpu_api.Texture) -> gpu_api.TargetRef {
 	gpu_api.TargetRef { raw: t.raw, issuer: t.issuer, device_gen: t.device_gen }
+}
+
+pub fn gpu_api.Texture.id(t: gpu_api.Texture) -> u32 {
+	t.raw.to_u32()
 }
 
 pub fn gpu_api.SwapchainTexture.target(t: gpu_api.SwapchainTexture) -> gpu_api.TargetRef {

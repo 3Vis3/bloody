@@ -2,7 +2,7 @@ namespace skybreak_sim;
 
 // ---------------------------------------------------------------------------
 // 6-Panel Isolated 1:1 Visual Parity Fixtures (`render-fixtures`)
-// Rendered via `render.render_sky_grid_offscreen(panels, 3u32, 2u32, 1280u32, 720u32)`
+// Rendered via `render_sky.render_sky_grid_offscreen(panels, 3u32, 2u32, 1280u32, 720u32)`
 // ---------------------------------------------------------------------------
 
 priv fn v3f(x: f32, y: f32, z: f32) -> spatial.Vec3 {
@@ -29,17 +29,17 @@ priv fn push_panel_banner(mut rw: render.RenderWorld, font_display: render.FontA
 	)
 }
 
-priv fn push_pedestal(mut op: render.ColorMesh, r: f32, col_side: render.Color, col_top: render.Color) {
+priv fn push_pedestal(mut op: render_sky.ColorMesh, r: f32, col_side: render.Color, col_top: render.Color) {
 	op.push_prism_colored(0.0f32, -0.45f32, 0.0f32, r, r, r * 0.94f32, r * 0.94f32, 0.45f32, 0.0f32, 12u32, col_side, col_top, 0.0f32)
 }
 
 /// Builds 6 independent isolated 3D+HUD SkyScene fixtures using optional FreeType TrueType fonts.
-pub fn skybreak_sim.build_fixture_panels_with_fonts(font_pack: skybreak_sim.HudFontPack) -> Vec<render.SkyScene> {
-	let panels: Vec<render.SkyScene> = []
+pub fn skybreak_sim.build_fixture_panels_with_fonts(font_pack: skybreak_sim.HudFontPack) -> Vec<render_sky.SkyScene> {
+	let panels: Vec<render_sky.SkyScene> = []
 
 	// Panel 1: Kitsune Runner + Crimson Scarf (close-up 3/4 hero turn!)
-	let p1 = render.SkyScene.new()
-	p1.sky = render.SkyConfig {
+	let p1 = render_sky.SkyScene.new()
+	p1.sky = render_sky.SkyConfig {
 		zenith_r: 0.42f32, zenith_g: 0.22f32, zenith_b: 0.54f32,
 		mid_r: 0.88f32, mid_g: 0.44f32, mid_b: 0.56f32,
 		horizon_r: 1.0f32, horizon_g: 0.76f32, horizon_b: 0.52f32,
@@ -63,8 +63,8 @@ pub fn skybreak_sim.build_fixture_panels_with_fonts(font_pack: skybreak_sim.HudF
 	panels.push(move p1)
 
 	// Panel 2: Sunbird Glider + Dunefox Buggy + Loot Chest
-	let p2 = render.SkyScene.new()
-	p2.sky = render.SkyConfig {
+	let p2 = render_sky.SkyScene.new()
+	p2.sky = render_sky.SkyConfig {
 		zenith_r: 0.24f32, zenith_g: 0.18f32, zenith_b: 0.48f32,
 		mid_r: 0.76f32, mid_g: 0.36f32, mid_b: 0.52f32,
 		horizon_r: 1.0f32, horizon_g: 0.72f32, horizon_b: 0.44f32,
@@ -88,8 +88,8 @@ pub fn skybreak_sim.build_fixture_panels_with_fonts(font_pack: skybreak_sim.HudF
 	panels.push(move p2)
 
 	// Panel 3: Cyan Shelter Build Hologram + Golden Floor Grid
-	let p3 = render.SkyScene.new()
-	p3.sky = render.SkyConfig {
+	let p3 = render_sky.SkyScene.new()
+	p3.sky = render_sky.SkyConfig {
 		zenith_r: 0.56f32, zenith_g: 0.24f32, zenith_b: 0.52f32,
 		mid_r: 0.92f32, mid_g: 0.44f32, mid_b: 0.50f32,
 		horizon_r: 1.0f32, horizon_g: 0.74f32, horizon_b: 0.46f32,
@@ -111,8 +111,8 @@ pub fn skybreak_sim.build_fixture_panels_with_fonts(font_pack: skybreak_sim.HudF
 	panels.push(move p3)
 
 	// Panel 4: Jade Coast Palm Tree + Carved-Eave Pavilion
-	let p4 = render.SkyScene.new()
-	p4.sky = render.SkyConfig {
+	let p4 = render_sky.SkyScene.new()
+	p4.sky = render_sky.SkyConfig {
 		zenith_r: 0.16f32, zenith_g: 0.46f32, zenith_b: 0.88f32,
 		mid_r: 0.36f32, mid_g: 0.78f32, mid_b: 0.99f32,
 		horizon_r: 0.76f32, horizon_g: 0.94f32, horizon_b: 1.0f32,
@@ -138,8 +138,8 @@ pub fn skybreak_sim.build_fixture_panels_with_fonts(font_pack: skybreak_sim.HudF
 	panels.push(move p4)
 
 	// Panel 5: Cinder Crown Volcano + Obsidian Citadel Tower + Lava
-	let p5 = render.SkyScene.new()
-	p5.sky = render.SkyConfig {
+	let p5 = render_sky.SkyScene.new()
+	p5.sky = render_sky.SkyConfig {
 		zenith_r: 0.66f32, zenith_g: 0.22f32, zenith_b: 0.50f32,
 		mid_r: 0.95f32, mid_g: 0.45f32, mid_b: 0.42f32,
 		horizon_r: 1.0f32, horizon_g: 0.78f32, horizon_b: 0.36f32,
@@ -166,8 +166,8 @@ pub fn skybreak_sim.build_fixture_panels_with_fonts(font_pack: skybreak_sim.HudF
 	panels.push(move p5)
 
 	// Panel 6: Dedicated Large-Scale Readable Skybreak HUD Showcase (minimap, cards, bars, hotbar)
-	let p6 = render.SkyScene.new()
-	p6.sky = render.SkyConfig {
+	let p6 = render_sky.SkyScene.new()
+	p6.sky = render_sky.SkyConfig {
 		zenith_r: 0.14f32, zenith_g: 0.10f32, zenith_b: 0.36f32,
 		mid_r: 0.26f32, mid_g: 0.18f32, mid_b: 0.50f32,
 		horizon_r: 0.44f32, horizon_g: 0.34f32, horizon_b: 0.64f32,
@@ -247,6 +247,6 @@ pub fn skybreak_sim.build_fixture_panels_with_fonts(font_pack: skybreak_sim.HudF
 }
 
 /// Builds 6 independent isolated 3D+HUD SkyScene fixtures (zero-FFI fallback font wrapper).
-pub fn skybreak_sim.build_fixture_panels() -> Vec<render.SkyScene> {
+pub fn skybreak_sim.build_fixture_panels() -> Vec<render_sky.SkyScene> {
 	skybreak_sim.build_fixture_panels_with_fonts(skybreak_sim.HudFontPack.fallback())
 }

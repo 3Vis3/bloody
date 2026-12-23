@@ -78,8 +78,8 @@ test "profiler inspect_world_memory reports live entities, tables, and byte foot
 	assert(rep.est_bytes > 200u64)
 }
 
-test "debug gizmos emit glowing wireframe triangles into render.ColorMesh" {
-	let mesh = render.ColorMesh.new()
+test "debug gizmos emit glowing wireframe triangles into render_sky.ColorMesh" {
+	let mesh = render_sky.ColorMesh.new()
 	let giz = diagnostics.DebugGizmos.with_style(0.04f32, 1.6f32)
 	let green = render.Color.rgb(0.2f32, 1.0f32, 0.4f32)
 	let cyan = render.Color.rgb(0.1f32, 0.9f32, 1.0f32)
