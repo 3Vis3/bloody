@@ -89,9 +89,7 @@ pub fn agent.ExtensionRegistry.upsert(mut reg: agent.ExtensionRegistry, move ext
 
 /// Drains all commands invoked by Bloody Studio or coding agents since the previous tick.
 pub fn agent.ExtensionRegistry.drain_invocations(mut reg: agent.ExtensionRegistry) -> Vec<agent.ExtInvocation> {
-	let out = reg.pending.clone()
-	reg.pending.clear()
-	out
+	std.mem.take(mut reg.pending)
 }
 
 /// Handles `studio.extensions` and `studio.ext_invoke` JSON-RPC requests.
@@ -119,12 +117,12 @@ pub fn agent.ExtensionRegistry.handle_rpc(
 				error: "bad_ext_invoke_params",
 			}),
 		}
-		let found = false
-		for i in 0..reg.extensions.len() {
+		let found = for i in 0..reg.extensions.len() {
 			if reg.extensions[i].id == p.ext_id {
-				found = true
-				break
+				break true
 			}
+		} else {
+			false
 		}
 		if !found {
 			return .Some(agent.RpcResponse {

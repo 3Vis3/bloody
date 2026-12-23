@@ -97,7 +97,7 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 		}
 	}
 
-	if extensions.handle_rpc(req.clone(), tick) is .Some(ext_resp) {
+	if extensions.handle_rpc(req, tick) is .Some(ext_resp) {
 		return agent.RpcDispatchOut {
 			response_json: std.json.encode(ext_resp),
 			control: .None,

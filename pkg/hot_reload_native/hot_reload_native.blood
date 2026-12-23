@@ -1,0 +1,145 @@
+namespace hot_reload_native;
+
+/// Native OS file-watcher FFI shim (`inotify` on Linux, `kqueue` on macOS, `stat` fallback).
+pub extern service WatcherShim {
+	fn watcher_new() -> u64 = "bhr_watcher_new"
+	fn watcher_destroy(handle: u64) = "bhr_watcher_destroy"
+	fn watcher_watch(handle: u64, path: [u8]) -> u32 = "bhr_watcher_watch"
+	fn watcher_poll(handle: u64) -> u32 = "bhr_watcher_poll"
+	fn watcher_get_len(handle: u64, idx: u32) -> u32 = "bhr_watcher_get_len"
+	fn watcher_copy_path(handle: u64, idx: u32, mut dst: [u8]) -> u32 = "bhr_watcher_copy_path"
+}
+
+/// Allocates a native non-blocking OS file watcher handle (`0` on OS failure).
+pub fn hot_reload_native.watcher_new() -> u64 needs { hot_reload_native.WatcherShim } {
+	hot_reload_native.WatcherShim.watcher_new()
+}
+
+/// Registers a file or directory `path` on the native OS file watcher.
+pub fn hot_reload_native.watcher_watch(w: u64, path: str) -> bool needs { hot_reload_native.WatcherShim } {
+	if w == 0u64 || path.is_empty() {
+		return false
+	}
+	let raw = std.bytes.of_str(path)
+	hot_reload_native.WatcherShim.watcher_watch(w, raw.view_of()) != 0u32
+}
+
+/// Releases all OS watch descriptors and heap state held by `w`.
+pub fn hot_reload_native.watcher_destroy(w: u64) needs { hot_reload_native.WatcherShim } {
+	if w != 0u64 {
+		hot_reload_native.WatcherShim.watcher_destroy(w)
+	}
+}
+
+/// Live OS `hot_reload.FileWatcher` layer backed by `inotify` (Linux) or `kqueue` (macOS).
+pub layer FileWatcher.Native(w: u64): hot_reload.FileWatcher needs { hot_reload_native.WatcherShim } {
+	fn poll_changed() -> Vec<str> {
+		if w == 0u64 {
+			return []
+		}
+		let count = hot_reload_native.WatcherShim.watcher_poll(w)
+		let out: Vec<str> = Vec.with_capacity<str>(count.to_u64())
+		for i in 0u32..count {
+			let n = hot_reload_native.WatcherShim.watcher_get_len(w, i).to_u64()
+			if n > 0u64 {
+				let buf = Vec.zeroed_u8(n)
+				let copied = hot_reload_native.WatcherShim.watcher_copy_path(w, i, mut buf.items.slice_mut(0u64, n)).to_u64()
+				if copied == n {
+					let _ = try {
+						let p = buf.into_str()?
+						out.push(p)
+						true
+					} catch {
+						std.Malformed { .. } => false,
+					}
+				}
+			}
+		}
+		out
+	}
+}
+
+// ---- Live OS file-watcher end-to-end tests ----
+
+@derive(std.Eq, std.Show)
+priv struct WatchedTextAsset {
+	pub body: str
+}
+
+test "hot_reload_native detects live OS file writes and hot-replaces DataAssetStore entries" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (pid, seq) = std.sys.Fs.temp_seed("bloody_watch_test")
+		let path = "/tmp/bloody_watch_test_${pid}_${seq}.txt"
+		std.sys.write_text(path, "shader_v1")?
+		defer {
+			let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+		}
+
+		let w = hot_reload_native.watcher_new()
+		assert(w != 0u64)
+		defer hot_reload_native.watcher_destroy(w)
+		assert(hot_reload_native.watcher_watch(w, path))
+
+		let store = assets.DataAssetStore.new<WatchedTextAsset>()
+		let id_v1 = assets.AssetId.from_bytes(std.bytes.of_str("shader_v1").view_of())
+		let _ = store.insert_named(path, id_v1, WatchedTextAsset { body: "shader_v1" })
+
+		provide { hot_reload_native.FileWatcher.Native(w) } {
+			// Non-blocking poll with no modifications yields empty immediately
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+
+			// Rewrite the watched file on disk and confirm live OS notification
+			std.sys.write_text(path, "shader_v2")?
+			let changed = hot_reload.FileWatcher.poll_changed()
+			assert(changed.contains(path))
+
+			// Queue is drained on next poll
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+
+			// Modify again and drive DataAssetStore hot-reload end-to-end
+			std.sys.write_text(path, "shader_v3")?
+			let replaced = hot_reload.reload_changed_assets(mut store) { p =>
+				try {
+					let txt = std.sys.Fs.read_text(p)?
+					let new_id = assets.AssetId.from_bytes(std.bytes.of_str(txt).view_of())
+					.Some((new_id, WatchedTextAsset { body: txt }))
+				} catch {
+					std.sys.IoError { .. } => .None,
+					std.Malformed { .. } => .None,
+				}
+			}
+			assert(replaced == 1u64)
+		}
+
+		assert(store.generation_of_name(path) == 2u32)
+		let .Some(cur) = store.get_by_name(path) else {
+			assert(false)
+			return ()
+		}
+		assert(cur.body == "shader_v3")
+	}
+}
+
+test "hot_reload_native resolves full child paths when watching a directory" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (pid, seq) = std.sys.Fs.temp_seed("bloody_watch_dir")
+		let dir = "/tmp/bloody_watch_dir_${pid}_${seq}"
+		let child = "${dir}/config.txt"
+		std.sys.Fs.make_dir_all(dir)?
+		defer {
+			let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+		}
+
+		let w = hot_reload_native.watcher_new()
+		assert(w != 0u64)
+		defer hot_reload_native.watcher_destroy(w)
+		assert(hot_reload_native.watcher_watch(w, dir))
+
+		provide { hot_reload_native.FileWatcher.Native(w) } {
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+			std.sys.write_text(child, "hello_dir_watch")?
+			let changed = hot_reload.FileWatcher.poll_changed()
+			assert(changed.contains(child))
+		}
+	}
+}

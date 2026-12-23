@@ -1,0 +1,23 @@
+Package {
+	name: "hot_reload_native"
+	deps: [
+		Dep { name: "hot_reload" }
+		Dep { name: "assets" }
+	]
+	test_caps: [.Fs, .Env]
+	ffi: Ffi {
+		symbols: ["bhr_*"]
+		linux: Link {
+			c_sources: ["csrc/file_watcher_native.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+		}
+		macos: Link {
+			c_sources: ["csrc/file_watcher_native.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+		}
+		windows: Link {
+			c_sources: ["csrc/file_watcher_native.c"]
+			c_flags: ["-std=c11", "-Wall", "-Wextra"]
+		}
+	}
+}

@@ -191,7 +191,7 @@ pub struct agent.RpcResponse {
 	pub error: str = ""
 }
 
-@derive(std.Eq, std.Show, std.Json)
+@derive(Copy, std.Eq, std.Show, std.Json)
 pub struct agent.GetParams {
 	pub table_idx: u64
 	pub entity: ecs.Entity
@@ -217,12 +217,12 @@ pub struct agent.SetByNameParams {
 	pub json: str
 }
 
-@derive(std.Eq, std.Show, std.Json)
+@derive(Copy, std.Eq, std.Show, std.Json)
 pub struct agent.EntityParam {
 	pub entity: ecs.Entity
 }
 
-@derive(std.Eq, std.Show, std.Json)
+@derive(Copy, std.Eq, std.Show, std.Json)
 pub struct agent.StepParams {
 	pub ticks: u64 = 1u64
 }
@@ -378,7 +378,7 @@ pub fn agent.dispatch_rpc<W: ecs.Reflect>(
 		let f = try { std.json.decode<input.InputFrame>(req.params_json)? } catch {
 			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_input_frame"), control: .None },
 		}
-		session.recorded_inputs.record(f.clone())
+		session.recorded_inputs.record(f)
 		return agent.RpcDispatchOut {
 			response_json: make_ok_resp(req.id, "{\"queued_tick\":${f.tick}}"),
 			control: .Some(agent.ControlAction.InjectInput { frame: f }),

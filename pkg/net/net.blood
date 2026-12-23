@@ -103,8 +103,11 @@ pub fn net.build_world_delta<W: ecs.Reflect>(
 	mut last_epochs: Vec<u64>,
 ) -> net.WorldDelta {
 	let n = ecs.Reflect.table_count(w)
-	while last_epochs.len() < n {
-		last_epochs.push(0u64)
+	if n > last_epochs.len() {
+		last_epochs.reserve(n - last_epochs.len())
+		while last_epochs.len() < n {
+			last_epochs.push(0u64)
+		}
 	}
 	let deltas: Vec<net.TableDelta> = []
 	for i in 0..n {
@@ -198,7 +201,7 @@ pub fn net.apply_interest_delta<W: ecs.Reflect>(mut w: W, delta: net.InterestDel
 // 5. Client prediction & server-authoritative rollback buffer
 // ---------------------------------------------------------------------------
 
-@derive(std.Eq, std.Hash, std.Show, std.Json)
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
 pub struct net.PredictedEntry {
 	pub tick: u64
 	pub state_hash: u64
@@ -397,6 +400,7 @@ priv enum PredAction {
 	Ack(u64, u64)
 }
 
+@derive(Copy)
 priv struct PredModel {
 	pub max_tick: u64
 }

@@ -168,7 +168,7 @@ pub layer AssetSource.Mem(box_id: u64): AssetSource {
 }
 
 /// Directed acyclic asset dependency graph with topological load planner.
-@derive(std.Eq, std.Hash, std.Show, std.Json)
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
 pub struct assets.AssetEdge {
 	pub asset: u32
 	pub dep: u32
@@ -847,6 +847,7 @@ priv enum GraphAct {
 	AddDep(u32, u32)
 }
 
+@derive(Copy)
 priv struct GraphModel {
 	pub n: u32
 }

@@ -15,7 +15,7 @@ pub struct editor.InspectorField {
 	pub json_value: str
 }
 
-@derive(std.Eq, std.Show, std.Json)
+@derive(Copy, std.Eq, std.Show, std.Json)
 pub struct editor.HierarchyRow {
 	pub entity: ecs.Entity
 	pub mask: ecs.Mask
