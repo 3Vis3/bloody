@@ -194,6 +194,58 @@ priv fn point_in_convex_poly(p: spatial.Vec2, verts: [spatial.Vec2]) -> bool {
 	true
 }
 
+// NavPoly flag bits
+pub const nav.NAV_FLAG_WALKABLE: u32 = 1u32
+pub const nav.NAV_FLAG_BLOCKED: u32 = 0x8000_0000u32
+
+/// Finds the polygon index containing `(x, z)` at elevation closest to `y` within `max_y_dist`.
+/// Falls back to the nearest polygon centroid in 3D within `max_y_dist` if `(x, z)` is outside all polygons.
+pub fn nav.NavMesh.find_poly_3d(
+	mesh: nav.NavMesh,
+	x: f32,
+	y: f32,
+	z: f32,
+	max_y_dist: f32,
+) -> Option<u64> {
+	let n = mesh.polys.len()
+	if n == 0u64 {
+		return .None
+	}
+	let p = spatial.Vec2.new(x, z)
+	let best_in: Option<u64> = .None
+	let best_in_dy = std.f32.INFINITY
+
+	for i in 0..n {
+		let dy = std.f32.abs(mesh.polys[i].elevation - y)
+		if dy <= max_y_dist && point_in_convex_poly(p, mesh.polys[i].verts.view_of()) {
+			if dy < best_in_dy {
+				best_in_dy = dy
+				best_in = .Some(i)
+			}
+		}
+	}
+	if best_in.is_some() {
+		return best_in
+	}
+
+	let best_near: Option<u64> = .None
+	let best_d2 = std.f32.INFINITY
+	for i in 0..n {
+		let dy = std.f32.abs(mesh.polys[i].elevation - y)
+		if dy <= max_y_dist {
+			let c = mesh.polys[i].centroid
+			let dx = c.x - x
+			let dz = c.y - z
+			let d2 = dx * dx + dy * dy + dz * dz
+			if d2 < best_d2 {
+				best_d2 = d2
+				best_near = .Some(i)
+			}
+		}
+	}
+	best_near
+}
+
 /// Finds the polygon index containing `(x, z)`, falling back to the nearest polygon centroid.
 pub fn nav.NavMesh.find_poly(mesh: nav.NavMesh, x: f32, z: f32) -> Option<u64> {
 	let n = mesh.polys.len()
@@ -349,35 +401,115 @@ priv fn funnel_smooth_segment(
 	push_unique_point(mut out, end_pt)
 }
 
-/// Deterministic A* over polygon adjacency + off-mesh links, followed by funnel string-pulling smoothing.
-pub fn nav.find_path(
+@derive(Copy)
+priv struct HeapNode {
+	pub f: f32
+	pub g: f32
+	pub poly: u64
+}
+
+priv fn heap_less(a: HeapNode, b: HeapNode) -> bool {
+	if a.f < b.f {
+		true
+	} else if a.f > b.f {
+		false
+	} else if a.g < b.g {
+		true
+	} else if a.g > b.g {
+		false
+	} else {
+		a.poly < b.poly
+	}
+}
+
+priv fn heap_push(mut heap: Vec<HeapNode>, item: HeapNode) {
+	heap.push(item)
+	let i = heap.len() - 1u64
+	while i > 0u64 {
+		let p = (i - 1u64) / 2u64
+		if heap_less(heap[i], heap[p]) {
+			let tmp = heap[i]
+			heap[i] = heap[p]
+			heap[p] = tmp
+			i = p
+		} else {
+			break
+		}
+	}
+}
+
+priv fn heap_pop(mut heap: Vec<HeapNode>) -> Option<HeapNode> {
+	let n = heap.len()
+	if n == 0u64 {
+		return .None
+	}
+	let top = heap[0]
+	let last = heap.pop() catch { NotFound {} => top }
+	if !heap.is_empty() {
+		heap[0] = last
+		let len = heap.len()
+		let i: u64 = 0u64
+		while true {
+			let l = i * 2u64 + 1u64
+			let r = l + 1u64
+			let best = i
+			if l < len && heap_less(heap[l], heap[best]) {
+				best = l
+			}
+			if r < len && heap_less(heap[r], heap[best]) {
+				best = r
+			}
+			if best == i {
+				break
+			}
+			let tmp = heap[i]
+			heap[i] = heap[best]
+			heap[best] = tmp
+			i = best
+		}
+	}
+	.Some(top)
+}
+
+priv fn flags_allowed(flags: u32, required_flags: u32, excluded_flags: u32) -> bool {
+	((flags & required_flags) == required_flags) && ((flags & excluded_flags) == 0u32)
+}
+
+priv fn dist_3d_poly(a_c: spatial.Vec2, a_y: f32, b_c: spatial.Vec2, b_y: f32) -> f32 {
+	let dx = b_c.x - a_c.x
+	let dy = b_y - a_y
+	let dz = b_c.y - a_c.y
+	std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn astar_search_internal(
 	mesh: nav.NavMesh,
-	start_x: f32,
-	start_z: f32,
-	goal_x: f32,
-	goal_z: f32,
+	start_poly: u64,
+	goal_poly: u64,
+	start_pt: spatial.Vec2,
+	goal_pt: spatial.Vec2,
+	required_flags: u32,
+	excluded_flags: u32,
+	use_elevation: bool,
 ) -> Vec<spatial.Vec2> {
 	let out: Vec<spatial.Vec2> = []
 	let n = mesh.polys.len()
-	if n == 0u64 {
+	if n == 0u64 || start_poly >= n || goal_poly >= n {
 		return out
 	}
-	let .Some(start_poly) = mesh.find_poly(start_x, start_z) else {
+	if !flags_allowed(mesh.polys[start_poly].flags, required_flags, excluded_flags) {
 		return out
 	}
-	let .Some(goal_poly) = mesh.find_poly(goal_x, goal_z) else {
+	if !flags_allowed(mesh.polys[goal_poly].flags, required_flags, excluded_flags) {
 		return out
 	}
-
-	let start_pt = spatial.Vec2.new(start_x, start_z)
-	let goal_pt = spatial.Vec2.new(goal_x, goal_z)
 	if start_poly == goal_poly {
 		push_unique_point(mut out, start_pt)
 		push_unique_point(mut out, goal_pt)
 		return out
 	}
 
-	// Compute admissible heuristic scale accounting for low-cost off-mesh shortcuts and area costs.
+	let goal_y = mesh.polys[goal_poly].elevation
 	let h_scale = 1.0f32
 	for i in 0..n {
 		let ac = mesh.polys[i].area_cost
@@ -387,105 +519,105 @@ pub fn nav.find_path(
 	}
 	for i in 0..mesh.links.len() {
 		let lk = mesh.links[i]
-		let d = vec2_dist(spatial.Vec2.new(lk.start_x, lk.start_z), spatial.Vec2.new(lk.end_x, lk.end_z))
-		if d > 1e-4f32 {
-			let ratio = std.f32.max(0.0f32, lk.cost) / d
-			if ratio < h_scale {
-				h_scale = ratio
+		if flags_allowed(lk.flags, required_flags, excluded_flags) {
+			let d = vec2_dist(spatial.Vec2.new(lk.start_x, lk.start_z), spatial.Vec2.new(lk.end_x, lk.end_z))
+			if d > 1e-4f32 {
+				let ratio = std.f32.max(0.0f32, lk.cost) / d
+				if ratio < h_scale {
+					h_scale = ratio
+				}
 			}
 		}
 	}
 
 	let g_score: Vec<f32> = Vec.with_capacity<f32>(n)
-	let f_score: Vec<f32> = Vec.with_capacity<f32>(n)
 	let parent: Vec<u64> = Vec.with_capacity<u64>(n)
 	let parent_link: Vec<i64> = Vec.with_capacity<i64>(n)
-	let in_open: Vec<bool> = Vec.with_capacity<bool>(n)
 	let closed: Vec<bool> = Vec.with_capacity<bool>(n)
 
 	for _ in 0..n {
 		g_score.push(std.f32.INFINITY)
-		f_score.push(std.f32.INFINITY)
 		parent.push(0u64)
 		parent_link.push(-1i64)
-		in_open.push(false)
 		closed.push(false)
 	}
 
+	let start_h = if use_elevation {
+		dist_3d_poly(mesh.polys[start_poly].centroid, mesh.polys[start_poly].elevation, goal_pt, goal_y) * h_scale
+	} else {
+		vec2_dist(mesh.polys[start_poly].centroid, goal_pt) * h_scale
+	}
 	g_score[start_poly] = 0.0f32
-	f_score[start_poly] = vec2_dist(mesh.polys[start_poly].centroid, goal_pt) * h_scale
-	in_open[start_poly] = true
+
+	let open_heap: Vec<HeapNode> = Vec.with_capacity<HeapNode>(64u64)
+	heap_push(mut open_heap, HeapNode { f: start_h, g: 0.0f32, poly: start_poly })
 
 	let found = false
-	let running = true
-	while running {
-		// Deterministically select lowest f_score open node (tie-break by g_score, then poly index).
-		let cur: u64 = 0u64
-		let has_cur = false
-		let best_f = std.f32.INFINITY
-		let best_g = std.f32.INFINITY
+	while !open_heap.is_empty() {
+		let .Some(top) = heap_pop(mut open_heap) else { break }
+		let cur = top.poly
+		if closed[cur] {
+			continue
+		}
+		if cur == goal_poly {
+			found = true
+			break
+		}
+		closed[cur] = true
+		let cur_c = mesh.polys[cur].centroid
+		let cur_y = mesh.polys[cur].elevation
+		let cur_ac = mesh.polys[cur].area_cost
 
-		for i in 0..n {
-			if in_open[i] {
-				let fi = f_score[i]
-				let gi = g_score[i]
-				if !has_cur || fi < best_f || (fi == best_f && gi < best_g) {
-					has_cur = true
-					cur = i
-					best_f = fi
-					best_g = gi
+		// Relax portal edges
+		let portals_len = mesh.polys[cur].portals.len()
+		for pi in 0..portals_len {
+			let nb = mesh.polys[cur].portals[pi].neighbor
+			if nb < n && !closed[nb] && flags_allowed(mesh.polys[nb].flags, required_flags, excluded_flags) {
+				let nb_c = mesh.polys[nb].centroid
+				let nb_y = mesh.polys[nb].elevation
+				let dist = if use_elevation { dist_3d_poly(cur_c, cur_y, nb_c, nb_y) } else { vec2_dist(cur_c, nb_c) }
+				let step_cost = dist * 0.5f32 * (cur_ac + mesh.polys[nb].area_cost)
+				let cand_g = g_score[cur] + step_cost
+				if cand_g < g_score[nb] {
+					g_score[nb] = cand_g
+					let h = if use_elevation {
+						dist_3d_poly(nb_c, nb_y, goal_pt, goal_y) * h_scale
+					} else {
+						vec2_dist(nb_c, goal_pt) * h_scale
+					}
+					parent[nb] = cur
+					parent_link[nb] = -1i64
+					heap_push(mut open_heap, HeapNode { f: cand_g + h, g: cand_g, poly: nb })
 				}
 			}
 		}
 
-		if !has_cur {
-			running = false
-		} else if cur == goal_poly {
-			found = true
-			running = false
-		} else {
-			in_open[cur] = false
-			closed[cur] = true
-			let cur_c = mesh.polys[cur].centroid
-			let cur_ac = mesh.polys[cur].area_cost
-
-			// Relax portal edges
-			let portals_len = mesh.polys[cur].portals.len()
-			for pi in 0..portals_len {
-				let nb = mesh.polys[cur].portals[pi].neighbor
-				if nb < n && !closed[nb] {
-					let step_cost = vec2_dist(cur_c, mesh.polys[nb].centroid) * 0.5f32 * (cur_ac + mesh.polys[nb].area_cost)
-					let cand_g = g_score[cur] + step_cost
+		// Relax off-mesh links
+		for li in 0..mesh.links.len() {
+			let lk = mesh.links[li]
+			if !flags_allowed(lk.flags, required_flags, excluded_flags) {
+				continue
+			}
+			let target_opt: Option<u64> = if lk.start_poly == cur {
+				.Some(lk.end_poly)
+			} else if lk.bidirectional && lk.end_poly == cur {
+				.Some(lk.start_poly)
+			} else {
+				.None
+			}
+			if target_opt is .Some(nb) {
+				if nb < n && !closed[nb] && flags_allowed(mesh.polys[nb].flags, required_flags, excluded_flags) {
+					let cand_g = g_score[cur] + std.f32.max(0.0f32, lk.cost)
 					if cand_g < g_score[nb] {
 						g_score[nb] = cand_g
-						f_score[nb] = cand_g + vec2_dist(mesh.polys[nb].centroid, goal_pt) * h_scale
-						parent[nb] = cur
-						parent_link[nb] = -1i64
-						in_open[nb] = true
-					}
-				}
-			}
-
-			// Relax off-mesh links
-			for li in 0..mesh.links.len() {
-				let lk = mesh.links[li]
-				let target_opt: Option<u64> = if lk.start_poly == cur {
-					.Some(lk.end_poly)
-				} else if lk.bidirectional && lk.end_poly == cur {
-					.Some(lk.start_poly)
-				} else {
-					.None
-				}
-				if target_opt is .Some(nb) {
-					if nb < n && !closed[nb] {
-						let cand_g = g_score[cur] + std.f32.max(0.0f32, lk.cost)
-						if cand_g < g_score[nb] {
-							g_score[nb] = cand_g
-							f_score[nb] = cand_g + vec2_dist(mesh.polys[nb].centroid, goal_pt) * h_scale
-							parent[nb] = cur
-							parent_link[nb] = li.to_i64()
-							in_open[nb] = true
+						let h = if use_elevation {
+							dist_3d_poly(mesh.polys[nb].centroid, mesh.polys[nb].elevation, goal_pt, goal_y) * h_scale
+						} else {
+							vec2_dist(mesh.polys[nb].centroid, goal_pt) * h_scale
 						}
+						parent[nb] = cur
+						parent_link[nb] = li.to_i64()
+						heap_push(mut open_heap, HeapNode { f: cand_g + h, g: cand_g, poly: nb })
 					}
 				}
 			}
@@ -552,6 +684,63 @@ pub fn nav.find_path(
 	}
 	funnel_smooth_segment(mesh, seg_polys.view_of(), seg_start, goal_pt, mut out)
 	out
+}
+
+/// Deterministic binary-heap A* over polygon adjacency + off-mesh links honoring `NavPoly.elevation` and `flags`.
+pub fn nav.find_path_filtered(
+	mesh: nav.NavMesh,
+	start_x: f32,
+	start_y: f32,
+	start_z: f32,
+	goal_x: f32,
+	goal_y: f32,
+	goal_z: f32,
+	max_y_dist: f32,
+	required_flags: u32,
+	excluded_flags: u32,
+) -> Vec<spatial.Vec2> {
+	let .Some(start_poly) = mesh.find_poly_3d(start_x, start_y, start_z, max_y_dist) else {
+		return []
+	}
+	let .Some(goal_poly) = mesh.find_poly_3d(goal_x, goal_y, goal_z, max_y_dist) else {
+		return []
+	}
+	astar_search_internal(
+		mesh,
+		start_poly,
+		goal_poly,
+		spatial.Vec2.new(start_x, start_z),
+		spatial.Vec2.new(goal_x, goal_z),
+		required_flags,
+		excluded_flags,
+		true,
+	)
+}
+
+/// Deterministic binary-heap A* over polygon adjacency + off-mesh links, followed by funnel string-pulling smoothing.
+pub fn nav.find_path(
+	mesh: nav.NavMesh,
+	start_x: f32,
+	start_z: f32,
+	goal_x: f32,
+	goal_z: f32,
+) -> Vec<spatial.Vec2> {
+	let .Some(start_poly) = mesh.find_poly(start_x, start_z) else {
+		return []
+	}
+	let .Some(goal_poly) = mesh.find_poly(goal_x, goal_z) else {
+		return []
+	}
+	astar_search_internal(
+		mesh,
+		start_poly,
+		goal_poly,
+		spatial.Vec2.new(start_x, start_z),
+		spatial.Vec2.new(goal_x, goal_z),
+		0u32,
+		nav.NAV_FLAG_BLOCKED,
+		false,
+	)
 }
 
 // ---------------------------------------------------------------------------
@@ -780,6 +969,271 @@ pub service CrowdAvoidKern {
 	)
 }
 
+pub const nav.MAX_ORCA_NEIGHBORS: u64 = 16u64
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct CrowdCellKey {
+	pub cx: i32
+	pub cz: i32
+}
+
+priv struct CrowdSpatialGrid {
+	pub cell_size: f32
+	pub inv_cell: f32
+	pub cells: Map<CrowdCellKey, Vec<u64>>
+}
+
+priv fn cell_coord(v: f32, inv_cell: f32) -> i32 {
+	std.f32.floor(v * inv_cell).to_i32()
+}
+
+priv fn build_crowd_spatial_grid(px: [f32], pz: [f32], radius: [f32], max_speed: [f32], tau: f32) -> CrowdSpatialGrid {
+	let n = px.len()
+	let max_spd = 1.0f32
+	let max_rad = 0.5f32
+	for i in 0..n {
+		if max_speed[i] > max_spd { max_spd = max_speed[i] }
+		if radius[i] > max_rad { max_rad = radius[i] }
+	}
+	let cs = std.f32.max(2.0f32, max_spd * tau + max_rad * 2.0f32)
+	let inv_cs = 1.0f32 / cs
+	let cells = Map.new<CrowdCellKey, Vec<u64>>()
+	for i in 0..n {
+		let key = CrowdCellKey { cx: cell_coord(px[i], inv_cs), cz: cell_coord(pz[i], inv_cs) }
+		match cells.lookup(key) {
+			.Some(bucket) => {
+				let next = bucket.clone()
+				next.push(i)
+				cells.insert(key, next)
+			}
+			.None => {
+				cells.insert(key, [i])
+			}
+		}
+	}
+	CrowdSpatialGrid { cell_size: cs, inv_cell: inv_cs, cells: cells }
+}
+
+@derive(Copy)
+priv struct NeighborEntry {
+	pub idx: u64
+	pub dist_sq: f32
+}
+
+priv fn compute_avoidance_chunk_grid(
+	mut out_vel: [spatial.Vec2],
+	px: [f32],
+	pz: [f32],
+	vx: [f32],
+	vz: [f32],
+	pref_vx: [f32],
+	pref_vz: [f32],
+	radius: [f32],
+	max_speed: [f32],
+	grid: CrowdSpatialGrid,
+	obs_lines: [nav.ObstacleSegment],
+	base: u64,
+	time_horizon: f32,
+	dt: f32,
+) {
+	let tau = if time_horizon > 0.05f32 { time_horizon } else { 1.5f32 }
+	let inv_tau = 1.0f32 / tau
+	let time_step = if dt > 0.001f32 { dt } else { 1.0f32 / 60.0f32 }
+	let inv_step = 1.0f32 / time_step
+	let max_neighbors = nav.MAX_ORCA_NEIGHBORS
+
+	let neighbors: Vec<NeighborEntry> = Vec.with_capacity<NeighborEntry>(max_neighbors + 1u64)
+
+	for local_i in 0..out_vel.len() {
+		let i = base + local_i
+		let r_i = radius[i]
+		let ms_i = max_speed[i]
+		let lines: Vec<OrcaLine> = []
+
+		// 1. Static obstacle segment half-planes (from DynamicObstacle carving)
+		for oi in 0..obs_lines.len() {
+			let seg = obs_lines[oi]
+			let abx = seg.bx - seg.ax
+			let abz = seg.bz - seg.az
+			let ab_len_sq = abx * abx + abz * abz
+			if ab_len_sq <= 1e-8f32 { continue }
+			let t_seg = std.f32.clamp(((px[i] - seg.ax) * abx + (pz[i] - seg.az) * abz) / ab_len_sq, 0.0f32, 1.0f32)
+			let cx = seg.ax + abx * t_seg
+			let cz = seg.az + abz * t_seg
+			let rel_x = px[i] - cx
+			let rel_z = pz[i] - cz
+			let d2 = rel_x * rel_x + rel_z * rel_z
+			let obs_range = ms_i * tau + r_i + 0.5f32
+			if d2 < obs_range * obs_range {
+				let d = std.f32.sqrt(d2)
+				let (nx, nz) = if d > 1e-5f32 {
+					(rel_x / d, rel_z / d)
+				} else {
+					let inv_l = 1.0f32 / std.f32.sqrt(ab_len_sq)
+					(abz * inv_l, -abx * inv_l)
+				}
+				// Half-plane keeps agent velocity outside obstacle radius within tau (or time_step if overlapping)
+				let clearance = d - r_i
+				let min_vn = if clearance > 0.0f32 { -clearance * inv_tau } else { -clearance * inv_step }
+				// OrcaLine requires det2(dir, p - v) <= 0 for feasible v; with dir = (-nz, nx), det2(dir, p - v) = (v - p) . n >= 0 => v.n >= min_vn
+				lines.push(OrcaLine {
+					px: nx * min_vn,
+					pz: nz * min_vn,
+					dx: nz,
+					dz: -nx,
+				})
+			}
+		}
+
+		// 2. Uniform spatial hash grid neighbor lookup with max neighbor cap
+		let query_r = ms_i * 2.0f32 * tau + r_i * 2.0f32 + 1.0f32
+		let min_cx = cell_coord(px[i] - query_r, grid.inv_cell)
+		let max_cx = cell_coord(px[i] + query_r, grid.inv_cell)
+		let min_cz = cell_coord(pz[i] - query_r, grid.inv_cell)
+		let max_cz = cell_coord(pz[i] + query_r, grid.inv_cell)
+
+		neighbors.clear()
+		let cz = min_cz
+		while cz <= max_cz {
+			let cx = min_cx
+			while cx <= max_cx {
+				if grid.cells.lookup(CrowdCellKey { cx: cx, cz: cz }) is .Some(bucket) {
+					for bi in 0..bucket.len() {
+						let j = bucket[bi]
+						if j != i {
+							let rel_px = px[j] - px[i]
+							let rel_pz = pz[j] - pz[i]
+							let combined_r = r_i + radius[j]
+							let max_range = (ms_i + max_speed[j]) * tau + combined_r + 0.5f32
+							let dist_sq = rel_px * rel_px + rel_pz * rel_pz
+							if dist_sq <= max_range * max_range {
+								let entry = NeighborEntry { idx: j, dist_sq: dist_sq }
+								let nlen = neighbors.len()
+								if nlen < max_neighbors || dist_sq < neighbors[nlen - 1u64].dist_sq || (dist_sq == neighbors[nlen - 1u64].dist_sq && j < neighbors[nlen - 1u64].idx) {
+									if nlen < max_neighbors {
+										neighbors.push(entry)
+									} else {
+										neighbors[nlen - 1u64] = entry
+									}
+									let pos = neighbors.len() - 1u64
+									while pos > 0u64 {
+										let prev = neighbors[pos - 1u64]
+										let cur_e = neighbors[pos]
+										if cur_e.dist_sq < prev.dist_sq || (cur_e.dist_sq == prev.dist_sq && cur_e.idx < prev.idx) {
+											neighbors[pos - 1u64] = cur_e
+											neighbors[pos] = prev
+											pos -= 1u64
+										} else {
+											break
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				cx += 1i32
+			}
+			cz += 1i32
+		}
+
+		// 3. Build ORCA half-plane constraints for closest capped neighbors
+		for ni in 0..neighbors.len() {
+			let j = neighbors[ni].idx
+			let rel_px = px[j] - px[i]
+			let rel_pz = pz[j] - pz[i]
+			let combined_r = r_i + radius[j]
+			let dist_sq = neighbors[ni].dist_sq
+			let rel_vx = vx[i] - vx[j]
+			let rel_vz = vz[i] - vz[j]
+			let combined_r_sq = combined_r * combined_r
+
+			let dir_x = 0.0f32
+			let dir_z = 0.0f32
+			let u_x = 0.0f32
+			let u_z = 0.0f32
+
+			if dist_sq > combined_r_sq {
+				let wx = rel_vx - inv_tau * rel_px
+				let wz = rel_vz - inv_tau * rel_pz
+				let w_len_sq = wx * wx + wz * wz
+				let dot_p = wx * rel_px + wz * rel_pz
+
+				if dot_p < 0.0f32 && dot_p * dot_p > combined_r_sq * w_len_sq {
+					let w_len = std.f32.sqrt(w_len_sq)
+					if w_len > 1e-6f32 {
+						let ux = wx / w_len
+						let uz = wz / w_len
+						dir_x = uz
+						dir_z = -ux
+						let mag = combined_r * inv_tau - w_len
+						u_x = mag * ux
+						u_z = mag * uz
+					} else {
+						let d = std.f32.sqrt(dist_sq)
+						let ux = -rel_px / d
+						let uz = -rel_pz / d
+						dir_x = uz
+						dir_z = -ux
+						u_x = combined_r * inv_tau * ux
+						u_z = combined_r * inv_tau * uz
+					}
+				} else {
+					let leg = std.f32.sqrt(dist_sq - combined_r_sq)
+					let inv_d2 = 1.0f32 / dist_sq
+					if det2(rel_px, rel_pz, wx, wz) > 0.0f32 {
+						dir_x = (rel_px * leg - rel_pz * combined_r) * inv_d2
+						dir_z = (rel_px * combined_r + rel_pz * leg) * inv_d2
+					} else {
+						dir_x = -(rel_px * leg + rel_pz * combined_r) * inv_d2
+						dir_z = -(-rel_px * combined_r + rel_pz * leg) * inv_d2
+					}
+					let proj = rel_vx * dir_x + rel_vz * dir_z
+					u_x = proj * dir_x - rel_vx
+					u_z = proj * dir_z - rel_vz
+				}
+			} else {
+				let wx = rel_vx - inv_step * rel_px
+				let wz = rel_vz - inv_step * rel_pz
+				let w_len = std.f32.sqrt(wx * wx + wz * wz)
+				let ux = 0.0f32
+				let uz = 0.0f32
+				if w_len > 1e-5f32 {
+					ux = wx / w_len
+					uz = wz / w_len
+				} else if dist_sq > 1e-8f32 {
+					let d = std.f32.sqrt(dist_sq)
+					ux = -rel_px / d
+					uz = -rel_pz / d
+				} else {
+					ux = if i < j { -1.0f32 } else { 1.0f32 }
+					uz = 0.0f32
+				}
+				dir_x = uz
+				dir_z = -ux
+				let mag = combined_r * inv_step - w_len
+				u_x = mag * ux
+				u_z = mag * uz
+			}
+
+			lines.push(OrcaLine {
+				px: vx[i] + 0.5f32 * u_x,
+				pz: vz[i] + 0.5f32 * u_z,
+				dx: dir_x,
+				dz: dir_z,
+			})
+		}
+
+		let lp2 = linear_program_2(lines.view_of(), ms_i, pref_vx[i], pref_vz[i], false)
+		let solved = if lp2.fail_line < lines.len() {
+			linear_program_3(lines.view_of(), lp2.fail_line, ms_i, lp2.vel)
+		} else {
+			lp2.vel
+		}
+		out_vel[local_i] = solved
+	}
+}
+
 pub fn nav.compute_avoidance_chunk(
 	mut out_vel: [spatial.Vec2],
 	px: [f32],
@@ -794,122 +1248,12 @@ pub fn nav.compute_avoidance_chunk(
 	time_horizon: f32,
 	dt: f32,
 ) {
-	let total = px.len()
 	let tau = if time_horizon > 0.05f32 { time_horizon } else { 1.5f32 }
-	let inv_tau = 1.0f32 / tau
-	let time_step = if dt > 0.001f32 { dt } else { 1.0f32 / 60.0f32 }
-	let inv_step = 1.0f32 / time_step
-
-	for local_i in 0..out_vel.len() {
-		let i = base + local_i
-		let r_i = radius[i]
-		let ms_i = max_speed[i]
-		let lines: Vec<OrcaLine> = []
-
-		for j in 0..total {
-			if j != i {
-				let rel_px = px[j] - px[i]
-				let rel_pz = pz[j] - pz[i]
-				let combined_r = r_i + radius[j]
-				let max_range = (ms_i + max_speed[j]) * tau + combined_r + 0.5f32
-				let dist_sq = rel_px * rel_px + rel_pz * rel_pz
-
-				if dist_sq <= max_range * max_range {
-					let rel_vx = vx[i] - vx[j]
-					let rel_vz = vz[i] - vz[j]
-					let combined_r_sq = combined_r * combined_r
-
-					let dir_x = 0.0f32
-					let dir_z = 0.0f32
-					let u_x = 0.0f32
-					let u_z = 0.0f32
-
-					if dist_sq > combined_r_sq {
-						let wx = rel_vx - inv_tau * rel_px
-						let wz = rel_vz - inv_tau * rel_pz
-						let w_len_sq = wx * wx + wz * wz
-						let dot_p = wx * rel_px + wz * rel_pz
-
-						if dot_p < 0.0f32 && dot_p * dot_p > combined_r_sq * w_len_sq {
-							// Project onto cutoff circle.
-							let w_len = std.f32.sqrt(w_len_sq)
-							if w_len > 1e-6f32 {
-								let ux = wx / w_len
-								let uz = wz / w_len
-								dir_x = uz
-								dir_z = -ux
-								let mag = combined_r * inv_tau - w_len
-								u_x = mag * ux
-								u_z = mag * uz
-							} else {
-								let d = std.f32.sqrt(dist_sq)
-								let ux = -rel_px / d
-								let uz = -rel_pz / d
-								dir_x = uz
-								dir_z = -ux
-								u_x = combined_r * inv_tau * ux
-								u_z = combined_r * inv_tau * uz
-							}
-						} else {
-							// Project onto left or right leg of velocity obstacle cone.
-							let leg = std.f32.sqrt(dist_sq - combined_r_sq)
-							let inv_d2 = 1.0f32 / dist_sq
-							if det2(rel_px, rel_pz, wx, wz) > 0.0f32 {
-								// Left leg
-								dir_x = (rel_px * leg - rel_pz * combined_r) * inv_d2
-								dir_z = (rel_px * combined_r + rel_pz * leg) * inv_d2
-							} else {
-								// Right leg (consistent right-hand tie-break on exact head-on symmetry)
-								dir_x = -(rel_px * leg + rel_pz * combined_r) * inv_d2
-								dir_z = -(-rel_px * combined_r + rel_pz * leg) * inv_d2
-							}
-							let proj = rel_vx * dir_x + rel_vz * dir_z
-							u_x = proj * dir_x - rel_vx
-							u_z = proj * dir_z - rel_vz
-						}
-					} else {
-						// Agents already overlapping: separate within `time_step`.
-						let wx = rel_vx - inv_step * rel_px
-						let wz = rel_vz - inv_step * rel_pz
-						let w_len = std.f32.sqrt(wx * wx + wz * wz)
-						let ux = 0.0f32
-						let uz = 0.0f32
-						if w_len > 1e-5f32 {
-							ux = wx / w_len
-							uz = wz / w_len
-						} else if dist_sq > 1e-8f32 {
-							let d = std.f32.sqrt(dist_sq)
-							ux = -rel_px / d
-							uz = -rel_pz / d
-						} else {
-							ux = if i < j { -1.0f32 } else { 1.0f32 }
-							uz = 0.0f32
-						}
-						dir_x = uz
-						dir_z = -ux
-						let mag = combined_r * inv_step - w_len
-						u_x = mag * ux
-						u_z = mag * uz
-					}
-
-					lines.push(OrcaLine {
-						px: vx[i] + 0.5f32 * u_x,
-						pz: vz[i] + 0.5f32 * u_z,
-						dx: dir_x,
-						dz: dir_z,
-					})
-				}
-			}
-		}
-
-		let lp2 = linear_program_2(lines.view_of(), ms_i, pref_vx[i], pref_vz[i], false)
-		let solved = if lp2.fail_line < lines.len() {
-			linear_program_3(lines.view_of(), lp2.fail_line, ms_i, lp2.vel)
-		} else {
-			lp2.vel
-		}
-		out_vel[local_i] = solved
-	}
+	let grid = build_crowd_spatial_grid(px, pz, radius, max_speed, tau)
+	let no_obs: Vec<nav.ObstacleSegment> = []
+	compute_avoidance_chunk_grid(
+		mut out_vel, px, pz, vx, vz, pref_vx, pref_vz, radius, max_speed, grid, no_obs.view_of(), base, time_horizon, dt,
+	)
 }
 
 pub layer CrowdAvoidKern.Serial: CrowdAvoidKern {
@@ -926,8 +1270,11 @@ pub layer CrowdAvoidKern.Serial: CrowdAvoidKern {
 		time_horizon: f32,
 		dt: f32,
 	) {
-		nav.compute_avoidance_chunk(
-			mut out_vel, px, pz, vx, vz, pref_vx, pref_vz, radius, max_speed, 0u64, time_horizon, dt,
+		let tau = if time_horizon > 0.05f32 { time_horizon } else { 1.5f32 }
+		let grid = build_crowd_spatial_grid(px, pz, radius, max_speed, tau)
+		let no_obs: Vec<nav.ObstacleSegment> = []
+		compute_avoidance_chunk_grid(
+			mut out_vel, px, pz, vx, vz, pref_vx, pref_vz, radius, max_speed, grid, no_obs.view_of(), 0u64, time_horizon, dt,
 		)
 	}
 }
@@ -946,9 +1293,13 @@ pub layer CrowdAvoidKern.Pool: CrowdAvoidKern needs { std.tasks.Tasks } {
 		time_horizon: f32,
 		dt: f32,
 	) {
+		let tau = if time_horizon > 0.05f32 { time_horizon } else { 1.5f32 }
+		let grid = build_crowd_spatial_grid(px, pz, radius, max_speed, tau)
+		let no_obs: Vec<nav.ObstacleSegment> = []
+		let ov = no_obs.view_of()
 		std.tasks.par_for_chunks_mut(mut out_vel, 16u64) { idx, mut chunk =>
-			nav.compute_avoidance_chunk(
-				mut chunk, px, pz, vx, vz, pref_vx, pref_vz, radius, max_speed, idx * 16u64, time_horizon, dt,
+			compute_avoidance_chunk_grid(
+				mut chunk, px, pz, vx, vz, pref_vx, pref_vz, radius, max_speed, grid, ov, idx * 16u64, time_horizon, dt,
 			)
 		}
 	}

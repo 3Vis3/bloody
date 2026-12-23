@@ -4,6 +4,55 @@ namespace render;
 // Game-Agnostic Proportional TrueType Font Atlas + Crisp 2D UI Primitives
 // ---------------------------------------------------------------------------
 
+// Text alignment constants
+pub const render.TEXT_ALIGN_LEFT: u32 = 0u32
+pub const render.TEXT_ALIGN_CENTER: u32 = 1u32
+pub const render.TEXT_ALIGN_RIGHT: u32 = 2u32
+
+/// Metrics and UV rectangle for an extended Unicode glyph registered on a `FontAtlas`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct render.GlyphMetrics {
+	pub u0: f32 = 0.0f32
+	pub v0: f32 = 0.0f32
+	pub u1: f32 = 1.0f32
+	pub v1: f32 = 1.0f32
+	pub advance: f32 = 0.56f32
+	pub bearing_x: f32 = 0.0f32
+	pub bearing_y: f32 = 0.0f32
+	pub width_ratio: f32 = 0.60f32
+	pub height_ratio: f32 = 1.0f32
+	pub tex_id: u32 = 0u32
+}
+
+/// Kerning pair lookup table storing horizontal kerning adjustments in em units (fraction of `pixel_size`).
+pub struct render.KerningTable {
+	pub pairs: Map<u64, f32> = Map.new<u64, f32>()
+}
+
+priv fn kern_key(left_cp: u32, right_cp: u32) -> u64 {
+	(left_cp.to_u64() << 32u64) | right_cp.to_u64()
+}
+
+pub fn render.KerningTable.new() -> render.KerningTable {
+	render.KerningTable { pairs: Map.new<u64, f32>() }
+}
+
+pub fn render.KerningTable.set_kerning(mut kt: render.KerningTable, left_cp: u32, right_cp: u32, kern_em: f32) {
+	kt.pairs.insert(kern_key(left_cp, right_cp), kern_em)
+}
+
+pub fn render.KerningTable.get_kerning(kt: render.KerningTable, left_cp: u32, right_cp: u32) -> f32 {
+	kt.pairs.lookup(kern_key(left_cp, right_cp)) ?? 0.0f32
+}
+
+/// Styled span for rich multi-color / multi-scale text rendering.
+@derive(std.Show)
+pub struct render.TextSpan {
+	pub text: str
+	pub color: render.Color
+	pub scale: f32 = 1.0f32
+}
+
 /// Rasterized glyph atlas data produced by a platform font loader (e.g. FreeType).
 pub struct render.FontAtlasData {
 	pub texture: assets.TextureData
@@ -19,7 +68,6 @@ pub struct render.FontAtlasData {
 }
 
 /// GPU-registered proportional font atlas with graceful fallback to `render.TEX_FONT`.
-@derive(std.Show)
 pub struct render.FontAtlas {
 	pub tex_id: u32 = 6u32
 	pub cols: u32 = 16u32
@@ -32,6 +80,29 @@ pub struct render.FontAtlas {
 	pub advances: Vec<f32> = []
 	pub bearing_x: Vec<f32> = []
 	pub valid: bool = false
+	pub kerning: render.KerningTable = render.KerningTable.new()
+	pub unicode_glyphs: Map<u32, render.GlyphMetrics> = Map.new<u32, render.GlyphMetrics>()
+	pub is_sdf: bool = false
+	pub sdf_alpha_threshold: f32 = 0.5f32
+	pub sdf_edge_smoothness: f32 = 0.08f32
+}
+
+pub fn render.FontAtlas.set_kerning(mut font: render.FontAtlas, left_cp: u32, right_cp: u32, kern_em: f32) {
+	font.kerning.set_kerning(left_cp, right_cp, kern_em)
+}
+
+pub fn render.FontAtlas.kerning_px(font: render.FontAtlas, left_cp: u32, right_cp: u32, height_px: f32) -> f32 {
+	font.kerning.get_kerning(left_cp, right_cp) * height_px
+}
+
+pub fn render.FontAtlas.register_unicode_glyph(mut font: render.FontAtlas, cp: u32, metrics: render.GlyphMetrics) {
+	font.unicode_glyphs.insert(cp, metrics)
+}
+
+pub fn render.FontAtlas.configure_sdf(mut font: render.FontAtlas, alpha_threshold: f32, edge_smoothness: f32) {
+	font.is_sdf = true
+	font.sdf_alpha_threshold = std.f32.clamp(alpha_threshold, 0.0f32, 1.0f32)
+	font.sdf_edge_smoothness = std.f32.max(0.001f32, edge_smoothness)
 }
 
 pub fn render.FontAtlas.fallback() -> render.FontAtlas {
@@ -158,25 +229,250 @@ priv fn slot_advance(font: render.FontAtlas, slot: u32) -> f32 {
 	}
 }
 
+priv fn slot_bearing_x(font: render.FontAtlas, slot: u32) -> f32 {
+	let idx = slot.to_u64()
+	if idx < font.bearing_x.len() {
+		font.bearing_x[idx]
+	} else {
+		0.0f32
+	}
+}
+
+priv fn glyph_advance_px(font: render.FontAtlas, cp: u32, height_px: f32) -> f32 {
+	if font.unicode_glyphs.lookup(cp) is .Some(gm) {
+		return gm.advance * height_px
+	}
+	if !font.valid {
+		return height_px * 0.62f32
+	}
+	slot_advance(font, glyph_slot(cp)) * height_px
+}
+
+priv fn glyph_bearing_x_px(font: render.FontAtlas, cp: u32, height_px: f32) -> f32 {
+	if font.unicode_glyphs.lookup(cp) is .Some(gm) {
+		return gm.bearing_x * height_px
+	}
+	if !font.valid {
+		return 0.0f32
+	}
+	slot_bearing_x(font, glyph_slot(cp)) * height_px
+}
+
+priv fn push_utf8_cp(mut buf: Vec<u8>, cp: u32) {
+	if cp <= 0x7Fu32 {
+		buf.push(cp.to_u8())
+	} else if cp <= 0x7FFu32 {
+		buf.push((0xC0u32 | (cp >> 6u32)).to_u8())
+		buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+	} else if cp <= 0xFFFFu32 {
+		buf.push((0xE0u32 | (cp >> 12u32)).to_u8())
+		buf.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+		buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+	} else if cp <= 0x10FFFFu32 {
+		buf.push((0xF0u32 | (cp >> 18u32)).to_u8())
+		buf.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+		buf.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+		buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+	}
+}
+
+priv fn codepoints_to_str(cps: [u32], start: u64, end: u64) -> str {
+	let buf: Vec<u8> = Vec.with_capacity<u8>(end - start)
+	for i in start..end {
+		push_utf8_cp(mut buf, cps[i])
+	}
+	try { buf.to_str()? } catch { std.Malformed { .. } => "<utf8-error>" }
+}
+
 priv fn ui_px_to_ndc(x: f32, y: f32, view_w: f32, view_h: f32) -> (f32, f32) {
 	(x / (view_w * 0.5f32) - 1.0f32, 1.0f32 - y / (view_h * 0.5f32))
 }
 
-/// Measures the exact proportional width in pixels of `text` rendered at `height_px`.
-pub fn render.measure_text_px(font: render.FontAtlas, text: str, height_px: f32) -> f32 {
-	if !font.valid {
-		let count: f32 = 0.0f32
-		for _ in text.chars() {
-			count = count + 1.0f32
+/// Emits a single glyph quad for codepoint `cp` at `(pen_x, y_px)` with `height_px`, returning the horizontal advance.
+priv fn emit_glyph_px(
+	mut rw: render.RenderWorld,
+	font: render.FontAtlas,
+	cp: u32,
+	pen_x: f32,
+	y_px: f32,
+	height_px: f32,
+	color: render.Color,
+	view_w: f32,
+	view_h: f32,
+) -> f32 {
+	if font.unicode_glyphs.lookup(cp) is .Some(gm) {
+		let adv_px = gm.advance * height_px
+		let qx0 = pen_x + gm.bearing_x * height_px
+		let qy0 = y_px + gm.bearing_y * height_px
+		let qw = gm.width_ratio * height_px
+		let qh = gm.height_ratio * height_px
+		let qx1 = qx0 + qw
+		let qy1 = qy0 + qh
+		let tex = if gm.tex_id != 0u32 { gm.tex_id } else { font.tex_id }
+		let (nx0, ny0) = ui_px_to_ndc(qx0, qy0, view_w, view_h)
+		let (nx1, ny1) = ui_px_to_ndc(qx1, qy0, view_w, view_h)
+		let (nx2, ny2) = ui_px_to_ndc(qx1, qy1, view_w, view_h)
+		let (nx3, ny3) = ui_px_to_ndc(qx0, qy1, view_w, view_h)
+		rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, tex, gm.u0, gm.v0, gm.u1, gm.v1, color, false)
+		return adv_px
+	}
+
+	let scale = height_px / font.pixel_size
+	let quad_w = font.cell_w * scale
+	let quad_h = font.cell_h * scale
+	let origin_x_px = font.cell_w * font.origin_x_ratio * scale
+	let baseline_cell_px = font.cell_h * font.baseline_ratio
+	let cell_top_y = y_px - (baseline_cell_px - font.pixel_size * 0.80f32) * scale
+
+	let atlas_w = font.cols.to_f32() * font.cell_w
+	let atlas_h = font.rows.to_f32() * font.cell_h
+	let eps_u = 0.5f32 / atlas_w
+	let eps_v = 0.5f32 / atlas_h
+	let inv_cols = 1.0f32 / font.cols.to_f32()
+	let inv_rows = 1.0f32 / font.rows.to_f32()
+
+	let slot = glyph_slot(cp)
+	let adv_px = slot_advance(font, slot) * height_px
+	if slot > 0u32 {
+		let bearing_px = slot_bearing_x(font, slot) * height_px
+		let col = (slot % font.cols).to_f32()
+		let row = (slot / font.cols).to_f32()
+		let u0 = col * inv_cols + eps_u
+		let u1 = (col + 1.0f32) * inv_cols - eps_u
+		let v0 = row * inv_rows + eps_v
+		let v1 = (row + 1.0f32) * inv_rows - eps_v
+
+		let qx0 = pen_x + bearing_px - origin_x_px
+		let qy0 = cell_top_y
+		let qx1 = qx0 + quad_w
+		let qy1 = qy0 + quad_h
+
+		let (nx0, ny0) = ui_px_to_ndc(qx0, qy0, view_w, view_h)
+		let (nx1, ny1) = ui_px_to_ndc(qx1, qy0, view_w, view_h)
+		let (nx2, ny2) = ui_px_to_ndc(qx1, qy1, view_w, view_h)
+		let (nx3, ny3) = ui_px_to_ndc(qx0, qy1, view_w, view_h)
+		rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, font.tex_id, u0, v0, u1, v1, color, false)
+	}
+	adv_px
+}
+
+priv fn measure_codepoints_px(font: render.FontAtlas, cps: [u32], start: u64, end: u64, height_px: f32) -> f32 {
+	if start >= end {
+		return 0.0f32
+	}
+	let pen_x = 0.0f32
+	let min_x = 0.0f32
+	let max_x = 0.0f32
+	let has_prev = false
+	let prev_cp: u32 = 0u32
+
+	for i in start..end {
+		let cp = cps[i]
+		if has_prev {
+			pen_x = pen_x + font.kerning_px(prev_cp, cp, height_px)
 		}
-		return count * height_px * 0.62f32
+		let bx = glyph_bearing_x_px(font, cp, height_px)
+		let adv = glyph_advance_px(font, cp, height_px)
+		let gx0 = pen_x + bx
+		if gx0 < min_x {
+			min_x = gx0
+		}
+		let ink_w = if font.unicode_glyphs.lookup(cp) is .Some(gm) {
+			gm.width_ratio * height_px
+		} else {
+			0.0f32
+		}
+		let gx1 = std.f32.max(pen_x + adv, gx0 + ink_w)
+		if gx1 > max_x {
+			max_x = gx1
+		}
+		pen_x = pen_x + adv
+		prev_cp = cp
+		has_prev = true
 	}
-	let total = 0.0f32
+	max_x - min_x
+}
+
+priv fn codepoint_u32(ch: u32) -> u32 { ch }
+
+/// Measures the exact proportional width in pixels of `text` rendered at `height_px`,
+/// honoring `bearing_x`, kerning pairs, and registered Unicode glyph metrics.
+pub fn render.measure_text_px(font: render.FontAtlas, text: str, height_px: f32) -> f32 {
+	let cps: Vec<u32> = Vec.with_capacity<u32>(text.len())
 	for ch in text.chars() {
-		let slot = glyph_slot(ch)
-		total = total + slot_advance(font, slot) * height_px
+		cps.push(codepoint_u32(ch))
 	}
-	total
+	measure_codepoints_px(font, cps.view_of(), 0u64, cps.len(), height_px)
+}
+
+/// Measures `text` and truncates with `"..."` if its width exceeds `max_w_px`.
+/// Returns `(truncated_text, measured_width_px)`.
+pub fn render.measure_and_truncate_px(
+	font: render.FontAtlas,
+	text: str,
+	height_px: f32,
+	max_w_px: f32,
+) -> (str, f32) {
+	if max_w_px <= 0.0f32 {
+		return ("", 0.0f32)
+	}
+	let full_w = render.measure_text_px(font, text, height_px)
+	if full_w <= max_w_px {
+		return (text.clone(), full_w)
+	}
+
+	let cps: Vec<u32> = Vec.with_capacity<u32>(text.len())
+	for ch in text.chars() {
+		cps.push(codepoint_u32(ch))
+	}
+	let n = cps.len()
+
+	// Find longest prefix + "..." that fits within max_w_px.
+	let best_k: u64 = 0u64
+	let best_w = 0.0f32
+	let found = false
+	let trial: Vec<u32> = Vec.with_capacity<u32>(n + 3u64)
+
+	for k in 0..=n {
+		trial.clear()
+		for j in 0..k {
+			trial.push(cps[j])
+		}
+		trial.push(46u32)
+		trial.push(46u32)
+		trial.push(46u32)
+		let tw = measure_codepoints_px(font, trial.view_of(), 0u64, trial.len(), height_px)
+		if tw <= max_w_px {
+			best_k = k
+			best_w = tw
+			found = true
+		} else if found {
+			break
+		}
+	}
+
+	if found {
+		let buf: Vec<u8> = Vec.with_capacity<u8>(best_k + 3u64)
+		for j in 0..best_k {
+			push_utf8_cp(mut buf, cps[j])
+		}
+		buf.push(46u8)
+		buf.push(46u8)
+		buf.push(46u8)
+		let s = try { buf.to_str()? } catch { std.Malformed { .. } => "..." }
+		return (s, best_w)
+	}
+
+	// Even "..." alone exceeds max_w_px: fit as many dots as possible.
+	let dots_w2 = render.measure_text_px(font, "..", height_px)
+	if dots_w2 <= max_w_px {
+		return ("..", dots_w2)
+	}
+	let dots_w1 = render.measure_text_px(font, ".", height_px)
+	if dots_w1 <= max_w_px {
+		return (".", dots_w1)
+	}
+	("", 0.0f32)
 }
 
 /// Draws proportional TrueType text (or fallback bitmap text) in screen pixels.
@@ -195,67 +491,135 @@ pub fn render.push_text_px(
 	view_h: f32,
 ) {
 	let total_w = render.measure_text_px(font, text, height_px)
-	let start_x = if align == 1u32 {
+	let start_x = if align == render.TEXT_ALIGN_CENTER {
 		x_px - total_w * 0.5f32
-	} else if align == 2u32 {
+	} else if align == render.TEXT_ALIGN_RIGHT {
 		x_px - total_w
 	} else {
 		x_px
 	}
 
-	if !font.valid {
+	if !font.valid && font.unicode_glyphs.len() == 0u64 {
 		let cw_px = height_px * 0.62f32
 		let (nx, ny) = ui_px_to_ndc(start_x, y_px, view_w, view_h)
 		rw.push_text_2d(nx, ny, cw_px / (view_w * 0.5f32), height_px / (view_h * 0.5f32), text, color)
 		return ()
 	}
 
-	let scale = height_px / font.pixel_size
-	let quad_w = font.cell_w * scale
-	let quad_h = font.cell_h * scale
-	let origin_x_px = font.cell_w * font.origin_x_ratio * scale
-	let baseline_cell_px = font.cell_h * font.baseline_ratio
-	let cell_top_y = y_px - (baseline_cell_px - font.pixel_size * 0.80f32) * scale
-
-	let atlas_w = font.cols.to_f32() * font.cell_w
-	let atlas_h = font.rows.to_f32() * font.cell_h
-	let eps_u = 0.5f32 / atlas_w
-	let eps_v = 0.5f32 / atlas_h
-	let inv_cols = 1.0f32 / font.cols.to_f32()
-	let inv_rows = 1.0f32 / font.rows.to_f32()
-
 	let pen_x = start_x
+	let has_prev = false
+	let prev_cp: u32 = 0u32
 	for ch in text.chars() {
-		let slot = glyph_slot(ch)
-		let adv_px = slot_advance(font, slot) * height_px
-		if slot > 0u32 {
-			let col = (slot % font.cols).to_f32()
-			let row = (slot / font.cols).to_f32()
-			let u0 = col * inv_cols + eps_u
-			let u1 = (col + 1.0f32) * inv_cols - eps_u
-			let v0 = row * inv_rows + eps_v
-			let v1 = (row + 1.0f32) * inv_rows - eps_v
-
-			let qx0 = pen_x - origin_x_px
-			let qy0 = cell_top_y
-			let qx1 = qx0 + quad_w
-			let qy1 = qy0 + quad_h
-
-			let (nx0, ny0) = ui_px_to_ndc(qx0, qy0, view_w, view_h)
-			let (nx1, ny1) = ui_px_to_ndc(qx1, qy0, view_w, view_h)
-			let (nx2, ny2) = ui_px_to_ndc(qx1, qy1, view_w, view_h)
-			let (nx3, ny3) = ui_px_to_ndc(qx0, qy1, view_w, view_h)
-			rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, font.tex_id, u0, v0, u1, v1, color, false)
+		let cp = codepoint_u32(ch)
+		if has_prev {
+			pen_x = pen_x + font.kerning_px(prev_cp, cp, height_px)
 		}
-		pen_x = pen_x + adv_px
+		if !font.valid && font.unicode_glyphs.lookup(cp).is_none() {
+			let cw_px = height_px * 0.62f32
+			let one: Vec<u32> = [cp]
+			let s = codepoints_to_str(one.view_of(), 0u64, 1u64)
+			let (nx, ny) = ui_px_to_ndc(pen_x, y_px, view_w, view_h)
+			rw.push_text_2d(nx, ny, cw_px / (view_w * 0.5f32), height_px / (view_h * 0.5f32), s, color)
+			pen_x = pen_x + cw_px
+		} else {
+			let adv_px = emit_glyph_px(mut rw, font, cp, pen_x, y_px, height_px, color, view_w, view_h)
+			pen_x = pen_x + adv_px
+		}
+		prev_cp = cp
+		has_prev = true
 	}
 }
 
-priv fn codepoint_u32(ch: u32) -> u32 { ch }
+/// Measures the total width in pixels of a sequence of styled rich-text spans.
+pub fn render.measure_rich_text_px(
+	font: render.FontAtlas,
+	spans: [render.TextSpan],
+	base_height_px: f32,
+) -> f32 {
+	let total = 0.0f32
+	let has_prev = false
+	let prev_cp: u32 = 0u32
+	for si in 0..spans.len() {
+		let sp = spans[si]
+		let h = base_height_px * (if sp.scale > 0.0f32 { sp.scale } else { 1.0f32 })
+		let first_in_span = true
+		for ch in sp.text.chars() {
+			let cp = codepoint_u32(ch)
+			if first_in_span && has_prev {
+				total = total + font.kerning_px(prev_cp, cp, h)
+			}
+			first_in_span = false
+			prev_cp = cp
+			has_prev = true
+		}
+		total = total + render.measure_text_px(font, sp.text, h)
+	}
+	total
+}
 
-/// Draws proportional TrueType text (or fallback bitmap text) word-wrapped to `max_w_px`.
+/// Draws styled rich text spans with mixed colors and scales aligned to a shared baseline.
+/// Returns the total horizontal width drawn in pixels.
+pub fn render.push_rich_text_px(
+	mut rw: render.RenderWorld,
+	font: render.FontAtlas,
+	x_px: f32,
+	y_px: f32,
+	base_height_px: f32,
+	align: u32,
+	spans: [render.TextSpan],
+	view_w: f32,
+	view_h: f32,
+) -> f32 {
+	let total_w = render.measure_rich_text_px(font, spans, base_height_px)
+	let start_x = if align == render.TEXT_ALIGN_CENTER {
+		x_px - total_w * 0.5f32
+	} else if align == render.TEXT_ALIGN_RIGHT {
+		x_px - total_w
+	} else {
+		x_px
+	}
+
+	let pen_x = start_x
+	let has_prev = false
+	let prev_cp: u32 = 0u32
+
+	for si in 0..spans.len() {
+		let sp = spans[si]
+		let sc = if sp.scale > 0.0f32 { sp.scale } else { 1.0f32 }
+		let h = base_height_px * sc
+		// Align smaller/larger spans to a shared baseline at `y_px + base_height_px * 0.80`.
+		let span_y = y_px + (base_height_px - h) * 0.80f32
+		if !font.valid && font.unicode_glyphs.len() == 0u64 {
+			let cw_px = h * 0.62f32
+			let (nx, ny) = ui_px_to_ndc(pen_x, span_y, view_w, view_h)
+			rw.push_text_2d(nx, ny, cw_px / (view_w * 0.5f32), h / (view_h * 0.5f32), sp.text, sp.color)
+			let count: f32 = 0.0f32
+			for ch in sp.text.chars() {
+				count = count + 1.0f32
+				prev_cp = codepoint_u32(ch)
+				has_prev = true
+			}
+			pen_x = pen_x + count * cw_px
+		} else {
+			for ch in sp.text.chars() {
+				let cp = codepoint_u32(ch)
+				if has_prev {
+					pen_x = pen_x + font.kerning_px(prev_cp, cp, h)
+				}
+				let adv_px = emit_glyph_px(mut rw, font, cp, pen_x, span_y, h, sp.color, view_w, view_h)
+				pen_x = pen_x + adv_px
+				prev_cp = cp
+				has_prev = true
+			}
+		}
+	}
+	total_w
+}
+
+/// Draws proportional TrueType text (or fallback bitmap text) word-wrapped to `max_w_px`
+/// with horizontal line alignment (`TEXT_ALIGN_LEFT`, `TEXT_ALIGN_CENTER`, `TEXT_ALIGN_RIGHT`).
 /// Returns the number of lines drawn.
-pub fn render.push_text_wrapped_px(
+pub fn render.push_text_wrapped_aligned_px(
 	mut rw: render.RenderWorld,
 	font: render.FontAtlas,
 	x_px: f32,
@@ -263,6 +627,7 @@ pub fn render.push_text_wrapped_px(
 	max_w_px: f32,
 	height_px: f32,
 	line_step_px: f32,
+	align: u32,
 	text: str,
 	color: render.Color,
 	view_w: f32,
@@ -273,27 +638,10 @@ pub fn render.push_text_wrapped_px(
 	for ch in text.chars() {
 		let cp = codepoint_u32(ch)
 		cps.push(cp)
-		let adv = if !font.valid {
-			height_px * 0.62f32
-		} else {
-			slot_advance(font, glyph_slot(cp)) * height_px
-		}
-		advs.push(adv)
+		advs.push(glyph_advance_px(font, cp, height_px))
 	}
 	let total_n = cps.len()
 	if total_n == 0u64 { return 0u32 }
-
-	let scale = if font.valid { height_px / font.pixel_size } else { 1.0f32 }
-	let quad_w = font.cell_w * scale
-	let quad_h = font.cell_h * scale
-	let origin_x_px = font.cell_w * font.origin_x_ratio * scale
-	let baseline_cell_px = font.cell_h * font.baseline_ratio
-	let atlas_w = font.cols.to_f32() * font.cell_w
-	let atlas_h = font.rows.to_f32() * font.cell_h
-	let eps_u = if atlas_w > 0.0f32 { 0.5f32 / atlas_w } else { 0.0f32 }
-	let eps_v = if atlas_h > 0.0f32 { 0.5f32 / atlas_h } else { 0.0f32 }
-	let inv_cols = if font.cols > 0u32 { 1.0f32 / font.cols.to_f32() } else { 1.0f32 }
-	let inv_rows = if font.rows > 0u32 { 1.0f32 / font.rows.to_f32() } else { 1.0f32 }
 
 	let lines: u32 = 0u32
 	let idx: u64 = 0u64
@@ -316,7 +664,8 @@ pub fn render.push_text_wrapped_px(
 				idx += 1u64
 				break
 			}
-			let cw = advs[idx]
+			let kern = if idx > line_start { font.kerning_px(cps[idx - 1u64], ch, height_px) } else { 0.0f32 }
+			let cw = advs[idx] + kern
 			if ch == 32u32 {
 				last_space = idx
 				has_space = true
@@ -339,42 +688,63 @@ pub fn render.push_text_wrapped_px(
 			line_end -= 1u64
 		}
 
+		let line_w = measure_codepoints_px(font, cps.view_of(), line_start, line_end, height_px)
+		let line_x = if align == render.TEXT_ALIGN_CENTER {
+			x_px + (max_w_px - line_w) * 0.5f32
+		} else if align == render.TEXT_ALIGN_RIGHT {
+			x_px + (max_w_px - line_w)
+		} else {
+			x_px
+		}
+
 		// Render glyphs in [line_start, line_end)
-		if font.valid {
-			let cell_top_y = cur_y - (baseline_cell_px - font.pixel_size * 0.80f32) * scale
-			let pen_x = x_px
+		if font.valid || font.unicode_glyphs.len() > 0u64 {
+			let pen_x = line_x
 			for gi in line_start..line_end {
-				let slot = glyph_slot(cps[gi])
-				let adv_px = advs[gi]
-				if slot > 0u32 {
-					let col = (slot % font.cols).to_f32()
-					let row = (slot / font.cols).to_f32()
-					let u0 = col * inv_cols + eps_u
-					let u1 = (col + 1.0f32) * inv_cols - eps_u
-					let v0 = row * inv_rows + eps_v
-					let v1 = (row + 1.0f32) * inv_rows - eps_v
-					let qx0 = pen_x - origin_x_px
-					let qy0 = cell_top_y
-					let qx1 = qx0 + quad_w
-					let qy1 = qy0 + quad_h
-					let (nx0, ny0) = ui_px_to_ndc(qx0, qy0, view_w, view_h)
-					let (nx1, ny1) = ui_px_to_ndc(qx1, qy0, view_w, view_h)
-					let (nx2, ny2) = ui_px_to_ndc(qx1, qy1, view_w, view_h)
-					let (nx3, ny3) = ui_px_to_ndc(qx0, qy1, view_w, view_h)
-					rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, font.tex_id, u0, v0, u1, v1, color, false)
+				let cp = cps[gi]
+				if gi > line_start {
+					pen_x = pen_x + font.kerning_px(cps[gi - 1u64], cp, height_px)
 				}
-				pen_x = pen_x + adv_px
+				if !font.valid && font.unicode_glyphs.lookup(cp).is_none() {
+					let cw_px = height_px * 0.62f32
+					let s = codepoints_to_str(cps.view_of(), gi, gi + 1u64)
+					let (nx, ny) = ui_px_to_ndc(pen_x, cur_y, view_w, view_h)
+					rw.push_text_2d(nx, ny, cw_px / (view_w * 0.5f32), height_px / (view_h * 0.5f32), s, color)
+					pen_x = pen_x + cw_px
+				} else {
+					let adv_px = emit_glyph_px(mut rw, font, cp, pen_x, cur_y, height_px, color, view_w, view_h)
+					pen_x = pen_x + adv_px
+				}
 			}
 		} else {
-			let (nx, ny) = ui_px_to_ndc(x_px, cur_y, view_w, view_h)
-			rw.push_text_2d(nx, ny, (height_px * 0.62f32) / (view_w * 0.5f32), height_px / (view_h * 0.5f32), text, color)
-			lines += 1u32
-			break
+			let line_str = codepoints_to_str(cps.view_of(), line_start, line_end)
+			let (nx, ny) = ui_px_to_ndc(line_x, cur_y, view_w, view_h)
+			rw.push_text_2d(nx, ny, (height_px * 0.62f32) / (view_w * 0.5f32), height_px / (view_h * 0.5f32), line_str, color)
 		}
 		lines += 1u32
 		cur_y = cur_y + line_step_px
 	}
 	lines
+}
+
+/// Draws proportional TrueType text (or fallback bitmap text) word-wrapped to `max_w_px`.
+/// Returns the number of lines drawn.
+pub fn render.push_text_wrapped_px(
+	mut rw: render.RenderWorld,
+	font: render.FontAtlas,
+	x_px: f32,
+	y_px: f32,
+	max_w_px: f32,
+	height_px: f32,
+	line_step_px: f32,
+	text: str,
+	color: render.Color,
+	view_w: f32,
+	view_h: f32,
+) -> u32 {
+	render.push_text_wrapped_aligned_px(
+		mut rw, font, x_px, y_px, max_w_px, height_px, line_step_px, render.TEXT_ALIGN_LEFT, text, color, view_w, view_h,
+	)
 }
 
 priv fn push_rect_px(mut rw: render.RenderWorld, x: f32, y: f32, w: f32, h: f32, color: render.Color, view_w: f32, view_h: f32) {
@@ -631,4 +1001,92 @@ test "render.FontAtlas.from_wasm_desc parses proportional advances for iii vs WW
 	)
 	assert(lines >= 3u32)
 	assert(rw.quads_2d.len() >= 20u64)
+}
+
+test "render.text bearing_x, kerning, Unicode glyphs, rich text, aligned fallback wrap, truncation, and SDF" {
+	let desc: Vec<u8> = Vec.with_capacity<u8>(800u64)
+	for _ in 0..800u64 { desc.push(0u8) }
+	put_u32_le_at(mut desc, 0u64, 50u32)
+	put_u32_le_at(mut desc, 4u64, 16u32)
+	put_u32_le_at(mut desc, 8u64, 6u32)
+	put_f32_le_at(mut desc, 12u64, 16.0f32)
+	put_f32_le_at(mut desc, 16u64, 20.0f32)
+	put_f32_le_at(mut desc, 20u64, 16.0f32)
+	put_f32_le_at(mut desc, 24u64, 0.80f32)
+	put_f32_le_at(mut desc, 28u64, 0.0f32)
+	for i in 0..96u64 {
+		put_f32_le_at(mut desc, 32u64 + i * 4u64, 0.5f32)
+	}
+	// Set bearing_x for 'A' (slot 33) = +0.25 and 'j' (slot 74) = -0.20
+	put_f32_le_at(mut desc, 416u64 + 33u64 * 4u64, 0.25f32)
+	put_f32_le_at(mut desc, 416u64 + 74u64 * 4u64, -0.20f32)
+
+	let font = render.FontAtlas.from_wasm_desc(desc.view_of(), 0u32)
+	assert(font.valid)
+
+	// Negative bearing_x widens measured bounding box for overhang
+	let w_b = render.measure_text_px(font, "b", 20.0f32)
+	let w_j = render.measure_text_px(font, "j", 20.0f32)
+	assert(std.f32.abs(w_b - 10.0f32) < 0.01f32)
+	assert(std.f32.abs(w_j - 14.0f32) < 0.01f32)
+
+	// Positive bearing_x shifts emitted glyph quad to the right compared to zero bearing
+	let rw_a = render.RenderWorld.new()
+	let rw_b = render.RenderWorld.new()
+	render.push_text_px(mut rw_a, font, 100.0f32, 50.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "A", render.Color.rgb(1.0f32, 1.0f32, 1.0f32), 1000.0f32, 500.0f32)
+	render.push_text_px(mut rw_b, font, 100.0f32, 50.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "B", render.Color.rgb(1.0f32, 1.0f32, 1.0f32), 1000.0f32, 500.0f32)
+	assert(rw_a.quads_2d.len() == 1u64 && rw_b.quads_2d.len() == 1u64)
+	assert(rw_a.quads_2d[0].cx > rw_b.quads_2d[0].cx)
+
+	// Kerning pair ('A'=65, 'V'=86) = -0.15 em reduces width by 3.0px at height 20
+	let w_av_before = render.measure_text_px(font, "AV", 20.0f32)
+	font.set_kerning(65u32, 86u32, -0.15f32)
+	assert(std.f32.abs(font.kerning_px(65u32, 86u32, 20.0f32) - (-3.0f32)) < 0.01f32)
+	let w_av_after = render.measure_text_px(font, "AV", 20.0f32)
+	assert(std.f32.abs((w_av_before - w_av_after) - 3.0f32) < 0.01f32)
+
+	// Extended Unicode glyph table (Omega U+03A9)
+	font.register_unicode_glyph(0x03A9u32, render.GlyphMetrics {
+		u0: 0.0f32, v0: 0.0f32, u1: 0.25f32, v1: 0.25f32,
+		advance: 0.80f32, bearing_x: 0.05f32, bearing_y: 0.0f32,
+		width_ratio: 0.70f32, height_ratio: 1.0f32, tex_id: 77u32,
+	})
+	let w_omega = render.measure_text_px(font, "Ω", 20.0f32)
+	assert(std.f32.abs(w_omega - 16.0f32) < 0.01f32)
+	let rw_u = render.RenderWorld.new()
+	render.push_text_px(mut rw_u, font, 10.0f32, 10.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "Ω", render.Color.rgb(1.0f32, 1.0f32, 1.0f32), 1000.0f32, 500.0f32)
+	assert(rw_u.quads_2d.len() == 1u64 && rw_u.quads_2d[0].texture_id == 77u32)
+
+	// Rich text spans with mixed colors and scales
+	let spans: Vec<render.TextSpan> = [
+		render.TextSpan { text: "HP ", color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), scale: 1.0f32 },
+		render.TextSpan { text: "99", color: render.Color.rgb(1.0f32, 0.2f32, 0.2f32), scale: 1.5f32 },
+	]
+	let rw_rich = render.RenderWorld.new()
+	let rich_w = render.push_rich_text_px(mut rw_rich, font, 100.0f32, 40.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, spans.view_of(), 1280.0f32, 720.0f32)
+	assert(std.f32.abs(rich_w - render.measure_rich_text_px(font, spans.view_of(), 20.0f32)) < 0.01f32)
+	assert(rw_rich.quads_2d.len() == 4u64)
+
+	// Multi-alignment wrapping + fallback mode wrapping
+	let rw_fb = render.RenderWorld.new()
+	let fb = render.FontAtlas.fallback()
+	let fb_lines = render.push_text_wrapped_aligned_px(
+		mut rw_fb, fb, 20.0f32, 20.0f32, 90.0f32, 16.0f32, 20.0f32, render.TEXT_ALIGN_RIGHT,
+		"one two three four five six", render.Color.rgb(1.0f32, 1.0f32, 1.0f32), 1280.0f32, 720.0f32,
+	)
+	assert(fb_lines >= 3u32)
+	assert(rw_fb.quads_2d.len() >= 15u64)
+
+	// Truncation with ellipsis
+	let (trunc, trunc_w) = render.measure_and_truncate_px(font, "HelloWorldLongTitle", 20.0f32, 85.0f32)
+	assert(trunc_w <= 85.01f32)
+	assert(trunc == "Hello...")
+	let (untrunc, _) = render.measure_and_truncate_px(font, "Hi", 20.0f32, 85.0f32)
+	assert(untrunc == "Hi")
+
+	// SDF metadata
+	font.configure_sdf(0.48f32, 0.06f32)
+	assert(font.is_sdf)
+	assert(std.f32.abs(font.sdf_alpha_threshold - 0.48f32) < 0.001f32)
+	assert(std.f32.abs(font.sdf_edge_smoothness - 0.06f32) < 0.001f32)
 }

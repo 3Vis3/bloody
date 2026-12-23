@@ -1,0 +1,743 @@
+namespace ui_layout;
+
+// Interactive widget kinds
+pub const ui_layout.WIDGET_NONE: u32 = 0u32
+pub const ui_layout.WIDGET_BUTTON: u32 = 1u32
+pub const ui_layout.WIDGET_SLIDER: u32 = 2u32
+pub const ui_layout.WIDGET_CHECKBOX: u32 = 3u32
+pub const ui_layout.WIDGET_TEXT_INPUT: u32 = 4u32
+
+// Text input edit action constants
+pub const ui_layout.TEXT_EDIT_INSERT: u32 = 0u32
+pub const ui_layout.TEXT_EDIT_BACKSPACE: u32 = 1u32
+pub const ui_layout.TEXT_EDIT_DELETE: u32 = 2u32
+pub const ui_layout.TEXT_EDIT_CURSOR_LEFT: u32 = 3u32
+pub const ui_layout.TEXT_EDIT_CURSOR_RIGHT: u32 = 4u32
+pub const ui_layout.TEXT_EDIT_CURSOR_HOME: u32 = 5u32
+pub const ui_layout.TEXT_EDIT_CURSOR_END: u32 = 6u32
+
+/// Interactive UI widget state snapshot.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct ui_layout.UiWidgetState {
+	pub widget_kind: u32 = 0u32
+	pub hovered: bool = false
+	pub pressed: bool = false
+	pub clicked: bool = false
+	pub focused: bool = false
+	pub disabled: bool = false
+	pub checked: bool = false
+	pub slider_value: f32 = 0.0f32
+	pub slider_min: f32 = 0.0f32
+	pub slider_max: f32 = 1.0f32
+	pub text: str = ""
+	pub cursor: u64 = 0u64
+}
+
+/// Structure-of-Arrays column table for `UiWidgetState`.
+pub struct ui_layout.UiWidgetStates {
+	pub entities: Vec<ecs.Entity> = []
+	pub row_map: Map<ecs.Entity, u64> = Map.new<ecs.Entity, u64>()
+	pub widget_kind: Vec<u32> = []
+	pub hovered: Vec<bool> = []
+	pub pressed: Vec<bool> = []
+	pub clicked: Vec<bool> = []
+	pub focused: Vec<bool> = []
+	pub disabled: Vec<bool> = []
+	pub checked: Vec<bool> = []
+	pub slider_value: Vec<f32> = []
+	pub slider_min: Vec<f32> = []
+	pub slider_max: Vec<f32> = []
+	pub text: Vec<str> = []
+	pub cursor: Vec<u64> = []
+	pub changed_tick: u64 = 0u64
+}
+
+pub fn ui_layout.UiWidgetStates.new() -> ui_layout.UiWidgetStates {
+	ui_layout.UiWidgetStates {}
+}
+
+pub fn ui_layout.UiWidgetStates.len(s: ui_layout.UiWidgetStates) -> u64 {
+	s.entities.len()
+}
+
+pub fn ui_layout.UiWidgetStates.row_of(s: ui_layout.UiWidgetStates, e: ecs.Entity) -> Option<u64> {
+	s.row_map.lookup(e)
+}
+
+pub fn ui_layout.UiWidgetStates.mark_changed(mut s: ui_layout.UiWidgetStates, tick: u64) {
+	s.changed_tick = tick
+}
+
+pub fn ui_layout.UiWidgetStates.insert(mut s: ui_layout.UiWidgetStates, e: ecs.Entity, v: ui_layout.UiWidgetState, tick: u64) {
+	if s.row_map.lookup(e) is .Some(row) {
+		s.widget_kind[row] = v.widget_kind
+		s.hovered[row] = v.hovered
+		s.pressed[row] = v.pressed
+		s.clicked[row] = v.clicked
+		s.focused[row] = v.focused
+		s.disabled[row] = v.disabled
+		s.checked[row] = v.checked
+		s.slider_value[row] = v.slider_value
+		s.slider_min[row] = v.slider_min
+		s.slider_max[row] = v.slider_max
+		s.text[row] = v.text.clone()
+		s.cursor[row] = v.cursor
+	} else {
+		let row = s.entities.len()
+		s.entities.push(e)
+		s.row_map.insert(e, row)
+		s.widget_kind.push(v.widget_kind)
+		s.hovered.push(v.hovered)
+		s.pressed.push(v.pressed)
+		s.clicked.push(v.clicked)
+		s.focused.push(v.focused)
+		s.disabled.push(v.disabled)
+		s.checked.push(v.checked)
+		s.slider_value.push(v.slider_value)
+		s.slider_min.push(v.slider_min)
+		s.slider_max.push(v.slider_max)
+		s.text.push(v.text.clone())
+		s.cursor.push(v.cursor)
+	}
+	s.changed_tick = tick
+}
+
+pub fn ui_layout.UiWidgetStates.get(s: ui_layout.UiWidgetStates, e: ecs.Entity) -> Option<ui_layout.UiWidgetState> {
+	let .Some(row) = s.row_map.lookup(e) else { return .None }
+	.Some(ui_layout.UiWidgetState {
+		widget_kind: s.widget_kind[row],
+		hovered: s.hovered[row],
+		pressed: s.pressed[row],
+		clicked: s.clicked[row],
+		focused: s.focused[row],
+		disabled: s.disabled[row],
+		checked: s.checked[row],
+		slider_value: s.slider_value[row],
+		slider_min: s.slider_min[row],
+		slider_max: s.slider_max[row],
+		text: s.text[row].clone(),
+		cursor: s.cursor[row],
+	})
+}
+
+/// Snapshot of pointer state for `step_ui_pointer`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct ui_layout.PointerInput {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub down: bool = false
+	pub just_pressed: bool = false
+	pub just_released: bool = false
+}
+
+/// Convenience descriptors for interactive widget constructors / helpers.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct ui_layout.UiButton {
+	pub entity: ecs.Entity
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct ui_layout.UiSlider {
+	pub entity: ecs.Entity
+	pub min_val: f32 = 0.0f32
+	pub max_val: f32 = 1.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct ui_layout.UiCheckbox {
+	pub entity: ecs.Entity
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct ui_layout.UiTextInput {
+	pub entity: ecs.Entity
+	pub max_len: u64 = 256u64
+}
+
+pub fn ui_layout.UiWidgetState.button() -> ui_layout.UiWidgetState {
+	ui_layout.UiWidgetState { widget_kind: ui_layout.WIDGET_BUTTON }
+}
+
+pub fn ui_layout.UiWidgetState.slider(value: f32, min_val: f32, max_val: f32) -> ui_layout.UiWidgetState {
+	ui_layout.UiWidgetState {
+		widget_kind: ui_layout.WIDGET_SLIDER,
+		slider_value: std.f32.clamp(value, min_val, max_val),
+		slider_min: min_val,
+		slider_max: max_val,
+	}
+}
+
+pub fn ui_layout.UiWidgetState.checkbox(checked: bool) -> ui_layout.UiWidgetState {
+	ui_layout.UiWidgetState {
+		widget_kind: ui_layout.WIDGET_CHECKBOX,
+		checked: checked,
+	}
+}
+
+pub fn ui_layout.UiWidgetState.text_input(initial: str) -> ui_layout.UiWidgetState {
+	let n: u64 = 0u64
+	for _ in initial.chars() {
+		n += 1u64
+	}
+	ui_layout.UiWidgetState {
+		widget_kind: ui_layout.WIDGET_TEXT_INPUT,
+		text: initial.clone(),
+		cursor: n,
+	}
+}
+
+priv fn ui_codepoint(ch: u32) -> u32 { ch }
+
+priv fn push_utf8_ui(mut buf: Vec<u8>, cp: u32) {
+	if cp <= 0x7Fu32 {
+		buf.push(cp.to_u8())
+	} else if cp <= 0x7FFu32 {
+		buf.push((0xC0u32 | (cp >> 6u32)).to_u8())
+		buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+	} else if cp <= 0xFFFFu32 {
+		buf.push((0xE0u32 | (cp >> 12u32)).to_u8())
+		buf.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+		buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+	} else if cp <= 0x10FFFFu32 {
+		buf.push((0xF0u32 | (cp >> 18u32)).to_u8())
+		buf.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+		buf.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+		buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+	}
+}
+
+priv fn str_to_cps(s: str) -> Vec<u32> {
+	let out: Vec<u32> = Vec.with_capacity<u32>(s.len())
+	for ch in s.chars() {
+		out.push(ui_codepoint(ch))
+	}
+	out
+}
+
+priv fn cps_to_str(cps: [u32]) -> str {
+	let buf: Vec<u8> = Vec.with_capacity<u8>(cps.len())
+	for i in 0..cps.len() {
+		push_utf8_ui(mut buf, cps[i])
+	}
+	try { buf.to_str()? } catch { std.Malformed { .. } => "<utf8-error>" }
+}
+
+/// Steps pointer hit-testing (respecting `z_index` and ancestor `clip_rect`) and updates
+/// hover, pressed, clicked, focused, checkbox, and slider state across `states`.
+/// Returns the currently hovered entity, if any.
+pub fn ui_layout.step_ui_pointer(
+	rects: ui_layout.UiRect.Columns,
+	nodes: ui_layout.UiNode.Columns,
+	mut states: ui_layout.UiWidgetStates,
+	pointer: ui_layout.PointerInput,
+	tick: u64,
+) -> Option<ecs.Entity> {
+	let hovered_ent = ui_layout.hit_test(rects, nodes, pointer.x, pointer.y)
+	let n = states.len()
+	let mutated = false
+
+	for i in 0..n {
+		let e = states.entities[i]
+		let disabled = states.disabled[i]
+		let is_hov = if disabled {
+			false
+		} else {
+			match hovered_ent {
+				.Some(he) => he == e,
+				.None => false,
+			}
+		}
+
+		states.hovered[i] = is_hov
+		states.clicked[i] = false
+		mutated = true
+
+		if disabled {
+			states.pressed[i] = false
+			continue
+		}
+
+		if pointer.just_pressed {
+			if is_hov {
+				states.pressed[i] = true
+				if nodes.get(e) is .Some(nd) {
+					if nd.focusable {
+						states.focused[i] = true
+					}
+				}
+			} else {
+				states.focused[i] = false
+			}
+		}
+
+		// Slider dragging updates value while pressed
+		if states.widget_kind[i] == ui_layout.WIDGET_SLIDER && states.pressed[i] && pointer.down {
+			if rects.get(e) is .Some(rc) {
+				if rc.w > 0.001f32 {
+					let t = std.f32.clamp((pointer.x - rc.x) / rc.w, 0.0f32, 1.0f32)
+					states.slider_value[i] = states.slider_min[i] + t * (states.slider_max[i] - states.slider_min[i])
+				}
+			}
+		}
+
+		if pointer.just_released {
+			if states.pressed[i] && is_hov {
+				states.clicked[i] = true
+				if states.widget_kind[i] == ui_layout.WIDGET_CHECKBOX {
+					states.checked[i] = !states.checked[i]
+				}
+			}
+			states.pressed[i] = false
+		} else if !pointer.down {
+			states.pressed[i] = false
+		}
+	}
+
+	if mutated {
+		states.mark_changed(tick)
+	}
+	hovered_ent
+}
+
+/// Depth-first traversal collecting visible, focusable, non-disabled entities in layout tree order.
+priv fn collect_focus_dfs(
+	nodes: ui_layout.UiNode.Columns,
+	states: ui_layout.UiWidgetStates,
+	children: ecs.Relation<ecs.ChildOf>,
+	e: ecs.Entity,
+	depth: u32,
+	mut out: Vec<ecs.Entity>,
+) {
+	if depth >= 64u32 {
+		return ()
+	}
+	let .Some(node) = nodes.get(e) else {
+		return ()
+	}
+	if !node.visible {
+		return ()
+	}
+	let is_disabled = match states.get(e) {
+		.Some(st) => st.disabled,
+		.None => false,
+	}
+	if node.focusable && !is_disabled {
+		out.push(e)
+	}
+	let kids = children.subjects_of(e)
+	for i in 0..kids.len() {
+		collect_focus_dfs(nodes, states, children, kids[i], depth + 1u32, mut out)
+	}
+}
+
+/// Cycles focus forward (`dir >= 0`) or backward (`dir < 0`) in depth-first layout tree order,
+/// skipping hidden and disabled widgets.
+pub fn ui_layout.next_focus_tree_order(
+	nodes: ui_layout.UiNode.Columns,
+	states: ui_layout.UiWidgetStates,
+	children: ecs.Relation<ecs.ChildOf>,
+	root: ecs.Entity,
+	current: Option<ecs.Entity>,
+	dir: i32,
+) -> Option<ecs.Entity> {
+	let order: Vec<ecs.Entity> = []
+	collect_focus_dfs(nodes, states, children, root, 0u32, mut order)
+	let n = order.len()
+	if n == 0u64 {
+		return .None
+	}
+	if current is .Some(cur) {
+		for i in 0..n {
+			if order[i] == cur {
+				let next_idx = if dir >= 0i32 {
+					(i + 1u64) % n
+				} else {
+					(i + n - 1u64) % n
+				}
+				return .Some(order[next_idx])
+			}
+		}
+	}
+	if dir >= 0i32 {
+		.Some(order[0])
+	} else {
+		.Some(order[n - 1u64])
+	}
+}
+
+/// Helper checking whether a `UiButton` was clicked on the latest pointer step (or keyboard activated).
+pub fn ui_layout.update_ui_button(
+	btn: ui_layout.UiButton,
+	mut states: ui_layout.UiWidgetStates,
+	activate_key: bool,
+	tick: u64,
+) -> bool {
+	let .Some(row) = states.row_of(btn.entity) else {
+		return false
+	}
+	if states.disabled[row] {
+		return false
+	}
+	let fired = states.clicked[row] || (states.focused[row] && activate_key)
+	if fired && !states.clicked[row] {
+		states.clicked[row] = true
+		states.mark_changed(tick)
+	}
+	fired
+}
+
+/// Helper updating a `UiCheckbox` via pointer click or keyboard toggle, returning the new checked state.
+pub fn ui_layout.update_ui_checkbox(
+	cb: ui_layout.UiCheckbox,
+	mut states: ui_layout.UiWidgetStates,
+	toggle_key: bool,
+	tick: u64,
+) -> bool {
+	let .Some(row) = states.row_of(cb.entity) else {
+		return false
+	}
+	if !states.disabled[row] && states.focused[row] && toggle_key {
+		states.checked[row] = !states.checked[row]
+		states.mark_changed(tick)
+	}
+	states.checked[row]
+}
+
+/// Helper updating a `UiSlider` by delta (e.g. keyboard arrows) and clamping to `[min_val, max_val]`.
+pub fn ui_layout.update_ui_slider(
+	slider: ui_layout.UiSlider,
+	mut states: ui_layout.UiWidgetStates,
+	delta: f32,
+	tick: u64,
+) -> f32 {
+	let .Some(row) = states.row_of(slider.entity) else {
+		return slider.min_val
+	}
+	states.slider_min[row] = slider.min_val
+	states.slider_max[row] = slider.max_val
+	if !states.disabled[row] && delta != 0.0f32 {
+		states.slider_value[row] = std.f32.clamp(states.slider_value[row] + delta, slider.min_val, slider.max_val)
+		states.mark_changed(tick)
+	} else {
+		states.slider_value[row] = std.f32.clamp(states.slider_value[row], slider.min_val, slider.max_val)
+	}
+	states.slider_value[row]
+}
+
+/// Helper applying a text edit action (`TEXT_EDIT_*`) to a focused `UiTextInput`.
+/// Returns `true` if text or cursor changed.
+pub fn ui_layout.update_ui_text_input(
+	input: ui_layout.UiTextInput,
+	mut states: ui_layout.UiWidgetStates,
+	action: u32,
+	insert_text: str,
+	tick: u64,
+) -> bool {
+	let .Some(row) = states.row_of(input.entity) else {
+		return false
+	}
+	if states.disabled[row] || !states.focused[row] {
+		return false
+	}
+
+	let cps = str_to_cps(states.text[row])
+	let n = cps.len()
+	let cur = if states.cursor[row] > n { n } else { states.cursor[row] }
+	let changed = false
+
+	if action == ui_layout.TEXT_EDIT_INSERT {
+		let ins = str_to_cps(insert_text)
+		if !ins.is_empty() {
+			let room = if input.max_len > n { input.max_len - n } else { 0u64 }
+			let take = if ins.len() < room { ins.len() } else { room }
+			if take > 0u64 {
+				let next: Vec<u32> = Vec.with_capacity<u32>(n + take)
+				for i in 0..cur { next.push(cps[i]) }
+				for i in 0..take { next.push(ins[i]) }
+				for i in cur..n { next.push(cps[i]) }
+				states.text[row] = cps_to_str(next.view_of())
+				states.cursor[row] = cur + take
+				changed = true
+			}
+		}
+	} else if action == ui_layout.TEXT_EDIT_BACKSPACE {
+		if cur > 0u64 {
+			let next: Vec<u32> = Vec.with_capacity<u32>(n - 1u64)
+			for i in 0..(cur - 1u64) { next.push(cps[i]) }
+			for i in cur..n { next.push(cps[i]) }
+			states.text[row] = cps_to_str(next.view_of())
+			states.cursor[row] = cur - 1u64
+			changed = true
+		}
+	} else if action == ui_layout.TEXT_EDIT_DELETE {
+		if cur < n {
+			let next: Vec<u32> = Vec.with_capacity<u32>(n - 1u64)
+			for i in 0..cur { next.push(cps[i]) }
+			for i in (cur + 1u64)..n { next.push(cps[i]) }
+			states.text[row] = cps_to_str(next.view_of())
+			states.cursor[row] = cur
+			changed = true
+		}
+	} else if action == ui_layout.TEXT_EDIT_CURSOR_LEFT {
+		if cur > 0u64 {
+			states.cursor[row] = cur - 1u64
+			changed = true
+		}
+	} else if action == ui_layout.TEXT_EDIT_CURSOR_RIGHT {
+		if cur < n {
+			states.cursor[row] = cur + 1u64
+			changed = true
+		}
+	} else if action == ui_layout.TEXT_EDIT_CURSOR_HOME {
+		if cur != 0u64 {
+			states.cursor[row] = 0u64
+			changed = true
+		}
+	} else if action == ui_layout.TEXT_EDIT_CURSOR_END {
+		if cur != n {
+			states.cursor[row] = n
+			changed = true
+		}
+	}
+
+	if changed {
+		states.mark_changed(tick)
+	}
+	changed
+}
+
+// ---------------------------------------------------------------------------
+// Extended UI Quad Emitter (z_index sorting, clip culling, shadows, gradients,
+// 9-slice images, and layout-integrated UiText)
+// ---------------------------------------------------------------------------
+
+priv fn ui_px_to_ndc(x: f32, y: f32, view_w: f32, view_h: f32) -> (f32, f32) {
+	(x / (view_w * 0.5f32) - 1.0f32, 1.0f32 - y / (view_h * 0.5f32))
+}
+
+priv fn push_uv_rect_px(
+	mut rw: render.RenderWorld,
+	x: f32, y: f32, w: f32, h: f32,
+	tex_id: u32,
+	u0: f32, v0: f32, u1: f32, v1: f32,
+	color: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	if w <= 0.01f32 || h <= 0.01f32 { return () }
+	let (nx0, ny0) = ui_px_to_ndc(x, y, view_w, view_h)
+	let (nx1, ny1) = ui_px_to_ndc(x + w, y, view_w, view_h)
+	let (nx2, ny2) = ui_px_to_ndc(x + w, y + h, view_w, view_h)
+	let (nx3, ny3) = ui_px_to_ndc(x, y + h, view_w, view_h)
+	rw.push_poly_2d(nx0, ny0, nx1, ny1, nx2, ny2, nx3, ny3, tex_id, u0, v0, u1, v1, color, false)
+}
+
+priv fn emit_nine_slice_px(
+	mut rw: render.RenderWorld,
+	x: f32, y: f32, w: f32, h: f32,
+	st: ui_layout.UiStyleExt,
+	tint: render.Color,
+	view_w: f32, view_h: f32,
+) {
+	let sl = std.f32.clamp(st.slice_l, 0.0f32, w * 0.5f32)
+	let sr = std.f32.clamp(st.slice_r, 0.0f32, w * 0.5f32)
+	let stp = std.f32.clamp(st.slice_t, 0.0f32, h * 0.5f32)
+	let sb = std.f32.clamp(st.slice_b, 0.0f32, h * 0.5f32)
+
+	let du = st.uv_u1 - st.uv_u0
+	let dv = st.uv_v1 - st.uv_v0
+	let u_l = st.uv_u0 + du * (if w > 0.0f32 { sl / w } else { 0.0f32 })
+	let u_r = st.uv_u1 - du * (if w > 0.0f32 { sr / w } else { 0.0f32 })
+	let v_t = st.uv_v0 + dv * (if h > 0.0f32 { stp / h } else { 0.0f32 })
+	let v_b = st.uv_v1 - dv * (if h > 0.0f32 { sb / h } else { 0.0f32 })
+
+	let xs: [f32; 4] = [x, x + sl, x + w - sr, x + w]
+	let ys: [f32; 4] = [y, y + stp, y + h - sb, y + h]
+	let us: [f32; 4] = [st.uv_u0, u_l, u_r, st.uv_u1]
+	let vs: [f32; 4] = [st.uv_v0, v_t, v_b, st.uv_v1]
+
+	for ry in 0..3u64 {
+		for rx in 0..3u64 {
+			let pw = xs[rx + 1u64] - xs[rx]
+			let ph = ys[ry + 1u64] - ys[ry]
+			if pw > 0.01f32 && ph > 0.01f32 {
+				push_uv_rect_px(
+					mut rw, xs[rx], ys[ry], pw, ph,
+					st.image_tex_id, us[rx], vs[ry], us[rx + 1u64], vs[ry + 1u64],
+					tint, view_w, view_h,
+				)
+			}
+		}
+	}
+}
+
+priv fn emit_gradient_px(
+	mut rw: render.RenderWorld,
+	x: f32, y: f32, w: f32, h: f32,
+	c0: render.Color,
+	c1: render.Color,
+	vertical: bool,
+	view_w: f32, view_h: f32,
+) {
+	let steps: u64 = 4u64
+	for s in 0..steps {
+		let t = (s.to_f32() + 0.5f32) / steps.to_f32()
+		let col = render.Color.rgba(
+			std.f32.lerp(c0.r, c1.r, t),
+			std.f32.lerp(c0.g, c1.g, t),
+			std.f32.lerp(c0.b, c1.b, t),
+			std.f32.lerp(c0.a, c1.a, t),
+		)
+		if vertical {
+			let sh = h / steps.to_f32()
+			push_uv_rect_px(mut rw, x, y + s.to_f32() * sh, w, sh, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, view_w, view_h)
+		} else {
+			let sw = w / steps.to_f32()
+			push_uv_rect_px(mut rw, x + s.to_f32() * sw, y, sw, h, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, view_w, view_h)
+		}
+	}
+}
+
+/// Emits UI panels, drop shadows, gradients, 9-slice/textured images, and `UiText` into `RenderWorld`,
+/// stably sorted by `z_index` and culled against each node's intersected ancestor `clip_rect`.
+pub fn ui_layout.emit_ui_quads_ex(
+	nodes: ui_layout.UiNode.Columns,
+	styles: ui_layout.UiStyleExt.Columns,
+	texts: ui_layout.UiTextTable,
+	font: render.FontAtlas,
+	rects: ui_layout.UiRect.Columns,
+	mut rw: render.RenderWorld,
+	view_w: f32,
+	view_h: f32,
+) {
+	let n = rects.len()
+	if n == 0u64 {
+		return ()
+	}
+
+	// Stable insertion sort of row indices by ascending z_index (preserves tree paint order on ties).
+	let order: Vec<u64> = Vec.with_capacity<u64>(n)
+	for i in 0..n {
+		order.push(i)
+	}
+	for i in 1..n {
+		let key = order[i]
+		let kz = rects.z_index[key]
+		let j = i
+		while j > 0u64 && rects.z_index[order[j - 1u64]] > kz {
+			order[j] = order[j - 1u64]
+			j -= 1u64
+		}
+		order[j] = key
+	}
+
+	for oi in 0..n {
+		let i = order[oi]
+		let e = rects.entities[i]
+		let .Some(node) = nodes.get(e) else { continue }
+		if !node.visible || rects.w[i] <= 0.0f32 || rects.h[i] <= 0.0f32 {
+			continue
+		}
+		let rx = rects.x[i]
+		let ry = rects.y[i]
+		let rw_px = rects.w[i]
+		let rh_px = rects.h[i]
+		let cx = rects.clip_x[i]
+		let cy = rects.clip_y[i]
+		let cw = rects.clip_w[i]
+		let ch = rects.clip_h[i]
+
+		// Cull nodes completely outside their intersected ancestor clip rect
+		let has_clip = !(cw <= 0.0f32 && ch <= 0.0f32 && cx == 0.0f32 && cy == 0.0f32)
+		if has_clip {
+			if cw <= 0.0f32 || ch <= 0.0f32 {
+				continue
+			}
+			if rx + rw_px <= cx || rx >= cx + cw || ry + rh_px <= cy || ry >= cy + ch {
+				continue
+			}
+		}
+
+		let st_opt = styles.get(e)
+
+		// 1. Drop shadow
+		if st_opt is .Some(st) {
+			if st.shadow_a > 0.001f32 {
+				let sh_col = render.Color.rgba(st.shadow_r, st.shadow_g, st.shadow_b, st.shadow_a)
+				render.push_rounded_rect_px(
+					mut rw,
+					rx + st.shadow_dx,
+					ry + st.shadow_dy,
+					rw_px,
+					rh_px,
+					node.radius,
+					sh_col,
+					view_w,
+					view_h,
+				)
+			}
+		}
+
+		// 2. Background: gradient, textured/9-slice image, or rounded panel
+		let bg = render.Color.rgba(node.bg_r, node.bg_g, node.bg_b, node.bg_a)
+		let bd = render.Color.rgba(node.bd_r, node.bd_g, node.bd_b, node.bd_a)
+		let drew_custom_bg = false
+
+		if st_opt is .Some(st) {
+			if st.use_image {
+				let tint = if node.bg_a > 0.001f32 { bg } else { render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32) }
+				let is_9slice = st.slice_l > 0.0f32 || st.slice_r > 0.0f32 || st.slice_t > 0.0f32 || st.slice_b > 0.0f32
+				if is_9slice {
+					emit_nine_slice_px(mut rw, rx, ry, rw_px, rh_px, st, tint, view_w, view_h)
+				} else {
+					push_uv_rect_px(mut rw, rx, ry, rw_px, rh_px, st.image_tex_id, st.uv_u0, st.uv_v0, st.uv_u1, st.uv_v1, tint, view_w, view_h)
+				}
+				drew_custom_bg = true
+			} else if st.use_gradient {
+				let g_end = render.Color.rgba(st.grad_r, st.grad_g, st.grad_b, st.grad_a)
+				emit_gradient_px(mut rw, rx, ry, rw_px, rh_px, bg, g_end, st.grad_vertical, view_w, view_h)
+				drew_custom_bg = true
+			}
+		}
+
+		if !drew_custom_bg {
+			let has_bg = node.bg_a > 0.001f32
+			let has_bd = node.border_px > 0.01f32 && node.bd_a > 0.001f32
+			if has_bg || has_bd {
+				render.push_rounded_panel_px(mut rw, rx, ry, rw_px, rh_px, node.radius, node.border_px, bg, bd, view_w, view_h)
+			}
+		}
+
+		// 3. Layout-integrated text
+		if texts.get(e) is .Some(txt) {
+			if txt.text.len() > 0u64 && txt.a > 0.001f32 {
+				let tx = rx + node.pad_l
+				let ty = ry + node.pad_t
+				let avail_w = if rw_px > node.pad_l + node.pad_r { rw_px - node.pad_l - node.pad_r } else { rw_px }
+				let col = render.Color.rgba(txt.r, txt.g, txt.b, txt.a)
+				if txt.wrap {
+					let step = txt.font_size * (if txt.line_height > 0.0f32 { txt.line_height } else { 1.25f32 })
+					let _ = render.push_text_wrapped_aligned_px(mut rw, font, tx, ty, avail_w, txt.font_size, step, txt.align, txt.text, col, view_w, view_h)
+				} else if txt.truncate {
+					let (trimmed, _) = render.measure_and_truncate_px(font, txt.text, txt.font_size, avail_w)
+					let anchor_x = if txt.align == render.TEXT_ALIGN_CENTER {
+						tx + avail_w * 0.5f32
+					} else if txt.align == render.TEXT_ALIGN_RIGHT {
+						tx + avail_w
+					} else {
+						tx
+					}
+					render.push_text_px(mut rw, font, anchor_x, ty, txt.font_size, txt.align, trimmed, col, view_w, view_h)
+				} else {
+					let anchor_x = if txt.align == render.TEXT_ALIGN_CENTER {
+						tx + avail_w * 0.5f32
+					} else if txt.align == render.TEXT_ALIGN_RIGHT {
+						tx + avail_w
+					} else {
+						tx
+					}
+					render.push_text_px(mut rw, font, anchor_x, ty, txt.font_size, txt.align, txt.text, col, view_w, view_h)
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,804 @@
+namespace anim;
+
+// ---------------------------------------------------------------------------
+// 1. Additive Blending, Root Motion, and Clip Events
+// ---------------------------------------------------------------------------
+
+/// Computes an additive delta pose (`pose - reference`) suitable for `blend_additive`.
+pub fn anim.make_additive_delta(
+	pose: [anim.BoneTransform],
+	reference: [anim.BoneTransform],
+) -> Vec<anim.BoneTransform> {
+	let n = if pose.len() < reference.len() { pose.len() } else { reference.len() }
+	let out = Vec.with_capacity<anim.BoneTransform>(n)
+	for i in 0..n {
+		let p = pose[i]
+		let r = reference[i]
+		let dpos = p.pos.sub(r.pos)
+		let drot = r.rot.normalize().conjugate().mul(p.rot.normalize()).normalize()
+		let sx = if std.f32.abs(r.scale.x) > 0.00001f32 { p.scale.x / r.scale.x } else { 1.0f32 }
+		let sy = if std.f32.abs(r.scale.y) > 0.00001f32 { p.scale.y / r.scale.y } else { 1.0f32 }
+		let sz = if std.f32.abs(r.scale.z) > 0.00001f32 { p.scale.z / r.scale.z } else { 1.0f32 }
+		out.push(anim.BoneTransform {
+			pos: dpos,
+			rot: drot,
+			scale: spatial.Vec3.new(sx, sy, sz),
+		})
+	}
+	out
+}
+
+/// Applies an additive delta pose onto `base` scaled by `weight` in `[0, 1]`.
+pub fn anim.blend_additive(
+	base: [anim.BoneTransform],
+	delta: [anim.BoneTransform],
+	weight: f32,
+) -> Vec<anim.BoneTransform> {
+	let w = std.f32.clamp(weight, 0.0f32, 1.0f32)
+	let n = base.len()
+	let out = Vec.with_capacity<anim.BoneTransform>(n)
+	for i in 0..n {
+		if i < delta.len() {
+			let b = base[i]
+			let d = delta[i]
+			let pos = b.pos.add(d.pos.scale(w))
+			let add_rot = anim.Quat.identity().slerp(d.rot, w)
+			let rot = b.rot.mul(add_rot).normalize()
+			let scale = spatial.Vec3.new(
+				b.scale.x * std.f32.lerp(1.0f32, d.scale.x, w),
+				b.scale.y * std.f32.lerp(1.0f32, d.scale.y, w),
+				b.scale.z * std.f32.lerp(1.0f32, d.scale.z, w),
+			)
+			out.push(anim.BoneTransform { pos: pos, rot: rot, scale: scale })
+		} else {
+			out.push(base[i])
+		}
+	}
+	out
+}
+
+priv fn find_bone_track_index(clip: anim.AnimClip, bone_index: u32) -> Option<u64> {
+	for i in 0..clip.tracks.len() {
+		if clip.tracks[i].bone_index == bone_index {
+			return .Some(i)
+		}
+	}
+	.None
+}
+
+priv fn sample_clip_bone_at(clip: anim.AnimClip, track_idx: u64, t: f32) -> anim.BoneTransform {
+	let tr = clip.tracks[track_idx]
+	let n = tr.keyframes.len()
+	if n == 0u64 {
+		return anim.BoneTransform.identity()
+	}
+	if n == 1u64 || t <= tr.keyframes[0].time {
+		return tr.keyframes[0].transform
+	}
+	let last = n - 1u64
+	if t >= tr.keyframes[last].time {
+		return tr.keyframes[last].transform
+	}
+	for i in 0..last {
+		let k0 = tr.keyframes[i]
+		let k1 = tr.keyframes[i + 1u64]
+		if t >= k0.time && t <= k1.time {
+			if k0.interp == .Step {
+				return k0.transform
+			}
+			let span = k1.time - k0.time
+			let alpha = if span <= 0.000001f32 { 0.0f32 } else { (t - k0.time) / span }
+			return anim.lerp_pose(k0.transform, k1.transform, alpha)
+		}
+	}
+	tr.keyframes[last].transform
+}
+
+/// Extracts root-bone translation and rotation delta over `[prev_t, curr_t]`,
+/// seamlessly handling looping clip wrap-around without snapping backwards.
+pub fn anim.extract_root_motion(
+	clip: anim.AnimClip,
+	root_bone: u32,
+	prev_t: f32,
+	curr_t: f32,
+) -> (spatial.Vec3, anim.Quat) {
+	let .Some(ti) = find_bone_track_index(clip, root_bone) else {
+		return (spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), anim.Quat.identity())
+	}
+	let dur = clip.duration
+	if dur <= 0.000001f32 {
+		return (spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), anim.Quat.identity())
+	}
+
+	if !clip.looping {
+		let t0 = std.f32.clamp(prev_t, 0.0f32, dur)
+		let t1 = std.f32.clamp(curr_t, 0.0f32, dur)
+		let p0 = sample_clip_bone_at(clip, ti, t0)
+		let p1 = sample_clip_bone_at(clip, ti, t1)
+		let dpos = p1.pos.sub(p0.pos)
+		let drot = p0.rot.normalize().conjugate().mul(p1.rot.normalize()).normalize()
+		return (dpos, drot)
+	}
+
+	let loop0 = std.f32.floor(prev_t / dur).to_i64()
+	let loop1 = std.f32.floor(curr_t / dur).to_i64()
+	let m0 = std.f32.rem_euclid(prev_t, dur)
+	let m1 = std.f32.rem_euclid(curr_t, dur)
+	let p0 = sample_clip_bone_at(clip, ti, m0)
+	let p1 = sample_clip_bone_at(clip, ti, m1)
+
+	if loop1 == loop0 {
+		let dpos = p1.pos.sub(p0.pos)
+		let drot = p0.rot.normalize().conjugate().mul(p1.rot.normalize()).normalize()
+		return (dpos, drot)
+	}
+
+	let p_start = sample_clip_bone_at(clip, ti, 0.0f32)
+	let p_end = sample_clip_bone_at(clip, ti, dur)
+	let full_dpos = p_end.pos.sub(p_start.pos)
+	let full_drot = p_start.rot.normalize().conjugate().mul(p_end.rot.normalize()).normalize()
+
+	if loop1 > loop0 {
+		let tail_pos = p_end.pos.sub(p0.pos)
+		let head_pos = p1.pos.sub(p_start.pos)
+		let full_loops = (loop1 - loop0 - 1i64).to_f32()
+		let dpos = tail_pos.add(full_dpos.scale(full_loops)).add(head_pos)
+
+		let tail_rot = p0.rot.normalize().conjugate().mul(p_end.rot.normalize()).normalize()
+		let head_rot = p_start.rot.normalize().conjugate().mul(p1.rot.normalize()).normalize()
+		let acc_rot = tail_rot
+		let extra = loop1 - loop0 - 1i64
+		let k: i64 = 0i64
+		while k < extra && k < 64i64 {
+			acc_rot = acc_rot.mul(full_drot).normalize()
+			k += 1i64
+		}
+		acc_rot = acc_rot.mul(head_rot).normalize()
+		(dpos, acc_rot)
+	} else {
+		// Backward scrub across loop boundary
+		let dpos = p1.pos.sub(p0.pos).sub(full_dpos.scale((loop0 - loop1).to_f32()))
+		let drot = p0.rot.normalize().conjugate().mul(p1.rot.normalize()).normalize()
+		(dpos, drot)
+	}
+}
+
+/// Samples discrete `AnimEvent`s fired on `clip` over `(prev_t, curr_t]`, handling loop wrap-around.
+pub fn anim.sample_clip_events(clip: anim.AnimClip, prev_t: f32, curr_t: f32) -> Vec<anim.AnimEvent> {
+	let fired: Vec<anim.AnimEvent> = []
+	if curr_t <= prev_t || clip.events.is_empty() {
+		return fired
+	}
+	let dur = clip.duration
+	if dur <= 0.000001f32 || !clip.looping {
+		for i in 0..clip.events.len() {
+			let ev = clip.events[i]
+			if ev.time > prev_t && ev.time <= curr_t {
+				fired.push(anim.AnimEvent {
+					time: ev.time,
+					name: ev.name.clone(),
+					payload: ev.payload.clone(),
+				})
+			}
+		}
+		return fired
+	}
+
+	let loop0 = std.f32.floor(prev_t / dur).to_i64()
+	let loop1 = std.f32.floor(curr_t / dur).to_i64()
+	let m0 = std.f32.rem_euclid(prev_t, dur)
+	let m1 = std.f32.rem_euclid(curr_t, dur)
+
+	if loop1 == loop0 {
+		for i in 0..clip.events.len() {
+			let ev = clip.events[i]
+			if ev.time > m0 && ev.time <= m1 {
+				fired.push(anim.AnimEvent { time: ev.time, name: ev.name.clone(), payload: ev.payload.clone() })
+			}
+		}
+	} else {
+		// Tail of previous loop: (m0, dur]
+		for i in 0..clip.events.len() {
+			let ev = clip.events[i]
+			if ev.time > m0 && ev.time <= dur {
+				fired.push(anim.AnimEvent { time: ev.time, name: ev.name.clone(), payload: ev.payload.clone() })
+			}
+		}
+		// Head of new loop: [0, m1]
+		for i in 0..clip.events.len() {
+			let ev = clip.events[i]
+			if ev.time >= 0.0f32 && ev.time <= m1 {
+				fired.push(anim.AnimEvent { time: ev.time, name: ev.name.clone(), payload: ev.payload.clone() })
+			}
+		}
+	}
+	fired
+}
+
+// ---------------------------------------------------------------------------
+// 2. Data-Only Animation Blend Graph (DAG, zero closures, zero dyn Trait)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.ClipNode {
+	pub clip_index: u32
+	pub speed: f32 = 1.0f32
+	pub time_offset: f32 = 0.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.Blend1DEntry {
+	pub threshold: f32
+	pub child: u32
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.Blend1DNode {
+	pub param_index: u32
+	pub entries: Vec<anim.Blend1DEntry>
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.Blend2DEntry {
+	pub x: f32
+	pub y: f32
+	pub child: u32
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.Blend2DNode {
+	pub param_x_index: u32
+	pub param_y_index: u32
+	pub entries: Vec<anim.Blend2DEntry>
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.AdditiveNode {
+	pub base_child: u32
+	pub additive_child: u32
+	pub weight: f32 = 1.0f32
+	pub weight_param: i32 = -1i32
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.MaskNode {
+	pub base_child: u32
+	pub overlay_child: u32
+	pub bone_weights: Vec<f32>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum anim.AnimGraphNode {
+	Clip(anim.ClipNode)
+	Blend1D(anim.Blend1DNode)
+	Blend2D(anim.Blend2DNode)
+	Additive(anim.AdditiveNode)
+	Mask(anim.MaskNode)
+}
+
+/// Directed acyclic animation blend graph evaluated purely from data nodes.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.AnimationGraph {
+	pub nodes: Vec<anim.AnimGraphNode>
+	pub root: u32 = 0u32
+}
+
+pub fn anim.AnimationGraph.new() -> anim.AnimationGraph {
+	anim.AnimationGraph { nodes: [], root: 0u32 }
+}
+
+pub fn anim.AnimationGraph.add_node(mut g: anim.AnimationGraph, move node: anim.AnimGraphNode) -> u32 {
+	let id = g.nodes.len().to_u32()
+	g.nodes.push(move node)
+	id
+}
+
+priv fn get_param(params: [f32], idx: u32) -> f32 {
+	let i = idx.to_u64()
+	if i < params.len() { params[i] } else { 0.0f32 }
+}
+
+priv fn eval_graph_node(
+	g: anim.AnimationGraph,
+	node_id: u32,
+	clips: [anim.AnimClip],
+	skel: anim.SkeletonAsset,
+	time_sec: f32,
+	params: [f32],
+	depth: u32,
+) -> Vec<anim.BoneTransform> {
+	if depth >= 32u32 || node_id.to_u64() >= g.nodes.len() {
+		return skel.rest_poses.clone()
+	}
+	match g.nodes[node_id.to_u64()] {
+		.Clip(cn) => {
+			let ci = cn.clip_index.to_u64()
+			if ci < clips.len() {
+				anim.sample_clip(clips[ci], skel, time_sec * cn.speed + cn.time_offset)
+			} else {
+				skel.rest_poses.clone()
+			}
+		}
+		.Blend1D(b1) => {
+			let n = b1.entries.len()
+			if n == 0u64 {
+				return skel.rest_poses.clone()
+			}
+			let p = get_param(params, b1.param_index)
+			if n == 1u64 || p <= b1.entries[0].threshold {
+				return eval_graph_node(g, b1.entries[0].child, clips, skel, time_sec, params, depth + 1u32)
+			}
+			let last = n - 1u64
+			if p >= b1.entries[last].threshold {
+				return eval_graph_node(g, b1.entries[last].child, clips, skel, time_sec, params, depth + 1u32)
+			}
+			for i in 0..last {
+				let e0 = b1.entries[i]
+				let e1 = b1.entries[i + 1u64]
+				if p >= e0.threshold && p <= e1.threshold {
+					let span = e1.threshold - e0.threshold
+					let w = if span <= 0.000001f32 { 0.0f32 } else { (p - e0.threshold) / span }
+					let pa = eval_graph_node(g, e0.child, clips, skel, time_sec, params, depth + 1u32)
+					let pb = eval_graph_node(g, e1.child, clips, skel, time_sec, params, depth + 1u32)
+					return anim.blend_poses(pa.view_of(), pb.view_of(), w)
+				}
+			}
+			eval_graph_node(g, b1.entries[last].child, clips, skel, time_sec, params, depth + 1u32)
+		}
+		.Blend2D(b2) => {
+			let n = b2.entries.len()
+			if n == 0u64 {
+				return skel.rest_poses.clone()
+			}
+			if n == 1u64 {
+				return eval_graph_node(g, b2.entries[0].child, clips, skel, time_sec, params, depth + 1u32)
+			}
+			let px = get_param(params, b2.param_x_index)
+			let py = get_param(params, b2.param_y_index)
+			// Inverse-distance squared weighting (exact snap when on sample point)
+			let weights: Vec<f32> = Vec.with_capacity<f32>(n)
+			let sum_w = 0.0f32
+			for i in 0..n {
+				let dx = px - b2.entries[i].x
+				let dy = py - b2.entries[i].y
+				let d2 = dx * dx + dy * dy
+				if d2 <= 1e-8f32 {
+					return eval_graph_node(g, b2.entries[i].child, clips, skel, time_sec, params, depth + 1u32)
+				}
+				let w = 1.0f32 / d2
+				weights.push(w)
+				sum_w = sum_w + w
+			}
+			let acc = eval_graph_node(g, b2.entries[0].child, clips, skel, time_sec, params, depth + 1u32)
+			let running_w = weights[0] / sum_w
+			for i in 1..n {
+				let wi = weights[i] / sum_w
+				if wi > 0.0001f32 {
+					let next_p = eval_graph_node(g, b2.entries[i].child, clips, skel, time_sec, params, depth + 1u32)
+					let frac = wi / (running_w + wi)
+					acc = anim.blend_poses(acc.view_of(), next_p.view_of(), frac)
+					running_w = running_w + wi
+				}
+			}
+			acc
+		}
+		.Additive(add) => {
+			let base_p = eval_graph_node(g, add.base_child, clips, skel, time_sec, params, depth + 1u32)
+			let delta_p = eval_graph_node(g, add.additive_child, clips, skel, time_sec, params, depth + 1u32)
+			let w = if add.weight_param >= 0i32 {
+				get_param(params, add.weight_param.to_u32())
+			} else {
+				add.weight
+			}
+			anim.blend_additive(base_p.view_of(), delta_p.view_of(), w)
+		}
+		.Mask(mk) => {
+			let base_p = eval_graph_node(g, mk.base_child, clips, skel, time_sec, params, depth + 1u32)
+			let over_p = eval_graph_node(g, mk.overlay_child, clips, skel, time_sec, params, depth + 1u32)
+			anim.blend_masked(base_p.view_of(), over_p.view_of(), mk.bone_weights.view_of())
+		}
+	}
+}
+
+/// Evaluates the animation graph from `graph.root` at `time_sec` with scalar parameter vector `params`.
+pub fn anim.AnimationGraph.evaluate(
+	g: anim.AnimationGraph,
+	clips: [anim.AnimClip],
+	skel: anim.SkeletonAsset,
+	time_sec: f32,
+	params: [f32],
+) -> Vec<anim.BoneTransform> {
+	eval_graph_node(g, g.root, clips, skel, time_sec, params, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Morph Targets / Blend Shapes
+// ---------------------------------------------------------------------------
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.MorphKeyframe {
+	pub time: f32
+	pub weights: Vec<f32>
+	pub interp: anim.InterpMode = .Linear
+	pub in_tangent: Vec<f32> = []
+	pub out_tangent: Vec<f32> = []
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.MorphTrack {
+	pub target_names: Vec<str>
+	pub keyframes: Vec<anim.MorphKeyframe>
+}
+
+priv fn hermite_scalar(p0: f32, m0: f32, p1: f32, m1: f32, u: f32, dt: f32) -> f32 {
+	let u2 = u * u
+	let u3 = u2 * u
+	let h00 = 2.0f32 * u3 - 3.0f32 * u2 + 1.0f32
+	let h10 = u3 - 2.0f32 * u2 + u
+	let h01 = -2.0f32 * u3 + 3.0f32 * u2
+	let h11 = u3 - u2
+	h00 * p0 + h10 * dt * m0 + h01 * p1 + h11 * dt * m1
+}
+
+/// Samples blend-shape / morph-target weights from `track` at `time_sec`.
+pub fn anim.sample_morph_weights(
+	track: anim.MorphTrack,
+	time_sec: f32,
+	duration: f32,
+	looping: bool,
+) -> Vec<f32> {
+	let target_count = track.target_names.len()
+	let n = track.keyframes.len()
+	if n == 0u64 {
+		let zeros = Vec.with_capacity<f32>(target_count)
+		for _ in 0..target_count { zeros.push(0.0f32) }
+		return zeros
+	}
+	let t = if duration <= 0.0f32 {
+		time_sec
+	} else if looping {
+		std.f32.rem_euclid(time_sec, duration)
+	} else {
+		std.f32.clamp(time_sec, 0.0f32, duration)
+	}
+	if n == 1u64 || t <= track.keyframes[0].time {
+		return track.keyframes[0].weights.clone()
+	}
+	let last = n - 1u64
+	if t >= track.keyframes[last].time {
+		return track.keyframes[last].weights.clone()
+	}
+	for i in 0..last {
+		let k0 = track.keyframes[i]
+		let k1 = track.keyframes[i + 1u64]
+		if t >= k0.time && t <= k1.time {
+			if k0.interp == .Step {
+				return k0.weights.clone()
+			}
+			let span = k1.time - k0.time
+			let u = if span <= 0.000001f32 { 0.0f32 } else { (t - k0.time) / span }
+			let count = if k0.weights.len() > k1.weights.len() { k0.weights.len() } else { k1.weights.len() }
+			let out = Vec.with_capacity<f32>(count)
+			for m in 0..count {
+				let w0 = if m < k0.weights.len() { k0.weights[m] } else { 0.0f32 }
+				let w1 = if m < k1.weights.len() { k1.weights[m] } else { 0.0f32 }
+				if k0.interp == .CubicSpline {
+					let t0 = if m < k0.out_tangent.len() { k0.out_tangent[m] } else { 0.0f32 }
+					let t1 = if m < k1.in_tangent.len() { k1.in_tangent[m] } else { 0.0f32 }
+					out.push(hermite_scalar(w0, t0, w1, t1, u, span))
+				} else {
+					out.push(std.f32.lerp(w0, w1, u))
+				}
+			}
+			return out
+		}
+	}
+	track.keyframes[last].weights.clone()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Variable Curves & Generic Property Tracks (Scalar, Vec3, Color)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.CurveKey {
+	pub time: f32
+	pub value: f32
+	pub in_tangent: f32 = 0.0f32
+	pub out_tangent: f32 = 0.0f32
+	pub interp: anim.InterpMode = .Linear
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.VariableCurve {
+	pub keys: Vec<anim.CurveKey>
+}
+
+pub fn anim.VariableCurve.eval(c: anim.VariableCurve, t: f32) -> f32 {
+	let n = c.keys.len()
+	if n == 0u64 {
+		return 0.0f32
+	}
+	if n == 1u64 || t <= c.keys[0].time {
+		return c.keys[0].value
+	}
+	let last = n - 1u64
+	if t >= c.keys[last].time {
+		return c.keys[last].value
+	}
+	for i in 0..last {
+		let k0 = c.keys[i]
+		let k1 = c.keys[i + 1u64]
+		if t >= k0.time && t <= k1.time {
+			if k0.interp == .Step {
+				return k0.value
+			}
+			let span = k1.time - k0.time
+			let u = if span <= 0.000001f32 { 0.0f32 } else { (t - k0.time) / span }
+			if k0.interp == .CubicSpline {
+				return hermite_scalar(k0.value, k0.out_tangent, k1.value, k1.in_tangent, u, span)
+			}
+			return std.f32.lerp(k0.value, k1.value, u)
+		}
+	}
+	c.keys[last].value
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum anim.PropertyKind {
+	Scalar
+	Vec3
+	Color
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum anim.PropertyValue {
+	Scalar(f32)
+	Vec3(spatial.Vec3)
+	Color(f32, f32, f32, f32)
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.PropertyTrack {
+	pub name: str
+	pub target_id: u32 = 0u32
+	pub kind: anim.PropertyKind
+	pub curves: Vec<anim.VariableCurve>
+}
+
+pub fn anim.sample_property_track(track: anim.PropertyTrack, t: f32) -> anim.PropertyValue {
+	match track.kind {
+		.Scalar => {
+			let v = if track.curves.len() >= 1u64 { track.curves[0].eval(t) } else { 0.0f32 }
+			.Scalar(v)
+		}
+		.Vec3 => {
+			let x = if track.curves.len() >= 1u64 { track.curves[0].eval(t) } else { 0.0f32 }
+			let y = if track.curves.len() >= 2u64 { track.curves[1].eval(t) } else { 0.0f32 }
+			let z = if track.curves.len() >= 3u64 { track.curves[2].eval(t) } else { 0.0f32 }
+			.Vec3(spatial.Vec3.new(x, y, z))
+		}
+		.Color => {
+			let r = if track.curves.len() >= 1u64 { track.curves[0].eval(t) } else { 0.0f32 }
+			let g = if track.curves.len() >= 2u64 { track.curves[1].eval(t) } else { 0.0f32 }
+			let b = if track.curves.len() >= 3u64 { track.curves[2].eval(t) } else { 0.0f32 }
+			let a = if track.curves.len() >= 4u64 { track.curves[3].eval(t) } else { 1.0f32 }
+			.Color(r, g, b, a)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 5. Multi-Bone FABRIK IK, Aim IK, and Pose Application
+// ---------------------------------------------------------------------------
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.FabrikIkResult {
+	pub positions: Vec<spatial.Vec3>
+	pub delta_rotations: Vec<anim.Quat>
+	pub reached: bool
+	pub iterations_used: u32
+}
+
+/// Multi-bone Forward And Backward Reaching Inverse Kinematics (FABRIK) solver.
+pub fn anim.solve_fabrik_ik(
+	positions: [spatial.Vec3],
+	target: spatial.Vec3,
+	max_iters: u32,
+	tolerance: f32,
+) -> anim.FabrikIkResult {
+	let n = positions.len()
+	let solved = Vec.with_capacity<spatial.Vec3>(n)
+	for i in 0..n {
+		solved.push(positions[i])
+	}
+	if n < 2u64 {
+		let rots: Vec<anim.Quat> = []
+		for _ in 0..n { rots.push(anim.Quat.identity()) }
+		return anim.FabrikIkResult { positions: solved, delta_rotations: rots, reached: false, iterations_used: 0u32 }
+	}
+
+	let segs = n - 1u64
+	let lengths = Vec.with_capacity<f32>(segs)
+	let total_len = 0.0f32
+	for i in 0..segs {
+		let l = positions[i + 1u64].sub(positions[i]).len()
+		lengths.push(l)
+		total_len = total_len + l
+	}
+
+	let origin = positions[0]
+	let to_target = target.sub(origin)
+	let dist_to_target = to_target.len()
+	let tol = if tolerance > 0.00001f32 { tolerance } else { 0.001f32 }
+	let iters_used: u32 = 0u32
+	let reached = false
+
+	if dist_to_target >= total_len {
+		// Unreachable: fully extend chain directly toward target
+		let dir = if dist_to_target > 0.000001f32 {
+			to_target.scale(1.0f32 / dist_to_target)
+		} else {
+			spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+		}
+		solved[0] = origin
+		for i in 0..segs {
+			solved[i + 1u64] = solved[i].add(dir.scale(lengths[i]))
+		}
+		reached = solved[n - 1u64].sub(target).len() <= tol
+	} else {
+		let limit = if max_iters == 0u32 { 16u32 } else { max_iters }
+		for it in 0u32..limit {
+			iters_used = it + 1u32
+			// Forward reaching: place end effector at target
+			solved[n - 1u64] = target
+			let i = segs
+			while i > 0u64 {
+				i -= 1u64
+				let diff = solved[i].sub(solved[i + 1u64])
+				let d = diff.len()
+				let dir = if d > 0.000001f32 { diff.scale(1.0f32 / d) } else { spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32) }
+				solved[i] = solved[i + 1u64].add(dir.scale(lengths[i]))
+			}
+			// Backward reaching: pin root back at origin
+			solved[0] = origin
+			for k in 0..segs {
+				let diff = solved[k + 1u64].sub(solved[k])
+				let d = diff.len()
+				let dir = if d > 0.000001f32 { diff.scale(1.0f32 / d) } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+				solved[k + 1u64] = solved[k].add(dir.scale(lengths[k]))
+			}
+			if solved[n - 1u64].sub(target).len() <= tol {
+				reached = true
+				break
+			}
+		}
+	}
+
+	// Compute world-space delta rotations for each bone segment `i -> i+1`
+	let rots = Vec.with_capacity<anim.Quat>(segs)
+	for i in 0..segs {
+		let orig_dir = positions[i + 1u64].sub(positions[i])
+		let new_dir = solved[i + 1u64].sub(solved[i])
+		rots.push(anim.Quat.from_to_rotation(orig_dir, new_dir))
+	}
+
+	anim.FabrikIkResult {
+		positions: solved,
+		delta_rotations: rots,
+		reached: reached,
+		iterations_used: iters_used,
+	}
+}
+
+/// Solves a world-space aim delta rotation turning `aim_axis_world` toward `target` (clamped by `max_angle_rad`)
+/// while stabilizing roll around `world_up`.
+pub fn anim.solve_aim_ik(
+	bone_pos: spatial.Vec3,
+	aim_axis_world: spatial.Vec3,
+	up_axis_world: spatial.Vec3,
+	target: spatial.Vec3,
+	world_up: spatial.Vec3,
+	max_angle_rad: f32,
+) -> anim.Quat {
+	let to_target = target.sub(bone_pos)
+	if to_target.len_sq() <= 1e-10f32 || aim_axis_world.len_sq() <= 1e-10f32 {
+		return anim.Quat.identity()
+	}
+	let cur_aim = aim_axis_world.normalize()
+	let desired_aim = to_target.normalize()
+	let dot_val = std.f32.clamp(cur_aim.dot(desired_aim), -1.0f32, 1.0f32)
+	let angle = std.f32.acos(dot_val)
+
+	let aim_rot = if max_angle_rad > 0.0f32 && angle > max_angle_rad {
+		let axis = cur_aim.cross(desired_aim)
+		if axis.len_sq() > 1e-10f32 {
+			anim.Quat.from_axis_angle(axis.normalize(), max_angle_rad)
+		} else {
+			anim.Quat.identity()
+		}
+	} else {
+		anim.Quat.from_to_rotation(cur_aim, desired_aim)
+	}
+
+	// Twist correction aligning rotated up_axis toward world_up projected orthogonal to new aim
+	if up_axis_world.len_sq() <= 1e-10f32 || world_up.len_sq() <= 1e-10f32 {
+		return aim_rot
+	}
+	let new_aim = aim_rot.rotate_vec3(cur_aim).normalize()
+	let cur_up = aim_rot.rotate_vec3(up_axis_world.normalize())
+	let cur_up_proj = cur_up.sub(new_aim.scale(cur_up.dot(new_aim)))
+	let want_up_proj = world_up.sub(new_aim.scale(world_up.dot(new_aim)))
+	if cur_up_proj.len_sq() > 1e-8f32 && want_up_proj.len_sq() > 1e-8f32 {
+		let twist = anim.Quat.from_to_rotation(cur_up_proj.normalize(), want_up_proj.normalize())
+		twist.mul(aim_rot).normalize()
+	} else {
+		aim_rot
+	}
+}
+
+priv fn compute_world_rotations(parents: [i32], local_poses: [anim.BoneTransform]) -> Vec<anim.Quat> {
+	let n = local_poses.len()
+	let wrots = Vec.with_capacity<anim.Quat>(n)
+	let resolved = Vec.with_capacity<bool>(n)
+	for _ in 0..n {
+		wrots.push(anim.Quat.identity())
+		resolved.push(false)
+	}
+	let stack: Vec<u64> = []
+	for i in 0..n {
+		if resolved[i] { continue }
+		stack.clear()
+		let cur = i
+		let hops: u64 = 0u64
+		while cur < n && !resolved[cur] && hops < 64u64 {
+			stack.push(cur)
+			if cur >= parents.len() { break }
+			let p = parents[cur]
+			if p < 0i32 || p.to_u64() >= n { break }
+			cur = p.to_u64()
+			hops += 1u64
+		}
+		while !stack.is_empty() {
+			let b = stack.pop() catch { NotFound {} => 0u64 }
+			if b < parents.len() && parents[b] >= 0i32 && parents[b].to_u64() < n && resolved[parents[b].to_u64()] {
+				wrots[b] = wrots[parents[b].to_u64()].mul(local_poses[b].rot).normalize()
+			} else {
+				wrots[b] = local_poses[b].rot.normalize()
+			}
+			resolved[b] = true
+		}
+	}
+	wrots
+}
+
+/// Applies world-space IK delta rotations (`delta_world_rots`) to `local_poses` for `bone_indices`,
+/// blended by `weight` in `[0, 1]`.
+pub fn anim.apply_ik_to_pose(
+	skel: anim.SkeletonAsset,
+	mut local_poses: Vec<anim.BoneTransform>,
+	bone_indices: [u32],
+	delta_world_rots: [anim.Quat],
+	weight: f32,
+) {
+	let w = std.f32.clamp(weight, 0.0f32, 1.0f32)
+	if w <= 0.0f32 {
+		return ()
+	}
+	let count = if bone_indices.len() < delta_world_rots.len() { bone_indices.len() } else { delta_world_rots.len() }
+	let n_bones = local_poses.len()
+	for k in 0..count {
+		let bi = bone_indices[k].to_u64()
+		if bi < n_bones {
+			let wrots = compute_world_rotations(skel.parents.view_of(), local_poses.view_of())
+			let parent_wrot = if bi < skel.parents.len() && skel.parents[bi] >= 0i32 && skel.parents[bi].to_u64() < n_bones {
+				wrots[skel.parents[bi].to_u64()]
+			} else {
+				anim.Quat.identity()
+			}
+			let target_world = delta_world_rots[k].mul(wrots[bi]).normalize()
+			let target_local = parent_wrot.conjugate().mul(target_world).normalize()
+			local_poses[bi].rot = local_poses[bi].rot.slerp(target_local, w)
+		}
+	}
+}

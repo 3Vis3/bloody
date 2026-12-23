@@ -221,11 +221,30 @@ pub fn anim.SkeletonAsset.add_bone(
 	idx
 }
 
+/// Keyframe interpolation mode.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum anim.InterpMode {
+	Step
+	Linear
+	CubicSpline
+}
+
+/// Discrete animation event stored directly on an `AnimClip`.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.AnimEvent {
+	pub time: f32
+	pub name: str
+	pub payload: str = ""
+}
+
 /// Single keyframe sample along a bone animation track.
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct anim.Keyframe {
 	pub time: f32
 	pub transform: anim.BoneTransform
+	pub interp: anim.InterpMode = .Linear
+	pub in_tangent_pos: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub out_tangent_pos: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
 }
 
 /// Sorted keyframes targeting one bone index.
@@ -242,6 +261,17 @@ pub struct anim.AnimClip {
 	pub duration: f32
 	pub looping: bool = true
 	pub tracks: Vec<anim.BoneTrack>
+	pub events: Vec<anim.AnimEvent> = []
+}
+
+priv fn cubic_hermite_f32(p0: f32, m0: f32, p1: f32, m1: f32, u: f32, dt: f32) -> f32 {
+	let u2 = u * u
+	let u3 = u2 * u
+	let h00 = 2.0f32 * u3 - 3.0f32 * u2 + 1.0f32
+	let h10 = u3 - 2.0f32 * u2 + u
+	let h01 = -2.0f32 * u3 + 3.0f32 * u2
+	let h11 = u3 - u2
+	h00 * p0 + h10 * dt * m0 + h01 * p1 + h11 * dt * m1
 }
 
 priv fn sample_bone_track(track: anim.BoneTrack, t: f32, fallback: anim.BoneTransform) -> anim.BoneTransform {
@@ -260,8 +290,28 @@ priv fn sample_bone_track(track: anim.BoneTrack, t: f32, fallback: anim.BoneTran
 		let k0 = track.keyframes[i]
 		let k1 = track.keyframes[i + 1u64]
 		if t >= k0.time && t <= k1.time {
+			if k0.interp == .Step {
+				return k0.transform
+			}
 			let span = k1.time - k0.time
 			let alpha = if span <= 0.000001f32 { 0.0f32 } else { (t - k0.time) / span }
+			if k0.interp == .CubicSpline {
+				let pos = spatial.Vec3.new(
+					cubic_hermite_f32(k0.transform.pos.x, k0.out_tangent_pos.x, k1.transform.pos.x, k1.in_tangent_pos.x, alpha, span),
+					cubic_hermite_f32(k0.transform.pos.y, k0.out_tangent_pos.y, k1.transform.pos.y, k1.in_tangent_pos.y, alpha, span),
+					cubic_hermite_f32(k0.transform.pos.z, k0.out_tangent_pos.z, k1.transform.pos.z, k1.in_tangent_pos.z, alpha, span),
+				)
+				let smooth_a = alpha * alpha * (3.0f32 - 2.0f32 * alpha)
+				return anim.BoneTransform {
+					pos: pos,
+					rot: k0.transform.rot.slerp(k1.transform.rot, smooth_a),
+					scale: spatial.Vec3.new(
+						std.f32.lerp(k0.transform.scale.x, k1.transform.scale.x, smooth_a),
+						std.f32.lerp(k0.transform.scale.y, k1.transform.scale.y, smooth_a),
+						std.f32.lerp(k0.transform.scale.z, k1.transform.scale.z, smooth_a),
+					),
+				}
+			}
 			return anim.lerp_pose(k0.transform, k1.transform, alpha)
 		}
 	}
@@ -565,6 +615,73 @@ pub service SkinningKern {
 	)
 }
 
+/// Computes world-space joint matrices in O(N) by caching resolved parent world transforms topologically.
+pub fn anim.compute_world_matrices(
+	parents: [i32],
+	local_poses: [anim.BoneTransform],
+) -> Vec<spatial.Mat4> {
+	let n = local_poses.len()
+	let world: Vec<spatial.Mat4> = Vec.with_capacity<spatial.Mat4>(n)
+	let resolved: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0..n {
+		world.push(spatial.Mat4.identity())
+		resolved.push(false)
+	}
+	let stack: Vec<u64> = Vec.with_capacity<u64>(16u64)
+	for i in 0..n {
+		if resolved[i] {
+			continue
+		}
+		stack.clear()
+		let cur = i
+		let hops: u64 = 0u64
+		while cur < n && !resolved[cur] && hops < 64u64 {
+			stack.push(cur)
+			if cur >= parents.len() {
+				break
+			}
+			let p = parents[cur]
+			if p < 0i32 || p.to_u64() >= n {
+				break
+			}
+			cur = p.to_u64()
+			hops += 1u64
+		}
+		while !stack.is_empty() {
+			let b = stack.pop() catch { NotFound {} => 0u64 }
+			let lm = local_poses[b].to_mat4()
+			if b < parents.len() {
+				let p = parents[b]
+				if p >= 0i32 && p.to_u64() < n && resolved[p.to_u64()] {
+					world[b] = world[p.to_u64()].mul(lm)
+				} else {
+					world[b] = lm
+				}
+			} else {
+				world[b] = lm
+			}
+			resolved[b] = true
+		}
+	}
+	world
+}
+
+/// Multiplies precomputed world matrices by inverse bind matrices for bones `[base, base + out_skin.len())`.
+pub fn anim.skin_mul_inv_bind_chunk(
+	mut out_skin: [spatial.Mat4],
+	base: u64,
+	world_mats: [spatial.Mat4],
+	inv_bind: [spatial.Mat4],
+) {
+	let total = world_mats.len()
+	for i in 0..out_skin.len() {
+		let bi = base + i
+		if bi < total && bi < inv_bind.len() {
+			out_skin[i] = world_mats[bi].mul(inv_bind[bi])
+		}
+	}
+}
+
 /// Pure chunk kernel computing `world_mat * inv_bind` for bones `[base, base + out_skin.len())`.
 pub fn anim.skin_chunk(
 	mut out_skin: [spatial.Mat4],
@@ -573,26 +690,8 @@ pub fn anim.skin_chunk(
 	local_poses: [anim.BoneTransform],
 	inv_bind: [spatial.Mat4],
 ) {
-	let total = local_poses.len()
-	for i in 0..out_skin.len() {
-		let bi = base + i
-		if bi < total && bi < parents.len() && bi < inv_bind.len() {
-			let world = local_poses[bi].to_mat4()
-			let p = parents[bi]
-			let hops: u64 = 0u64
-			while p >= 0i32 && hops < 64u64 {
-				let pu = p.to_u64()
-				if pu >= total || pu >= parents.len() {
-					p = -1i32
-				} else {
-					world = local_poses[pu].to_mat4().mul(world)
-					p = parents[pu]
-					hops += 1u64
-				}
-			}
-			out_skin[i] = world.mul(inv_bind[bi])
-		}
-	}
+	let world_mats = anim.compute_world_matrices(parents, local_poses)
+	anim.skin_mul_inv_bind_chunk(mut out_skin, base, world_mats.view_of(), inv_bind)
 }
 
 pub layer SkinningKern.Serial: SkinningKern {
@@ -602,7 +701,8 @@ pub layer SkinningKern.Serial: SkinningKern {
 		local_poses: [anim.BoneTransform],
 		inv_bind: [spatial.Mat4],
 	) {
-		anim.skin_chunk(mut out_skin, 0u64, parents, local_poses, inv_bind)
+		let world_mats = anim.compute_world_matrices(parents, local_poses)
+		anim.skin_mul_inv_bind_chunk(mut out_skin, 0u64, world_mats.view_of(), inv_bind)
 	}
 }
 
@@ -613,13 +713,15 @@ pub layer SkinningKern.Pool: SkinningKern needs { std.tasks.Tasks } {
 		local_poses: [anim.BoneTransform],
 		inv_bind: [spatial.Mat4],
 	) {
+		let world_mats = anim.compute_world_matrices(parents, local_poses)
+		let wv = world_mats.view_of()
 		std.tasks.par_for_chunks_mut(mut out_skin, 16u64) { idx, mut chunk =>
-			anim.skin_chunk(mut chunk, idx * 16u64, parents, local_poses, inv_bind)
+			anim.skin_mul_inv_bind_chunk(mut chunk, idx * 16u64, wv, inv_bind)
 		}
 	}
 }
 
-/// Evaluates skinning matrices for a full skeleton using the active `SkinningKern` layer.
+/// Evaluates skinning matrices for a full skeleton in O(N) using the active `SkinningKern` layer.
 pub fn anim.skin_skeleton(
 	skel: anim.SkeletonAsset,
 	local_poses: [anim.BoneTransform],
@@ -636,6 +738,24 @@ pub fn anim.skin_skeleton(
 			local_poses,
 			skel.inv_bind.view_of(),
 		)
+	}
+	out
+}
+
+/// Packs column-major skinning matrices into tightly packed little-endian `f32` bytes (64 bytes/matrix)
+/// ready for GPU storage buffer upload.
+pub fn anim.pack_skin_matrices_bytes(mats: [spatial.Mat4]) -> Vec<u8> {
+	let n = mats.len()
+	let out: Vec<u8> = Vec.with_capacity<u8>(n * 64u64)
+	for i in 0..n {
+		let m = mats[i].m
+		for k in 0..16u64 {
+			let bits = std.f32.to_bits(m[k])
+			out.push((bits & 0xFFu32).to_u8())
+			out.push(((bits >> 8u32) & 0xFFu32).to_u8())
+			out.push(((bits >> 16u32) & 0xFFu32).to_u8())
+			out.push(((bits >> 24u32) & 0xFFu32).to_u8())
+		}
 	}
 	out
 }

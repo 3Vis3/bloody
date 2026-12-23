@@ -1,0 +1,1255 @@
+namespace physics3d;
+
+// Additional 3D shape constants (extending SHAPE_SPHERE=0, SHAPE_BOX=1, SHAPE_CAPSULE=2)
+pub const physics3d.SHAPE_OBB: u32 = 3u32
+pub const physics3d.SHAPE_CYLINDER: u32 = 4u32
+pub const physics3d.SHAPE_TRIMESH: u32 = 5u32
+
+/// Contact / trigger lifecycle phase across simulation ticks.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum physics3d.ContactPhase3D {
+	Enter
+	Stay
+	Exit
+}
+
+/// 3D joint constraint kind.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum physics3d.Joint3DKind {
+	Fixed
+	Spherical
+	Revolute
+	Prismatic
+	Spring
+}
+
+/// Rotational 3D rigid body stored in Structure-of-Arrays columns via `@derive(ecs.Columns)`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct physics3d.RigidBody3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub rx: f32 = 0.0f32
+	pub ry: f32 = 0.0f32
+	pub rz: f32 = 0.0f32
+	pub rw: f32 = 1.0f32
+	pub wx: f32 = 0.0f32
+	pub wy: f32 = 0.0f32
+	pub wz: f32 = 0.0f32
+	pub inv_ix: f32 = 1.0f32
+	pub inv_iy: f32 = 1.0f32
+	pub inv_iz: f32 = 1.0f32
+	pub radius: f32 = 0.5f32
+	pub half_x: f32 = 0.5f32
+	pub half_y: f32 = 0.5f32
+	pub half_z: f32 = 0.5f32
+	pub shape: u32 = 1u32
+	pub inv_mass: f32 = 1.0f32
+	pub restitution: f32 = 0.1f32
+	pub friction: f32 = 0.5f32
+	pub gravity_scale: f32 = 1.0f32
+	pub linear_damping: f32 = 0.02f32
+	pub angular_damping: f32 = 0.05f32
+	pub sleeping: bool = false
+	pub sleep_timer: f32 = 0.0f32
+	pub layer_bits: u32 = 1u32
+	pub mask_bits: u32 = 0xFFFF_FFFFu32
+	pub is_trigger: bool = false
+	pub is_static: bool = false
+}
+
+pub fn physics3d.RigidBody3D.box_inv_inertia(mass: f32, hx: f32, hy: f32, hz: f32) -> (f32, f32, f32) {
+	if mass <= 0.0f32 { return (0.0f32, 0.0f32, 0.0f32) }
+	let sx = hx * 2.0f32
+	let sy = hy * 2.0f32
+	let sz = hz * 2.0f32
+	let ix = mass * (sy * sy + sz * sz) / 12.0f32
+	let iy = mass * (sx * sx + sz * sz) / 12.0f32
+	let iz = mass * (sx * sx + sy * sy) / 12.0f32
+	(
+		if ix > 1e-6f32 { 1.0f32 / ix } else { 0.0f32 },
+		if iy > 1e-6f32 { 1.0f32 / iy } else { 0.0f32 },
+		if iz > 1e-6f32 { 1.0f32 / iz } else { 0.0f32 },
+	)
+}
+
+pub fn physics3d.RigidBody3D.sphere_inv_inertia(mass: f32, r: f32) -> (f32, f32, f32) {
+	if mass <= 0.0f32 || r <= 1e-5f32 { return (0.0f32, 0.0f32, 0.0f32) }
+	let inv = 2.5f32 / (mass * r * r)
+	(inv, inv, inv)
+}
+
+pub fn physics3d.RigidBody3D.cylinder_inv_inertia(mass: f32, r: f32, half_y: f32) -> (f32, f32, f32) {
+	if mass <= 0.0f32 { return (0.0f32, 0.0f32, 0.0f32) }
+	let h = half_y * 2.0f32
+	let iy = 0.5f32 * mass * r * r
+	let ixz = mass * (3.0f32 * r * r + h * h) / 12.0f32
+	(
+		if ixz > 1e-6f32 { 1.0f32 / ixz } else { 0.0f32 },
+		if iy > 1e-6f32 { 1.0f32 / iy } else { 0.0f32 },
+		if ixz > 1e-6f32 { 1.0f32 / ixz } else { 0.0f32 },
+	)
+}
+
+/// 3D articulated or spring joint constraint connecting two `RigidBody3D` entities.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct physics3d.Joint3D {
+	pub kind: physics3d.Joint3DKind = .Spherical
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub local_anchor_a: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub local_anchor_b: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub axis: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+	pub rest_length: f32 = 0.0f32
+	pub stiffness: f32 = 120.0f32
+	pub damping: f32 = 6.0f32
+}
+
+/// Lifecycle contact/trigger event (Enter / Stay / Exit) emitted by `ContactLifecycle3D`.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct physics3d.LifecycleEvent3D {
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub phase: physics3d.ContactPhase3D
+	pub is_trigger: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct PairKey3D {
+	pub lo: u64
+	pub hi: u64
+}
+
+priv fn make_pair_key_3d(a: ecs.Entity, b: ecs.Entity) -> PairKey3D {
+	let ka = (a.gen.to_u64() << 32u64) | a.index.to_u64()
+	let kb = (b.gen.to_u64() << 32u64) | b.index.to_u64()
+	if ka <= kb {
+		PairKey3D { lo: ka, hi: kb }
+	} else {
+		PairKey3D { lo: kb, hi: ka }
+	}
+}
+
+@derive(Copy)
+priv struct ActivePair3D {
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub is_trigger: bool
+}
+
+/// Persistent Enter/Stay/Exit contact and trigger tracker for 3D physics.
+pub struct physics3d.ContactLifecycle3D {
+	pub active: Map<PairKey3D, ActivePair3D> = Map.new<PairKey3D, ActivePair3D>()
+	pub active_keys: Vec<PairKey3D> = []
+}
+
+pub fn physics3d.ContactLifecycle3D.new() -> physics3d.ContactLifecycle3D {
+	physics3d.ContactLifecycle3D {}
+}
+
+pub fn physics3d.ContactLifecycle3D.step(
+	mut lc: physics3d.ContactLifecycle3D,
+	contacts: [physics3d.Contact3D],
+) -> Vec<physics3d.LifecycleEvent3D> {
+	let out: Vec<physics3d.LifecycleEvent3D> = []
+	let next_active = Map.new<PairKey3D, ActivePair3D>()
+	let next_keys: Vec<PairKey3D> = []
+
+	for i in 0..contacts.len() {
+		let c = contacts[i]
+		let key = make_pair_key_3d(c.a, c.b)
+		if next_active.lookup(key).is_none() {
+			next_active.insert(key, ActivePair3D { a: c.a, b: c.b, is_trigger: c.is_trigger })
+			next_keys.push(key)
+			let phase = if lc.active.lookup(key).is_some() {
+				physics3d.ContactPhase3D.Stay
+			} else {
+				physics3d.ContactPhase3D.Enter
+			}
+			out.push(physics3d.LifecycleEvent3D { a: c.a, b: c.b, phase: phase, is_trigger: c.is_trigger })
+		}
+	}
+
+	for i in 0..lc.active_keys.len() {
+		let key = lc.active_keys[i]
+		if next_active.lookup(key).is_none() {
+			if lc.active.lookup(key) is .Some(prev) {
+				out.push(physics3d.LifecycleEvent3D {
+					a: prev.a,
+					b: prev.b,
+					phase: physics3d.ContactPhase3D.Exit,
+					is_trigger: prev.is_trigger,
+				})
+			}
+		}
+	}
+
+	lc.active = next_active
+	lc.active_keys = next_keys
+	out
+}
+
+// ---------------------------------------------------------------------------
+// 3D Triangle Mesh Collider (`TriMesh3D`) accelerated by `BvhTree3D`
+// ---------------------------------------------------------------------------
+
+/// Static triangle mesh collider backed by an internal `BvhTree3D` over triangle AABBs.
+pub struct physics3d.TriMesh3D {
+	pub verts: Vec<spatial.Vec3>
+	pub indices: Vec<u32>
+	pub bvh: physics3d.BvhTree3D
+}
+
+pub fn physics3d.TriMesh3D.build(verts: [spatial.Vec3], indices: [u32]) -> physics3d.TriMesh3D {
+	let v_copy = Vec.with_capacity<spatial.Vec3>(verts.len())
+	for i in 0..verts.len() { v_copy.push(verts[i]) }
+	let i_copy = Vec.with_capacity<u32>(indices.len())
+	for i in 0..indices.len() { i_copy.push(indices[i]) }
+
+	let tri_count = indices.len() / 3u64
+	let entries = Vec.with_capacity<spatial.BvhEntry3D>(tri_count)
+	let vn = verts.len()
+	for t in 0..tri_count {
+		let i0 = indices[t * 3u64].to_u64()
+		let i1 = indices[t * 3u64 + 1u64].to_u64()
+		let i2 = indices[t * 3u64 + 2u64].to_u64()
+		if i0 < vn && i1 < vn && i2 < vn {
+			let a = verts[i0]
+			let b = verts[i1]
+			let c = verts[i2]
+			let min_x = std.f32.min(a.x, std.f32.min(b.x, c.x)).to_f64() - 1e-4
+			let min_y = std.f32.min(a.y, std.f32.min(b.y, c.y)).to_f64() - 1e-4
+			let min_z = std.f32.min(a.z, std.f32.min(b.z, c.z)).to_f64() - 1e-4
+			let max_x = std.f32.max(a.x, std.f32.max(b.x, c.x)).to_f64() + 1e-4
+			let max_y = std.f32.max(a.y, std.f32.max(b.y, c.y)).to_f64() + 1e-4
+			let max_z = std.f32.max(a.z, std.f32.max(b.z, c.z)).to_f64() + 1e-4
+			entries.push(spatial.BvhEntry3D {
+				entity: ecs.Entity { index: t.to_u32(), gen: 1u32 },
+				bounds: spatial.Aabb3D { min_x: min_x, min_y: min_y, min_z: min_z, max_x: max_x, max_y: max_y, max_z: max_z },
+			})
+		}
+	}
+	let bvh = physics3d.BvhTree3D.build(entries.view_of())
+	physics3d.TriMesh3D { verts: move v_copy, indices: move i_copy, bvh: move bvh }
+}
+
+priv fn ray_triangle_mt(
+	origin: spatial.WorldPos,
+	dx: f64, dy: f64, dz: f64,
+	a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3,
+	max_dist: f64,
+) -> Option<physics3d.SlabHit3D> {
+	let e1x = (b.x - a.x).to_f64()
+	let e1y = (b.y - a.y).to_f64()
+	let e1z = (b.z - a.z).to_f64()
+	let e2x = (c.x - a.x).to_f64()
+	let e2y = (c.y - a.y).to_f64()
+	let e2z = (c.z - a.z).to_f64()
+
+	let hx = dy * e2z - dz * e2y
+	let hy = dz * e2x - dx * e2z
+	let hz = dx * e2y - dy * e2x
+	let det = e1x * hx + e1y * hy + e1z * hz
+	if std.f64.abs(det) < 1e-10 {
+		return .None
+	}
+	let inv_det = 1.0 / det
+	let sx = origin.x - a.x.to_f64()
+	let sy = origin.y - a.y.to_f64()
+	let sz = origin.z - a.z.to_f64()
+	let u = (sx * hx + sy * hy + sz * hz) * inv_det
+	if u < 0.0 || u > 1.0 {
+		return .None
+	}
+	let qx = sy * e1z - sz * e1y
+	let qy = sz * e1x - sx * e1z
+	let qz = sx * e1y - sy * e1x
+	let v = (dx * qx + dy * qy + dz * qz) * inv_det
+	if v < 0.0 || u + v > 1.0 {
+		return .None
+	}
+	let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+	if t < 0.0 || t > max_dist {
+		return .None
+	}
+	let nx = e1y * e2z - e1z * e2y
+	let ny = e1z * e2x - e1x * e2z
+	let nz = e1x * e2y - e1y * e2x
+	let nlen = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+	let norm = if nlen > 1e-12 {
+		let sgn = if (nx * dx + ny * dy + nz * dz) > 0.0 { -1.0 } else { 1.0 }
+		spatial.Vec3.new((sgn * nx / nlen).to_f32(), (sgn * ny / nlen).to_f32(), (sgn * nz / nlen).to_f32())
+	} else {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	.Some(physics3d.SlabHit3D {
+		t: t,
+		hit_pos: spatial.WorldPos.new(origin.x + dx * t, origin.y + dy * t, origin.z + dz * t),
+		normal: norm,
+	})
+}
+
+/// BVH-accelerated Möller-Trumbore raycast against `TriMesh3D`.
+pub fn physics3d.TriMesh3D.raycast(
+	mesh: physics3d.TriMesh3D,
+	origin: spatial.WorldPos,
+	dir: spatial.Vec3,
+	max_dist: f64,
+) -> Option<physics3d.RayHit3D> {
+	if mesh.bvh.empty || max_dist < 0.0 {
+		return .None
+	}
+	let raw_x = dir.x.to_f64()
+	let raw_y = dir.y.to_f64()
+	let raw_z = dir.z.to_f64()
+	let len = std.f64.sqrt(raw_x * raw_x + raw_y * raw_y + raw_z * raw_z)
+	if len <= 1e-12 { return .None }
+	let dx = raw_x / len
+	let dy = raw_y / len
+	let dz = raw_z / len
+
+	let best_t = max_dist
+	let best_hit: Option<physics3d.RayHit3D> = .None
+	let stack: Vec<u64> = [mesh.bvh.root]
+	while !stack.is_empty() {
+		let idx = stack.pop() catch { NotFound {} => 0u64 }
+		let node = mesh.bvh.nodes[idx]
+		if physics3d.ray_aabb_intersect(origin, dx, dy, dz, node.bounds, best_t).is_some() {
+			if node.is_leaf {
+				let base = node.left.to_u64()
+				let cnt = node.right.to_u64()
+				for k in 0..cnt {
+					let entry = mesh.bvh.entries[base + k]
+					let tri_i = entry.entity.index.to_u64()
+					let a = mesh.verts[mesh.indices[tri_i * 3u64].to_u64()]
+					let b = mesh.verts[mesh.indices[tri_i * 3u64 + 1u64].to_u64()]
+					let c = mesh.verts[mesh.indices[tri_i * 3u64 + 2u64].to_u64()]
+					if ray_triangle_mt(origin, dx, dy, dz, a, b, c, best_t) is .Some(h) {
+						if h.t < best_t {
+							best_t = h.t
+							best_hit = .Some(physics3d.RayHit3D {
+								entity: entry.entity,
+								dist: h.t,
+								hit_pos: h.hit_pos,
+								normal: h.normal,
+							})
+						}
+					}
+				}
+			} else {
+				stack.push(node.right.to_u64())
+				stack.push(node.left.to_u64())
+			}
+		}
+	}
+	best_hit
+}
+
+priv fn closest_point_on_triangle(p: spatial.Vec3, a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3) -> spatial.Vec3 {
+	let ab = b.sub(a)
+	let ac = c.sub(a)
+	let ap = p.sub(a)
+	let d1 = ab.dot(ap)
+	let d2 = ac.dot(ap)
+	if d1 <= 0.0f32 && d2 <= 0.0f32 { return a }
+
+	let bp = p.sub(b)
+	let d3 = ab.dot(bp)
+	let d4 = ac.dot(bp)
+	if d3 >= 0.0f32 && d4 <= d3 { return b }
+
+	let vc = d1 * d4 - d3 * d2
+	if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+		let v = d1 / (d1 - d3)
+		return a.add(ab.scale(v))
+	}
+
+	let cp = p.sub(c)
+	let d5 = ab.dot(cp)
+	let d6 = ac.dot(cp)
+	if d6 >= 0.0f32 && d5 <= d6 { return c }
+
+	let vb = d5 * d2 - d1 * d6
+	if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+		let w = d2 / (d2 - d6)
+		return a.add(ac.scale(w))
+	}
+
+	let va = d3 * d6 - d5 * d4
+	if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+		let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+		return b.add(c.sub(b).scale(w))
+	}
+
+	let denom = 1.0f32 / (va + vb + vc)
+	let v = vb * denom
+	let w = vc * denom
+	a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+/// BVH-accelerated sphere-vs-triangle-mesh contact query returning deepest contact if overlapping.
+pub fn physics3d.TriMesh3D.collide_sphere(
+	mesh: physics3d.TriMesh3D,
+	center: spatial.WorldPos,
+	radius: f32,
+	sphere_entity: ecs.Entity,
+	mesh_entity: ecs.Entity,
+) -> Option<physics3d.Contact3D> {
+	let r64 = radius.to_f64()
+	let q = spatial.Aabb3D.from_center(center, r64, r64, r64)
+	let cands = mesh.bvh.query_aabb(q)
+	let p = spatial.Vec3.new(center.x.to_f32(), center.y.to_f32(), center.z.to_f32())
+	let best_pen = 0.0f32
+	let best_contact: Option<physics3d.Contact3D> = .None
+
+	for i in 0..cands.len() {
+		let tri_i = cands[i].index.to_u64()
+		let a = mesh.verts[mesh.indices[tri_i * 3u64].to_u64()]
+		let b = mesh.verts[mesh.indices[tri_i * 3u64 + 1u64].to_u64()]
+		let c = mesh.verts[mesh.indices[tri_i * 3u64 + 2u64].to_u64()]
+		let cp = closest_point_on_triangle(p, a, b, c)
+		let diff = cp.sub(p)
+		let d2 = diff.len_sq()
+		if d2 < radius * radius {
+			let d = std.f32.sqrt(d2)
+			let pen = radius - d
+			if pen > best_pen {
+				best_pen = pen
+				let n = if d > 1e-6f32 {
+					diff.scale(1.0f32 / d)
+				} else {
+					b.sub(a).cross(c.sub(a)).normalize().scale(-1.0f32)
+				}
+				best_contact = .Some(physics3d.Contact3D {
+					a: sphere_entity,
+					b: mesh_entity,
+					nx: n.x,
+					ny: n.y,
+					nz: n.z,
+					penetration: pen,
+					contact_pos: spatial.WorldPos.new(cp.x.to_f64(), cp.y.to_f64(), cp.z.to_f64()),
+					is_trigger: false,
+				})
+			}
+		}
+	}
+	best_contact
+}
+
+// ---------------------------------------------------------------------------
+// RigidBody3D Integration, World Inertia, Narrowphase, Sequential Impulse & Joints
+// ---------------------------------------------------------------------------
+
+priv fn body3d_quat(bodies: physics3d.RigidBody3D.Columns, i: u64) -> spatial.Quat {
+	spatial.Quat.new(bodies.rx[i], bodies.ry[i], bodies.rz[i], bodies.rw[i]).normalize()
+}
+
+/// Integrates gravity, linear/angular damping, `f64` position, and quaternion orientation for awake dynamic `RigidBody3D` rows.
+pub fn physics3d.integrate_rigid_bodies_3d(
+	mut bodies: physics3d.RigidBody3D.Columns,
+	gx: f32,
+	gy: f32,
+	gz: f32,
+	dt: f32,
+	tick: u64,
+) {
+	let n = bodies.len()
+	if n == 0u64 { return () }
+	let dt64 = dt.to_f64()
+	let mutated = false
+	for i in 0..n {
+		if !bodies.is_static[i] && bodies.inv_mass[i] > 0.0f32 && !bodies.sleeping[i] {
+			let gs = bodies.gravity_scale[i]
+			let ld = 1.0f32 / (1.0f32 + std.f32.max(0.0f32, bodies.linear_damping[i]) * dt)
+			let ad = 1.0f32 / (1.0f32 + std.f32.max(0.0f32, bodies.angular_damping[i]) * dt)
+			bodies.vx[i] = (bodies.vx[i] + gx * gs * dt) * ld
+			bodies.vy[i] = (bodies.vy[i] + gy * gs * dt) * ld
+			bodies.vz[i] = (bodies.vz[i] + gz * gs * dt) * ld
+			bodies.wx[i] = bodies.wx[i] * ad
+			bodies.wy[i] = bodies.wy[i] * ad
+			bodies.wz[i] = bodies.wz[i] * ad
+
+			bodies.px[i] = bodies.px[i] + bodies.vx[i].to_f64() * dt64
+			bodies.py[i] = bodies.py[i] + bodies.vy[i].to_f64() * dt64
+			bodies.pz[i] = bodies.pz[i] + bodies.vz[i].to_f64() * dt64
+
+			// Integrate orientation quaternion: q' = normalize(q + 0.5 * dt * (0, wx, wy, wz) * q)
+			let q = spatial.Quat.new(bodies.rx[i], bodies.ry[i], bodies.rz[i], bodies.rw[i])
+			let wq = spatial.Quat.new(bodies.wx[i], bodies.wy[i], bodies.wz[i], 0.0f32)
+			let dq = wq.mul(q)
+			let hdt = 0.5f32 * dt
+			let nq = spatial.Quat.new(
+				q.x + dq.x * hdt,
+				q.y + dq.y * hdt,
+				q.z + dq.z * hdt,
+				q.w + dq.w * hdt,
+			).normalize()
+			bodies.rx[i] = nq.x
+			bodies.ry[i] = nq.y
+			bodies.rz[i] = nq.z
+			bodies.rw[i] = nq.w
+			mutated = true
+		}
+	}
+	if mutated {
+		bodies.mark_changed(tick)
+	}
+}
+
+priv fn rigid_row_aabb_3d(bodies: physics3d.RigidBody3D.Columns, row: u64) -> spatial.Aabb3D {
+	let c = spatial.WorldPos.new(bodies.px[row], bodies.py[row], bodies.pz[row])
+	let sh = bodies.shape[row]
+	if sh == physics3d.SHAPE_SPHERE {
+		let r = bodies.radius[row].to_f64()
+		spatial.Aabb3D.from_center(c, r, r, r)
+	} else if sh == physics3d.SHAPE_CAPSULE {
+		let r = bodies.radius[row].to_f64()
+		let hy = bodies.half_y[row].to_f64() + r
+		spatial.Aabb3D.from_center(c, r, hy, r)
+	} else if sh == physics3d.SHAPE_CYLINDER {
+		let r = bodies.radius[row].to_f64()
+		let hy = bodies.half_y[row].to_f64()
+		let bound = std.f64.sqrt(r * r + hy * hy)
+		spatial.Aabb3D.from_center(c, bound, bound, bound)
+	} else if sh == physics3d.SHAPE_OBB {
+		let q = body3d_quat(bodies, row)
+		let ax = q.rotate_vec3(spatial.Vec3.new(bodies.half_x[row], 0.0f32, 0.0f32))
+		let ay = q.rotate_vec3(spatial.Vec3.new(0.0f32, bodies.half_y[row], 0.0f32))
+		let az = q.rotate_vec3(spatial.Vec3.new(0.0f32, 0.0f32, bodies.half_z[row]))
+		let ex = (std.f32.abs(ax.x) + std.f32.abs(ay.x) + std.f32.abs(az.x)).to_f64()
+		let ey = (std.f32.abs(ax.y) + std.f32.abs(ay.y) + std.f32.abs(az.y)).to_f64()
+		let ez = (std.f32.abs(ax.z) + std.f32.abs(ay.z) + std.f32.abs(az.z)).to_f64()
+		spatial.Aabb3D.from_center(c, ex, ey, ez)
+	} else {
+		spatial.Aabb3D.from_center(c, bodies.half_x[row].to_f64(), bodies.half_y[row].to_f64(), bodies.half_z[row].to_f64())
+	}
+}
+
+priv fn apply_world_inv_inertia(bodies: physics3d.RigidBody3D.Columns, row: u64, torque_vec: spatial.Vec3) -> spatial.Vec3 {
+	if bodies.is_static[row] || bodies.inv_mass[row] <= 0.0f32 {
+		return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let q = body3d_quat(bodies, row)
+	let local = q.conjugate().rotate_vec3(torque_vec)
+	let scaled = spatial.Vec3.new(
+		local.x * bodies.inv_ix[row],
+		local.y * bodies.inv_iy[row],
+		local.z * bodies.inv_iz[row],
+	)
+	q.rotate_vec3(scaled)
+}
+
+priv fn sphere_vs_obb_3d(
+	sx: f64, sy: f64, sz: f64, sr: f64,
+	bx: f64, by: f64, bz: f64,
+	hx: f64, hy: f64, hz: f64,
+	qb: spatial.Quat,
+) -> Option<NarrowHit> {
+	let rel = spatial.Vec3.new((sx - bx).to_f32(), (sy - by).to_f32(), (sz - bz).to_f32())
+	let loc = qb.conjugate().rotate_vec3(rel)
+	let cx = std.f32.clamp(loc.x, -hx.to_f32(), hx.to_f32())
+	let cy = std.f32.clamp(loc.y, -hy.to_f32(), hy.to_f32())
+	let cz = std.f32.clamp(loc.z, -hz.to_f32(), hz.to_f32())
+	let dl = spatial.Vec3.new(cx - loc.x, cy - loc.y, cz - loc.z)
+	let d2 = dl.len_sq().to_f64()
+	if d2 >= sr * sr {
+		return .None
+	}
+	let wp_off = qb.rotate_vec3(spatial.Vec3.new(cx, cy, cz))
+	let cp = spatial.WorldPos.new(bx + wp_off.x.to_f64(), by + wp_off.y.to_f64(), bz + wp_off.z.to_f64())
+	if d2 > 1e-12 {
+		let d = std.f64.sqrt(d2)
+		let wn = qb.rotate_vec3(dl.scale((1.0 / d).to_f32())).normalize()
+		.Some(NarrowHit { nx: wn.x.to_f64(), ny: wn.y.to_f64(), nz: wn.z.to_f64(), pen: sr - d, hit_pos: cp })
+	} else {
+		let px = hx - std.f64.abs(loc.x.to_f64())
+		let py = hy - std.f64.abs(loc.y.to_f64())
+		let pz = hz - std.f64.abs(loc.z.to_f64())
+		let (ln, pen) = if px <= py && px <= pz {
+			(spatial.Vec3.new(if loc.x < 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32), px + sr)
+		} else if py <= pz {
+			(spatial.Vec3.new(0.0f32, if loc.y < 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32), py + sr)
+		} else {
+			(spatial.Vec3.new(0.0f32, 0.0f32, if loc.z < 0.0f32 { 1.0f32 } else { -1.0f32 }), pz + sr)
+		}
+		let wn = qb.rotate_vec3(ln).normalize()
+		.Some(NarrowHit { nx: wn.x.to_f64(), ny: wn.y.to_f64(), nz: wn.z.to_f64(), pen: pen, hit_pos: spatial.WorldPos.new(sx, sy, sz) })
+	}
+}
+
+priv fn obb_vs_obb_3d(
+	ax: f64, ay: f64, az: f64, ahx: f32, ahy: f32, ahz: f32, qa: spatial.Quat,
+	bx: f64, by: f64, bz: f64, bhx: f32, bhy: f32, bhz: f32, qb: spatial.Quat,
+) -> Option<NarrowHit> {
+	let a_axes: [spatial.Vec3; 3] = [
+		qa.rotate_vec3(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)),
+		qa.rotate_vec3(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		qa.rotate_vec3(spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)),
+	]
+	let b_axes: [spatial.Vec3; 3] = [
+		qb.rotate_vec3(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)),
+		qb.rotate_vec3(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		qb.rotate_vec3(spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)),
+	]
+	let rel = spatial.Vec3.new((bx - ax).to_f32(), (by - ay).to_f32(), (bz - az).to_f32())
+
+	let min_pen = std.f32.INFINITY
+	let best_n = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	let best_from_a = true
+
+	// Test 6 face normals (3 from A, 3 from B) + 9 edge cross axes
+	let test_axes: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(15u64)
+	for i in 0..3u64 { test_axes.push(a_axes[i]) }
+	for i in 0..3u64 { test_axes.push(b_axes[i]) }
+	for i in 0..3u64 {
+		for j in 0..3u64 {
+			let cr = a_axes[i].cross(b_axes[j])
+			if cr.len_sq() > 1e-6f32 {
+				test_axes.push(cr.normalize())
+			}
+		}
+	}
+
+	for ti in 0..test_axes.len() {
+		let u = test_axes[ti]
+		let ra = std.f32.abs(a_axes[0].dot(u)) * ahx + std.f32.abs(a_axes[1].dot(u)) * ahy + std.f32.abs(a_axes[2].dot(u)) * ahz
+		let rb = std.f32.abs(b_axes[0].dot(u)) * bhx + std.f32.abs(b_axes[1].dot(u)) * bhy + std.f32.abs(b_axes[2].dot(u)) * bhz
+		let dist = std.f32.abs(rel.dot(u))
+		let pen = (ra + rb) - dist
+		if pen <= 0.0f32 {
+			return .None
+		}
+		if pen < min_pen {
+			min_pen = pen
+			best_n = u
+			best_from_a = ti < 3u64
+		}
+	}
+
+	if rel.dot(best_n) < 0.0f32 {
+		best_n = best_n.scale(-1.0f32)
+	}
+
+	// Compute contact point by averaging deepest vertices of B along +best_n (prevents spurious torque on flat stacks)
+	let signs: [f32; 2] = [-1.0f32, 1.0f32]
+	let deepest = std.f32.INFINITY
+	let vx_arr: Vec<f32> = Vec.with_capacity<f32>(8u64)
+	let vy_arr: Vec<f32> = Vec.with_capacity<f32>(8u64)
+	let vz_arr: Vec<f32> = Vec.with_capacity<f32>(8u64)
+	let projs: Vec<f32> = Vec.with_capacity<f32>(8u64)
+
+	for sx in 0..2u64 {
+		for sy in 0..2u64 {
+			for sz in 0..2u64 {
+				let v_off = if best_from_a {
+					b_axes[0].scale(signs[sx] * bhx).add(b_axes[1].scale(signs[sy] * bhy)).add(b_axes[2].scale(signs[sz] * bhz))
+				} else {
+					a_axes[0].scale(signs[sx] * ahx).add(a_axes[1].scale(signs[sy] * ahy)).add(a_axes[2].scale(signs[sz] * ahz))
+				}
+				let wx = if best_from_a { bx + v_off.x.to_f64() } else { ax + v_off.x.to_f64() }
+				let wy = if best_from_a { by + v_off.y.to_f64() } else { ay + v_off.y.to_f64() }
+				let wz = if best_from_a { bz + v_off.z.to_f64() } else { az + v_off.z.to_f64() }
+				let pr = if best_from_a {
+					v_off.dot(best_n)
+				} else {
+					-v_off.dot(best_n)
+				}
+				if pr < deepest { deepest = pr }
+				vx_arr.push(wx.to_f32())
+				vy_arr.push(wy.to_f32())
+				vz_arr.push(wz.to_f32())
+				projs.push(pr)
+			}
+		}
+	}
+
+	let sum_x: f64 = 0.0
+	let sum_y: f64 = 0.0
+	let sum_z: f64 = 0.0
+	let cnt: f64 = 0.0
+	for k in 0..8u64 {
+		if projs[k] <= deepest + 0.002f32 {
+			sum_x = sum_x + vx_arr[k].to_f64()
+			sum_y = sum_y + vy_arr[k].to_f64()
+			sum_z = sum_z + vz_arr[k].to_f64()
+			cnt = cnt + 1.0
+		}
+	}
+	let cp = if cnt > 0.0 {
+		spatial.WorldPos.new(sum_x / cnt, sum_y / cnt, sum_z / cnt)
+	} else {
+		spatial.WorldPos.new(0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * (az + bz))
+	}
+	.Some(NarrowHit {
+		nx: best_n.x.to_f64(),
+		ny: best_n.y.to_f64(),
+		nz: best_n.z.to_f64(),
+		pen: min_pen.to_f64(),
+		hit_pos: cp,
+	})
+}
+
+priv fn sphere_vs_cylinder_3d(
+	sx: f64, sy: f64, sz: f64, sr: f64,
+	cx: f64, cy: f64, cz: f64, cr: f64, chy: f64, qc: spatial.Quat,
+) -> Option<NarrowHit> {
+	let rel = spatial.Vec3.new((sx - cx).to_f32(), (sy - cy).to_f32(), (sz - cz).to_f32())
+	let loc = qc.conjugate().rotate_vec3(rel)
+	let ly = std.f32.clamp(loc.y, -chy.to_f32(), chy.to_f32())
+	let horiz_d = std.f32.sqrt(loc.x * loc.x + loc.z * loc.z)
+	let (lx, lz) = if horiz_d > cr.to_f32() && horiz_d > 1e-6f32 {
+		(loc.x * (cr.to_f32() / horiz_d), loc.z * (cr.to_f32() / horiz_d))
+	} else {
+		(loc.x, loc.z)
+	}
+	let dl = spatial.Vec3.new(lx - loc.x, ly - loc.y, lz - loc.z)
+	let d2 = dl.len_sq().to_f64()
+	if d2 >= sr * sr {
+		return .None
+	}
+	let cp_off = qc.rotate_vec3(spatial.Vec3.new(lx, ly, lz))
+	let cp = spatial.WorldPos.new(cx + cp_off.x.to_f64(), cy + cp_off.y.to_f64(), cz + cp_off.z.to_f64())
+	if d2 > 1e-12 {
+		let d = std.f64.sqrt(d2)
+		let wn = qc.rotate_vec3(dl.scale((1.0 / d).to_f32())).normalize()
+		.Some(NarrowHit { nx: wn.x.to_f64(), ny: wn.y.to_f64(), nz: wn.z.to_f64(), pen: sr - d, hit_pos: cp })
+	} else {
+		let pen_y = chy - std.f64.abs(loc.y.to_f64())
+		let pen_r = cr - horiz_d.to_f64()
+		let (ln, pen) = if pen_y <= pen_r {
+			(spatial.Vec3.new(0.0f32, if loc.y < 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32), pen_y + sr)
+		} else if horiz_d > 1e-6f32 {
+			(spatial.Vec3.new(-loc.x / horiz_d, 0.0f32, -loc.z / horiz_d), pen_r + sr)
+		} else {
+			(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), cr + sr)
+		}
+		let wn = qc.rotate_vec3(ln).normalize()
+		.Some(NarrowHit { nx: wn.x.to_f64(), ny: wn.y.to_f64(), nz: wn.z.to_f64(), pen: pen, hit_pos: spatial.WorldPos.new(sx, sy, sz) })
+	}
+}
+
+priv fn test_rigid_pair_3d(bodies: physics3d.RigidBody3D.Columns, i: u64, j: u64) -> Option<NarrowHit> {
+	let sa = bodies.shape[i]
+	let sb = bodies.shape[j]
+	let ax = bodies.px[i]; let ay = bodies.py[i]; let az = bodies.pz[i]
+	let bx = bodies.px[j]; let by = bodies.py[j]; let bz = bodies.pz[j]
+	let qa = if sa == physics3d.SHAPE_BOX { spatial.Quat.identity() } else { body3d_quat(bodies, i) }
+	let qb = if sb == physics3d.SHAPE_BOX { spatial.Quat.identity() } else { body3d_quat(bodies, j) }
+
+	if sa == physics3d.SHAPE_SPHERE && sb == physics3d.SHAPE_SPHERE {
+		sphere_vs_sphere(ax, ay, az, bodies.radius[i].to_f64(), bx, by, bz, bodies.radius[j].to_f64())
+	} else if sa == physics3d.SHAPE_SPHERE && (sb == physics3d.SHAPE_BOX || sb == physics3d.SHAPE_OBB) {
+		sphere_vs_obb_3d(ax, ay, az, bodies.radius[i].to_f64(), bx, by, bz, bodies.half_x[j].to_f64(), bodies.half_y[j].to_f64(), bodies.half_z[j].to_f64(), qb)
+	} else if (sa == physics3d.SHAPE_BOX || sa == physics3d.SHAPE_OBB) && sb == physics3d.SHAPE_SPHERE {
+		match sphere_vs_obb_3d(bx, by, bz, bodies.radius[j].to_f64(), ax, ay, az, bodies.half_x[i].to_f64(), bodies.half_y[i].to_f64(), bodies.half_z[i].to_f64(), qa) {
+			.Some(h) => .Some(flip_hit(h)),
+			.None => .None,
+		}
+	} else if sa == physics3d.SHAPE_SPHERE && sb == physics3d.SHAPE_CYLINDER {
+		sphere_vs_cylinder_3d(ax, ay, az, bodies.radius[i].to_f64(), bx, by, bz, bodies.radius[j].to_f64(), bodies.half_y[j].to_f64(), qb)
+	} else if sa == physics3d.SHAPE_CYLINDER && sb == physics3d.SHAPE_SPHERE {
+		match sphere_vs_cylinder_3d(bx, by, bz, bodies.radius[j].to_f64(), ax, ay, az, bodies.radius[i].to_f64(), bodies.half_y[i].to_f64(), qa) {
+			.Some(h) => .Some(flip_hit(h)),
+			.None => .None,
+		}
+	} else if sa == physics3d.SHAPE_CAPSULE && sb == physics3d.SHAPE_SPHERE {
+		let hh = bodies.half_y[i].to_f64()
+		let sy = std.f64.clamp(by, ay - hh, ay + hh)
+		sphere_vs_sphere(ax, sy, az, bodies.radius[i].to_f64(), bx, by, bz, bodies.radius[j].to_f64())
+	} else if sa == physics3d.SHAPE_SPHERE && sb == physics3d.SHAPE_CAPSULE {
+		let hh = bodies.half_y[j].to_f64()
+		let sy = std.f64.clamp(ay, by - hh, by + hh)
+		sphere_vs_sphere(ax, ay, az, bodies.radius[i].to_f64(), bx, sy, bz, bodies.radius[j].to_f64())
+	} else if sa == physics3d.SHAPE_CAPSULE && (sb == physics3d.SHAPE_BOX || sb == physics3d.SHAPE_OBB) {
+		let sy = capsule_closest_y_to_box(ay, bodies.half_y[i].to_f64(), by, bodies.half_y[j].to_f64())
+		sphere_vs_obb_3d(ax, sy, az, bodies.radius[i].to_f64(), bx, by, bz, bodies.half_x[j].to_f64(), bodies.half_y[j].to_f64(), bodies.half_z[j].to_f64(), qb)
+	} else if (sa == physics3d.SHAPE_BOX || sa == physics3d.SHAPE_OBB) && sb == physics3d.SHAPE_CAPSULE {
+		let sy = capsule_closest_y_to_box(by, bodies.half_y[j].to_f64(), ay, bodies.half_y[i].to_f64())
+		match sphere_vs_obb_3d(bx, sy, bz, bodies.radius[j].to_f64(), ax, ay, az, bodies.half_x[i].to_f64(), bodies.half_y[i].to_f64(), bodies.half_z[i].to_f64(), qa) {
+			.Some(h) => .Some(flip_hit(h)),
+			.None => .None,
+		}
+	} else if sa == physics3d.SHAPE_CYLINDER || sb == physics3d.SHAPE_CYLINDER {
+		let ahx = if sa == physics3d.SHAPE_CYLINDER { bodies.radius[i] } else { bodies.half_x[i] }
+		let ahz = if sa == physics3d.SHAPE_CYLINDER { bodies.radius[i] } else { bodies.half_z[i] }
+		let bhx = if sb == physics3d.SHAPE_CYLINDER { bodies.radius[j] } else { bodies.half_x[j] }
+		let bhz = if sb == physics3d.SHAPE_CYLINDER { bodies.radius[j] } else { bodies.half_z[j] }
+		obb_vs_obb_3d(ax, ay, az, ahx, bodies.half_y[i], ahz, qa, bx, by, bz, bhx, bodies.half_y[j], bhz, qb)
+	} else {
+		obb_vs_obb_3d(
+			ax, ay, az, bodies.half_x[i], bodies.half_y[i], bodies.half_z[i], qa,
+			bx, by, bz, bodies.half_x[j], bodies.half_y[j], bodies.half_z[j], qb,
+		)
+	}
+}
+
+priv fn apply_impulse_3d(
+	mut bodies: physics3d.RigidBody3D.Columns,
+	row: u64,
+	imp: spatial.Vec3,
+	r: spatial.Vec3,
+	sign: f32,
+) {
+	if bodies.is_static[row] || bodies.inv_mass[row] <= 0.0f32 { return () }
+	let im = bodies.inv_mass[row]
+	let j = imp.scale(sign)
+	bodies.vx[row] = bodies.vx[row] + j.x * im
+	bodies.vy[row] = bodies.vy[row] + j.y * im
+	bodies.vz[row] = bodies.vz[row] + j.z * im
+	let dw = apply_world_inv_inertia(bodies, row, r.cross(j))
+	bodies.wx[row] = bodies.wx[row] + dw.x
+	bodies.wy[row] = bodies.wy[row] + dw.y
+	bodies.wz[row] = bodies.wz[row] + dw.z
+}
+
+priv fn eff_mass_inv_3d(
+	bodies: physics3d.RigidBody3D.Columns,
+	ia: u64,
+	ib: u64,
+	ra: spatial.Vec3,
+	rb: spatial.Vec3,
+	dir: spatial.Vec3,
+) -> f32 {
+	let im_a = if bodies.is_static[ia] { 0.0f32 } else { bodies.inv_mass[ia] }
+	let im_b = if bodies.is_static[ib] { 0.0f32 } else { bodies.inv_mass[ib] }
+	let ang_a = apply_world_inv_inertia(bodies, ia, ra.cross(dir)).cross(ra).dot(dir)
+	let ang_b = apply_world_inv_inertia(bodies, ib, rb.cross(dir)).cross(rb).dot(dir)
+	im_a + im_b + ang_a + ang_b
+}
+
+priv fn solve_joint_3d(mut bodies: physics3d.RigidBody3D.Columns, jt: physics3d.Joint3D, dt: f32) {
+	let .Some(ia) = bodies.row_of(jt.a) else { return () }
+	let .Some(ib) = bodies.row_of(jt.b) else { return () }
+	let im_a = if bodies.is_static[ia] { 0.0f32 } else { bodies.inv_mass[ia] }
+	let im_b = if bodies.is_static[ib] { 0.0f32 } else { bodies.inv_mass[ib] }
+	if im_a + im_b <= 0.0f32 { return () }
+
+	let qa = body3d_quat(bodies, ia)
+	let qb = body3d_quat(bodies, ib)
+	let ra = qa.rotate_vec3(jt.local_anchor_a)
+	let rb = qb.rotate_vec3(jt.local_anchor_b)
+	let wax = bodies.px[ia] + ra.x.to_f64()
+	let way = bodies.py[ia] + ra.y.to_f64()
+	let waz = bodies.pz[ia] + ra.z.to_f64()
+	let wbx = bodies.px[ib] + rb.x.to_f64()
+	let wby = bodies.py[ib] + rb.y.to_f64()
+	let wbz = bodies.pz[ib] + rb.z.to_f64()
+
+	let err = spatial.Vec3.new((wbx - wax).to_f32(), (wby - way).to_f32(), (wbz - waz).to_f32())
+	let wa = spatial.Vec3.new(bodies.wx[ia], bodies.wy[ia], bodies.wz[ia])
+	let wb = spatial.Vec3.new(bodies.wx[ib], bodies.wy[ib], bodies.wz[ib])
+	let va = spatial.Vec3.new(bodies.vx[ia], bodies.vy[ia], bodies.vz[ia]).add(wa.cross(ra))
+	let vb = spatial.Vec3.new(bodies.vx[ib], bodies.vy[ib], bodies.vz[ib]).add(wb.cross(rb))
+	let rv = vb.sub(va)
+	let bias_k = if dt > 1e-5f32 { 0.25f32 / dt } else { 0.0f32 }
+
+	match jt.kind {
+		.Spring => {
+			let dist = err.len()
+			if dist > 1e-6f32 {
+				let n = err.scale(1.0f32 / dist)
+				let vn = rv.dot(n)
+				let f = -(jt.stiffness * (dist - jt.rest_length) + jt.damping * vn)
+				let imp = n.scale(f * dt)
+				apply_impulse_3d(mut bodies, ia, imp, ra, -1.0f32)
+				apply_impulse_3d(mut bodies, ib, imp, rb, 1.0f32)
+			}
+		}
+		.Prismatic => {
+			// Constrain anchor motion to the slide axis: eliminate error & velocity perpendicular to world axis
+			let world_axis = qa.rotate_vec3(jt.axis).normalize()
+			let perp_err = err.sub(world_axis.scale(err.dot(world_axis)))
+			let perp_rv = rv.sub(world_axis.scale(rv.dot(world_axis)))
+			let target = perp_rv.add(perp_err.scale(bias_k))
+			let tlen = target.len()
+			if tlen > 1e-6f32 {
+				let dir = target.scale(1.0f32 / tlen)
+				let k = eff_mass_inv_3d(bodies, ia, ib, ra, rb, dir)
+				if k > 1e-6f32 {
+					let j_imp = dir.scale(-tlen / k)
+					apply_impulse_3d(mut bodies, ia, j_imp, ra, -1.0f32)
+					apply_impulse_3d(mut bodies, ib, j_imp, rb, 1.0f32)
+				}
+			}
+		}
+		.Spherical | .Revolute | .Fixed => {
+			// 3-axis point-to-point anchor lock
+			let axes: [spatial.Vec3; 3] = [
+				spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+				spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+			]
+			for k_i in 0..3u64 {
+				let ax = axes[k_i]
+				let wa_c = spatial.Vec3.new(bodies.wx[ia], bodies.wy[ia], bodies.wz[ia])
+				let wb_c = spatial.Vec3.new(bodies.wx[ib], bodies.wy[ib], bodies.wz[ib])
+				let va_c = spatial.Vec3.new(bodies.vx[ia], bodies.vy[ia], bodies.vz[ia]).add(wa_c.cross(ra))
+				let vb_c = spatial.Vec3.new(bodies.vx[ib], bodies.vy[ib], bodies.vz[ib]).add(wb_c.cross(rb))
+				let rv_a = vb_c.sub(va_c).dot(ax)
+				let e_a = err.dot(ax)
+				let km = eff_mass_inv_3d(bodies, ia, ib, ra, rb, ax)
+				if km > 1e-6f32 {
+					let imp = ax.scale(-(rv_a + e_a * bias_k) / km)
+					apply_impulse_3d(mut bodies, ia, imp, ra, -1.0f32)
+					apply_impulse_3d(mut bodies, ib, imp, rb, 1.0f32)
+				}
+			}
+			// Angular constraint for Fixed (lock all 3 axes) and Revolute (lock 2 axes perpendicular to hinge axis)
+			if jt.kind == .Fixed {
+				let rw_diff = spatial.Vec3.new(
+					bodies.wx[ib] - bodies.wx[ia],
+					bodies.wy[ib] - bodies.wy[ia],
+					bodies.wz[ib] - bodies.wz[ia],
+				)
+				let d_a = apply_world_inv_inertia(bodies, ia, rw_diff.scale(0.5f32))
+				let d_b = apply_world_inv_inertia(bodies, ib, rw_diff.scale(-0.5f32))
+				bodies.wx[ia] = bodies.wx[ia] + d_a.x
+				bodies.wy[ia] = bodies.wy[ia] + d_a.y
+				bodies.wz[ia] = bodies.wz[ia] + d_a.z
+				bodies.wx[ib] = bodies.wx[ib] + d_b.x
+				bodies.wy[ib] = bodies.wy[ib] + d_b.y
+				bodies.wz[ib] = bodies.wz[ib] + d_b.z
+			} else if jt.kind == .Revolute {
+				let hinge = qa.rotate_vec3(jt.axis).normalize()
+				let rw_diff = spatial.Vec3.new(
+					bodies.wx[ib] - bodies.wx[ia],
+					bodies.wy[ib] - bodies.wy[ia],
+					bodies.wz[ib] - bodies.wz[ia],
+				)
+				let perp_w = rw_diff.sub(hinge.scale(rw_diff.dot(hinge)))
+				let d_a = apply_world_inv_inertia(bodies, ia, perp_w.scale(0.5f32))
+				let d_b = apply_world_inv_inertia(bodies, ib, perp_w.scale(-0.5f32))
+				bodies.wx[ia] = bodies.wx[ia] + d_a.x
+				bodies.wy[ia] = bodies.wy[ia] + d_a.y
+				bodies.wz[ia] = bodies.wz[ia] + d_a.z
+				bodies.wx[ib] = bodies.wx[ib] + d_b.x
+				bodies.wy[ib] = bodies.wy[ib] + d_b.y
+				bodies.wz[ib] = bodies.wz[ib] + d_b.z
+			}
+		}
+	}
+}
+
+@derive(Copy)
+priv struct Manifold3D {
+	pub ia: u64
+	pub ib: u64
+	pub nx: f32
+	pub ny: f32
+	pub nz: f32
+	pub pen: f64
+	pub cp: spatial.WorldPos
+	pub acc_jn: f32
+	pub acc_jt: f32
+}
+
+/// Multi-iteration sequential impulse solver for rotational `RigidBody3D` columns with
+/// Coulomb friction, angular impulse, sleeping, and `Joint3D` constraints.
+pub fn physics3d.solve_contacts_3d_iterative(
+	mut bodies: physics3d.RigidBody3D.Columns,
+	joints: [physics3d.Joint3D],
+	iterations: u32,
+	dt: f32,
+	tick: u64,
+) -> Vec<physics3d.Contact3D> {
+	let contacts: Vec<physics3d.Contact3D> = []
+	let n = bodies.len()
+	if n == 0u64 { return contacts }
+
+	let entries = Vec.with_capacity<spatial.BvhEntry3D>(n)
+	for i in 0..n {
+		entries.push(spatial.BvhEntry3D {
+			entity: bodies.entities[i],
+			bounds: rigid_row_aabb_3d(bodies, i),
+		})
+	}
+	let bvh = physics3d.BvhTree3D.build(entries.view_of())
+	let manifolds: Vec<Manifold3D> = []
+
+	for i in 0..n {
+		let cands = bvh.query_aabb(rigid_row_aabb_3d(bodies, i))
+		let cand_rows: Vec<u64> = []
+		for c in 0..cands.len() {
+			if bodies.row_of(cands[c]) is .Some(j) {
+				if j > i { cand_rows.push(j) }
+			}
+		}
+		cand_rows.sort()
+
+		for k in 0..cand_rows.len() {
+			let j = cand_rows[k]
+			if physics3d.layers_match(bodies.layer_bits[i], bodies.mask_bits[i], bodies.layer_bits[j], bodies.mask_bits[j]) {
+				let im_a = if bodies.is_static[i] { 0.0f32 } else { bodies.inv_mass[i] }
+				let im_b = if bodies.is_static[j] { 0.0f32 } else { bodies.inv_mass[j] }
+				let both_asleep = bodies.sleeping[i] && bodies.sleeping[j]
+				if (im_a + im_b) > 0.0f32 && !both_asleep {
+					if test_rigid_pair_3d(bodies, i, j) is .Some(hit) {
+						let trig = bodies.is_trigger[i] || bodies.is_trigger[j]
+						contacts.push(physics3d.Contact3D {
+							a: bodies.entities[i],
+							b: bodies.entities[j],
+							nx: hit.nx.to_f32(),
+							ny: hit.ny.to_f32(),
+							nz: hit.nz.to_f32(),
+							penetration: hit.pen.to_f32(),
+							contact_pos: hit.hit_pos,
+							is_trigger: trig,
+						})
+						if !trig {
+							if im_a > 0.0f32 && bodies.sleeping[i] && im_b > 0.0f32 && !bodies.sleeping[j] {
+								bodies.sleeping[i] = false
+								bodies.sleep_timer[i] = 0.0f32
+							}
+							if im_b > 0.0f32 && bodies.sleeping[j] && im_a > 0.0f32 && !bodies.sleeping[i] {
+								bodies.sleeping[j] = false
+								bodies.sleep_timer[j] = 0.0f32
+							}
+							manifolds.push(Manifold3D {
+								ia: i,
+								ib: j,
+								nx: hit.nx.to_f32(),
+								ny: hit.ny.to_f32(),
+								nz: hit.nz.to_f32(),
+								pen: hit.pen,
+								cp: hit.hit_pos,
+								acc_jn: 0.0f32,
+								acc_jt: 0.0f32,
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	let iters = if iterations == 0u32 { 1u32 } else { iterations }
+	let m_len = manifolds.len()
+	for _ in 0u32..iters {
+		for m in 0..m_len {
+			let mf = manifolds[m]
+			let ia = mf.ia
+			let ib = mf.ib
+			let nvec = spatial.Vec3.new(mf.nx, mf.ny, mf.nz)
+			let ra = spatial.Vec3.new((mf.cp.x - bodies.px[ia]).to_f32(), (mf.cp.y - bodies.py[ia]).to_f32(), (mf.cp.z - bodies.pz[ia]).to_f32())
+			let rb = spatial.Vec3.new((mf.cp.x - bodies.px[ib]).to_f32(), (mf.cp.y - bodies.py[ib]).to_f32(), (mf.cp.z - bodies.pz[ib]).to_f32())
+
+			let wa = spatial.Vec3.new(bodies.wx[ia], bodies.wy[ia], bodies.wz[ia])
+			let wb = spatial.Vec3.new(bodies.wx[ib], bodies.wy[ib], bodies.wz[ib])
+			let va = spatial.Vec3.new(bodies.vx[ia], bodies.vy[ia], bodies.vz[ia]).add(wa.cross(ra))
+			let vb = spatial.Vec3.new(bodies.vx[ib], bodies.vy[ib], bodies.vz[ib]).add(wb.cross(rb))
+			let rv = vb.sub(va)
+			let vn = rv.dot(nvec)
+
+			let kn = eff_mass_inv_3d(bodies, ia, ib, ra, rb, nvec)
+			if kn > 1e-6f32 {
+				let e = if vn < -0.5f32 { std.f32.min(bodies.restitution[ia], bodies.restitution[ib]) } else { 0.0f32 }
+				let djn = -(1.0f32 + e) * vn / kn
+				let old_jn = mf.acc_jn
+				let new_jn = std.f32.max(0.0f32, old_jn + djn)
+				let apply_jn = new_jn - old_jn
+				mf.acc_jn = new_jn
+				if apply_jn != 0.0f32 {
+					let jv = nvec.scale(apply_jn)
+					apply_impulse_3d(mut bodies, ia, jv, ra, -1.0f32)
+					apply_impulse_3d(mut bodies, ib, jv, rb, 1.0f32)
+				}
+			}
+
+			// Tangential Coulomb friction
+			let wa2 = spatial.Vec3.new(bodies.wx[ia], bodies.wy[ia], bodies.wz[ia])
+			let wb2 = spatial.Vec3.new(bodies.wx[ib], bodies.wy[ib], bodies.wz[ib])
+			let va2 = spatial.Vec3.new(bodies.vx[ia], bodies.vy[ia], bodies.vz[ia]).add(wa2.cross(ra))
+			let vb2 = spatial.Vec3.new(bodies.vx[ib], bodies.vy[ib], bodies.vz[ib]).add(wb2.cross(rb))
+			let rv2 = vb2.sub(va2)
+			let tang = rv2.sub(nvec.scale(rv2.dot(nvec)))
+			let tlen = tang.len()
+			if tlen > 1e-5f32 {
+				let tdir = tang.scale(1.0f32 / tlen)
+				let kt = eff_mass_inv_3d(bodies, ia, ib, ra, rb, tdir)
+				if kt > 1e-6f32 {
+					let djt = -tlen / kt
+					let mu = 0.5f32 * (bodies.friction[ia] + bodies.friction[ib])
+					let max_jt = mf.acc_jn * mu
+					let old_jt = mf.acc_jt
+					let new_jt = std.f32.clamp(old_jt + djt, -max_jt, max_jt)
+					let apply_jt = new_jt - old_jt
+					mf.acc_jt = new_jt
+					if apply_jt != 0.0f32 {
+						let jtv = tdir.scale(apply_jt)
+						apply_impulse_3d(mut bodies, ia, jtv, ra, -1.0f32)
+						apply_impulse_3d(mut bodies, ib, jtv, rb, 1.0f32)
+					}
+				}
+			}
+			manifolds[m] = mf
+		}
+
+		for ji in 0..joints.len() {
+			solve_joint_3d(mut bodies, joints[ji], dt)
+		}
+	}
+
+	// Slop-tolerant positional separation
+	let slop = 0.002
+	let percent = 0.8
+	for m in 0..m_len {
+		let mf = manifolds[m]
+		let ia = mf.ia
+		let ib = mf.ib
+		let im_a = if bodies.is_static[ia] { 0.0 } else { bodies.inv_mass[ia].to_f64() }
+		let im_b = if bodies.is_static[ib] { 0.0 } else { bodies.inv_mass[ib].to_f64() }
+		let im_sum = im_a + im_b
+		if im_sum > 0.0 && mf.pen > slop {
+			let corr = ((mf.pen - slop) * percent) / im_sum
+			bodies.px[ia] = bodies.px[ia] - mf.nx.to_f64() * corr * im_a
+			bodies.py[ia] = bodies.py[ia] - mf.ny.to_f64() * corr * im_a
+			bodies.pz[ia] = bodies.pz[ia] - mf.nz.to_f64() * corr * im_a
+			bodies.px[ib] = bodies.px[ib] + mf.nx.to_f64() * corr * im_b
+			bodies.py[ib] = bodies.py[ib] + mf.ny.to_f64() * corr * im_b
+			bodies.pz[ib] = bodies.pz[ib] + mf.nz.to_f64() * corr * im_b
+		}
+	}
+
+	// Sleep detection for settled dynamic bodies
+	let lin_sleep_sq = 0.0025f32
+	let ang_sleep_sq = 0.0025f32
+	for k in 0..n {
+		if !bodies.is_static[k] && bodies.inv_mass[k] > 0.0f32 {
+			let v2 = bodies.vx[k] * bodies.vx[k] + bodies.vy[k] * bodies.vy[k] + bodies.vz[k] * bodies.vz[k]
+			let w2 = bodies.wx[k] * bodies.wx[k] + bodies.wy[k] * bodies.wy[k] + bodies.wz[k] * bodies.wz[k]
+			if v2 < lin_sleep_sq && w2 < ang_sleep_sq {
+				bodies.sleep_timer[k] = bodies.sleep_timer[k] + dt
+				if bodies.sleep_timer[k] >= 0.5f32 {
+					bodies.sleeping[k] = true
+					bodies.vx[k] = 0.0f32; bodies.vy[k] = 0.0f32; bodies.vz[k] = 0.0f32
+					bodies.wx[k] = 0.0f32; bodies.wy[k] = 0.0f32; bodies.wz[k] = 0.0f32
+				}
+			} else {
+				bodies.sleeping[k] = false
+				bodies.sleep_timer[k] = 0.0f32
+			}
+		}
+	}
+
+	bodies.mark_changed(tick)
+	contacts
+}
+
+// ---------------------------------------------------------------------------
+// Extended 3D Character Controller (`move_and_slide_3d_ex`)
+// ---------------------------------------------------------------------------
+
+/// Extended result of `move_and_slide_3d_ex` including trigger overlaps, floor entity, and snap status.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct physics3d.SlideResult3DEx {
+	pub hits: Vec<physics3d.SlideHit3D>
+	pub triggers: Vec<ecs.Entity>
+	pub floor_entity: Option<ecs.Entity>
+	pub snapped_to_floor: bool
+	pub platform_vel: spatial.Vec3
+}
+
+/// Extended 3D swept capsule character controller adding trigger hit reporting,
+/// downward floor snapping, and moving-platform velocity inheritance.
+pub fn physics3d.move_and_slide_3d_ex(
+	mut ch: physics3d.Character3D,
+	colliders: physics3d.Body3D.Columns,
+	bvh: physics3d.BvhTree3D,
+	dt: f32,
+	max_slides: u64,
+	snap_dist: f32,
+) -> physics3d.SlideResult3DEx {
+	let was_on_floor = ch.on_floor
+	let start_x = ch.px
+	let start_y = ch.py
+	let start_z = ch.pz
+
+	let hits = physics3d.move_and_slide_3d(mut ch, colliders, bvh, dt, max_slides)
+	let floor_entity: Option<ecs.Entity> = .None
+	for i in 0..hits.len() {
+		if hits[i].normal.y >= ch.max_slope_cos {
+			floor_entity = .Some(hits[i].entity)
+		}
+	}
+
+	// Downward floor snap when previously grounded and moving along or down a slope/ledge
+	let snapped = false
+	if was_on_floor && !ch.on_floor && snap_dist > 0.0f32 && ch.vy <= 0.01f32 {
+		let cur = spatial.WorldPos.new(ch.px, ch.py, ch.pz)
+		let r = ch.radius.to_f64()
+		let hh = ch.half_height.to_f64()
+		let sd = snap_dist.to_f64()
+		if sweep_capsule_vs_colliders(cur, r, hh, 0.0, -sd, 0.0, ch.layer_bits, ch.mask_bits, colliders, bvh) is .Some(sh) {
+			if sh.normal.y >= ch.max_slope_cos {
+				let drop = std.f64.max(0.0, sh.frac * sd - 0.0005)
+				ch.py = ch.py - drop
+				ch.on_floor = true
+				ch.floor_nx = sh.normal.x
+				ch.floor_ny = sh.normal.y
+				ch.floor_nz = sh.normal.z
+				floor_entity = .Some(sh.entity)
+				snapped = true
+				hits.push(physics3d.SlideHit3D {
+					entity: sh.entity,
+					hit_pos: sh.hit_pos,
+					normal: sh.normal,
+					stepped_up: false,
+				})
+			}
+		}
+	}
+
+	// Moving-platform velocity inheritance: carry character along standing floor body's velocity
+	let plat_vel = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	if ch.on_floor {
+		if floor_entity is .Some(fe) {
+			if colliders.row_of(fe) is .Some(frow) {
+				let pvx = colliders.vx[frow]
+				let pvy = colliders.vy[frow]
+				let pvz = colliders.vz[frow]
+				if pvx != 0.0f32 || pvy != 0.0f32 || pvz != 0.0f32 {
+					let dt64 = dt.to_f64()
+					ch.px = ch.px + pvx.to_f64() * dt64
+					ch.py = ch.py + pvy.to_f64() * dt64
+					ch.pz = ch.pz + pvz.to_f64() * dt64
+					plat_vel = spatial.Vec3.new(pvx, pvy, pvz)
+				}
+			}
+		}
+	}
+
+	// Collect non-blocking trigger volumes overlapping the swept character AABB
+	let r = ch.radius.to_f64()
+	let hh = ch.half_height.to_f64()
+	let q_box = spatial.Aabb3D {
+		min_x: std.f64.min(start_x, ch.px) - r,
+		min_y: std.f64.min(start_y, ch.py) - hh - r,
+		min_z: std.f64.min(start_z, ch.pz) - r,
+		max_x: std.f64.max(start_x, ch.px) + r,
+		max_y: std.f64.max(start_y, ch.py) + hh + r,
+		max_z: std.f64.max(start_z, ch.pz) + r,
+	}
+	let triggers: Vec<ecs.Entity> = []
+	let trig_cands = bvh.query_aabb(q_box)
+	for i in 0..trig_cands.len() {
+		let ent = trig_cands[i]
+		if colliders.row_of(ent) is .Some(row) {
+			if colliders.is_trigger[row] && physics3d.layers_match(ch.layer_bits, ch.mask_bits, colliders.layer_bits[row], colliders.mask_bits[row]) {
+				if !triggers.contains(ent) {
+					triggers.push(ent)
+				}
+			}
+		}
+	}
+
+	physics3d.SlideResult3DEx {
+		hits: hits,
+		triggers: triggers,
+		floor_entity: floor_entity,
+		snapped_to_floor: snapped,
+		platform_vel: plat_vel,
+	}
+}

@@ -233,3 +233,251 @@ test "ui_layout justify modes, align modes, hit_test, focus cycling, and emit_ui
 	ui_layout.emit_ui_quads(nodes, rects, mut rw, 1280.0f32, 720.0f32)
 	assert(rw.quads_2d.len() >= 30u64)
 }
+
+test "ui_layout flex_wrap, flex_shrink, min/max, margins, percentage sizing, absolute positioning, and 2D grid" {
+	let es = ecs.Entities.new()
+	let nodes = ui_layout.UiNode.Columns.new()
+	let rel = ecs.Relation.new<ecs.ChildOf>()
+
+	// 1. Flex wrap + margins + percentage sizing + absolute overlay
+	let root = es.spawn()
+	let c1 = es.spawn()
+	let c2 = es.spawn()
+	let c3 = es.spawn()
+	let abs_badge = es.spawn()
+
+	nodes.insert(root, ui_layout.UiNode {
+		dir: ui_layout.FLEX_ROW,
+		width: 200.0f32,
+		height: 200.0f32,
+		gap: 10.0f32,
+		flex_wrap: true,
+		visible: true,
+	}, 1u64)
+	// c1: 50% width = 100px, margin_l = 5 -> outer 105px, height 40
+	nodes.insert(c1, ui_layout.UiNode { width_pct: 50.0f32, height: 40.0f32, margin_l: 5.0f32, visible: true }, 1u64)
+	// c2: 80px width, fits on line 1 (105 + 10 + 80 = 195 <= 200)
+	nodes.insert(c2, ui_layout.UiNode { width: 80.0f32, height: 50.0f32, visible: true }, 1u64)
+	// c3: 60px width, overflows line 1 -> wraps to line 2 at y = 50 + 10 = 60
+	nodes.insert(c3, ui_layout.UiNode { width: 60.0f32, height: 30.0f32, visible: true }, 1u64)
+	// abs_badge: right=10, bottom=15, 40x20 -> x = 200 - 10 - 40 = 150, y = 200 - 15 - 20 = 165
+	nodes.insert(abs_badge, ui_layout.UiNode {
+		position_absolute: true,
+		width: 40.0f32,
+		height: 20.0f32,
+		right: 10.0f32,
+		bottom: 15.0f32,
+		has_right: true,
+		has_bottom: true,
+		z_index: 10i32,
+		visible: true,
+	}, 1u64)
+
+	assert(rel.add_acyclic(c1, root, 1u64))
+	assert(rel.add_acyclic(c2, root, 1u64))
+	assert(rel.add_acyclic(c3, root, 1u64))
+	assert(rel.add_acyclic(abs_badge, root, 1u64))
+
+	let rects = ui_layout.compute_layout(nodes, rel, root, 800.0f32, 600.0f32)
+	let .Some(r1) = rects.get(c1) else { assert(false); return () }
+	let .Some(r2) = rects.get(c2) else { assert(false); return () }
+	let .Some(r3) = rects.get(c3) else { assert(false); return () }
+	let .Some(ra) = rects.get(abs_badge) else { assert(false); return () }
+
+	assert(approx(r1.x, 5.0f32) && approx(r1.y, 0.0f32) && approx(r1.w, 100.0f32))
+	assert(approx(r2.x, 115.0f32) && approx(r2.y, 0.0f32) && approx(r2.w, 80.0f32))
+	assert(approx(r3.x, 0.0f32) && approx(r3.y, 60.0f32) && approx(r3.w, 60.0f32))
+	assert(approx(ra.x, 150.0f32) && approx(ra.y, 165.0f32) && approx(ra.w, 40.0f32) && approx(ra.h, 20.0f32))
+
+	// 2. flex_shrink + min_w / max_w clamping
+	let s_root = es.spawn()
+	let s1 = es.spawn()
+	let s2 = es.spawn()
+	nodes.insert(s_root, ui_layout.UiNode { dir: ui_layout.FLEX_ROW, width: 100.0f32, height: 50.0f32, visible: true }, 2u64)
+	// Two 80px items in 100px container -> overflow = 60px; equal shrink => 50px each, but s1 has min_w=60
+	nodes.insert(s1, ui_layout.UiNode { width: 80.0f32, height: 40.0f32, flex_shrink: 1.0f32, min_w: 60.0f32, visible: true }, 2u64)
+	nodes.insert(s2, ui_layout.UiNode { width: 80.0f32, height: 40.0f32, flex_shrink: 1.0f32, max_w: 55.0f32, visible: true }, 2u64)
+	assert(rel.add_acyclic(s1, s_root, 2u64))
+	assert(rel.add_acyclic(s2, s_root, 2u64))
+	let s_rects = ui_layout.compute_layout(nodes, rel, s_root, 800.0f32, 600.0f32)
+	let .Some(rs1) = s_rects.get(s1) else { assert(false); return () }
+	let .Some(rs2) = s_rects.get(s2) else { assert(false); return () }
+	assert(approx(rs1.w, 60.0f32))
+	assert(approx(rs2.w, 50.0f32))
+
+	// 3. 2D CSS Grid layout (2x2 grid in 210x110 container with gap=10 -> 100x50 cells)
+	let g_root = es.spawn()
+	let g0 = es.spawn()
+	let g1 = es.spawn()
+	let g2 = es.spawn()
+	let g3 = es.spawn()
+	nodes.insert(g_root, ui_layout.UiNode {
+		width: 210.0f32, height: 110.0f32, gap: 10.0f32,
+		grid_cols: 2u32, grid_rows: 2u32, align: ui_layout.ALIGN_STRETCH, visible: true,
+	}, 3u64)
+	nodes.insert(g0, ui_layout.UiNode { visible: true }, 3u64)
+	nodes.insert(g1, ui_layout.UiNode { visible: true }, 3u64)
+	nodes.insert(g2, ui_layout.UiNode { visible: true }, 3u64)
+	nodes.insert(g3, ui_layout.UiNode { visible: true }, 3u64)
+	assert(rel.add_acyclic(g0, g_root, 3u64))
+	assert(rel.add_acyclic(g1, g_root, 3u64))
+	assert(rel.add_acyclic(g2, g_root, 3u64))
+	assert(rel.add_acyclic(g3, g_root, 3u64))
+	let g_rects = ui_layout.compute_layout(nodes, rel, g_root, 800.0f32, 600.0f32)
+	let .Some(rg0) = g_rects.get(g0) else { assert(false); return () }
+	let .Some(rg3) = g_rects.get(g3) else { assert(false); return () }
+	assert(approx(rg0.x, 0.0f32) && approx(rg0.y, 0.0f32) && approx(rg0.w, 100.0f32) && approx(rg0.h, 50.0f32))
+	assert(approx(rg3.x, 110.0f32) && approx(rg3.y, 60.0f32) && approx(rg3.w, 100.0f32) && approx(rg3.h, 50.0f32))
+}
+
+test "ui_layout overflow_clip intersection, z_index hit test, UiText measurement, widgets, and DFS focus tree" {
+	let es = ecs.Entities.new()
+	let nodes = ui_layout.UiNode.Columns.new()
+	let styles = ui_layout.UiStyleExt.Columns.new()
+	let texts = ui_layout.UiTextTable.new()
+	let states = ui_layout.UiWidgetStates.new()
+	let rel = ecs.Relation.new<ecs.ChildOf>()
+
+	// Spawn in deliberately scrambled storage order to prove DFS tree focus order != storage order
+	let btn_late_in_tree = es.spawn()
+	let root = es.spawn()
+	let clip_outer = es.spawn()
+	let clip_inner = es.spawn()
+	let clipped_btn = es.spawn()
+	let overlay_high_z = es.spawn()
+	let slider_e = es.spawn()
+	let checkbox_e = es.spawn()
+	let text_input_e = es.spawn()
+	let label_e = es.spawn()
+
+	nodes.insert(root, ui_layout.UiNode {
+		dir: ui_layout.FLEX_COL, width: 600.0f32, height: 500.0f32, visible: true,
+	}, 1u64)
+	// Outer clip box: (0, 0, 200, 100)
+	nodes.insert(clip_outer, ui_layout.UiNode {
+		width: 200.0f32, height: 100.0f32, overflow_clip: true, visible: true,
+	}, 1u64)
+	// Inner clip box scrolled/shifted to (100, 50, 200, 100) -> intersection with outer is (100, 50, 100, 50)
+	nodes.insert(clip_inner, ui_layout.UiNode {
+		position_absolute: true, left: 100.0f32, top: 50.0f32, has_left: true, has_top: true,
+		width: 200.0f32, height: 100.0f32, overflow_clip: true, visible: true,
+	}, 1u64)
+	// Button inside clip_inner spanning (100..260, 50..130): visible only inside (100..200, 50..100)!
+	nodes.insert(clipped_btn, ui_layout.UiNode {
+		width: 160.0f32, height: 80.0f32, focusable: true, visible: true,
+		bg_r: 0.2f32, bg_g: 0.4f32, bg_b: 0.8f32, bg_a: 1.0f32,
+	}, 1u64)
+	// High-z absolute overlay covering (110..150, 60..90) with z_index=5
+	nodes.insert(overlay_high_z, ui_layout.UiNode {
+		position_absolute: true, left: 110.0f32, top: 60.0f32, has_left: true, has_top: true,
+		width: 40.0f32, height: 30.0f32, z_index: 5i32, focusable: true, visible: true,
+		bg_r: 0.9f32, bg_g: 0.2f32, bg_b: 0.2f32, bg_a: 1.0f32,
+	}, 1u64)
+	nodes.insert(slider_e, ui_layout.UiNode { width: 200.0f32, height: 24.0f32, focusable: true, visible: true }, 1u64)
+	nodes.insert(checkbox_e, ui_layout.UiNode { width: 24.0f32, height: 24.0f32, focusable: true, visible: true }, 1u64)
+	nodes.insert(text_input_e, ui_layout.UiNode { width: 200.0f32, height: 30.0f32, focusable: true, visible: true }, 1u64)
+	nodes.insert(label_e, ui_layout.UiNode { pad_l: 4.0f32, pad_r: 4.0f32, pad_t: 2.0f32, pad_b: 2.0f32, visible: true }, 1u64)
+	nodes.insert(btn_late_in_tree, ui_layout.UiNode { width: 100.0f32, height: 30.0f32, focusable: true, visible: true }, 1u64)
+
+	styles.insert(clipped_btn, ui_layout.UiStyleExt {
+		shadow_dx: 3.0f32, shadow_dy: 4.0f32, shadow_a: 0.4f32,
+		use_gradient: true, grad_r: 0.1f32, grad_g: 0.2f32, grad_b: 0.5f32, grad_a: 1.0f32,
+	}, 1u64)
+	styles.insert(overlay_high_z, ui_layout.UiStyleExt {
+		use_image: true, image_tex_id: render.TEX_WHITE,
+		slice_l: 4.0f32, slice_r: 4.0f32, slice_t: 4.0f32, slice_b: 4.0f32,
+	}, 1u64)
+	texts.insert(label_e, ui_layout.UiText { text: "Hello Bloody", font_size: 20.0f32 }, 1u64)
+
+	states.insert(clipped_btn, ui_layout.UiWidgetState.button(), 1u64)
+	states.insert(overlay_high_z, ui_layout.UiWidgetState.button(), 1u64)
+	states.insert(slider_e, ui_layout.UiWidgetState.slider(0.0f32, 0.0f32, 100.0f32), 1u64)
+	states.insert(checkbox_e, ui_layout.UiWidgetState.checkbox(false), 1u64)
+	states.insert(text_input_e, ui_layout.UiWidgetState.text_input("ab"), 1u64)
+	states.insert(btn_late_in_tree, ui_layout.UiWidgetState { widget_kind: ui_layout.WIDGET_BUTTON, disabled: true }, 1u64)
+
+	assert(rel.add_acyclic(clip_outer, root, 1u64))
+	assert(rel.add_acyclic(clip_inner, clip_outer, 1u64))
+	assert(rel.add_acyclic(clipped_btn, clip_inner, 1u64))
+	assert(rel.add_acyclic(overlay_high_z, root, 1u64))
+	assert(rel.add_acyclic(slider_e, root, 1u64))
+	assert(rel.add_acyclic(checkbox_e, root, 1u64))
+	assert(rel.add_acyclic(text_input_e, root, 1u64))
+	assert(rel.add_acyclic(label_e, root, 1u64))
+	assert(rel.add_acyclic(btn_late_in_tree, root, 1u64))
+
+	let fb = render.FontAtlas.fallback()
+	let rects = ui_layout.compute_layout_with_text(nodes, texts, fb, rel, root, 1280.0f32, 720.0f32)
+
+	// Verify exact intersected ancestor clip rect on clipped_btn: (100, 50, 100, 50)
+	let .Some(rcb) = rects.get(clipped_btn) else { assert(false); return () }
+	assert(approx(rcb.clip_x, 100.0f32) && approx(rcb.clip_y, 50.0f32))
+	assert(approx(rcb.clip_w, 100.0f32) && approx(rcb.clip_h, 50.0f32))
+	let clip_cols = ui_layout.extract_clip_rects(rects)
+	assert(clip_cols.get(clipped_btn).is_some())
+
+	// Verify UiText auto-measured label_e width using render.measure_text_px
+	let .Some(rlab) = rects.get(label_e) else { assert(false); return () }
+	let expected_tw = render.measure_text_px(fb, "Hello Bloody", 20.0f32)
+	assert(approx(rlab.w, expected_tw + 8.0f32))
+
+	// Hit test inside clipped_btn's clipped-out region (x=220, y=70) must NOT hit clipped_btn (hits root instead)
+	assert(ui_layout.hit_test(rects, nodes, 220.0f32, 70.0f32) == .Some(root))
+	// Inside visible clip region (x=180, y=70) hits clipped_btn
+	assert(ui_layout.hit_test(rects, nodes, 180.0f32, 70.0f32) == .Some(clipped_btn))
+	// Inside overlay_high_z (x=120, y=70): z_index=5 beats clipped_btn (z_index=0)
+	assert(ui_layout.hit_test(rects, nodes, 120.0f32, 70.0f32) == .Some(overlay_high_z))
+
+	// Pointer interaction: press + drag slider at 75% width -> slider_value == 75.0
+	let .Some(rsl) = rects.get(slider_e) else { assert(false); return () }
+	let _ = ui_layout.step_ui_pointer(rects, nodes, mut states, ui_layout.PointerInput {
+		x: rsl.x + rsl.w * 0.75f32, y: rsl.y + 10.0f32, down: true, just_pressed: true, just_released: false,
+	}, 2u64)
+	let sl_val = ui_layout.update_ui_slider(ui_layout.UiSlider { entity: slider_e, min_val: 0.0f32, max_val: 100.0f32 }, mut states, 0.0f32, 2u64)
+	assert(approx(sl_val, 75.0f32))
+
+	// Pointer interaction: click checkbox toggles checked -> true
+	let .Some(rchk) = rects.get(checkbox_e) else { assert(false); return () }
+	let _ = ui_layout.step_ui_pointer(rects, nodes, mut states, ui_layout.PointerInput {
+		x: rchk.x + 5.0f32, y: rchk.y + 5.0f32, down: true, just_pressed: true, just_released: false,
+	}, 3u64)
+	let _ = ui_layout.step_ui_pointer(rects, nodes, mut states, ui_layout.PointerInput {
+		x: rchk.x + 5.0f32, y: rchk.y + 5.0f32, down: false, just_pressed: false, just_released: true,
+	}, 4u64)
+	assert(ui_layout.update_ui_checkbox(ui_layout.UiCheckbox { entity: checkbox_e }, mut states, false, 4u64))
+
+	// Pointer interaction: click button fires update_ui_button
+	let _ = ui_layout.step_ui_pointer(rects, nodes, mut states, ui_layout.PointerInput {
+		x: 120.0f32, y: 70.0f32, down: true, just_pressed: true, just_released: false,
+	}, 5u64)
+	let _ = ui_layout.step_ui_pointer(rects, nodes, mut states, ui_layout.PointerInput {
+		x: 120.0f32, y: 70.0f32, down: false, just_pressed: false, just_released: true,
+	}, 6u64)
+	assert(ui_layout.update_ui_button(ui_layout.UiButton { entity: overlay_high_z }, mut states, false, 6u64))
+
+	// Text input focus + insert + cursor movement + backspace + delete
+	let .Some(rti) = rects.get(text_input_e) else { assert(false); return () }
+	let _ = ui_layout.step_ui_pointer(rects, nodes, mut states, ui_layout.PointerInput {
+		x: rti.x + 10.0f32, y: rti.y + 10.0f32, down: true, just_pressed: true, just_released: false,
+	}, 7u64)
+	let ti = ui_layout.UiTextInput { entity: text_input_e, max_len: 16u64 }
+	assert(ui_layout.update_ui_text_input(ti, mut states, ui_layout.TEXT_EDIT_INSERT, "cd", 8u64))
+	assert(ui_layout.update_ui_text_input(ti, mut states, ui_layout.TEXT_EDIT_CURSOR_LEFT, "", 9u64))
+	assert(ui_layout.update_ui_text_input(ti, mut states, ui_layout.TEXT_EDIT_BACKSPACE, "", 10u64))
+	assert(ui_layout.update_ui_text_input(ti, mut states, ui_layout.TEXT_EDIT_DELETE, "", 11u64))
+	let .Some(ti_st) = states.get(text_input_e) else { assert(false); return () }
+	assert(ti_st.text == "ab" && ti_st.cursor == 2u64)
+
+	// DFS focus tree order: clipped_btn -> overlay_high_z -> slider_e -> checkbox_e -> text_input_e (skips disabled btn_late_in_tree!)
+	let f0 = ui_layout.next_focus_tree_order(nodes, states, rel, root, .None, 1i32)
+	assert(f0 == .Some(clipped_btn))
+	let f1 = ui_layout.next_focus_tree_order(nodes, states, rel, root, f0, 1i32)
+	assert(f1 == .Some(overlay_high_z))
+	let f_last = ui_layout.next_focus_tree_order(nodes, states, rel, root, .None, -1i32)
+	assert(f_last == .Some(text_input_e))
+
+	// Emit extended quads (shadows, gradients, 9-slice, text, z-sorted)
+	let rw = render.RenderWorld.new()
+	ui_layout.emit_ui_quads_ex(nodes, styles, texts, fb, rects, mut rw, 1280.0f32, 720.0f32)
+	assert(rw.quads_2d.len() >= 15u64)
+}

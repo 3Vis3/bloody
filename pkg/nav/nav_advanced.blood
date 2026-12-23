@@ -1,0 +1,549 @@
+namespace nav;
+
+// ---------------------------------------------------------------------------
+// 1. 3D Geometry NavMesh Builder (`NavMesh.from_triangles`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct RasterCellKey {
+	pub gx: i32
+	pub gz: i32
+}
+
+@derive(Copy)
+priv struct WalkSpan {
+	pub gx: i32
+	pub gz: i32
+	pub y: f32
+	pub merged: bool
+}
+
+priv fn barycentric_xz(
+	px: f32, pz: f32,
+	ax: f32, az: f32,
+	bx: f32, bz: f32,
+	cx: f32, cz: f32,
+) -> Option<(f32, f32, f32)> {
+	let v0x = bx - ax
+	let v0z = bz - az
+	let v1x = cx - ax
+	let v1z = cz - az
+	let v2x = px - ax
+	let v2z = pz - az
+	let denom = v0x * v1z - v1x * v0z
+	if std.f32.abs(denom) <= 1e-7f32 {
+		return .None
+	}
+	let inv = 1.0f32 / denom
+	let v = (v2x * v1z - v1x * v2z) * inv
+	let w = (v0x * v2z - v2x * v0z) * inv
+	let u = 1.0f32 - v - w
+	let eps = -0.001f32
+	if u >= eps && v >= eps && w >= eps {
+		.Some((u, v, w))
+	} else {
+		.None
+	}
+}
+
+priv fn find_unmerged_span(
+	spans: [WalkSpan],
+	cell_map: Map<RasterCellKey, Vec<u64>>,
+	gx: i32,
+	gz: i32,
+	target_y: f32,
+	coplanar_tol: f32,
+) -> Option<u64> {
+	let .Some(list) = cell_map.lookup(RasterCellKey { gx: gx, gz: gz }) else {
+		return .None
+	}
+	for k in 0..list.len() {
+		let sid = list[k]
+		if !spans[sid].merged && std.f32.abs(spans[sid].y - target_y) <= coplanar_tol {
+			return .Some(sid)
+		}
+	}
+	.None
+}
+
+/// Builds a multi-level convex `NavMesh` from 3D triangle soup (`verts`, `indices`).
+/// Filters out triangles steeper than `max_slope_deg`, rasterizes multi-story walkable cells
+/// at resolution `cell_size`, greedily merges coplanar adjacent cells into convex `NavPoly`s,
+/// and connects portals across edges whose elevation delta is within `max_step_height`.
+pub fn nav.NavMesh.from_triangles(
+	verts: [spatial.Vec3],
+	indices: [u32],
+	cell_size: f32,
+	max_slope_deg: f32,
+	max_step_height: f32,
+) -> nav.NavMesh {
+	let cs = if cell_size > 0.01f32 { cell_size } else { 1.0f32 }
+	let inv_cs = 1.0f32 / cs
+	let min_ny = std.f32.cos(std.f32.clamp(max_slope_deg, 0.0f32, 89.0f32) * (std.f32.PI / 180.0f32))
+	let step_h = std.f32.max(0.01f32, max_step_height)
+	let layer_merge_h = std.f32.max(0.05f32, step_h * 0.5f32)
+
+	let spans: Vec<WalkSpan> = []
+	let cell_map = Map.new<RasterCellKey, Vec<u64>>()
+
+	let vn = verts.len()
+	let tri_count = indices.len() / 3u64
+	for t in 0..tri_count {
+		let i0 = indices[t * 3u64].to_u64()
+		let i1 = indices[t * 3u64 + 1u64].to_u64()
+		let i2 = indices[t * 3u64 + 2u64].to_u64()
+		if i0 >= vn || i1 >= vn || i2 >= vn { continue }
+
+		let a = verts[i0]
+		let b = verts[i1]
+		let c = verts[i2]
+		let nrm = b.sub(a).cross(c.sub(a))
+		let nlen = nrm.len()
+		if nlen <= 1e-6f32 { continue }
+		let ny = nrm.y / nlen
+		if ny < min_ny {
+			continue
+		}
+
+		let min_x = std.f32.min(a.x, std.f32.min(b.x, c.x))
+		let max_x = std.f32.max(a.x, std.f32.max(b.x, c.x))
+		let min_z = std.f32.min(a.z, std.f32.min(b.z, c.z))
+		let max_z = std.f32.max(a.z, std.f32.max(b.z, c.z))
+
+		let gx0 = std.f32.floor(min_x * inv_cs).to_i32()
+		let gx1 = std.f32.floor(max_x * inv_cs).to_i32()
+		let gz0 = std.f32.floor(min_z * inv_cs).to_i32()
+		let gz1 = std.f32.floor(max_z * inv_cs).to_i32()
+
+		let gz = gz0
+		while gz <= gz1 {
+			let cz = (gz.to_f32() + 0.5f32) * cs
+			let gx = gx0
+			while gx <= gx1 {
+				let cx = (gx.to_f32() + 0.5f32) * cs
+				if barycentric_xz(cx, cz, a.x, a.z, b.x, b.z, c.x, c.z) is .Some((u, v, w)) {
+					let y_val = u * a.y + v * b.y + w * c.y
+					let key = RasterCellKey { gx: gx, gz: gz }
+					match cell_map.lookup(key) {
+						.Some(existing) => {
+							let merged_into = for k in 0..existing.len() {
+								let sid = existing[k]
+								if std.f32.abs(spans[sid].y - y_val) <= layer_merge_h {
+									if y_val > spans[sid].y {
+										spans[sid].y = y_val
+									}
+									break true
+								}
+							} else {
+								false
+							}
+							if !merged_into {
+								let sid = spans.len()
+								spans.push(WalkSpan { gx: gx, gz: gz, y: y_val, merged: false })
+								let next_list = existing.clone()
+								next_list.push(sid)
+								cell_map.insert(key, next_list)
+							}
+						}
+						.None => {
+							let sid = spans.len()
+							spans.push(WalkSpan { gx: gx, gz: gz, y: y_val, merged: false })
+							cell_map.insert(key, [sid])
+						}
+					}
+				}
+				gx += 1i32
+			}
+			gz += 1i32
+		}
+	}
+
+	// Greedily merge coplanar adjacent cells into maximal convex rectangles
+	let coplanar_tol = 0.05f32
+	let polys: Vec<nav.NavPoly> = []
+	let poly_x0: Vec<f32> = []
+	let poly_z0: Vec<f32> = []
+	let poly_x1: Vec<f32> = []
+	let poly_z1: Vec<f32> = []
+
+	for s_idx in 0..spans.len() {
+		if spans[s_idx].merged { continue }
+		let gx0 = spans[s_idx].gx
+		let gz0 = spans[s_idx].gz
+		let base_y = spans[s_idx].y
+
+		// Expand width along +X
+		let w_cells: i32 = 1i32
+		while find_unmerged_span(spans.view_of(), cell_map, gx0 + w_cells, gz0, base_y, coplanar_tol).is_some() {
+			w_cells += 1i32
+		}
+
+		// Expand height along +Z while entire row [gx0 .. gx0 + w_cells) matches coplanar elevation
+		let h_cells: i32 = 1i32
+		let can_grow = true
+		while can_grow {
+			let dx: i32 = 0i32
+			while dx < w_cells {
+				if find_unmerged_span(spans.view_of(), cell_map, gx0 + dx, gz0 + h_cells, base_y, coplanar_tol).is_none() {
+					can_grow = false
+					break
+				}
+				dx += 1i32
+			}
+			if can_grow {
+				h_cells += 1i32
+			}
+		}
+
+		// Mark all covered spans as merged and compute mean elevation
+		let sum_y = 0.0f32
+		let cnt_y = 0.0f32
+		let dz: i32 = 0i32
+		while dz < h_cells {
+			let dx: i32 = 0i32
+			while dx < w_cells {
+				if find_unmerged_span(spans.view_of(), cell_map, gx0 + dx, gz0 + dz, base_y, coplanar_tol) is .Some(sid) {
+					spans[sid].merged = true
+					sum_y = sum_y + spans[sid].y
+					cnt_y = cnt_y + 1.0f32
+				}
+				dx += 1i32
+			}
+			dz += 1i32
+		}
+
+		let elev = if cnt_y > 0.0f32 { sum_y / cnt_y } else { base_y }
+		let rx0 = gx0.to_f32() * cs
+		let rz0 = gz0.to_f32() * cs
+		let rx1 = (gx0 + w_cells).to_f32() * cs
+		let rz1 = (gz0 + h_cells).to_f32() * cs
+		let verts2: Vec<spatial.Vec2> = [
+			spatial.Vec2.new(rx0, rz0),
+			spatial.Vec2.new(rx1, rz0),
+			spatial.Vec2.new(rx1, rz1),
+			spatial.Vec2.new(rx0, rz1),
+		]
+		polys.push(nav.NavPoly {
+			verts: move verts2,
+			elevation: elev,
+			centroid: spatial.Vec2.new(0.5f32 * (rx0 + rx1), 0.5f32 * (rz0 + rz1)),
+			portals: [],
+			area_cost: 1.0f32,
+			flags: nav.NAV_FLAG_WALKABLE,
+		})
+		poly_x0.push(rx0)
+		poly_z0.push(rz0)
+		poly_x1.push(rx1)
+		poly_z1.push(rz1)
+	}
+
+	// Connect portals between adjacent merged polygons sharing an edge with |elev_a - elev_b| <= max_step_height
+	let np = polys.len()
+	let edge_eps = 0.01f32
+	for i in 0..np {
+		let j = i + 1u64
+		while j < np {
+			if std.f32.abs(polys[i].elevation - polys[j].elevation) <= step_h {
+				// Shared vertical edge (X aligned)
+				let x_touch_ij = std.f32.abs(poly_x1[i] - poly_x0[j]) <= edge_eps
+				let x_touch_ji = std.f32.abs(poly_x1[j] - poly_x0[i]) <= edge_eps
+				if x_touch_ij || x_touch_ji {
+					let ov_z0 = std.f32.max(poly_z0[i], poly_z0[j])
+					let ov_z1 = std.f32.min(poly_z1[i], poly_z1[j])
+					if ov_z1 - ov_z0 > edge_eps {
+						let ex = if x_touch_ij { poly_x1[i] } else { poly_x0[i] }
+						polys[i].portals.push(nav.Portal { neighbor: j, ax: ex, az: ov_z0, bx: ex, bz: ov_z1 })
+						polys[j].portals.push(nav.Portal { neighbor: i, ax: ex, az: ov_z1, bx: ex, bz: ov_z0 })
+					}
+				}
+				// Shared horizontal edge (Z aligned)
+				let z_touch_ij = std.f32.abs(poly_z1[i] - poly_z0[j]) <= edge_eps
+				let z_touch_ji = std.f32.abs(poly_z1[j] - poly_z0[i]) <= edge_eps
+				if z_touch_ij || z_touch_ji {
+					let ov_x0 = std.f32.max(poly_x0[i], poly_x0[j])
+					let ov_x1 = std.f32.min(poly_x1[i], poly_x1[j])
+					if ov_x1 - ov_x0 > edge_eps {
+						let ez = if z_touch_ij { poly_z1[i] } else { poly_z0[i] }
+						polys[i].portals.push(nav.Portal { neighbor: j, ax: ov_x0, az: ez, bx: ov_x1, bz: ez })
+						polys[j].portals.push(nav.Portal { neighbor: i, ax: ov_x1, az: ez, bx: ov_x0, bz: ez })
+					}
+				}
+			}
+			j += 1u64
+		}
+	}
+
+	nav.NavMesh { polys: move polys, links: [] }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dynamic Obstacles (Polygon Flag Carving + ORCA Static Obstacle Segments)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum nav.ObstacleShape {
+	Circle
+	Box
+}
+
+/// Dynamic circular or axis-aligned box obstacle carving navmesh polygons and ORCA barriers.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct nav.DynamicObstacle {
+	pub shape: nav.ObstacleShape = .Circle
+	pub x: f32 = 0.0f32
+	pub z: f32 = 0.0f32
+	pub radius: f32 = 1.0f32
+	pub half_x: f32 = 1.0f32
+	pub half_z: f32 = 1.0f32
+	pub active: bool = true
+}
+
+/// Static 2D obstacle boundary segment injected into ORCA avoidance.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct nav.ObstacleSegment {
+	pub ax: f32
+	pub az: f32
+	pub bx: f32
+	pub bz: f32
+}
+
+priv fn poly_overlaps_obstacle(poly: nav.NavPoly, obs: nav.DynamicObstacle) -> bool {
+	if !obs.active { return false }
+	let p_min_x = std.f32.INFINITY
+	let p_max_x = std.f32.NEG_INFINITY
+	let p_min_z = std.f32.INFINITY
+	let p_max_z = std.f32.NEG_INFINITY
+	for i in 0..poly.verts.len() {
+		let v = poly.verts[i]
+		if v.x < p_min_x { p_min_x = v.x }
+		if v.x > p_max_x { p_max_x = v.x }
+		if v.y < p_min_z { p_min_z = v.y }
+		if v.y > p_max_z { p_max_z = v.y }
+	}
+	match obs.shape {
+		.Circle => {
+			let cx = std.f32.clamp(obs.x, p_min_x, p_max_x)
+			let cz = std.f32.clamp(obs.z, p_min_z, p_max_z)
+			let dx = obs.x - cx
+			let dz = obs.z - cz
+			(dx * dx + dz * dz) < obs.radius * obs.radius
+		}
+		.Box => {
+			let ox0 = obs.x - obs.half_x
+			let ox1 = obs.x + obs.half_x
+			let oz0 = obs.z - obs.half_z
+			let oz1 = obs.z + obs.half_z
+			!(p_max_x <= ox0 || p_min_x >= ox1 || p_max_z <= oz0 || p_min_z >= oz1)
+		}
+	}
+}
+
+/// Updates `NAV_FLAG_BLOCKED` on all polygons overlapping active `obstacles` (clearing previously carved flags).
+pub fn nav.NavMesh.apply_dynamic_obstacles(mut mesh: nav.NavMesh, obstacles: [nav.DynamicObstacle]) {
+	let clear_mask = 0xFFFF_FFFFu32 ^ nav.NAV_FLAG_BLOCKED
+	for poly in mut mesh.polys {
+		let flags = poly.flags & clear_mask
+		let blocked = for oi in 0..obstacles.len() {
+			if poly_overlaps_obstacle(poly, obstacles[oi]) {
+				break true
+			}
+		} else {
+			false
+		}
+		poly.flags = if blocked { flags | nav.NAV_FLAG_BLOCKED } else { flags }
+	}
+}
+
+/// Converts active dynamic obstacles into closed boundary segments for static ORCA avoidance.
+pub fn nav.obstacles_to_segments(obstacles: [nav.DynamicObstacle]) -> Vec<nav.ObstacleSegment> {
+	let out: Vec<nav.ObstacleSegment> = []
+	for i in 0..obstacles.len() {
+		let obs = obstacles[i]
+		if !obs.active { continue }
+		match obs.shape {
+			.Box => {
+				let x0 = obs.x - obs.half_x
+				let x1 = obs.x + obs.half_x
+				let z0 = obs.z - obs.half_z
+				let z1 = obs.z + obs.half_z
+				out.push(nav.ObstacleSegment { ax: x0, az: z0, bx: x1, bz: z0 })
+				out.push(nav.ObstacleSegment { ax: x1, az: z0, bx: x1, bz: z1 })
+				out.push(nav.ObstacleSegment { ax: x1, az: z1, bx: x0, bz: z1 })
+				out.push(nav.ObstacleSegment { ax: x0, az: z1, bx: x0, bz: z0 })
+			}
+			.Circle => {
+				let segs = 8u32
+				let step = std.f32.TAU / segs.to_f32()
+				for s in 0u32..segs {
+					let a0 = s.to_f32() * step
+					let a1 = ((s + 1u32) % segs).to_f32() * step
+					out.push(nav.ObstacleSegment {
+						ax: obs.x + std.f32.cos(a0) * obs.radius,
+						az: obs.z + std.f32.sin(a0) * obs.radius,
+						bx: obs.x + std.f32.cos(a1) * obs.radius,
+						bz: obs.z + std.f32.sin(a1) * obs.radius,
+					})
+				}
+			}
+		}
+	}
+	out
+}
+
+// ---------------------------------------------------------------------------
+// 3. NavAgentCorridor & NavMesh-Constrained Crowd Simulation
+// ---------------------------------------------------------------------------
+
+/// Path corridor state tying a crowd `NavAgent` to a smoothed `NavMesh` waypoint sequence.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct nav.NavAgentCorridor {
+	pub waypoints: Vec<spatial.Vec2> = []
+	pub waypoint_idx: u64 = 0u64
+	pub arrival_radius: f32 = 0.5f32
+}
+
+pub fn nav.NavAgentCorridor.from_path(move path: Vec<spatial.Vec2>, arrival_radius: f32) -> nav.NavAgentCorridor {
+	nav.NavAgentCorridor {
+		waypoints: move path,
+		waypoint_idx: 0u64,
+		arrival_radius: if arrival_radius > 0.05f32 { arrival_radius } else { 0.5f32 },
+	}
+}
+
+priv fn closest_point_on_segment_2d(p: spatial.Vec2, a: spatial.Vec2, b: spatial.Vec2) -> spatial.Vec2 {
+	let abx = b.x - a.x
+	let aby = b.y - a.y
+	let l2 = abx * abx + aby * aby
+	if l2 <= 1e-8f32 {
+		return a
+	}
+	let t = std.f32.clamp(((p.x - a.x) * abx + (p.y - a.y) * aby) / l2, 0.0f32, 1.0f32)
+	spatial.Vec2.new(a.x + abx * t, a.y + aby * t)
+}
+
+/// Clamps `(x, z)` to stay within the nearest non-blocked polygon of `mesh`.
+pub fn nav.clamp_point_to_navmesh(mesh: nav.NavMesh, x: f32, z: f32) -> spatial.Vec2 {
+	let n = mesh.polys.len()
+	let p = spatial.Vec2.new(x, z)
+	if n == 0u64 {
+		return p
+	}
+	for i in 0..n {
+		if (mesh.polys[i].flags & nav.NAV_FLAG_BLOCKED) == 0u32 {
+			if point_in_convex_poly(p, mesh.polys[i].verts.view_of()) {
+				return p
+			}
+		}
+	}
+
+	let best = p
+	let best_d2 = std.f32.INFINITY
+	for i in 0..n {
+		if (mesh.polys[i].flags & nav.NAV_FLAG_BLOCKED) != 0u32 { continue }
+		let verts = mesh.polys[i].verts
+		let vn = verts.len()
+		if vn < 3u64 { continue }
+		for e in 0..vn {
+			let cp = closest_point_on_segment_2d(p, verts[e], verts[(e + 1u64) % vn])
+			let dx = cp.x - p.x
+			let dz = cp.y - p.y
+			let d2 = dx * dx + dz * dz
+			if d2 < best_d2 {
+				best_d2 = d2
+				best = cp
+			}
+		}
+	}
+	best
+}
+
+/// Steps crowd agents along their `NavAgentCorridor` paths using spatial-hashed ORCA + static
+/// obstacle segments, then clamps resulting positions back onto walkable `NavMesh` polygons.
+pub fn nav.step_crowd_on_navmesh(
+	mut agents: nav.NavAgent.Columns,
+	mut corridors: Vec<nav.NavAgentCorridor>,
+	mesh: nav.NavMesh,
+	obstacles: [nav.DynamicObstacle],
+	time_horizon: f32,
+	dt: f32,
+	tick: u64,
+) {
+	let n = agents.len()
+	if n == 0u64 {
+		return ()
+	}
+
+	// 1. Advance corridor waypoints and sync each agent's goal
+	for i in 0..n {
+		if i < corridors.len() {
+			let wps = corridors[i].waypoints
+			let wn = wps.len()
+			if wn > 0u64 {
+				let idx = corridors[i].waypoint_idx
+				if idx >= wn { idx = wn - 1u64 }
+				let arr_r = corridors[i].arrival_radius
+				while idx + 1u64 < wn {
+					let dx = wps[idx].x - agents.px[i]
+					let dz = wps[idx].y - agents.pz[i]
+					if dx * dx + dz * dz <= arr_r * arr_r {
+						idx += 1u64
+					} else {
+						break
+					}
+				}
+				corridors[i].waypoint_idx = idx
+				agents.goal_x[i] = wps[idx].x
+				agents.goal_z[i] = wps[idx].y
+			}
+		}
+	}
+
+	// 2. Compute preferred velocities toward active corridor waypoints
+	nav.update_preferred_velocities(mut agents, dt, tick)
+
+	// 3. Spatial-hashed ORCA avoidance incorporating active DynamicObstacle wall segments
+	let tau = if time_horizon > 0.05f32 { time_horizon } else { 1.5f32 }
+	let grid = build_crowd_spatial_grid(
+		agents.px.view_of(),
+		agents.pz.view_of(),
+		agents.radius.view_of(),
+		agents.max_speed.view_of(),
+		tau,
+	)
+	let obs_segs = nav.obstacles_to_segments(obstacles)
+	let out_vel: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n)
+	for _ in 0..n {
+		out_vel.push(spatial.Vec2.new(0.0f32, 0.0f32))
+	}
+
+	compute_avoidance_chunk_grid(
+		mut out_vel.items.slice_mut(0u64, n),
+		agents.px.view_of(),
+		agents.pz.view_of(),
+		agents.vx.view_of(),
+		agents.vz.view_of(),
+		agents.pref_vx.view_of(),
+		agents.pref_vz.view_of(),
+		agents.radius.view_of(),
+		agents.max_speed.view_of(),
+		grid,
+		obs_segs.view_of(),
+		0u64,
+		time_horizon,
+		dt,
+	)
+
+	// 4. Integrate and clamp each agent cleanly onto the NavMesh boundary
+	for i in 0..n {
+		let nvx = out_vel[i].x
+		let nvz = out_vel[i].y
+		let nx = agents.px[i] + nvx * dt
+		let nz = agents.pz[i] + nvz * dt
+		let clamped = nav.clamp_point_to_navmesh(mesh, nx, nz)
+		agents.vx[i] = nvx
+		agents.vz[i] = nvz
+		agents.px[i] = clamped.x
+		agents.pz[i] = clamped.y
+	}
+	agents.mark_changed(tick)
+}

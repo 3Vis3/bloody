@@ -967,3 +967,323 @@ pub fn physics3d.BvhTree3D.sphere_cast(
 	}
 	best_hit
 }
+
+/// Recomputes all leaf and internal node AABBs bottom-up in O(N) without rebuilding tree topology.
+pub fn physics3d.BvhTree3D.refit(mut tree: physics3d.BvhTree3D) {
+	if tree.empty || tree.nodes.is_empty() {
+		return ()
+	}
+	let i = tree.nodes.len()
+	while i > 0u64 {
+		i -= 1u64
+		let node = tree.nodes[i]
+		if node.is_leaf {
+			let base = node.left.to_u64()
+			let cnt = node.right.to_u64()
+			let b = aabb_empty()
+			for k in 0..cnt {
+				b = aabb_union(b, tree.entries[base + k].bounds)
+			}
+			tree.nodes[i].bounds = b
+		} else {
+			let lb = tree.nodes[node.left.to_u64()].bounds
+			let rb = tree.nodes[node.right.to_u64()].bounds
+			tree.nodes[i].bounds = aabb_union(lb, rb)
+		}
+	}
+}
+
+/// Updates stored leaf entry AABBs from `bodies` and incrementally refits all internal BVH bounds bottom-up.
+pub fn physics3d.BvhTree3D.refit_from_bodies(mut tree: physics3d.BvhTree3D, bodies: physics3d.Body3D.Columns) {
+	if tree.empty {
+		return ()
+	}
+	for i in 0..tree.entries.len() {
+		let ent = tree.entries[i].entity
+		if bodies.row_of(ent) is .Some(row) {
+			tree.entries[i].bounds = physics3d.body_row_aabb(bodies, row)
+		}
+	}
+	tree.refit()
+}
+
+priv fn ray_sphere_exact(
+	origin: spatial.WorldPos,
+	dx: f64,
+	dy: f64,
+	dz: f64,
+	cx: f64,
+	cy: f64,
+	cz: f64,
+	r: f64,
+	max_dist: f64,
+) -> Option<physics3d.SlabHit3D> {
+	let .Some(t) = ray_sphere_t(origin.x, origin.y, origin.z, dx, dy, dz, cx, cy, cz, r, max_dist) else {
+		return .None
+	}
+	let hx = origin.x + dx * t
+	let hy = origin.y + dy * t
+	let hz = origin.z + dz * t
+	let nx = hx - cx
+	let ny = hy - cy
+	let nz = hz - cz
+	let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+	let norm = if len > 1e-12 {
+		spatial.Vec3.new((nx / len).to_f32(), (ny / len).to_f32(), (nz / len).to_f32())
+	} else {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	.Some(physics3d.SlabHit3D {
+		t: t,
+		hit_pos: spatial.WorldPos.new(hx, hy, hz),
+		normal: norm,
+	})
+}
+
+/// Exact shape-aware raycast (Sphere, Box, Capsule narrowphase) with `layer_mask` and `include_triggers` filtering.
+pub fn physics3d.BvhTree3D.raycast_exact(
+	tree: physics3d.BvhTree3D,
+	bodies: physics3d.Body3D.Columns,
+	origin: spatial.WorldPos,
+	dir: spatial.Vec3,
+	max_dist: f64,
+	layer_mask: u32,
+	include_triggers: bool,
+) -> Option<physics3d.RayHit3D> {
+	if tree.empty || max_dist < 0.0 {
+		return .None
+	}
+	let raw_x = dir.x.to_f64()
+	let raw_y = dir.y.to_f64()
+	let raw_z = dir.z.to_f64()
+	let len = std.f64.sqrt(raw_x * raw_x + raw_y * raw_y + raw_z * raw_z)
+	if len <= 1e-12 {
+		return .None
+	}
+	let dx = raw_x / len
+	let dy = raw_y / len
+	let dz = raw_z / len
+
+	let best_t = max_dist
+	let best_hit: Option<physics3d.RayHit3D> = .None
+	let stack: Vec<u64> = [tree.root]
+
+	while !stack.is_empty() {
+		let idx = stack.pop() catch { NotFound {} => 0u64 }
+		let node = tree.nodes[idx]
+		if ray_aabb_tmin(origin, dx, dy, dz, node.bounds, best_t) is .Some(_) {
+			if node.is_leaf {
+				let base = node.left.to_u64()
+				let cnt = node.right.to_u64()
+				for k in 0..cnt {
+					let entry = tree.entries[base + k]
+					if bodies.row_of(entry.entity) is .Some(row) {
+						if (!include_triggers && bodies.is_trigger[row]) || ((bodies.layer_bits[row] & layer_mask) == 0u32) {
+							continue
+						}
+						let sh = bodies.shape[row]
+						let hit_opt: Option<physics3d.SlabHit3D> = if sh == physics3d.SHAPE_SPHERE {
+							ray_sphere_exact(origin, dx, dy, dz, bodies.px[row], bodies.py[row], bodies.pz[row], bodies.radius[row].to_f64(), best_t)
+						} else if sh == physics3d.SHAPE_CAPSULE {
+							ray_vertical_capsule(
+								origin, dx, dy, dz,
+								bodies.px[row], bodies.py[row], bodies.pz[row],
+								bodies.radius[row].to_f64(), bodies.half_y[row].to_f64(), best_t,
+							)
+						} else {
+							physics3d.ray_aabb_intersect(origin, dx, dy, dz, entry.bounds, best_t)
+						}
+						if hit_opt is .Some(h) {
+							let take = match best_hit {
+								.None => true,
+								.Some(prev) => (h.t < prev.dist) || (h.t == prev.dist && entry.entity.index < prev.entity.index),
+							}
+							if take {
+								best_t = h.t
+								best_hit = .Some(physics3d.RayHit3D {
+									entity: entry.entity,
+									dist: h.t,
+									hit_pos: h.hit_pos,
+									normal: h.normal,
+								})
+							}
+						}
+					}
+				}
+			} else {
+				let li = node.left.to_u64()
+				let ri = node.right.to_u64()
+				let lt = ray_aabb_tmin(origin, dx, dy, dz, tree.nodes[li].bounds, best_t)
+				let rt = ray_aabb_tmin(origin, dx, dy, dz, tree.nodes[ri].bounds, best_t)
+				match (lt, rt) {
+					(.Some(tl), .Some(tr)) => {
+						if tl <= tr {
+							stack.push(ri)
+							stack.push(li)
+						} else {
+							stack.push(li)
+							stack.push(ri)
+						}
+					}
+					(.Some(_), .None) => stack.push(li),
+					(.None, .Some(_)) => stack.push(ri),
+					(.None, .None) => {}
+				}
+			}
+		}
+	}
+	best_hit
+}
+
+/// Swept vertical capsule cast against exact Sphere, Box, and Capsule shapes with layer/trigger filtering.
+pub fn physics3d.BvhTree3D.capsule_cast(
+	tree: physics3d.BvhTree3D,
+	bodies: physics3d.Body3D.Columns,
+	origin: spatial.WorldPos,
+	dir: spatial.Vec3,
+	radius: f64,
+	half_height: f64,
+	max_dist: f64,
+	layer_mask: u32,
+	include_triggers: bool,
+) -> Option<physics3d.RayHit3D> {
+	if tree.empty || max_dist < 0.0 {
+		return .None
+	}
+	let raw_x = dir.x.to_f64()
+	let raw_y = dir.y.to_f64()
+	let raw_z = dir.z.to_f64()
+	let len = std.f64.sqrt(raw_x * raw_x + raw_y * raw_y + raw_z * raw_z)
+	if len <= 1e-12 {
+		return .None
+	}
+	let dx = raw_x / len
+	let dy = raw_y / len
+	let dz = raw_z / len
+	let r = std.f64.max(radius, 0.0)
+	let hh = std.f64.max(half_height, 0.0)
+	let expand_r = r + hh
+
+	let best_t = max_dist
+	let best_hit: Option<physics3d.RayHit3D> = .None
+	let stack: Vec<u64> = [tree.root]
+
+	while !stack.is_empty() {
+		let idx = stack.pop() catch { NotFound {} => 0u64 }
+		let node = tree.nodes[idx]
+		if ray_aabb_tmin(origin, dx, dy, dz, aabb_expand(node.bounds, expand_r), best_t) is .Some(_) {
+			if node.is_leaf {
+				let base = node.left.to_u64()
+				let cnt = node.right.to_u64()
+				for k in 0..cnt {
+					let entry = tree.entries[base + k]
+					if bodies.row_of(entry.entity) is .Some(row) {
+						if (!include_triggers && bodies.is_trigger[row]) || ((bodies.layer_bits[row] & layer_mask) == 0u32) {
+							continue
+						}
+						let sh = bodies.shape[row]
+						let hit_opt: Option<physics3d.SlabHit3D> = if sh == physics3d.SHAPE_SPHERE {
+							ray_vertical_capsule(
+								origin, dx, dy, dz,
+								bodies.px[row], bodies.py[row], bodies.pz[row],
+								r + bodies.radius[row].to_f64(), hh, best_t,
+							)
+						} else if sh == physics3d.SHAPE_CAPSULE {
+							ray_vertical_capsule(
+								origin, dx, dy, dz,
+								bodies.px[row], bodies.py[row], bodies.pz[row],
+								r + bodies.radius[row].to_f64(), hh + bodies.half_y[row].to_f64(), best_t,
+							)
+						} else {
+							let ext_box = spatial.Aabb3D.from_center(
+								spatial.WorldPos.new(bodies.px[row], bodies.py[row], bodies.pz[row]),
+								bodies.half_x[row].to_f64(),
+								bodies.half_y[row].to_f64() + hh,
+								bodies.half_z[row].to_f64(),
+							)
+							physics3d.sweep_sphere_aabb(origin, dx, dy, dz, r, ext_box, best_t)
+						}
+						if hit_opt is .Some(h) {
+							let take = match best_hit {
+								.None => true,
+								.Some(prev) => (h.t < prev.dist) || (h.t == prev.dist && entry.entity.index < prev.entity.index),
+							}
+							if take {
+								best_t = h.t
+								best_hit = .Some(physics3d.RayHit3D {
+									entity: entry.entity,
+									dist: h.t,
+									hit_pos: h.hit_pos,
+									normal: h.normal,
+								})
+							}
+						}
+					}
+				}
+			} else {
+				let li = node.left.to_u64()
+				let ri = node.right.to_u64()
+				let lt = ray_aabb_tmin(origin, dx, dy, dz, aabb_expand(tree.nodes[li].bounds, expand_r), best_t)
+				let rt = ray_aabb_tmin(origin, dx, dy, dz, aabb_expand(tree.nodes[ri].bounds, expand_r), best_t)
+				match (lt, rt) {
+					(.Some(tl), .Some(tr)) => {
+						if tl <= tr {
+							stack.push(ri)
+							stack.push(li)
+						} else {
+							stack.push(li)
+							stack.push(ri)
+						}
+					}
+					(.Some(_), .None) => stack.push(li),
+					(.None, .Some(_)) => stack.push(ri),
+					(.None, .None) => {}
+				}
+			}
+		}
+	}
+	best_hit
+}
+
+/// Exact sphere overlap query against `bodies` accelerated by `BvhTree3D`, respecting `layer_mask` and `include_triggers`.
+pub fn physics3d.BvhTree3D.overlap_sphere(
+	tree: physics3d.BvhTree3D,
+	bodies: physics3d.Body3D.Columns,
+	center: spatial.WorldPos,
+	radius: f64,
+	layer_mask: u32,
+	include_triggers: bool,
+) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	if tree.empty || radius < 0.0 {
+		return out
+	}
+	let q = spatial.Aabb3D.from_center(center, radius, radius, radius)
+	let cands = tree.query_aabb(q)
+	for i in 0..cands.len() {
+		let ent = cands[i]
+		if bodies.row_of(ent) is .Some(row) {
+			if (!include_triggers && bodies.is_trigger[row]) || ((bodies.layer_bits[row] & layer_mask) == 0u32) {
+				continue
+			}
+			let sh = bodies.shape[row]
+			let hit = if sh == physics3d.SHAPE_SPHERE {
+				sphere_vs_sphere(center.x, center.y, center.z, radius, bodies.px[row], bodies.py[row], bodies.pz[row], bodies.radius[row].to_f64()).is_some()
+			} else if sh == physics3d.SHAPE_CAPSULE {
+				let hh = bodies.half_y[row].to_f64()
+				let sy = std.f64.clamp(center.y, bodies.py[row] - hh, bodies.py[row] + hh)
+				sphere_vs_sphere(center.x, center.y, center.z, radius, bodies.px[row], sy, bodies.pz[row], bodies.radius[row].to_f64()).is_some()
+			} else {
+				sphere_vs_box(
+					center.x, center.y, center.z, radius,
+					bodies.px[row], bodies.py[row], bodies.pz[row],
+					bodies.half_x[row].to_f64(), bodies.half_y[row].to_f64(), bodies.half_z[row].to_f64(),
+				).is_some()
+			}
+			if hit {
+				out.push(ent)
+			}
+		}
+	}
+	out
+}

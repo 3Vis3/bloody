@@ -171,3 +171,135 @@ test "raycast_2d finds nearest AABB and Circle hit respecting layer masks and tr
 	}
 	assert(h5.entity == cap && approx_eq(h5.dist, 4.5f32, 0.001f32) && approx_eq(h5.nx, 1.0f32, 0.001f32))
 }
+
+test "RigidBody2D rotational impulse, OBB/Capsule, joints, sleeping, and ContactLifecycle2D" {
+	let es = ecs.Entities.new()
+	let bodies = physics2d.RigidBody2D.Columns.new()
+	let floor_e = es.spawn()
+	let obb_e = es.spawn()
+	let bob_e = es.spawn()
+	let anchor_e = es.spawn()
+
+	// Static floor at y = 0 (top at y = 0.5)
+	bodies.insert(floor_e, physics2d.RigidBody2D {
+		x: 0.0f32, y: 0.0f32, half_w: 20.0f32, half_h: 0.5f32,
+		inv_mass: 0.0f32, inv_inertia: 0.0f32, shape_kind: physics2d.SHAPE2D_AABB,
+	}, 0u64)
+
+	// Tilted OBB dropping onto floor -> off-center corner contact produces angular velocity!
+	bodies.insert(obb_e, physics2d.RigidBody2D {
+		x: 0.0f32, y: 1.5f32, vy: -2.0f32, angle: 0.35f32,
+		half_w: 1.0f32, half_h: 0.5f32,
+		inv_mass: 1.0f32, inv_inertia: physics2d.RigidBody2D.box_inv_inertia(1.0f32, 1.0f32, 0.5f32),
+		restitution: 0.1f32, friction: 0.6f32, linear_damping: 0.1f32, angular_damping: 0.1f32,
+		shape_kind: physics2d.SHAPE2D_OBB,
+	}, 0u64)
+
+	// Static anchor + dynamic pendulum bob connected by a Distance Joint of length 2.0
+	bodies.insert(anchor_e, physics2d.RigidBody2D {
+		x: 10.0f32, y: 5.0f32, radius: 0.2f32,
+		inv_mass: 0.0f32, inv_inertia: 0.0f32, shape_kind: physics2d.SHAPE2D_CIRCLE,
+		layer_bits: 2u32, mask_bits: 2u32,
+	}, 0u64)
+	bodies.insert(bob_e, physics2d.RigidBody2D {
+		x: 12.0f32, y: 5.0f32, radius: 0.3f32,
+		inv_mass: 1.0f32, inv_inertia: physics2d.RigidBody2D.circle_inv_inertia(1.0f32, 0.3f32),
+		shape_kind: physics2d.SHAPE2D_CIRCLE, layer_bits: 2u32, mask_bits: 2u32,
+	}, 0u64)
+
+	let joints: Vec<physics2d.Joint2D> = [
+		physics2d.Joint2D { kind: physics2d.JOINT2D_DISTANCE, a: anchor_e, b: bob_e, rest_length: 2.0f32 },
+	]
+	let lc = physics2d.ContactLifecycle2D.new()
+	let saw_enter = false
+	let saw_stay = false
+	let saw_spin = false
+	let min_bob_y = bodies.y[3]
+	let dt = 1.0f32 / 60.0f32
+
+	for t in 1..=90u64 {
+		physics2d.integrate_rigid_2d(mut bodies, 0.0f32, -9.81f32, dt, t)
+		let contacts = physics2d.solve_rigid_2d_iterative(mut bodies, joints.view_of(), 8u32, dt, t)
+		let lce = lc.step(contacts.view_of())
+		for k in 0..lce.len() {
+			if lce[k].phase == .Enter { saw_enter = true }
+			if lce[k].phase == .Stay { saw_stay = true }
+		}
+		if std.f32.abs(bodies.ang_vel[1]) > 0.05f32 {
+			saw_spin = true
+		}
+		if bodies.y[3] < min_bob_y {
+			min_bob_y = bodies.y[3]
+		}
+	}
+	assert(saw_enter && saw_stay && saw_spin)
+
+	// Pendulum bob stayed constrained near radius 2.0 from anchor (10, 5) while swinging down past y=3.5
+	let bdx = bodies.x[3] - bodies.x[2]
+	let bdy = bodies.y[3] - bodies.y[2]
+	let bdist = std.f32.sqrt(bdx * bdx + bdy * bdy)
+	assert(bdist > 1.7f32 && bdist < 2.3f32)
+	assert(min_bob_y < 3.5f32)
+
+	// Lift OBB away from floor -> ContactLifecycle2D emits Exit!
+	bodies.y[1] = 10.0f32
+	let c_none = physics2d.solve_rigid_2d_iterative(mut bodies, joints.view_of(), 4u32, dt, 91u64)
+	let lce_exit = lc.step(c_none.view_of())
+	let saw_exit = false
+	for k in 0..lce_exit.len() {
+		if lce_exit[k].phase == .Exit { saw_exit = true }
+	}
+	assert(saw_exit)
+
+	// Test sleeping: calm resting box on floor falls asleep after >0.5s
+	let sleep_bodies = physics2d.RigidBody2D.Columns.new()
+	let sf = es.spawn()
+	let sb = es.spawn()
+	sleep_bodies.insert(sf, physics2d.RigidBody2D { x: 0.0f32, y: 0.0f32, half_w: 10.0f32, half_h: 0.5f32, inv_mass: 0.0f32, inv_inertia: 0.0f32 }, 0u64)
+	sleep_bodies.insert(sb, physics2d.RigidBody2D { x: 0.0f32, y: 1.0f32, half_w: 0.5f32, half_h: 0.5f32, inv_mass: 1.0f32, inv_inertia: 1.0f32 }, 0u64)
+	let no_joints: Vec<physics2d.Joint2D> = []
+	for t in 1..=60u64 {
+		physics2d.integrate_rigid_2d(mut sleep_bodies, 0.0f32, -9.81f32, dt, t)
+		let _ = physics2d.solve_rigid_2d_iterative(mut sleep_bodies, no_joints.view_of(), 6u32, dt, t)
+	}
+	assert(sleep_bodies.sleeping[1])
+}
+
+test "resolve_body_vs_collider_2d, step_ccd_2d anti-tunneling, overlap_circle_2d, and shapecast_circle_2d" {
+	let es = ecs.Entities.new()
+	let cols = physics2d.Collider2D.Columns.new()
+	let thin_wall = es.spawn()
+	let circ_e = es.spawn()
+	// Thin solid wall at x = 5.0 (half_w = 0.1 -> spans x in [4.9, 5.1])
+	cols.insert(thin_wall, physics2d.Collider2D { x: 5.0f32, y: 0.0f32, half_w: 0.1f32, half_h: 5.0f32, shape: physics2d.SHAPE2D_AABB, layer_bits: 1u32, mask_bits: 1u32 }, 1u64)
+	// Circle at (0, 3) radius 1.0
+	cols.insert(circ_e, physics2d.Collider2D { x: 0.0f32, y: 3.0f32, radius: 1.0f32, shape: physics2d.SHAPE2D_CIRCLE, layer_bits: 1u32, mask_bits: 1u32 }, 1u64)
+
+	// High-speed bullet moving +200 u/s for dt=0.1s (20 units in one tick!) MUST NOT tunnel past x=5.0!
+	let bodies = physics2d.Body2D.Columns.new()
+	let bullet = es.spawn()
+	bodies.insert(bullet, physics2d.Body2D { x: 0.0f32, y: 0.0f32, vx: 200.0f32, vy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, inv_mass: 1.0f32, restitution: 0.5f32 }, 1u64)
+	let ccd_hits = physics2d.step_ccd_2d(mut bodies, cols, 0.1f32, 2u64)
+	assert(!ccd_hits.is_empty())
+	assert(bodies.x[0] < 4.9f32)
+	assert(bodies.vx[0] < 0.0f32)
+
+	// Bridge resolve_body_vs_collider_2d separates overlapping Body2D from Collider2D
+	let b2 = physics2d.Body2D.Columns.new()
+	let box_e = es.spawn()
+	b2.insert(box_e, physics2d.Body2D { x: 4.8f32, y: 0.0f32, vx: 5.0f32, vy: 0.0f32, half_w: 0.5f32, half_h: 0.5f32, inv_mass: 1.0f32, restitution: 0.5f32 }, 1u64)
+	let bhits = physics2d.resolve_body_vs_collider_2d(mut b2, cols, 3u64)
+	assert(bhits.len() == 1u64)
+	assert(b2.x[0] <= 4.41f32 && b2.vx[0] < 0.0f32)
+
+	// overlap_circle_2d at (0.5, 3.0, r=0.6) hits circ_e
+	let ov = physics2d.overlap_circle_2d(0.5f32, 3.0f32, 0.6f32, 1u32, false, cols)
+	assert(ov.len() == 1u64 && ov[0] == circ_e)
+
+	// shapecast_circle_2d from (0, 0) along +X with radius 0.4 hits thin_wall at dist ~4.5
+	let .Some(sc) = physics2d.shapecast_circle_2d(0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.4f32, 20.0f32, 1u32, false, cols) else {
+		assert(false)
+		return ()
+	}
+	assert(sc.entity == thin_wall && approx_eq(sc.dist, 4.5f32, 0.05f32))
+}

@@ -1,0 +1,994 @@
+namespace physics2d;
+
+// Additional 2D shape constant (extending SHAPE2D_AABB=0, SHAPE2D_CIRCLE=1, SHAPE2D_CAPSULE=2)
+pub const physics2d.SHAPE2D_OBB: u32 = 3u32
+
+// 2D joint constraint kinds
+pub const physics2d.JOINT2D_DISTANCE: u32 = 0u32
+pub const physics2d.JOINT2D_REVOLUTE: u32 = 1u32
+pub const physics2d.JOINT2D_SPRING: u32 = 2u32
+
+/// Contact lifecycle phase across simulation ticks.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum physics2d.ContactPhase2D {
+	Enter
+	Stay
+	Exit
+}
+
+/// Rotational 2D rigid body stored in Structure-of-Arrays columns via `@derive(ecs.Columns)`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct physics2d.RigidBody2D {
+	pub x: f32 = 0.0f32
+	pub y: f32 = 0.0f32
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub angle: f32 = 0.0f32
+	pub ang_vel: f32 = 0.0f32
+	pub half_w: f32 = 0.5f32
+	pub half_h: f32 = 0.5f32
+	pub radius: f32 = 0.5f32
+	pub inv_mass: f32 = 1.0f32
+	pub inv_inertia: f32 = 1.0f32
+	pub restitution: f32 = 0.2f32
+	pub friction: f32 = 0.5f32
+	pub linear_damping: f32 = 0.0f32
+	pub angular_damping: f32 = 0.0f32
+	pub sleeping: bool = false
+	pub sleep_timer: f32 = 0.0f32
+	pub shape_kind: u32 = 0u32
+	pub layer_bits: u32 = 1u32
+	pub mask_bits: u32 = 0xFFFF_FFFFu32
+	pub is_trigger: bool = false
+}
+
+pub fn physics2d.RigidBody2D.box_inv_inertia(mass: f32, half_w: f32, half_h: f32) -> f32 {
+	if mass <= 0.0f32 { return 0.0f32 }
+	let w = half_w * 2.0f32
+	let h = half_h * 2.0f32
+	let inertia = mass * (w * w + h * h) / 12.0f32
+	if inertia > 1e-6f32 { 1.0f32 / inertia } else { 0.0f32 }
+}
+
+pub fn physics2d.RigidBody2D.circle_inv_inertia(mass: f32, radius: f32) -> f32 {
+	if mass <= 0.0f32 { return 0.0f32 }
+	let inertia = 0.5f32 * mass * radius * radius
+	if inertia > 1e-6f32 { 1.0f32 / inertia } else { 0.0f32 }
+}
+
+/// 2D joint constraint (distance, revolute pin, or damped spring) connecting two rigid bodies.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics2d.Joint2D {
+	pub kind: u32 = 0u32
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub local_ax: f32 = 0.0f32
+	pub local_ay: f32 = 0.0f32
+	pub local_bx: f32 = 0.0f32
+	pub local_by: f32 = 0.0f32
+	pub rest_length: f32 = 0.0f32
+	pub stiffness: f32 = 100.0f32
+	pub damping: f32 = 5.0f32
+}
+
+/// Contact event emitted by the rotational rigid-body solver.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct physics2d.ContactEvent2D {
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub nx: f32
+	pub ny: f32
+	pub penetration: f32
+	pub contact_x: f32
+	pub contact_y: f32
+	pub is_trigger: bool
+}
+
+/// Lifecycle contact event (Enter / Stay / Exit) tracked across ticks.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct physics2d.LifecycleEvent2D {
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub phase: physics2d.ContactPhase2D
+	pub is_trigger: bool
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct PairKey2D {
+	pub lo: u64
+	pub hi: u64
+}
+
+priv fn make_pair_key_2d(a: ecs.Entity, b: ecs.Entity) -> PairKey2D {
+	let ka = (a.gen.to_u64() << 32u64) | a.index.to_u64()
+	let kb = (b.gen.to_u64() << 32u64) | b.index.to_u64()
+	if ka <= kb {
+		PairKey2D { lo: ka, hi: kb }
+	} else {
+		PairKey2D { lo: kb, hi: ka }
+	}
+}
+
+@derive(Copy)
+priv struct ActivePairInfo2D {
+	pub a: ecs.Entity
+	pub b: ecs.Entity
+	pub is_trigger: bool
+}
+
+/// Persistent Enter/Stay/Exit contact and trigger lifecycle tracker for 2D physics.
+pub struct physics2d.ContactLifecycle2D {
+	pub active: Map<PairKey2D, ActivePairInfo2D> = Map.new<PairKey2D, ActivePairInfo2D>()
+	pub active_keys: Vec<PairKey2D> = []
+}
+
+pub fn physics2d.ContactLifecycle2D.new() -> physics2d.ContactLifecycle2D {
+	physics2d.ContactLifecycle2D {}
+}
+
+pub fn physics2d.ContactLifecycle2D.step(
+	mut lc: physics2d.ContactLifecycle2D,
+	contacts: [physics2d.ContactEvent2D],
+) -> Vec<physics2d.LifecycleEvent2D> {
+	let out: Vec<physics2d.LifecycleEvent2D> = []
+	let next_active = Map.new<PairKey2D, ActivePairInfo2D>()
+	let next_keys: Vec<PairKey2D> = []
+
+	for i in 0..contacts.len() {
+		let c = contacts[i]
+		let key = make_pair_key_2d(c.a, c.b)
+		if next_active.lookup(key).is_none() {
+			let info = ActivePairInfo2D { a: c.a, b: c.b, is_trigger: c.is_trigger }
+			next_active.insert(key, info)
+			next_keys.push(key)
+			let phase = if lc.active.lookup(key).is_some() {
+				physics2d.ContactPhase2D.Stay
+			} else {
+				physics2d.ContactPhase2D.Enter
+			}
+			out.push(physics2d.LifecycleEvent2D { a: c.a, b: c.b, phase: phase, is_trigger: c.is_trigger })
+		}
+	}
+
+	for i in 0..lc.active_keys.len() {
+		let key = lc.active_keys[i]
+		if next_active.lookup(key).is_none() {
+			if lc.active.lookup(key) is .Some(prev) {
+				out.push(physics2d.LifecycleEvent2D {
+					a: prev.a,
+					b: prev.b,
+					phase: physics2d.ContactPhase2D.Exit,
+					is_trigger: prev.is_trigger,
+				})
+			}
+		}
+	}
+
+	lc.active = next_active
+	lc.active_keys = next_keys
+	out
+}
+
+pub fn physics2d.ContactLifecycle2D.step_basic(
+	mut lc: physics2d.ContactLifecycle2D,
+	contacts: [physics2d.ContactEvent],
+) -> Vec<physics2d.LifecycleEvent2D> {
+	let converted = Vec.with_capacity<physics2d.ContactEvent2D>(contacts.len())
+	for i in 0..contacts.len() {
+		let c = contacts[i]
+		converted.push(physics2d.ContactEvent2D {
+			a: c.a,
+			b: c.b,
+			nx: c.nx,
+			ny: c.ny,
+			penetration: c.penetration,
+			contact_x: 0.0f32,
+			contact_y: 0.0f32,
+			is_trigger: false,
+		})
+	}
+	lc.step(converted.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// RigidBody2D Integration, Narrowphase (AABB/Circle/OBB/Capsule), and Iterative Solver
+// ---------------------------------------------------------------------------
+
+priv fn layers_match_2d(la: u32, ma: u32, lb: u32, mb: u32) -> bool {
+	((la & mb) != 0u32) && ((lb & ma) != 0u32)
+}
+
+/// Integrates gravity, damping, linear position, and angular orientation for awake dynamic `RigidBody2D` rows.
+pub fn physics2d.integrate_rigid_2d(
+	mut bodies: physics2d.RigidBody2D.Columns,
+	gx: f32,
+	gy: f32,
+	dt: f32,
+	tick: u64,
+) {
+	let n = bodies.len()
+	if n == 0u64 {
+		return ()
+	}
+	let mutated = false
+	for i in 0..n {
+		if bodies.inv_mass[i] > 0.0f32 && !bodies.sleeping[i] {
+			let ldamp = 1.0f32 / (1.0f32 + std.f32.max(0.0f32, bodies.linear_damping[i]) * dt)
+			let adamp = 1.0f32 / (1.0f32 + std.f32.max(0.0f32, bodies.angular_damping[i]) * dt)
+			bodies.vx[i] = (bodies.vx[i] + gx * dt) * ldamp
+			bodies.vy[i] = (bodies.vy[i] + gy * dt) * ldamp
+			bodies.ang_vel[i] = bodies.ang_vel[i] * adamp
+			bodies.x[i] = bodies.x[i] + bodies.vx[i] * dt
+			bodies.y[i] = bodies.y[i] + bodies.vy[i] * dt
+			bodies.angle[i] = bodies.angle[i] + bodies.ang_vel[i] * dt
+			mutated = true
+		}
+	}
+	if mutated {
+		bodies.mark_changed(tick)
+	}
+}
+
+@derive(Copy)
+priv struct Manifold2D {
+	pub row_a: u64
+	pub row_b: u64
+	pub nx: f32
+	pub ny: f32
+	pub pen: f32
+	pub cx: f32
+	pub cy: f32
+	pub acc_jn: f32
+	pub acc_jt: f32
+	pub is_trigger: bool
+}
+
+priv fn obb_corners(x: f32, y: f32, hw: f32, hh: f32, angle: f32) -> ([f32; 4], [f32; 4]) {
+	let c = std.f32.cos(angle)
+	let s = std.f32.sin(angle)
+	let ax = c * hw
+	let ay = s * hw
+	let bx = -s * hh
+	let by = c * hh
+	(
+		[x - ax - bx, x + ax - bx, x + ax + bx, x - ax + bx],
+		[y - ay - by, y + ay - by, y + ay + by, y - ay + by],
+	)
+}
+
+priv fn sat_obb_vs_obb(
+	ax: f32, ay: f32, ahw: f32, ahh: f32, aang: f32,
+	bx: f32, by: f32, bhw: f32, bhh: f32, bang: f32,
+) -> Option<(f32, f32, f32, f32, f32)> {
+	let (acx, acy) = obb_corners(ax, ay, ahw, ahh, aang)
+	let (bcx, bcy) = obb_corners(bx, by, bhw, bhh, bang)
+	let ca = std.f32.cos(aang); let sa = std.f32.sin(aang)
+	let cb = std.f32.cos(bang); let sb = std.f32.sin(bang)
+	let axes_x: [f32; 4] = [ca, -sa, cb, -sb]
+	let axes_y: [f32; 4] = [sa, ca, sb, cb]
+
+	let min_ov = std.f32.INFINITY
+	let best_nx = 1.0f32
+	let best_ny = 0.0f32
+
+	for k in 0..4u64 {
+		let ux = axes_x[k]
+		let uy = axes_y[k]
+		let a_min = std.f32.INFINITY
+		let a_max = std.f32.NEG_INFINITY
+		let b_min = std.f32.INFINITY
+		let b_max = std.f32.NEG_INFINITY
+		for v in 0..4u64 {
+			let pa = acx[v] * ux + acy[v] * uy
+			if pa < a_min { a_min = pa }
+			if pa > a_max { a_max = pa }
+			let pb = bcx[v] * ux + bcy[v] * uy
+			if pb < b_min { b_min = pb }
+			if pb > b_max { b_max = pb }
+		}
+		let ov = std.f32.min(a_max, b_max) - std.f32.max(a_min, b_min)
+		if ov <= 0.0f32 {
+			return .None
+		}
+		if ov < min_ov {
+			min_ov = ov
+			best_nx = ux
+			best_ny = uy
+		}
+	}
+
+	// Orient normal from A toward B
+	let dx = bx - ax
+	let dy = by - ay
+	if dx * best_nx + dy * best_ny < 0.0f32 {
+		best_nx = -best_nx
+		best_ny = -best_ny
+	}
+
+	// Average deepest vertices of B along +n (handles flat face-face resting contacts cleanly without spurious torque)
+	let best_p = std.f32.INFINITY
+	for v in 0..4u64 {
+		let proj = bcx[v] * best_nx + bcy[v] * best_ny
+		if proj < best_p {
+			best_p = proj
+		}
+	}
+	let sum_x = 0.0f32
+	let sum_y = 0.0f32
+	let cnt: f32 = 0.0f32
+	for v in 0..4u64 {
+		let proj = bcx[v] * best_nx + bcy[v] * best_ny
+		if proj <= best_p + 0.001f32 {
+			sum_x = sum_x + bcx[v]
+			sum_y = sum_y + bcy[v]
+			cnt = cnt + 1.0f32
+		}
+	}
+	let cpx = if cnt > 0.0f32 { sum_x / cnt } else { 0.5f32 * (ax + bx) }
+	let cpy = if cnt > 0.0f32 { sum_y / cnt } else { 0.5f32 * (ay + by) }
+	.Some((best_nx, best_ny, min_ov, cpx, cpy))
+}
+
+priv fn circle_vs_obb(
+	cx: f32, cy: f32, r: f32,
+	bx: f32, by: f32, bhw: f32, bhh: f32, bang: f32,
+) -> Option<(f32, f32, f32, f32, f32)> {
+	let c = std.f32.cos(-bang)
+	let s = std.f32.sin(-bang)
+	let rx = cx - bx
+	let ry = cy - by
+	let lx = rx * c - ry * s
+	let ly = rx * s + ry * c
+	let clx = std.f32.clamp(lx, -bhw, bhw)
+	let cly = std.f32.clamp(ly, -bhh, bhh)
+	let dlx = clx - lx
+	let dly = cly - ly
+	let d2 = dlx * dlx + dly * dly
+	if d2 >= r * r {
+		return .None
+	}
+	let cw = std.f32.cos(bang)
+	let sw = std.f32.sin(bang)
+	let wx = bx + clx * cw - cly * sw
+	let wy = by + clx * sw + cly * cw
+	if d2 > 1e-10f32 {
+		let d = std.f32.sqrt(d2)
+		let lnx = dlx / d
+		let lny = dly / d
+		let nx = lnx * cw - lny * sw
+		let ny = lnx * sw + lny * cw
+		.Some((nx, ny, r - d, wx, wy))
+	} else {
+		let px = bhw - std.f32.abs(lx)
+		let py = bhh - std.f32.abs(ly)
+		let (lnx, lny, pen) = if px < py {
+			(if lx < 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32, px + r)
+		} else {
+			(0.0f32, if ly < 0.0f32 { 1.0f32 } else { -1.0f32 }, py + r)
+		}
+		let nx = lnx * cw - lny * sw
+		let ny = lnx * sw + lny * cw
+		.Some((nx, ny, pen, cx, cy))
+	}
+}
+
+priv fn circle_vs_circle_2d(
+	ax: f32, ay: f32, ra: f32,
+	bx: f32, by: f32, rb: f32,
+) -> Option<(f32, f32, f32, f32, f32)> {
+	let dx = bx - ax
+	let dy = by - ay
+	let rsum = ra + rb
+	let d2 = dx * dx + dy * dy
+	if d2 >= rsum * rsum {
+		return .None
+	}
+	if d2 > 1e-10f32 {
+		let d = std.f32.sqrt(d2)
+		let nx = dx / d
+		let ny = dy / d
+		let pen = rsum - d
+		.Some((nx, ny, pen, ax + nx * (ra - 0.5f32 * pen), ay + ny * (ra - 0.5f32 * pen)))
+	} else {
+		.Some((0.0f32, 1.0f32, rsum, ax, ay))
+	}
+}
+
+priv fn capsule_closest_pt(cx: f32, cy: f32, hh: f32, r: f32, ang: f32, tx: f32, ty: f32) -> (f32, f32) {
+	let seg = if hh > r { hh - r } else { 0.0f32 }
+	if seg <= 1e-6f32 {
+		return (cx, cy)
+	}
+	let ux = -std.f32.sin(ang)
+	let uy = std.f32.cos(ang)
+	let proj = std.f32.clamp((tx - cx) * ux + (ty - cy) * uy, -seg, seg)
+	(cx + ux * proj, cy + uy * proj)
+}
+
+priv fn narrow_rigid_pair_2d(bodies: physics2d.RigidBody2D.Columns, i: u64, j: u64) -> Option<(f32, f32, f32, f32, f32)> {
+	let sa = bodies.shape_kind[i]
+	let sb = bodies.shape_kind[j]
+	let ax = bodies.x[i]; let ay = bodies.y[i]
+	let bx = bodies.x[j]; let by = bodies.y[j]
+	let ang_a = if sa == physics2d.SHAPE2D_AABB { 0.0f32 } else { bodies.angle[i] }
+	let ang_b = if sb == physics2d.SHAPE2D_AABB { 0.0f32 } else { bodies.angle[j] }
+
+	if sa == physics2d.SHAPE2D_CIRCLE && sb == physics2d.SHAPE2D_CIRCLE {
+		circle_vs_circle_2d(ax, ay, bodies.radius[i], bx, by, bodies.radius[j])
+	} else if sa == physics2d.SHAPE2D_CIRCLE && (sb == physics2d.SHAPE2D_AABB || sb == physics2d.SHAPE2D_OBB) {
+		circle_vs_obb(ax, ay, bodies.radius[i], bx, by, bodies.half_w[j], bodies.half_h[j], ang_b)
+	} else if (sa == physics2d.SHAPE2D_AABB || sa == physics2d.SHAPE2D_OBB) && sb == physics2d.SHAPE2D_CIRCLE {
+		match circle_vs_obb(bx, by, bodies.radius[j], ax, ay, bodies.half_w[i], bodies.half_h[i], ang_a) {
+			.Some((nx, ny, pen, cx, cy)) => .Some((-nx, -ny, pen, cx, cy)),
+			.None => .None,
+		}
+	} else if sa == physics2d.SHAPE2D_CAPSULE {
+		let (pax, pay) = capsule_closest_pt(ax, ay, bodies.half_h[i], bodies.radius[i], ang_a, bx, by)
+		if sb == physics2d.SHAPE2D_CIRCLE {
+			circle_vs_circle_2d(pax, pay, bodies.radius[i], bx, by, bodies.radius[j])
+		} else if sb == physics2d.SHAPE2D_CAPSULE {
+			let (pbx, pby) = capsule_closest_pt(bx, by, bodies.half_h[j], bodies.radius[j], ang_b, pax, pay)
+			circle_vs_circle_2d(pax, pay, bodies.radius[i], pbx, pby, bodies.radius[j])
+		} else {
+			circle_vs_obb(pax, pay, bodies.radius[i], bx, by, bodies.half_w[j], bodies.half_h[j], ang_b)
+		}
+	} else if sb == physics2d.SHAPE2D_CAPSULE {
+		let (pbx, pby) = capsule_closest_pt(bx, by, bodies.half_h[j], bodies.radius[j], ang_b, ax, ay)
+		match circle_vs_obb(pbx, pby, bodies.radius[j], ax, ay, bodies.half_w[i], bodies.half_h[i], ang_a) {
+			.Some((nx, ny, pen, cx, cy)) => .Some((-nx, -ny, pen, cx, cy)),
+			.None => .None,
+		}
+	} else {
+		// AABB or OBB vs AABB or OBB via exact 2D SAT
+		sat_obb_vs_obb(ax, ay, bodies.half_w[i], bodies.half_h[i], ang_a, bx, by, bodies.half_w[j], bodies.half_h[j], ang_b)
+	}
+}
+
+priv fn world_anchor_2d(bx: f32, by: f32, ang: f32, lx: f32, ly: f32) -> (f32, f32) {
+	let c = std.f32.cos(ang)
+	let s = std.f32.sin(ang)
+	(bx + lx * c - ly * s, by + lx * s + ly * c)
+}
+
+priv fn solve_joint_2d(
+	mut bodies: physics2d.RigidBody2D.Columns,
+	jt: physics2d.Joint2D,
+	dt: f32,
+) {
+	let .Some(ia) = bodies.row_of(jt.a) else { return () }
+	let .Some(ib) = bodies.row_of(jt.b) else { return () }
+	let im_a = bodies.inv_mass[ia]
+	let im_b = bodies.inv_mass[ib]
+	let ii_a = bodies.inv_inertia[ia]
+	let ii_b = bodies.inv_inertia[ib]
+	if im_a + im_b <= 0.0f32 {
+		return ()
+	}
+
+	let (wax, way) = world_anchor_2d(bodies.x[ia], bodies.y[ia], bodies.angle[ia], jt.local_ax, jt.local_ay)
+	let (wbx, wby) = world_anchor_2d(bodies.x[ib], bodies.y[ib], bodies.angle[ib], jt.local_bx, jt.local_by)
+	let rax = wax - bodies.x[ia]
+	let ray = way - bodies.y[ia]
+	let rbx = wbx - bodies.x[ib]
+	let rby = wby - bodies.y[ib]
+
+	let vax = bodies.vx[ia] - bodies.ang_vel[ia] * ray
+	let vay = bodies.vy[ia] + bodies.ang_vel[ia] * rax
+	let vbx = bodies.vx[ib] - bodies.ang_vel[ib] * rby
+	let vby = bodies.vy[ib] + bodies.ang_vel[ib] * rbx
+	let rvx = vbx - vax
+	let rvy = vby - vay
+
+	if jt.kind == physics2d.JOINT2D_REVOLUTE {
+		// Pin constraint: enforce world anchors coincide along X and Y with Baumgarte bias
+		let err_x = wbx - wax
+		let err_y = wby - way
+		let inv_dt = if dt > 1e-5f32 { 0.25f32 / dt } else { 0.0f32 }
+
+		// X axis
+		let k_x = im_a + im_b + ray * ray * ii_a + rby * rby * ii_b
+		if k_x > 1e-6f32 {
+			let jx = -(rvx + err_x * inv_dt) / k_x
+			bodies.vx[ia] = bodies.vx[ia] - jx * im_a
+			bodies.ang_vel[ia] = bodies.ang_vel[ia] + ray * jx * ii_a
+			bodies.vx[ib] = bodies.vx[ib] + jx * im_b
+			bodies.ang_vel[ib] = bodies.ang_vel[ib] - rby * jx * ii_b
+		}
+		// Y axis
+		let k_y = im_a + im_b + rax * rax * ii_a + rbx * rbx * ii_b
+		if k_y > 1e-6f32 {
+			let jy = -(rvy + err_y * inv_dt) / k_y
+			bodies.vy[ia] = bodies.vy[ia] - jy * im_a
+			bodies.ang_vel[ia] = bodies.ang_vel[ia] - rax * jy * ii_a
+			bodies.vy[ib] = bodies.vy[ib] + jy * im_b
+			bodies.ang_vel[ib] = bodies.ang_vel[ib] + rbx * jy * ii_b
+		}
+	} else {
+		let dx = wbx - wax
+		let dy = wby - way
+		let dist = std.f32.sqrt(dx * dx + dy * dy)
+		if dist <= 1e-6f32 {
+			return ()
+		}
+		let nx = dx / dist
+		let ny = dy / dist
+		let err = dist - jt.rest_length
+		let vn = rvx * nx + rvy * ny
+		let ra_x_n = rax * ny - ray * nx
+		let rb_x_n = rbx * ny - rby * nx
+		let k = im_a + im_b + ra_x_n * ra_x_n * ii_a + rb_x_n * rb_x_n * ii_b
+		if k <= 1e-6f32 {
+			return ()
+		}
+
+		let j_imp = if jt.kind == physics2d.JOINT2D_SPRING {
+			let f = -(jt.stiffness * err + jt.damping * vn)
+			f * dt
+		} else {
+			let bias = if dt > 1e-5f32 { 0.25f32 * err / dt } else { 0.0f32 }
+			-(vn + bias) / k
+		}
+
+		bodies.vx[ia] = bodies.vx[ia] - j_imp * nx * im_a
+		bodies.vy[ia] = bodies.vy[ia] - j_imp * ny * im_a
+		bodies.ang_vel[ia] = bodies.ang_vel[ia] - ra_x_n * j_imp * ii_a
+		bodies.vx[ib] = bodies.vx[ib] + j_imp * nx * im_b
+		bodies.vy[ib] = bodies.vy[ib] + j_imp * ny * im_b
+		bodies.ang_vel[ib] = bodies.ang_vel[ib] + rb_x_n * j_imp * ii_b
+	}
+}
+
+/// Multi-iteration sequential impulse solver for rotational 2D rigid bodies with friction,
+/// angular impulses, sleeping, and `Joint2D` distance/revolute/spring constraints.
+pub fn physics2d.solve_rigid_2d_iterative(
+	mut bodies: physics2d.RigidBody2D.Columns,
+	joints: [physics2d.Joint2D],
+	iterations: u32,
+	dt: f32,
+	tick: u64,
+) -> Vec<physics2d.ContactEvent2D> {
+	let events: Vec<physics2d.ContactEvent2D> = []
+	let n = bodies.len()
+	let manifolds: Vec<Manifold2D> = []
+
+	// 1. Pairwise contact generation (deterministic ordering)
+	let i: u64 = 0u64
+	while i < n {
+		let j = i + 1u64
+		while j < n {
+			if layers_match_2d(bodies.layer_bits[i], bodies.mask_bits[i], bodies.layer_bits[j], bodies.mask_bits[j]) {
+				let im_sum = bodies.inv_mass[i] + bodies.inv_mass[j]
+				let both_asleep = bodies.sleeping[i] && bodies.sleeping[j]
+				if im_sum > 0.0f32 && !both_asleep {
+					if narrow_rigid_pair_2d(bodies, i, j) is .Some((nx, ny, pen, cx, cy)) {
+						let trig = bodies.is_trigger[i] || bodies.is_trigger[j]
+						events.push(physics2d.ContactEvent2D {
+							a: bodies.entities[i],
+							b: bodies.entities[j],
+							nx: nx,
+							ny: ny,
+							penetration: pen,
+							contact_x: cx,
+							contact_y: cy,
+							is_trigger: trig,
+						})
+						if !trig {
+							// Wake sleeping partner on contact with awake body
+							if bodies.inv_mass[i] > 0.0f32 && bodies.sleeping[i] && !bodies.sleeping[j] && bodies.inv_mass[j] > 0.0f32 {
+								bodies.sleeping[i] = false
+								bodies.sleep_timer[i] = 0.0f32
+							}
+							if bodies.inv_mass[j] > 0.0f32 && bodies.sleeping[j] && !bodies.sleeping[i] && bodies.inv_mass[i] > 0.0f32 {
+								bodies.sleeping[j] = false
+								bodies.sleep_timer[j] = 0.0f32
+							}
+							manifolds.push(Manifold2D {
+								row_a: i,
+								row_b: j,
+								nx: nx,
+								ny: ny,
+								pen: pen,
+								cx: cx,
+								cy: cy,
+								acc_jn: 0.0f32,
+								acc_jt: 0.0f32,
+								is_trigger: false,
+							})
+						}
+					}
+				}
+			}
+			j += 1u64
+		}
+		i += 1u64
+	}
+
+	// 2. Sequential impulse velocity iterations (contacts + joints)
+	let iters = if iterations == 0u32 { 1u32 } else { iterations }
+	let m_len = manifolds.len()
+	for _ in 0u32..iters {
+		for m in 0..m_len {
+			let mf = manifolds[m]
+			let ia = mf.row_a
+			let ib = mf.row_b
+			let im_a = bodies.inv_mass[ia]
+			let im_b = bodies.inv_mass[ib]
+			let ii_a = bodies.inv_inertia[ia]
+			let ii_b = bodies.inv_inertia[ib]
+
+			let rax = mf.cx - bodies.x[ia]
+			let ray = mf.cy - bodies.y[ia]
+			let rbx = mf.cx - bodies.x[ib]
+			let rby = mf.cy - bodies.y[ib]
+
+			let vax = bodies.vx[ia] - bodies.ang_vel[ia] * ray
+			let vay = bodies.vy[ia] + bodies.ang_vel[ia] * rax
+			let vbx = bodies.vx[ib] - bodies.ang_vel[ib] * rby
+			let vby = bodies.vy[ib] + bodies.ang_vel[ib] * rbx
+			let rvx = vbx - vax
+			let rvy = vby - vay
+
+			// Normal impulse with angular effective mass and accumulated clamping
+			let vn = rvx * mf.nx + rvy * mf.ny
+			let ra_x_n = rax * mf.ny - ray * mf.nx
+			let rb_x_n = rbx * mf.ny - rby * mf.nx
+			let kn = im_a + im_b + ra_x_n * ra_x_n * ii_a + rb_x_n * rb_x_n * ii_b
+			if kn > 1e-6f32 {
+				let e = if vn < -0.5f32 { std.f32.min(bodies.restitution[ia], bodies.restitution[ib]) } else { 0.0f32 }
+				let djn = -(1.0f32 + e) * vn / kn
+				let old_jn = mf.acc_jn
+				let new_jn = std.f32.max(0.0f32, old_jn + djn)
+				let apply_jn = new_jn - old_jn
+				mf.acc_jn = new_jn
+				if apply_jn != 0.0f32 {
+					bodies.vx[ia] = bodies.vx[ia] - apply_jn * mf.nx * im_a
+					bodies.vy[ia] = bodies.vy[ia] - apply_jn * mf.ny * im_a
+					bodies.ang_vel[ia] = bodies.ang_vel[ia] - ra_x_n * apply_jn * ii_a
+					bodies.vx[ib] = bodies.vx[ib] + apply_jn * mf.nx * im_b
+					bodies.vy[ib] = bodies.vy[ib] + apply_jn * mf.ny * im_b
+					bodies.ang_vel[ib] = bodies.ang_vel[ib] + rb_x_n * apply_jn * ii_b
+				}
+			}
+
+			// Tangential Coulomb friction impulse
+			let tx = -mf.ny
+			let ty = mf.nx
+			let vax2 = bodies.vx[ia] - bodies.ang_vel[ia] * ray
+			let vay2 = bodies.vy[ia] + bodies.ang_vel[ia] * rax
+			let vbx2 = bodies.vx[ib] - bodies.ang_vel[ib] * rby
+			let vby2 = bodies.vy[ib] + bodies.ang_vel[ib] * rbx
+			let vt = (vbx2 - vax2) * tx + (vby2 - vay2) * ty
+			let ra_x_t = rax * ty - ray * tx
+			let rb_x_t = rbx * ty - rby * tx
+			let kt = im_a + im_b + ra_x_t * ra_x_t * ii_a + rb_x_t * rb_x_t * ii_b
+			if kt > 1e-6f32 {
+				let djt = -vt / kt
+				let mu = 0.5f32 * (bodies.friction[ia] + bodies.friction[ib])
+				let max_jt = mf.acc_jn * mu
+				let old_jt = mf.acc_jt
+				let new_jt = std.f32.clamp(old_jt + djt, -max_jt, max_jt)
+				let apply_jt = new_jt - old_jt
+				mf.acc_jt = new_jt
+				if apply_jt != 0.0f32 {
+					bodies.vx[ia] = bodies.vx[ia] - apply_jt * tx * im_a
+					bodies.vy[ia] = bodies.vy[ia] - apply_jt * ty * im_a
+					bodies.ang_vel[ia] = bodies.ang_vel[ia] - ra_x_t * apply_jt * ii_a
+					bodies.vx[ib] = bodies.vx[ib] + apply_jt * tx * im_b
+					bodies.vy[ib] = bodies.vy[ib] + apply_jt * ty * im_b
+					bodies.ang_vel[ib] = bodies.ang_vel[ib] + rb_x_t * apply_jt * ii_b
+				}
+			}
+			manifolds[m] = mf
+		}
+
+		for ji in 0..joints.len() {
+			solve_joint_2d(mut bodies, joints[ji], dt)
+		}
+	}
+
+	// 3. Slop-tolerant Baumgarte positional separation
+	let slop = 0.002f32
+	let percent = 0.8f32
+	for m in 0..m_len {
+		let mf = manifolds[m]
+		let ia = mf.row_a
+		let ib = mf.row_b
+		let im_a = bodies.inv_mass[ia]
+		let im_b = bodies.inv_mass[ib]
+		let im_sum = im_a + im_b
+		if im_sum > 0.0f32 && mf.pen > slop {
+			let corr = ((mf.pen - slop) * percent) / im_sum
+			bodies.x[ia] = bodies.x[ia] - mf.nx * corr * im_a
+			bodies.y[ia] = bodies.y[ia] - mf.ny * corr * im_a
+			bodies.x[ib] = bodies.x[ib] + mf.nx * corr * im_b
+			bodies.y[ib] = bodies.y[ib] + mf.ny * corr * im_b
+		}
+	}
+
+	// 4. Sleep detection for settled bodies
+	let lin_sleep_sq = 0.0025f32
+	let ang_sleep = 0.05f32
+	for k in 0..n {
+		if bodies.inv_mass[k] > 0.0f32 {
+			let v2 = bodies.vx[k] * bodies.vx[k] + bodies.vy[k] * bodies.vy[k]
+			let av = std.f32.abs(bodies.ang_vel[k])
+			if v2 < lin_sleep_sq && av < ang_sleep {
+				bodies.sleep_timer[k] = bodies.sleep_timer[k] + dt
+				if bodies.sleep_timer[k] >= 0.5f32 {
+					bodies.sleeping[k] = true
+					bodies.vx[k] = 0.0f32
+					bodies.vy[k] = 0.0f32
+					bodies.ang_vel[k] = 0.0f32
+				}
+			} else {
+				bodies.sleeping[k] = false
+				bodies.sleep_timer[k] = 0.0f32
+			}
+		}
+	}
+
+	if !manifolds.is_empty() || joints.len() > 0u64 || n > 0u64 {
+		bodies.mark_changed(tick)
+	}
+	events
+}
+
+// ---------------------------------------------------------------------------
+// Body2D vs Collider2D Bridge, Swept CCD, Circle Overlap & Circle Shapecast
+// ---------------------------------------------------------------------------
+
+/// Resolves dynamic `Body2D` rows against static/trigger `Collider2D` columns.
+pub fn physics2d.resolve_body_vs_collider_2d(
+	mut bodies: physics2d.Body2D.Columns,
+	colliders: physics2d.Collider2D.Columns,
+	tick: u64,
+) -> Vec<physics2d.ContactEvent> {
+	let events: Vec<physics2d.ContactEvent> = []
+	let nb = bodies.len()
+	let nc = colliders.len()
+	let mutated = false
+
+	for i in 0..nb {
+		let im = bodies.inv_mass[i]
+		if im <= 0.0f32 {
+			continue
+		}
+		for j in 0..nc {
+			let sh = colliders.shape[j]
+			let bx = bodies.x[i]
+			let by = bodies.y[i]
+			let bhw = bodies.half_w[i]
+			let bhh = bodies.half_h[i]
+
+			let hit_opt: Option<(f32, f32, f32)> = if sh == physics2d.SHAPE2D_CIRCLE {
+				match circle_vs_obb(colliders.x[j], colliders.y[j], colliders.radius[j], bx, by, bhw, bhh, 0.0f32) {
+					.Some((nx, ny, pen, _, _)) => .Some((-nx, -ny, pen)),
+					.None => .None,
+				}
+			} else if sh == physics2d.SHAPE2D_CAPSULE {
+				let (px, py) = capsule_closest_pt(colliders.x[j], colliders.y[j], colliders.half_h[j], colliders.radius[j], 0.0f32, bx, by)
+				match circle_vs_obb(px, py, colliders.radius[j], bx, by, bhw, bhh, 0.0f32) {
+					.Some((nx, ny, pen, _, _)) => .Some((-nx, -ny, pen)),
+					.None => .None,
+				}
+			} else {
+				let dx = colliders.x[j] - bx
+				let dy = colliders.y[j] - by
+				let ox = (bhw + colliders.half_w[j]) - std.f32.abs(dx)
+				let oy = (bhh + colliders.half_h[j]) - std.f32.abs(dy)
+				if ox > 0.0f32 && oy > 0.0f32 {
+					if ox < oy {
+						.Some((if dx < 0.0f32 { -1.0f32 } else { 1.0f32 }, 0.0f32, ox))
+					} else {
+						.Some((0.0f32, if dy < 0.0f32 { -1.0f32 } else { 1.0f32 }, oy))
+					}
+				} else {
+					.None
+				}
+			}
+
+			if hit_opt is .Some((nx, ny, pen)) {
+				events.push(physics2d.ContactEvent {
+					a: bodies.entities[i],
+					b: colliders.entities[j],
+					nx: nx,
+					ny: ny,
+					penetration: pen,
+				})
+				if !colliders.is_trigger[j] {
+					bodies.x[i] = bodies.x[i] - nx * pen
+					bodies.y[i] = bodies.y[i] - ny * pen
+					let vn = bodies.vx[i] * nx + bodies.vy[i] * ny
+					if vn > 0.0f32 {
+						let imp = (1.0f32 + bodies.restitution[i]) * vn
+						bodies.vx[i] = bodies.vx[i] - imp * nx
+						bodies.vy[i] = bodies.vy[i] - imp * ny
+					}
+					mutated = true
+				}
+			}
+		}
+	}
+
+	if mutated {
+		bodies.mark_changed(tick)
+	}
+	events
+}
+
+/// Swept Continuous Collision Detection (CCD) step preventing fast `Body2D` entities from tunneling through thin `Collider2D` walls.
+pub fn physics2d.step_ccd_2d(
+	mut bodies: physics2d.Body2D.Columns,
+	colliders: physics2d.Collider2D.Columns,
+	dt: f32,
+	tick: u64,
+) -> Vec<physics2d.ContactEvent> {
+	let events: Vec<physics2d.ContactEvent> = []
+	let nb = bodies.len()
+	let nc = colliders.len()
+	let mutated = false
+
+	for i in 0..nb {
+		if bodies.inv_mass[i] <= 0.0f32 {
+			continue
+		}
+		let rem_t = dt
+		let iter: u32 = 0u32
+		while rem_t > 1e-6f32 && iter < 4u32 {
+			let dx = bodies.vx[i] * rem_t
+			let dy = bodies.vy[i] * rem_t
+			let best_toi = 2.0f32
+			let best_nx = 0.0f32
+			let best_ny = 0.0f32
+			let best_j: u64 = 0u64
+			let has_hit = false
+
+			let ch_proxy = physics2d.Character2D {
+				x: bodies.x[i],
+				y: bodies.y[i],
+				half_w: bodies.half_w[i],
+				half_h: bodies.half_h[i],
+			}
+			for j in 0..nc {
+				if colliders.is_trigger[j] {
+					continue
+				}
+				let h = sweep_char_vs_collider(ch_proxy, dx, dy, colliders, j, false)
+				if h.hit && h.toi < best_toi {
+					best_toi = h.toi
+					best_nx = h.nx
+					best_ny = h.ny
+					best_j = j
+					has_hit = true
+				}
+			}
+
+			if !has_hit {
+				bodies.x[i] = bodies.x[i] + dx
+				bodies.y[i] = bodies.y[i] + dy
+				mutated = true
+				break
+			}
+
+			let safe_t = if best_toi > 0.0005f32 { best_toi - 0.0005f32 } else { 0.0f32 }
+			bodies.x[i] = bodies.x[i] + dx * safe_t
+			bodies.y[i] = bodies.y[i] + dy * safe_t
+
+			let vn = bodies.vx[i] * best_nx + bodies.vy[i] * best_ny
+			if vn < 0.0f32 {
+				let imp = -(1.0f32 + bodies.restitution[i]) * vn
+				bodies.vx[i] = bodies.vx[i] + imp * best_nx
+				bodies.vy[i] = bodies.vy[i] + imp * best_ny
+			}
+			events.push(physics2d.ContactEvent {
+				a: bodies.entities[i],
+				b: colliders.entities[best_j],
+				nx: best_nx,
+				ny: best_ny,
+				penetration: 0.0f32,
+			})
+			mutated = true
+			rem_t = rem_t * (1.0f32 - best_toi)
+			iter += 1u32
+		}
+	}
+
+	if mutated {
+		bodies.mark_changed(tick)
+	}
+	events
+}
+
+/// Returns all `Collider2D` entities overlapping the circle `(cx, cy, radius)` matching `mask_bits`.
+pub fn physics2d.overlap_circle_2d(
+	cx: f32,
+	cy: f32,
+	radius: f32,
+	mask_bits: u32,
+	include_triggers: bool,
+	colliders: physics2d.Collider2D.Columns,
+) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	let n = colliders.len()
+	for i in 0..n {
+		if !include_triggers && colliders.is_trigger[i] { continue }
+		if (mask_bits & colliders.layer_bits[i]) == 0u32 { continue }
+		let sh = colliders.shape[i]
+		let hit = if sh == physics2d.SHAPE2D_CIRCLE {
+			circle_vs_circle_2d(cx, cy, radius, colliders.x[i], colliders.y[i], colliders.radius[i]).is_some()
+		} else if sh == physics2d.SHAPE2D_CAPSULE {
+			let (px, py) = capsule_closest_pt(colliders.x[i], colliders.y[i], colliders.half_h[i], colliders.radius[i], 0.0f32, cx, cy)
+			circle_vs_circle_2d(cx, cy, radius, px, py, colliders.radius[i]).is_some()
+		} else {
+			circle_vs_obb(cx, cy, radius, colliders.x[i], colliders.y[i], colliders.half_w[i], colliders.half_h[i], 0.0f32).is_some()
+		}
+		if hit {
+			out.push(colliders.entities[i])
+		}
+	}
+	out
+}
+
+/// Casts a 2D circle of `radius` from `(ox, oy)` along `(dx, dy)` up to `max_dist`, returning nearest hit.
+pub fn physics2d.shapecast_circle_2d(
+	ox: f32,
+	oy: f32,
+	dx: f32,
+	dy: f32,
+	radius: f32,
+	max_dist: f32,
+	mask_bits: u32,
+	include_triggers: bool,
+	colliders: physics2d.Collider2D.Columns,
+) -> Option<physics2d.RaycastHit2D> {
+	let dlen = std.f32.sqrt(dx * dx + dy * dy)
+	if dlen <= 1e-6f32 || max_dist <= 0.0f32 {
+		return .None
+	}
+	let ux = dx / dlen
+	let uy = dy / dlen
+	let best_dist = max_dist + 1.0f32
+	let best_hit: Option<physics2d.RaycastHit2D> = .None
+	let n = colliders.len()
+
+	for i in 0..n {
+		if !include_triggers && colliders.is_trigger[i] { continue }
+		if (mask_bits & colliders.layer_bits[i]) == 0u32 { continue }
+		let sh = colliders.shape[i]
+		let h = if sh == physics2d.SHAPE2D_CIRCLE {
+			ray_vs_circle(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i], colliders.radius[i] + radius, true)
+		} else if sh == physics2d.SHAPE2D_CAPSULE {
+			let r_sum = colliders.radius[i] + radius
+			let seg_h = if colliders.half_h[i] > colliders.radius[i] { colliders.half_h[i] - colliders.radius[i] } else { 0.0f32 }
+			let mid = ray_vs_aabb(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i], r_sum, seg_h, true)
+			let top = ray_vs_circle(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i] + seg_h, r_sum, true)
+			let bot = ray_vs_circle(ox, oy, ux, uy, max_dist, colliders.x[i], colliders.y[i] - seg_h, r_sum, true)
+			let b = no_sweep_hit()
+			if mid.hit && mid.toi < b.toi { b = mid }
+			if top.hit && top.toi < b.toi { b = top }
+			if bot.hit && bot.toi < b.toi { b = bot }
+			b
+		} else {
+			// Minkowski sum of circle(radius) with AABB(half_w, half_h) = rounded box!
+			let m = sweep_aabb_vs_rounded_box(
+				ox, oy, ux * max_dist, uy * max_dist,
+				colliders.x[i], colliders.y[i], colliders.half_w[i], colliders.half_h[i], radius, true,
+			)
+			if m.hit {
+				SweepHit { hit: true, toi: m.toi * max_dist, nx: m.nx, ny: m.ny }
+			} else {
+				no_sweep_hit()
+			}
+		}
+		if h.hit && h.toi < best_dist {
+			best_dist = h.toi
+			best_hit = .Some(physics2d.RaycastHit2D {
+				entity: colliders.entities[i],
+				dist: h.toi,
+				nx: h.nx,
+				ny: h.ny,
+			})
+		}
+	}
+	best_hit
+}
