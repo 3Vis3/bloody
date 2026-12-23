@@ -740,7 +740,7 @@ async function createWebGpuBackend(canvas, options) {
     alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
   };
   const BLEND_ADDITIVE = {
-    color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
     alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
   };
 
@@ -1171,7 +1171,7 @@ function createWebGl2Backend(canvas, options) {
       if (f.opaqueVCount > 0) gl.drawArrays(gl.TRIANGLES, 0, f.opaqueVCount);
       gl.depthMask(false);
       if (f.translucentVCount > 0) gl.drawArrays(gl.TRIANGLES, f.opaqueVCount, f.translucentVCount);
-      gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
       if (f.additiveVCount > 0) {
         gl.drawArrays(gl.TRIANGLES, f.opaqueVCount + f.translucentVCount, f.additiveVCount);
       }
@@ -1198,7 +1198,7 @@ function createWebGl2Backend(canvas, options) {
         const tex = textures.get(texId) || white;
         gl.bindTexture(gl.TEXTURE_2D, tex.tex);
         if (additive) {
-          gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
+          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
         } else {
           gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         }
