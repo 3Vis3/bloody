@@ -4,7 +4,7 @@ namespace studio;
 // Bloody Studio Standalone Desktop Application (`studio.main`)
 // Built on Blood's native `pkg/ui` (`ui.Window`, `ui.Scene`, `ui.WindowHost`).
 // Modes:
-//   demo <out.png> [--workspace scene|animation|models|textures|assets] [--assets-dir <dir>]
+//   demo <out.png> [--workspace scene|animation|models|textures|assets|plugin:<id>] [--assets-dir <dir>]
 //   attach <port> [--viewport <png>] [--out <png>] [--2d] [--workspace ...] [--assets-dir <dir>]
 // ---------------------------------------------------------------------------
 
@@ -407,11 +407,75 @@ priv fn sync_from_remote(mut cli: agent_native.RpcClient, mut st: studio.State) 
 		st.edit_json_draft = ""
 	}
 	st.extensions = cli.fetch_extensions()
-	if st.selected_ext_idx >= st.extensions.len() && !st.extensions.is_empty() {
+	st.contributions = cli.fetch_contributions()
+	if st.contributions.is_empty() && !st.extensions.is_empty() {
+		for ei in 0u64..st.extensions.len() {
+			st.contributions.push(st.extensions[ei].into_contribution())
+		}
+	}
+	let dock_len = studio.dock_contributions(st).len()
+	if st.selected_ext_idx >= dock_len && dock_len > 0u64 {
 		st.selected_ext_idx = 0u64
 	}
 	if cli.fetch_media_catalog() is .Some(cat) {
 		merge_remote_media_catalog(mut st, cat)
+	}
+}
+
+priv fn sync_plugin_previews(
+	mut cli: agent_native.RpcClient,
+	mut st: studio.State,
+	mut win: ui.Window,
+) needs { std.sys.Net, ui.WindowHost, platform_native.WindowShim } {
+	for ci in 0u64..st.contributions.len() {
+		let c = st.contributions[ci]
+		for wi in 0u64..c.widgets.len() {
+			match c.widgets[wi] {
+				agent.StudioWidget.PreviewImage { image_key, .. } => {
+					if image_key.is_empty() { continue }
+					let .Some(pr) = cli.fetch_plugin_preview(image_key) else { continue }
+					if !pr.has_image || pr.data_b64.is_empty() { continue }
+					let prev_seq = match st.plugin_preview_seqs.lookup(image_key) {
+						.Some(s) => s,
+						.None => 0u64,
+					}
+					if pr.seq == prev_seq && prev_seq > 0u64 { continue }
+					let raw = try {
+						std.enc.base64_decode_vec(pr.data_b64, std.enc.Base64.Standard)?
+					} catch {
+						std.Malformed { .. } => continue,
+					}
+					let old_id = match st.plugin_previews.lookup(image_key) {
+						.Some(id) => id,
+						.None => ui.ImageId.none(),
+					}
+					if pr.format == "png" {
+						if platform_native.decode_image_rgba8(raw.view_of()) is .Some(td) {
+							let new_id = win.replace_image(old_id, td.rgba.view_of(), td.width.to_u64(), td.height.to_u64())
+							let _ = st.plugin_previews.insert(image_key.clone(), new_id)
+							let _ = st.plugin_preview_seqs.insert(image_key.clone(), pr.seq)
+						}
+					} else if pr.format == "rgba" && pr.width > 0u32 && pr.height > 0u32 {
+						let w = pr.width.to_u64()
+						let h = pr.height.to_u64()
+						if raw.len() >= w * h * 4u64 {
+							let new_id = win.replace_image(old_id, raw.view_of(), w, h)
+							let _ = st.plugin_previews.insert(image_key.clone(), new_id)
+							let _ = st.plugin_preview_seqs.insert(image_key.clone(), pr.seq)
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+}
+
+priv fn parse_ws_arg(arg: str) -> (u32, str) {
+	if arg.starts_with("plugin:") && arg.len() > 7u64 {
+		(studio.WS_PLUGIN, arg[7u64..arg.len()].clone())
+	} else {
+		(studio.parse_workspace_name(arg), "")
 	}
 }
 
@@ -452,6 +516,9 @@ priv fn fetch_live_viewport_rgba(
 
 priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State, move msg: studio.Msg) needs { std.sys.Net } {
 	if studio.handle_workspace_msg(mut st, msg.clone()) {
+		if st.active_workspace != studio.WS_PLUGIN {
+			st.active_plugin_ws = ""
+		}
 		return ()
 	}
 	match move msg {
@@ -462,6 +529,7 @@ priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State,
 				st.console_lines.push("<- ok=${r.ok} ${r.result_json}")
 			}
 			sync_from_remote(mut cli, mut st)
+			let _ = cli.send_plugin_event("*", agent.StudioEvent.PlayStateChanged { paused: st.paused, tick: st.tick })
 		}
 		studio.Msg.StepOne => {
 			st.console_lines.push("-> sim.step {ticks:1}")
@@ -505,6 +573,16 @@ priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State,
 			st.selected_idx = idx
 			st.selected_comp_idx = 0u64
 			sync_from_remote(mut cli, mut st)
+			if st.selected_idx < st.entities.len() {
+				let tables: Vec<str> = []
+				for ri in 0u64..st.inspector_rows.len() {
+					tables.push(st.inspector_rows[ri].table_name.clone())
+				}
+				let _ = cli.send_plugin_event("*", agent.StudioEvent.EntitySelected {
+					entity: st.entities[st.selected_idx],
+					table_names: tables,
+				})
+			}
 		}
 		studio.Msg.SelectComponent { idx } => {
 			if idx < st.inspector_rows.len() {
@@ -604,6 +682,37 @@ priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State,
 		studio.Msg.SelectBottomTab { tab } => {
 			st.bottom_tab = tab
 		}
+		studio.Msg.SelectPluginWorkspace { id } => {
+			let _ = studio.apply_plugin_msg(mut st, studio.Msg.SelectPluginWorkspace { id: id })
+		}
+		studio.Msg.PluginCommand { plugin_id, command_id } => {
+			if studio.apply_plugin_msg(mut st, studio.Msg.PluginCommand { plugin_id: plugin_id, command_id: command_id }) is .Some((pid, ev)) {
+				let ok = cli.send_plugin_event(pid, ev)
+				st.console_lines.push("<- plugin_event ok=${ok}")
+				sync_from_remote(mut cli, mut st)
+			}
+		}
+		studio.Msg.PluginWidgetChanged { plugin_id, widget_id, value_json } => {
+			if studio.apply_plugin_msg(mut st, studio.Msg.PluginWidgetChanged { plugin_id: plugin_id, widget_id: widget_id, value_json: value_json }) is .Some((pid, ev)) {
+				let ok = cli.send_plugin_event(pid, ev)
+				st.console_lines.push("<- plugin_event ok=${ok}")
+				sync_from_remote(mut cli, mut st)
+			}
+		}
+		studio.Msg.PluginHandlePick { plugin_id, handle_id, nx, ny } => {
+			let _ = studio.apply_plugin_msg(mut st, studio.Msg.PluginHandlePick { plugin_id: plugin_id, handle_id: handle_id, nx: nx, ny: ny })
+		}
+		studio.Msg.PluginHandleDrag { nx, ny } => {
+			if studio.apply_plugin_msg(mut st, studio.Msg.PluginHandleDrag { nx: nx, ny: ny }) is .Some((pid, ev)) {
+				let ok = cli.send_plugin_event(pid, ev)
+				if ok {
+					sync_from_remote(mut cli, mut st)
+				}
+			}
+		}
+		studio.Msg.PluginHandleRelease => {
+			let _ = studio.apply_plugin_msg(mut st, studio.Msg.PluginHandleRelease)
+		}
 		studio.Msg.SyncTick => {
 			sync_from_remote(mut cli, mut st)
 		}
@@ -653,12 +762,18 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								let out_path = ""
 								let is_3d = true
 								let ws_id: u32 = studio.WS_SCENE
+								let plugin_ws_id = ""
 								let assets_dir = ""
 								let i: u64 = 2u64
 								while i < args.len() {
 									if args[i] == "--viewport" && i + 1u64 < args.len() { vp_path = args[i + 1u64]; i += 2u64 }
 									else if args[i] == "--out" && i + 1u64 < args.len() { out_path = args[i + 1u64]; i += 2u64 }
-									else if args[i] == "--workspace" && i + 1u64 < args.len() { ws_id = studio.parse_workspace_name(args[i + 1u64]); i += 2u64 }
+									else if args[i] == "--workspace" && i + 1u64 < args.len() {
+										let (wid, pid) = parse_ws_arg(args[i + 1u64])
+										ws_id = wid
+										plugin_ws_id = pid
+										i += 2u64
+									}
 									else if args[i] == "--assets-dir" && i + 1u64 < args.len() { assets_dir = args[i + 1u64].clone(); i += 2u64 }
 									else if args[i] == "--2d" { is_3d = false; i += 1u64 }
 									else { i += 1u64 }
@@ -669,6 +784,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 
 								let st = studio.State.new("127.0.0.1:${port}", "Attached Game")
 								st.active_workspace = ws_id
+								st.active_plugin_ws = plugin_ws_id
 								st.assets_dir = assets_dir
 								st.gizmo.is_3d = is_3d
 								scan_assets_dir(mut st)
@@ -715,6 +831,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 											if vp_w > 0u64 && vp_h > 0u64 {
 												st.viewport_image = win.upload_image(vp_bytes.view_of(), vp_w, vp_h)
 											}
+											sync_plugin_previews(mut cli, mut st, mut win)
 											sync_workspace_gpu_previews(mut st, mut win, mut cache)?
 											let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
 											let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
@@ -778,6 +895,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												}
 												if (frame_i % 30u64) == 0u64 {
 													sync_from_remote(mut cli, mut st)
+													sync_plugin_previews(mut cli, mut st, mut win)
 												}
 											}
 										}
@@ -792,18 +910,26 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									render_native_ui_png(mut st, mut cache, vp_bytes.view_of(), vp_w, vp_h, out_path)?
 								}
 								let errs = gpu_native.device_error_count(dev)
-								std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach workspace=${studio.workspace_name(ws_id)} port=${port} title=${st.app_title} entities=${st.entities.len()} tables=${st.schema.tables.len()} extensions=${st.extensions.len()} tick=${st.tick} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
+								let ws_disp = if ws_id == studio.WS_PLUGIN && !st.active_plugin_ws.is_empty() {
+									"plugin:${st.active_plugin_ws}"
+								} else {
+									studio.workspace_name(ws_id)
+								}
+								std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach workspace=${ws_disp} port=${port} title=${st.app_title} entities=${st.entities.len()} tables=${st.schema.tables.len()} extensions=${st.extensions.len()} contributions=${st.contributions.len()} tick=${st.tick} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
 								if errs == 0u32 && ok { return 0u8 } else { return 1u8 }
 							}
 
 							// Default "demo" mode: live loopback TCP RpcServer + live GPU workspace preview
 							let out_path = "/tmp/bloody-proofs/studio_native_ui_pbr.png"
 							let ws_id: u32 = studio.WS_SCENE
+							let plugin_ws_id = ""
 							let assets_dir = ""
 							let ai: u64 = 1u64
 							while ai < args.len() {
 								if args[ai] == "--workspace" && ai + 1u64 < args.len() {
-									ws_id = studio.parse_workspace_name(args[ai + 1u64])
+									let (wid, pid) = parse_ws_arg(args[ai + 1u64])
+									ws_id = wid
+									plugin_ws_id = pid
 									ai += 2u64
 								} else if args[ai] == "--assets-dir" && ai + 1u64 < args.len() {
 									assets_dir = args[ai + 1u64].clone()
@@ -855,6 +981,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 
 							let st = studio.State.new("127.0.0.1:${port}", "PBR Sandbox 3D")
 							st.active_workspace = ws_id
+							st.active_plugin_ws = plugin_ws_id
 							st.assets_dir = assets_dir
 							scan_assets_dir(mut st)
 							st.attached_live = true
@@ -919,6 +1046,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								scripting.studio_extension(demo_rt, false),
 								diagnostics.studio_extension(demo_prof, 3u64, 2u64, false),
 							]
+							st.contributions = studio.demo_contributions()
 
 							let dev = gpu_native.device_init(false)?
 							defer gpu_native.device_shutdown(dev)
@@ -936,7 +1064,12 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								render_native_ui_png(mut st, mut cache, vp_rgba.view_of(), vp_w, vp_h, out_path)?
 							}
 							let errs = gpu_native.device_error_count(dev)
-							std.sys.Stdio.write_out("bloody_studio_native_ui: mode=demo workspace=${studio.workspace_name(ws_id)} port=${port} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
+							let ws_disp = if ws_id == studio.WS_PLUGIN && !st.active_plugin_ws.is_empty() {
+								"plugin:${st.active_plugin_ws}"
+							} else {
+								studio.workspace_name(ws_id)
+							}
+							std.sys.Stdio.write_out("bloody_studio_native_ui: mode=demo workspace=${ws_disp} port=${port} contributions=${st.contributions.len()} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
 							if errs == 0u32 && ok { 0u8 } else { 1u8 }
 						}
 					}

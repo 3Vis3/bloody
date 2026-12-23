@@ -120,6 +120,13 @@ pub enum studio.Msg {
 	AssetsVideoStep { pub delta: i32 }
 	AssetsVideoScrub { pub frac: f32 }
 	AssetsJumpToWorkspace { pub ws: u32, pub target_idx: u64 }
+	// Plugin contributions (RFC 0002)
+	SelectPluginWorkspace { pub id: str }
+	PluginCommand { pub plugin_id: str, pub command_id: str }
+	PluginWidgetChanged { pub plugin_id: str, pub widget_id: str, pub value_json: str }
+	PluginHandlePick { pub plugin_id: str, pub handle_id: str, pub nx: f32, pub ny: f32 }
+	PluginHandleDrag { pub nx: f32, pub ny: f32 }
+	PluginHandleRelease
 }
 
 pub struct studio.State {
@@ -143,6 +150,14 @@ pub struct studio.State {
 	pub edit_json_draft: str
 	pub extensions: Vec<agent.StudioExtension>
 	pub selected_ext_idx: u64
+	pub contributions: Vec<agent.StudioContribution>
+	pub active_plugin_ws: str
+	pub dragging_handle_plugin: str
+	pub dragging_handle_id: str
+	pub dragging_handle_last_x: f32
+	pub dragging_handle_last_y: f32
+	pub plugin_previews: Map<str, ui.ImageId>
+	pub plugin_preview_seqs: Map<str, u64>
 	pub console_lines: Vec<str>
 	pub profiler_us: Vec<u64>
 	pub gizmo: editor.ViewportGizmo
@@ -184,6 +199,14 @@ pub fn studio.State.new(endpoint: str, app_title: str) -> studio.State {
 		edit_json_draft: "",
 		extensions: [],
 		selected_ext_idx: 0u64,
+		contributions: [],
+		active_plugin_ws: "",
+		dragging_handle_plugin: "",
+		dragging_handle_id: "",
+		dragging_handle_last_x: 0.0f32,
+		dragging_handle_last_y: 0.0f32,
+		plugin_previews: Map.new<str, ui.ImageId>(),
+		plugin_preview_seqs: Map.new<str, u64>(),
 		console_lines: [],
 		profiler_us: [15800u64, 16100u64, 15900u64, 16400u64, 15500u64, 16200u64, 15700u64, 16050u64, 16600u64, 15950u64, 15800u64, 16120u64],
 		gizmo: editor.ViewportGizmo {
@@ -226,19 +249,6 @@ priv fn quiet_ink(r: f32, g: f32, b: f32, a: f32) -> ui.Color {
 	let k = 0.42f32
 	let base = 0.86f32
 	col_rgba(r * (1.0f32 - k) + base * k, g * (1.0f32 - k) + base * k, b * (1.0f32 - k) + base * k, a)
-}
-
-/// Returns the status dot color for an extension metric, or `.None` for a neutral metric.
-priv fn status_dot(status: str) -> Option<ui.Color> {
-	if status == "ok" || status == "green" {
-		.Some(rgb(C_OK))
-	} else if status == "warn" || status == "amber" {
-		.Some(rgb(C_WARN))
-	} else if status == "error" || status == "red" {
-		.Some(rgb(C_ERR))
-	} else {
-		.None
-	}
 }
 
 priv fn is_acronym(word: str) -> bool {
@@ -491,65 +501,65 @@ priv fn paint_axis(mut c: ui.canvas.Ctx, ox: f32, oy: f32, ex: f32, ey: f32, ink
 	}
 }
 
-/// Paints module overlays (`box`, `ring`, `line`) and the transform gizmo onto `ui.canvas.Ctx`.
+/// Paints module overlays (`box`, `ring`, `line`), plugin viewport handles, and the transform gizmo onto `ui.canvas.Ctx`.
 priv fn paint_viewport_canvas(st: studio.State, mut c: ui.canvas.Ctx) {
 	let w = studio.VP_IMG_W
 	let h = studio.VP_IMG_H
 
-	for ei in 0..st.extensions.len() {
-		let ext = st.extensions[ei]
-		for oi in 0..ext.overlays.len() {
-			let ov = ext.overlays[oi]
-			if ov.kind == "box" {
-				let x0 = ov.x0 * w
-				let y0 = ov.y0 * h
-				let x1 = ov.x1 * w
-				let y1 = ov.y1 * h
-				// Faint full outline plus crisp corner ticks.
-				let edge = ui.canvas.StrokeStyle { width: 1.0, ink: quiet_ink(ov.r, ov.g, ov.b, 0.38f32 * ov.a) }
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), edge)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), edge)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), edge)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), edge)
-				let tick = ui.canvas.StrokeStyle { width: 1.5, ink: quiet_ink(ov.r, ov.g, ov.b, 0.92f32 * ov.a) }
-				let tl = std.f32.min(10.0f32, std.f32.min((x1 - x0) * 0.25f32, (y1 - y0) * 0.25f32))
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x0 + tl, y0), tick)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x0, y0 + tl), tick)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1 - tl, y0), tick)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y0 + tl), tick)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1 - tl, y1), tick)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1, y1 - tl), tick)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0 + tl, y1), tick)
-				ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y1 - tl), tick)
-			} else if ov.kind == "ring" {
-				let cx = ov.x0 * w
-				let cy = ov.y0 * h
-				let rx = ov.x1 * w
-				let ry = ov.y1 * h
-				let st_ring = ui.canvas.StrokeStyle { width: 1.25, ink: quiet_ink(ov.r, ov.g, ov.b, 0.72f32 * ov.a) }
-				let segs: u32 = 56u32
-				let two_pi = 6.2831853f32
-				for si in 0u32..segs {
-					let a0 = (si.to_f32() / segs.to_f32()) * two_pi
-					let a1 = ((si + 1u32).to_f32() / segs.to_f32()) * two_pi
-					ui.canvas.Ctx.line(
-						mut c,
-						ui.canvas.Pt.new(cx + std.f32.cos(a0) * rx, cy + std.f32.sin(a0) * ry),
-						ui.canvas.Pt.new(cx + std.f32.cos(a1) * rx, cy + std.f32.sin(a1) * ry),
-						st_ring,
-					)
-				}
-			} else if ov.kind == "line" {
-				let st_ln = ui.canvas.StrokeStyle { width: 1.2, ink: quiet_ink(ov.r, ov.g, ov.b, 0.62f32 * ov.a) }
+	let overlays = studio.all_viewport_overlays(st)
+	for oi in 0..overlays.len() {
+		let ov = overlays[oi]
+		if ov.kind == "box" {
+			let x0 = ov.x0 * w
+			let y0 = ov.y0 * h
+			let x1 = ov.x1 * w
+			let y1 = ov.y1 * h
+			// Faint full outline plus crisp corner ticks.
+			let edge = ui.canvas.StrokeStyle { width: 1.0, ink: quiet_ink(ov.r, ov.g, ov.b, 0.38f32 * ov.a) }
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), edge)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), edge)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), edge)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), edge)
+			let tick = ui.canvas.StrokeStyle { width: 1.5, ink: quiet_ink(ov.r, ov.g, ov.b, 0.92f32 * ov.a) }
+			let tl = std.f32.min(10.0f32, std.f32.min((x1 - x0) * 0.25f32, (y1 - y0) * 0.25f32))
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x0 + tl, y0), tick)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x0, y0 + tl), tick)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1 - tl, y0), tick)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y0 + tl), tick)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1 - tl, y1), tick)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1, y1 - tl), tick)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0 + tl, y1), tick)
+			ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y1 - tl), tick)
+		} else if ov.kind == "ring" {
+			let cx = ov.x0 * w
+			let cy = ov.y0 * h
+			let rx = ov.x1 * w
+			let ry = ov.y1 * h
+			let st_ring = ui.canvas.StrokeStyle { width: 1.25, ink: quiet_ink(ov.r, ov.g, ov.b, 0.72f32 * ov.a) }
+			let segs: u32 = 56u32
+			let two_pi = 6.2831853f32
+			for si in 0u32..segs {
+				let a0 = (si.to_f32() / segs.to_f32()) * two_pi
+				let a1 = ((si + 1u32).to_f32() / segs.to_f32()) * two_pi
 				ui.canvas.Ctx.line(
 					mut c,
-					ui.canvas.Pt.new(ov.x0 * w, ov.y0 * h),
-					ui.canvas.Pt.new(ov.x1 * w, ov.y1 * h),
-					st_ln,
+					ui.canvas.Pt.new(cx + std.f32.cos(a0) * rx, cy + std.f32.sin(a0) * ry),
+					ui.canvas.Pt.new(cx + std.f32.cos(a1) * rx, cy + std.f32.sin(a1) * ry),
+					st_ring,
 				)
 			}
+		} else if ov.kind == "line" {
+			let st_ln = ui.canvas.StrokeStyle { width: 1.2, ink: quiet_ink(ov.r, ov.g, ov.b, 0.62f32 * ov.a) }
+			ui.canvas.Ctx.line(
+				mut c,
+				ui.canvas.Pt.new(ov.x0 * w, ov.y0 * h),
+				ui.canvas.Pt.new(ov.x1 * w, ov.y1 * h),
+				st_ln,
+			)
 		}
 	}
+
+	studio.paint_plugin_handles(st, mut c, w, h)
 
 	// Transform gizmo. Axis geometry matches `editor.hit_test_viewport_gizmo`.
 	let g = st.gizmo
@@ -833,6 +843,23 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 				v.button_box("ws_2", "Models", .Hug, .Fixed { pt: 21.0 }, if st.active_workspace == studio.WS_MODELS { ws_seg_on } else { ws_seg_off }, studio.Msg.SelectWorkspace { ws: studio.WS_MODELS })
 				v.button_box("ws_3", "Textures", .Hug, .Fixed { pt: 21.0 }, if st.active_workspace == studio.WS_TEXTURES { ws_seg_on } else { ws_seg_off }, studio.Msg.SelectWorkspace { ws: studio.WS_TEXTURES })
 				v.button_box("ws_4", "Assets", .Hug, .Fixed { pt: 21.0 }, if st.active_workspace == studio.WS_ASSETS { ws_seg_on } else { ws_seg_off }, studio.Msg.SelectWorkspace { ws: studio.WS_ASSETS })
+				let plugin_workspaces = studio.workspace_contributions(st)
+				for pwi in 0u64..plugin_workspaces.len() {
+					let pwc = plugin_workspaces[pwi]
+					let plbl = match pwc.slot {
+						agent.StudioSlot.Workspace { tab_label } => if !tab_label.is_empty() { tab_label } else { pwc.name.clone() },
+						_ => pwc.name.clone(),
+					}
+					let is_on = st.active_workspace == studio.WS_PLUGIN && st.active_plugin_ws == pwc.id
+					v.button_box(
+						"ws_p_${pwi}",
+						plbl,
+						.Hug,
+						.Fixed { pt: 21.0 },
+						if is_on { ws_seg_on } else { ws_seg_off },
+						studio.Msg.SelectPluginWorkspace { id: pwc.id.clone() },
+					)
+				}
 			})
 
 			if st.active_workspace == studio.WS_SCENE {
@@ -850,6 +877,7 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 					tool_button(mut v, "btn_spw", "Spawn", sm_ghost, btn_off, false, studio.Msg.SpawnEntity)
 					tool_button(mut v, "btn_undo", "Undo", sm_ghost, btn_off, st.undo_depth == 0u64, studio.Msg.Undo)
 					tool_button(mut v, "btn_redo", "Redo", sm_ghost, btn_off, st.redo_depth == 0u64, studio.Msg.Redo)
+					studio.draw_plugin_toolbar_groups(st, mut v)
 				})
 				v.row("bar_right", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, justify: .End }, |mut v| {
 					v.row("t_tick", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
@@ -880,6 +908,9 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 					} else if st.active_workspace == studio.WS_TEXTURES {
 						v.text("w1", "${st.tex_ws.textures.len()} textures", f_num)
 						v.text("w2", "RGBA8", f_lbl_dim)
+					} else if st.active_workspace == studio.WS_PLUGIN {
+						v.text("w1", studio.plugin_workspace_title(st), f_num)
+						v.text("w2", "Plugin workspace", f_lbl_dim)
 					} else {
 						v.text("w1", "${st.assets_ws.items.len()} assets", f_num)
 						v.text("w2", "Media catalog", f_lbl_dim)
@@ -897,6 +928,8 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 			studio.draw_textures_workspace(st, mut v)
 		} else if st.active_workspace == studio.WS_ASSETS {
 			studio.draw_assets_workspace(st, mut v)
+		} else if st.active_workspace == studio.WS_PLUGIN {
+			studio.draw_plugin_workspace(st, mut v)
 		} else {
 		// ==== Workspace: outliner | viewport | inspector + extensions ====
 		v.row("workspace", ui.Box { w: .Fill, h: .Fill }, |mut v| {
@@ -964,33 +997,49 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 						}
 						let giz_copy = st.gizmo
 						let is_dragging = st.gizmo_dragging
+						let is_handle_dragging = !st.dragging_handle_id.is_empty()
+						let contribs_copy = st.contributions.clone()
 						v.canvas_static("vp_canvas", vp_sz, |mut c| { paint_viewport_canvas(st, mut c) })
 						v.on_input(|move ev| {
 							match ev.kind {
 								ui.InputKind.Down { .. } => {
-									let ax = editor.hit_test_viewport_gizmo(giz_copy, ev.x, ev.y)
-									if ax != editor.GIZMO_AXIS_NONE {
-										.Send(studio.Msg.GizmoPick { axis: ax, x: ev.x, y: ev.y })
+									if studio.hit_test_plugin_handles(contribs_copy, ev.x, ev.y, studio.VP_IMG_W, studio.VP_IMG_H) is .Some((pid, hid)) {
+										let nx = std.f32.clamp(ev.x / studio.VP_IMG_W, 0.0f32, 1.0f32)
+										let ny = std.f32.clamp(ev.y / studio.VP_IMG_H, 0.0f32, 1.0f32)
+										.Send(studio.Msg.PluginHandlePick { plugin_id: pid, handle_id: hid, nx: nx, ny: ny })
 									} else {
-										.Pass
+										let ax = editor.hit_test_viewport_gizmo(giz_copy, ev.x, ev.y)
+										if ax != editor.GIZMO_AXIS_NONE {
+											.Send(studio.Msg.GizmoPick { axis: ax, x: ev.x, y: ev.y })
+										} else {
+											.Pass
+										}
 									}
 								}
 								ui.InputKind.Move => {
-									if is_dragging {
+									if is_handle_dragging {
+										let nx = std.f32.clamp(ev.x / studio.VP_IMG_W, 0.0f32, 1.0f32)
+										let ny = std.f32.clamp(ev.y / studio.VP_IMG_H, 0.0f32, 1.0f32)
+										.Send(studio.Msg.PluginHandleDrag { nx: nx, ny: ny })
+									} else if is_dragging {
 										.Send(studio.Msg.GizmoDrag { x: ev.x, y: ev.y })
 									} else {
 										.Pass
 									}
 								}
 								ui.InputKind.Up { .. } => {
-									if is_dragging {
+									if is_handle_dragging {
+										.Send(studio.Msg.PluginHandleRelease)
+									} else if is_dragging {
 										.Send(studio.Msg.GizmoRelease)
 									} else {
 										.Pass
 									}
 								}
 								ui.InputKind.Cancel => {
-									if is_dragging {
+									if is_handle_dragging {
+										.Send(studio.Msg.PluginHandleRelease)
+									} else if is_dragging {
 										.Send(studio.Msg.GizmoRelease)
 									} else {
 										.Pass
@@ -1003,29 +1052,28 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 						// Overlay micro-labels: dark translucent chip, colored dot, neutral text.
 						let chip_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0eu32, 0.80)), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0) })
 						let chip_txt = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(rgb(0xdcdce0u32)) })
-						for ei in 0..st.extensions.len() {
-							let ext = st.extensions[ei]
-							for oi in 0..ext.overlays.len() {
-								let ov = ext.overlays[oi]
-								if ov.label.is_empty() { continue }
-								let px = if ov.kind == "ring" {
-									std.f32.clamp(ov.x0 * studio.VP_IMG_W - 30.0f32, 6.0f32, studio.VP_IMG_W - 150.0f32)
-								} else {
-									std.f32.clamp(ov.x0 * studio.VP_IMG_W + 2.0f32, 6.0f32, studio.VP_IMG_W - 150.0f32)
-								}
-								let py = if ov.kind == "ring" {
-									std.f32.clamp((ov.y0 - ov.y1) * studio.VP_IMG_H - 18.0f32, 6.0f32, studio.VP_IMG_H - 22.0f32)
-								} else {
-									std.f32.clamp(ov.y0 * studio.VP_IMG_H - 18.0f32, 6.0f32, studio.VP_IMG_H - 22.0f32)
-								}
-								v.col("ov_${ei}_${oi}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 } }, |mut v| {
-									v.row("ov_chip", ui.Box { w: .Hug, h: .Hug, style: chip_st, gap: 5.0, align: .Center }, |mut v| {
-										dot(mut v, "ov_dot", quiet_ink(ov.r, ov.g, ov.b, 1.0f32), 5.0f32)
-										v.text("ov_txt", quiet_case(ov.label), chip_txt)
-									})
-								})
+						let vp_overlays = studio.all_viewport_overlays(st)
+						for oi in 0..vp_overlays.len() {
+							let ov = vp_overlays[oi]
+							if ov.label.is_empty() { continue }
+							let px = if ov.kind == "ring" {
+								std.f32.clamp(ov.x0 * studio.VP_IMG_W - 30.0f32, 6.0f32, studio.VP_IMG_W - 150.0f32)
+							} else {
+								std.f32.clamp(ov.x0 * studio.VP_IMG_W + 2.0f32, 6.0f32, studio.VP_IMG_W - 150.0f32)
 							}
+							let py = if ov.kind == "ring" {
+								std.f32.clamp((ov.y0 - ov.y1) * studio.VP_IMG_H - 18.0f32, 6.0f32, studio.VP_IMG_H - 22.0f32)
+							} else {
+								std.f32.clamp(ov.y0 * studio.VP_IMG_H - 18.0f32, 6.0f32, studio.VP_IMG_H - 22.0f32)
+							}
+							v.col("ov_${oi}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 } }, |mut v| {
+								v.row("ov_chip", ui.Box { w: .Hug, h: .Hug, style: chip_st, gap: 5.0, align: .Center }, |mut v| {
+									dot(mut v, "ov_dot", quiet_ink(ov.r, ov.g, ov.b, 1.0f32), 5.0f32)
+									v.text("ov_txt", quiet_case(ov.label), chip_txt)
+								})
+							})
 						}
+						studio.draw_plugin_handle_chips(st, mut v, studio.VP_IMG_W, studio.VP_IMG_H)
 
 						// Gizmo axis letters (for Translate / Scale arrows).
 						if st.gizmo.mode != editor.GizmoMode.Select && st.gizmo.mode != editor.GizmoMode.Rotate {
@@ -1104,6 +1152,7 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 								v.spacer("sec_pad", .Fill, .Fixed { pt: 6.0 })
 							})
 						}
+						studio.draw_plugin_inspector_sections(st, mut v)
 					})
 					if !st.inspector_rows.is_empty() {
 						let active_ci = if st.selected_comp_idx < st.inspector_rows.len() { st.selected_comp_idx } else { 0u64 }
@@ -1122,58 +1171,7 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 					}
 				})
 
-				if !st.extensions.is_empty() {
-					hline(mut v, "ext_top_rule", line_st)
-					v.col("ext_panel", ui.Box { w: .Fill, h: .Fixed { pt: 200.0 } }, |mut v| {
-						pane_header(mut v, "ext_hdr", PaneHead { title: "Extensions", detail: "", meta: "${st.extensions.len()}" }, hs)
-						let active_idx = if st.selected_ext_idx < st.extensions.len() { st.selected_ext_idx } else { 0u64 }
-
-						// Underline tabs. The active tab gets bright text and a 2pt rule.
-						let tab_on = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(text_hi), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(6.0, 0.0) })
-						let tab_off = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(text_dim), hover_color: .Some(text_mid), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(6.0, 0.0) })
-						let ind_on = v.style(ui.Style { bg: .Some(text_hi) })
-						let ind_off = v.style(ui.Style {})
-						v.row("ext_tabs", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 }, gap: 6.0 }, |mut v| {
-							for ti in 0..st.extensions.len() {
-								let on = ti == active_idx
-								v.col_ix(ti, ui.Box { w: .Hug, h: .Fill }, |mut v| {
-									v.button_box("tab", st.extensions[ti].name, .Hug, .Fill, if on { tab_on } else { tab_off }, studio.Msg.SelectExtension { idx: ti })
-									v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-									v.rect("ind", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: if on { ind_on } else { ind_off } })
-									v.decorative()
-								})
-							}
-						})
-						hline(mut v, "tab_rule", soft_line_st)
-
-						let ext = st.extensions[active_idx]
-						v.col("ext_metrics", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }, |mut v| {
-							let max_m = if ext.metrics.len() < 4u64 { ext.metrics.len() } else { 4u64 }
-							for mi in 0u64..max_m {
-								let m = ext.metrics[mi]
-								v.row_ix(mi, ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween }, |mut v| {
-									v.text("mk", m.label, f_lbl)
-									v.row("mv_wrap", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-										v.text("mv", quiet_case(m.value), f_num)
-										if status_dot(m.status) is .Some(ink) {
-											dot(mut v, "md", ink, 6.0f32)
-										}
-									})
-								})
-							}
-						})
-
-						if !ext.commands.is_empty() {
-							v.row("ext_cmds", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 10.0 }, gap: 6.0 }, |mut v| {
-								let cmd_n = if ext.commands.len() < 2u64 { ext.commands.len() } else { 2u64 }
-								for ci in 0u64..cmd_n {
-									let c = ext.commands[ci]
-									solid_button(mut v, "cmd_${ci}", quiet_case(c.label), .Fill, btn_solid, btn_solid_txt, studio.Msg.InvokeExtCommand { ext_idx: active_idx, cmd_idx: ci })
-								}
-							})
-						}
-					})
-				}
+				studio.draw_plugin_dock_panel(st, mut v)
 			})
 		})
 		hline(mut v, "bottom_rule", line_st)
@@ -1300,7 +1298,12 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 					v.text("conn_lbl", if st.attached_live { "Connected" } else { "Local sandbox" }, f_lbl_dim)
 					if st.attached_live { v.text("conn_ep", st.endpoint, f_num_faint) }
 				})
-				v.text("ws_lbl", "Workspace ${studio.workspace_name(st.active_workspace)}", f_lbl_dim)
+				let ws_disp = if st.active_workspace == studio.WS_PLUGIN {
+					studio.plugin_workspace_title(st)
+				} else {
+					studio.workspace_name(st.active_workspace)
+				}
+				v.text("ws_lbl", "Workspace ${ws_disp}", f_lbl_dim)
 				v.row("sim", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
 					dot(mut v, "sim_dot", if st.paused { rgb(C_WARN) } else { text_faint }, 6.0f32)
 					v.text("sim_lbl", if st.paused { "Paused" } else { "Running" }, f_lbl_dim)
@@ -1316,6 +1319,8 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 					[("RGBA", "Channel isolate"), ("2x2", "Tile seam check"), ("16-bin", "Luminance")]
 				} else if st.active_workspace == studio.WS_ASSETS {
 					[("Click", "Seek media"), ("Filter", "Search catalog"), ("Jump", "Open workspace")]
+				} else if st.active_workspace == studio.WS_PLUGIN {
+					[("RPC", "studio.plugin_event"), ("Click", "Widget action"), ("Plugin", "Native UI")]
 				} else {
 					[("LMB", "Gizmo"), ("Q", "Select"), ("W", "Move"), ("E", "Rotate"), ("R", "Scale"), ("Space", "Pause"), ("Z", "Undo")]
 				}
