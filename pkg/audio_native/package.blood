@@ -11,6 +11,7 @@ Package {
 			libs: ["asound", "pthread", "m"]
 		}
 		macos: Link {
+			frameworks: ["AudioToolbox"]
 			c_sources: ["csrc/audio_native_shim.c"]
 			c_flags: ["-std=c11", "-Wall", "-Wextra"]
 			libs: ["pthread", "m"]

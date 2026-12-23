@@ -178,6 +178,11 @@ uint32_t bpn_window_poll(uint64_t win_h) {
     return w->should_close;
 }
 
+uint64_t bpn_window_metal_layer(uint64_t win_h) {
+    (void)win_h;
+    return 0;
+}
+
 uint64_t bpn_window_x11_display(uint64_t win_h) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
 #ifdef __linux__

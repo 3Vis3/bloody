@@ -3,8 +3,7 @@ namespace brainrot_native;
 // ---------------------------------------------------------------------------
 // Brainrot Inferno 3.1 Native Runner (1:1 Visual Port on Blood & Bloody)
 // Loads all 16 original WebP sprite sheets via `platform_native.load_image_file`,
-// renders at 1280x720 HD on Vulkan with hardware alpha + additive blending,
-// supports live X11 swapchain play, ALSA audio, TCP co-op, and Graphical Editor!
+// renders at 1280x720 on Vulkan or Metal with alpha and additive blending.
 // ---------------------------------------------------------------------------
 
 priv fn register_webp(mut rw: render.RenderWorld, dir: str, file: str) -> u32 needs { std.sys.Fs, platform_native.WindowShim } {
@@ -35,11 +34,13 @@ priv fn load_art_atlas(mut rw: render.RenderWorld, art_dir: str) -> brainrot_sim
 	let doni = register_webp(mut rw, art_dir, "doni.webp")
 
 	let display_fonts: Vec<str> = [
+		"/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
 		"/usr/share/fonts/rsms-inter-fonts/Inter-BlackItalic.ttf",
 		"/usr/share/fonts/rsms-inter-fonts/Inter-BoldItalic.ttf",
 		"/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Italic.ttf",
 	]
 	let ui_fonts: Vec<str> = [
+		"/System/Library/Fonts/Supplemental/Arial Black.ttf",
 		"/usr/share/fonts/rsms-inter-fonts/Inter-Black.ttf",
 		"/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
 		"/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
@@ -167,7 +168,8 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 					let out_path = if args.len() > 1u64 { args[1] } else { "/tmp/bloody-proofs/brainrot_chiuse.png" }
 					let art_dir = if args.len() > 2u64 { args[2] } else { "games/brainrot_native/assets/art" }
 
-					let adev = audio_native.device_init(cmd == "play")
+					let smoke = cmd == "smoke"
+					let adev = audio_native.device_init(cmd == "play" || smoke)
 					defer audio_native.device_shutdown(adev)
 
 					if cmd == "tui" {
@@ -221,7 +223,7 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 					let dev = gpu_native.device_init(false)?
 					defer gpu_native.device_shutdown(dev)
 
-					if cmd == "play" {
+					if cmd == "play" || smoke {
 						let win = platform_native.open_window(platform_native.WindowConfig {
 							title: "Brainrot Inferno 3.1 - Bloody Engine",
 							width: 1280u32,
@@ -245,17 +247,43 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								let atlas = load_art_atlas(mut base_rw, art_dir)
 								if attached {
 									let tick: u64 = 1u64
-									while tick < 36000u64 {
+									let hidden = 0u64
+									while !smoke || tick <= 60u64 {
 										let polled = platform_native.poll_input(win, tick)
 										if polled.should_close || polled.frame.is_key_down(input.KEY_ESC) { break }
-										brainrot_sim.step_tick(mut w, [polled.frame], brainrot_sim.STEP, tick)
+										if polled.occluded {
+											hidden += 1u64
+											if smoke && hidden >= 300u64 {
+												std.sys.Stdio.write_out("Brainrot smoke test needs a visible window.\n")?
+												return 1u8
+											}
+											continue
+										}
+										hidden = 0u64
+										if polled.resized {
+											gpu_api.Gpu.configure_swapchain(gpu_api.SwapchainDesc {
+												width: polled.width, height: polled.height, format: gpu_api.Gpu.capabilities().swapchain_format,
+											})?
+										}
+										let frame = polled.frame
+										frame.axis_y = -frame.axis_y
+										if frame.has_action(20u64) { frame.set_action(brainrot_sim.ACT_DASH) }
+										if frame.has_action(13u64) { frame.set_action(brainrot_sim.ACT_ESPRESSO) }
+										if (frame.pointer_buttons & 1u8) != 0u8 { frame.set_action(brainrot_sim.ACT_ATTACK) }
+										if (frame.pointer_buttons & 2u8) != 0u8 { frame.set_action(brainrot_sim.ACT_ESPRESSO) }
+										brainrot_sim.step_tick(mut w, [frame], brainrot_sim.STEP, tick)
 										base_rw.clear()
 										brainrot_sim.extract_isometric_with_atlas(w, mut base_rw, atlas, 1280.0f32, 720.0f32, false)
 										render.render_2d_to_surface(base_rw)?
 										tick += 1u64
 									}
+									let errs = gpu_native.device_error_count(dev)
+									let caps = gpu_api.Gpu.capabilities()
+									std.sys.Stdio.write_out("Brainrot ${caps.backend_name} frames=${tick - 1u64} wgpu_errors=${errs} art=${atlas.has_art} audio=${audio_native.has_hardware_output(adev)}\n")?
+									if errs > 0u32 || (smoke && (tick != 61u64 || !atlas.has_art)) { return 1u8 }
 									return 0u8
 								}
+								if smoke { return 1u8 }
 								brainrot_sim.extract_isometric_with_atlas(w, mut base_rw, atlas, 1280.0f32, 720.0f32, true)
 								let rgba = render.render_2d_offscreen(base_rw, 1280u32, 720u32)?
 								let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())

@@ -81,11 +81,14 @@ pub fn platform_native.register_ttf_font(
 	render.FontAtlas.fallback()
 }
 
-test "platform_native load_ttf_font_atlas rasterizes system Inter font cleanly" {
+test "platform_native load_ttf_font_atlas rasterizes a system font" {
 	provide { platform_native.FontShim } {
 		let missing = platform_native.load_ttf_font_atlas("/nonexistent/font.ttf", 44u32, 3u32)
 		assert(missing.is_none())
 		let loaded = platform_native.load_ttf_font_atlas("/usr/share/fonts/rsms-inter-fonts/Inter-Black.ttf", 44u32, 3u32)
+		if loaded.is_none() {
+			loaded = platform_native.load_ttf_font_atlas("/System/Library/Fonts/Supplemental/Arial Black.ttf", 44u32, 3u32)
+		}
 		assert(loaded.is_some())
 		if loaded is .Some(data) {
 			assert(data.texture.width == 1152u32)

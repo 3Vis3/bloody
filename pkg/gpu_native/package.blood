@@ -17,10 +17,10 @@ Package {
 		}
 		macos: Link {
 			c_sources: ["csrc/gpu_native_shim.c"]
-			c_flags: ["-I/usr/local/include", "-std=c11", "-Wall", "-Wextra"]
-			libs: ["wgpu_native"]
-			ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
-			frameworks: ["Metal", "QuartzCore", "Foundation", "CoreGraphics"]
+			c_flags: ["-I.wgpu/include", "-I/usr/local/include", "-std=c11", "-Wall", "-Wextra"]
+			libs: ["wgpu_native", "iconv"]
+			ld_flags: ["-L.wgpu/static", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+			frameworks: ["Metal", "QuartzCore", "Foundation", "CoreFoundation", "CoreGraphics"]
 		}
 	}
 }

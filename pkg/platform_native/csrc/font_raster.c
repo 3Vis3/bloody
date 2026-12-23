@@ -2,14 +2,14 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #endif
 
 /*
- * Native TrueType font rasterizer for Bloody using FreeType loaded via dlopen("libfreetype.so.6").
+ * Native TrueType font rasterizer for Bloody using FreeType.
  * Rasterizes ASCII 32..126 plus U+00B7 (middle dot) at slot 95 into a 16x6 grid of 72x72 RGBA8 cells
  * with smooth circular dark outlines and subtle downward drop shadows.
  */
@@ -55,7 +55,7 @@ static uint8_t bpn_clamp_u8(float v) {
     return (uint8_t)(v + 0.5f);
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 typedef FT_Error (*FtInitFn)(FT_Library *);
 typedef FT_Error (*FtNewFaceFn)(FT_Library, const char *, FT_Long, FT_Face *);
 typedef FT_Error (*FtSetPixelSizesFn)(FT_Face, FT_UInt, FT_UInt);
@@ -74,8 +74,12 @@ static int g_ft_probed = 0;
 static void ensure_ft_loaded(void) {
     if (g_ft_probed) return;
     g_ft_probed = 1;
+#ifdef __APPLE__
+    void *h = dlopen("/opt/homebrew/opt/freetype/lib/libfreetype.dylib", RTLD_LAZY);
+#else
     void *h = dlopen("libfreetype.so.6", RTLD_LAZY);
     if (!h) h = dlopen("libfreetype.so", RTLD_LAZY);
+#endif
     if (!h) return;
     g_ft_init = (FtInitFn)dlsym(h, "FT_Init_FreeType");
     g_ft_new_face = (FtNewFaceFn)dlsym(h, "FT_New_Face");
@@ -87,7 +91,7 @@ static void ensure_ft_loaded(void) {
 #endif
 
 uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size, uint32_t outline_px) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (!path_bytes || path_len == 0u || path_len > 4095u) return 0u;
     ensure_ft_loaded();
     if (!g_ft_init || !g_ft_new_face || !g_ft_set_pixel_sizes || !g_ft_load_char || !g_ft_done_face || !g_ft_done_freetype) {

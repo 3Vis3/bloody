@@ -4,6 +4,7 @@ pub extern service WindowShim {
 	fn open(title: [u8], width: u32, height: u32) -> u64 = "bpn_window_open"
 	fn close(win: u64) = "bpn_window_close"
 	fn poll(win: u64) -> u32 = "bpn_window_poll"
+	fn metal_layer(win: u64) -> u64 = "bpn_window_metal_layer"
 	fn x11_display(win: u64) -> u64 = "bpn_window_x11_display"
 	fn x11_window(win: u64) -> u64 = "bpn_window_x11_window"
 	fn width(win: u64) -> u32 = "bpn_window_width"
@@ -47,7 +48,7 @@ pub fn platform_native.open_headless(width: u32, height: u32) -> platform_native
 	platform_native.RawWindowHandle.Headless { width: width, height: height }
 }
 
-/// Opens a live X11 window on Linux when `cfg.headless` is false and a display server is available;
+/// Opens an AppKit window on macOS or an X11 window on Linux;
 /// falls back cleanly to `RawWindowHandle.Headless` on headless hosts.
 pub fn platform_native.open_window(cfg: platform_native.WindowConfig) -> platform_native.NativeWindow needs { platform_native.WindowShim } {
 	if cfg.headless {
@@ -63,10 +64,17 @@ pub fn platform_native.open_window(cfg: platform_native.WindowConfig) -> platfor
 			handle: platform_native.RawWindowHandle.Headless { width: cfg.width, height: cfg.height },
 		}
 	}
-	let dpy = platform_native.WindowShim.x11_display(raw)
-	let wid = platform_native.WindowShim.x11_window(raw)
 	let w = platform_native.WindowShim.width(raw)
 	let h = platform_native.WindowShim.height(raw)
+	let layer_ptr = platform_native.WindowShim.metal_layer(raw)
+	if layer_ptr != 0u64 {
+		return platform_native.NativeWindow {
+			raw: raw,
+			handle: platform_native.RawWindowHandle.Metal { layer: layer_ptr, width: w, height: h },
+		}
+	}
+	let dpy = platform_native.WindowShim.x11_display(raw)
+	let wid = platform_native.WindowShim.x11_window(raw)
 	platform_native.NativeWindow {
 		raw: raw,
 		handle: platform_native.RawWindowHandle.X11 { display: dpy, window: wid, width: w, height: h },
@@ -82,6 +90,7 @@ pub fn platform_native.close_window(win: platform_native.NativeWindow) needs { p
 @derive(std.Eq, std.Show)
 pub struct platform_native.PollResult {
 	pub should_close: bool
+	pub occluded: bool = false
 	pub resized: bool
 	pub width: u32
 	pub height: u32
@@ -94,7 +103,8 @@ pub fn platform_native.poll_input(win: platform_native.NativeWindow, tick: u64) 
 	if win.raw == 0u64 {
 		return platform_native.PollResult { should_close: false, resized: false, width: 0u32, height: 0u32, frame: f }
 	}
-	let should_close = platform_native.WindowShim.poll(win.raw) != 0u32
+	// Poll status: 0 drawable, 1 closed, 2 still open but fully covered.
+	let status = platform_native.WindowShim.poll(win.raw)
 	let resized = platform_native.WindowShim.resized(win.raw) != 0u32
 	let w = platform_native.WindowShim.width(win.raw)
 	let h = platform_native.WindowShim.height(win.raw)
@@ -125,7 +135,7 @@ pub fn platform_native.poll_input(win: platform_native.NativeWindow, tick: u64) 
 	f.pointer_y = platform_native.WindowShim.mouse_y(win.raw)
 	f.pointer_buttons = platform_native.WindowShim.mouse_buttons(win.raw).to_u8()
 
-	platform_native.PollResult { should_close: should_close, resized: resized, width: w, height: h, frame: f }
+	platform_native.PollResult { should_close: status == 1u32, occluded: status == 2u32, resized: resized, width: w, height: h, frame: f }
 }
 
 /// Native filesystem `AssetSource` layer loading assets from `root_dir` on disk.

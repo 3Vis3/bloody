@@ -68,6 +68,8 @@ Thirteen game packages under `games/` exercise every engine layer without encodi
 
 ## Quick start
 
+For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The native demos use AppKit, Metal and Audio Queue Services.
+
 Prerequisites: Blood `v0.0.19` on `PATH`, Clang 16+, `lld` (`ld.lld` and `wasm-ld`), and `wgpu-native` v29 in `/usr/local` for native GPU builds.
 
 1. Check all packages and run the full test suite (`114` tests across `pkg/` and `games/`):

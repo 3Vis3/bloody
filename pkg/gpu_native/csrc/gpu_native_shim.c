@@ -413,6 +413,7 @@ uint32_t bgn_present_swapchain(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     if (!d || !d->surface) return 0;
     WGPUStatus res = wgpuSurfacePresent(d->surface);
+    if (res != WGPUStatus_Success) d->error_count++;
     if (d->surface_bgn_tex.view) {
         wgpuTextureViewRelease(d->surface_bgn_tex.view);
         d->surface_bgn_tex.view = NULL;

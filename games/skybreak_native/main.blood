@@ -1,9 +1,10 @@
 namespace skybreak_native;
 
 // ---------------------------------------------------------------------------
-// Skybreak Native Runner (Live Vulkan 1280x720 3D Sky + Faceted + HUD Engine)
+// Skybreak Native Runner (Metal or Vulkan)
 // Modes:
-//   play              - Live X11/Wayland/Metal swapchain play + ALSA audio
+//   play              - Live window with audio
+//   smoke             - Present 60 frames without headless fallback
 //   render-quickbuild - 1280x720 Duskfall Quick-Build Workshop PNG
 //   render-jadecoast  - 1280x720 Jade Coast PNG
 //   render-cindercrown- 1280x720 Cinder Crown Volcano & Sunbird PNG
@@ -25,11 +26,13 @@ priv fn load_first_ttf(candidates: Vec<str>, pixel_size: u32, outline_px: u32) -
 priv fn load_skybreak_fonts() -> skybreak_sim.HudFontPack needs { platform_native.FontShim } {
 	let ui_fonts: Vec<str> = [
 		"/usr/share/fonts/rsms-inter-fonts/Inter-Black.ttf",
+		"/System/Library/Fonts/Supplemental/Arial Black.ttf",
 		"/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
 		"/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
 	]
 	let display_fonts: Vec<str> = [
 		"/usr/share/fonts/rsms-inter-fonts/Inter-BlackItalic.ttf",
+		"/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
 		"/usr/share/fonts/rsms-inter-fonts/Inter-BoldItalic.ttf",
 		"/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Italic.ttf",
 	]
@@ -56,7 +59,8 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 						}
 						let out_path = if args.len() > 1u64 { args[1] } else { default_out }
 
-						let adev = audio_native.device_init(cmd == "play")
+						let smoke = cmd == "smoke"
+						let adev = audio_native.device_init(cmd == "play" || smoke)
 						defer audio_native.device_shutdown(adev)
 
 						if cmd == "tui" {
@@ -89,7 +93,7 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 
 						let font_pack = load_skybreak_fonts()
 
-						if cmd == "play" {
+						if cmd == "play" || smoke {
 							let win = platform_native.open_window(platform_native.WindowConfig {
 								title: "Skybreak - Bloody 3D Engine",
 								width: 1280u32,
@@ -111,19 +115,62 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
 									if attached {
 										let tick: u64 = 1u64
-										while tick < 36000u64 {
+										let was_build = false
+										let was_place = false
+										let was_rotate = false
+										let hidden = 0u64
+										while !smoke || tick <= 60u64 {
 											let polled = platform_native.poll_input(win, tick)
 											if polled.should_close || polled.frame.is_key_down(input.KEY_ESC) { break }
+											if polled.occluded {
+												hidden += 1u64
+												if smoke && hidden >= 300u64 {
+													std.sys.Stdio.write_out("Skybreak smoke test needs a visible window.\n")?
+													return 1u8
+												}
+												continue
+											}
+											hidden = 0u64
+											if polled.resized {
+												gpu_api.Gpu.configure_swapchain(gpu_api.SwapchainDesc {
+													width: polled.width, height: polled.height, format: gpu_api.Gpu.capabilities().swapchain_format,
+												})?
+											}
 											if polled.frame.is_key_down(input.KEY_1) { w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL) }
 											if polled.frame.is_key_down(input.KEY_2) { w = skybreak_sim.new_world(skybreak_sim.ISLAND_JADE_COAST) }
 											if polled.frame.is_key_down(input.KEY_3) { w = skybreak_sim.new_world(skybreak_sim.ISLAND_CINDER_CROWN) }
-											skybreak_sim.step_tick(mut w, polled.frame, skybreak_sim.STEP, tick)
+											// The native bit mask uses W for bit zero. Skybreak uses it for jump.
+											let frame = polled.frame
+											let sprint = frame.has_action(20u64)
+											let glide = frame.has_action(12u64)
+											let interact = frame.has_action(13u64)
+											let build = frame.is_key_down(input.KEY_Q)
+											let place = frame.is_key_down(input.KEY_ENTER) || (frame.pointer_buttons & 1u8) != 0u8
+											let rotate = frame.is_key_down(input.KEY_R)
+											frame.action_bits = 0u64
+											frame.axis_x = 0.0f32
+											frame.axis_y = 0.0f32
+											if sprint { frame.set_action(skybreak_sim.ACT_SPRINT) }
+											if glide { frame.set_action(skybreak_sim.ACT_GLIDE) }
+											if interact { frame.set_action(skybreak_sim.ACT_INTERACT) }
+											if build && !was_build { frame.set_action(skybreak_sim.ACT_BUILD_MODE) }
+											if place && !was_place { frame.set_action(skybreak_sim.ACT_PLACE) }
+											if rotate && was_rotate { frame.release_key(input.KEY_R) }
+											was_build = build
+											was_place = place
+											was_rotate = rotate
+											skybreak_sim.step_tick(mut w, frame, skybreak_sim.STEP, tick)
 											let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
-											render.render_sky_scene_to_surface(sc, 1280u32, 720u32)?
+											render.render_sky_scene_to_surface(sc, polled.width, polled.height)?
 											tick += 1u64
 										}
+										let errs = gpu_native.device_error_count(dev)
+										let caps = gpu_api.Gpu.capabilities()
+										std.sys.Stdio.write_out("Skybreak ${caps.backend_name} frames=${tick - 1u64} wgpu_errors=${errs} audio=${audio_native.has_hardware_output(adev)}\n")?
+										if errs > 0u32 || (smoke && tick != 61u64) { return 1u8 }
 										return 0u8
 									}
+									if smoke { return 1u8 }
 									let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
 									let rgba = render.render_sky_scene_offscreen(sc, 1280u32, 720u32)?
 									let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
