@@ -73,7 +73,7 @@ struct PbrInstanceData {
 	albedo: vec4<f32>,
 	emissive: vec4<f32>,
 	mat_params: vec4<f32>, // x=metallic, y=roughness, z=alpha_cutoff, w=map_flags
-	coat_params: vec4<f32>, // x=clearcoat, y=clearcoat_roughness, z=linear_albedo, w=0
+	coat_params: vec4<f32>, // x=clearcoat, y=clearcoat_roughness, z=0, w=0
 }
 
 @group(0) @binding(0) var<uniform> frame: PbrFrameUniforms;
@@ -359,14 +359,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 	let has_ao = (flags & 4u) != 0u;
 	let has_emissive = (flags & 8u) != 0u;
 
-	let is_linear_albedo = in.coat_params.z > 0.5;
 	let tex_linear = pow(max(texel.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
-	let base_srgb = max(in.albedo.rgb * texel.rgb, vec3<f32>(0.0));
-	let albedo = select(
-		pow(base_srgb, vec3<f32>(2.2)),
-		max(in.albedo.rgb, vec3<f32>(0.0)) * tex_linear,
-		is_linear_albedo,
-	);
+	let albedo = max(in.albedo.rgb, vec3<f32>(0.0)) * tex_linear;
 	var metallic = clamp(in.mat_params.x, 0.0, 1.0);
 	var roughness = clamp(in.mat_params.y, 0.045, 1.0);
 	if (has_mr) {
@@ -1946,7 +1940,6 @@ pub struct render.PbrMaterial {
 	pub double_sided: bool = false
 	pub clearcoat: f32 = 0.0f32
 	pub clearcoat_roughness: f32 = 0.2f32
-	pub linear_albedo: bool = false
 }
 
 pub fn render.PbrMaterial.with_maps(
@@ -2085,6 +2078,7 @@ pub fn render.pbr_material_from_gltf(mat: assets.GltfMaterial, albedo_tex_id: u3
 		.Mask => render.AlphaMode.Mask(mat.alpha_cutoff),
 		.Blend => render.AlphaMode.Blend,
 	}
+	let em_scale = if mat.emissive_strength > 0.0f32 { mat.emissive_strength } else { 1.0f32 }
 	render.PbrMaterial {
 		albedo: render.Color.rgba(
 			mat.base_color_factor.x,
@@ -2095,14 +2089,16 @@ pub fn render.pbr_material_from_gltf(mat: assets.GltfMaterial, albedo_tex_id: u3
 		metallic: mat.metallic_factor,
 		roughness: mat.roughness_factor,
 		emissive: render.Color.rgba(
-			mat.emissive_factor.x,
-			mat.emissive_factor.y,
-			mat.emissive_factor.z,
+			mat.emissive_factor.x * em_scale,
+			mat.emissive_factor.y * em_scale,
+			mat.emissive_factor.z * em_scale,
 			1.0f32,
 		),
 		tex_id: albedo_tex_id,
 		alpha_mode: alpha_mode,
 		double_sided: mat.double_sided,
+		clearcoat: mat.clearcoat_factor,
+		clearcoat_roughness: mat.clearcoat_roughness_factor,
 	}
 }
 
@@ -2568,7 +2564,7 @@ priv fn pbr_execute_3pass_cached(
 			pbr_push_f32_le(mut pbr_bytes, mat_map_flags(d.material))
 			pbr_push_f32_le(mut pbr_bytes, d.material.clearcoat)
 			pbr_push_f32_le(mut pbr_bytes, d.material.clearcoat_roughness)
-			pbr_push_f32_le(mut pbr_bytes, if d.material.linear_albedo { 1.0f32 } else { 0.0f32 })
+			pbr_push_f32_le(mut pbr_bytes, 0.0f32)
 			pbr_push_f32_le(mut pbr_bytes, 0.0f32)
 		}
 
@@ -2932,7 +2928,7 @@ priv fn pbr_execute_3pass(
 			pbr_push_f32_le(mut pbr_bytes, mat_map_flags(d.material))
 			pbr_push_f32_le(mut pbr_bytes, d.material.clearcoat)
 			pbr_push_f32_le(mut pbr_bytes, d.material.clearcoat_roughness)
-			pbr_push_f32_le(mut pbr_bytes, if d.material.linear_albedo { 1.0f32 } else { 0.0f32 })
+			pbr_push_f32_le(mut pbr_bytes, 0.0f32)
 			pbr_push_f32_le(mut pbr_bytes, 0.0f32)
 		}
 

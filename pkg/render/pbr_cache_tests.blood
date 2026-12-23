@@ -492,7 +492,7 @@ test "full-content mesh/texture hashing, orthographic Camera3D, fitted CSM shado
 	}
 	assert(max_luma >= 200u8 && min_luma <= 100u8)
 
-	// 5. SSAA=2 offscreen render + clearcoat + linear_albedo + ortho + fitted shadows + studio probe on Gpu.Sim
+	// 5. SSAA=2 offscreen render + clearcoat + ortho + fitted shadows + studio probe on Gpu.Sim
 	let gbox = gpu_api.sim_state_new()
 	defer gpu_api.sim_state_drop(gbox)
 	provide { gpu_api.Gpu.Sim(gbox) } {
@@ -512,7 +512,6 @@ test "full-content mesh/texture hashing, orthographic Camera3D, fitted CSM shado
 				roughness: 0.42f32,
 				clearcoat: 1.0f32,
 				clearcoat_roughness: 0.08f32,
-				linear_albedo: true,
 			},
 			model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
 		})

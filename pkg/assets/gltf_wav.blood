@@ -650,77 +650,15 @@ pub fn assets.decode_glb_meshes(data: [u8]) -> Option<Vec<assets.MeshData>> {
 
 /// Encodes a single `assets.MeshData` into a valid self-contained binary glTF 2.0 (`.glb`) payload.
 pub fn assets.encode_minimal_glb(mesh: assets.MeshData) -> Vec<u8> {
-	let vcount = mesh.vertices.len()
-	let icount = mesh.indices.len()
-	let pos_len = vcount * 12u64
-	let norm_len = vcount * 12u64
-	let uv_len = vcount * 8u64
-	let idx_len = icount * 4u64
-	let pos_off: u64 = 0u64
-	let norm_off = pos_off + pos_len
-	let uv_off = norm_off + norm_len
-	let idx_off = uv_off + uv_len
-
-	let bin = std.bytes.Bytes.with_capacity(idx_off + idx_len + 4u64)
-	for i in 0..vcount {
-		let v = mesh.vertices[i]
-		bin.push_u32_le(std.f32.to_bits(v.px))
-		bin.push_u32_le(std.f32.to_bits(v.py))
-		bin.push_u32_le(std.f32.to_bits(v.pz))
+	let scene = assets.GltfSceneData {
+		default_scene: .Some(0u32),
+		scenes: [assets.GltfScene { name: "", nodes: [0u32] }],
+		nodes: [assets.GltfNode { mesh: .Some(0u32) }],
+		meshes: [assets.GltfMesh {
+			primitives: [assets.GltfPrimitive { mesh: mesh.clone() }],
+		}],
 	}
-	for i in 0..vcount {
-		let v = mesh.vertices[i]
-		bin.push_u32_le(std.f32.to_bits(v.nx))
-		bin.push_u32_le(std.f32.to_bits(v.ny))
-		bin.push_u32_le(std.f32.to_bits(v.nz))
-	}
-	for i in 0..vcount {
-		let v = mesh.vertices[i]
-		bin.push_u32_le(std.f32.to_bits(v.u))
-		bin.push_u32_le(std.f32.to_bits(v.v))
-	}
-	for i in 0..icount {
-		bin.push_u32_le(mesh.indices[i])
-	}
-	while (bin.len() % 4u64) != 0u64 {
-		bin.push_byte(0u8)
-	}
-	let bin_len = bin.len()
-
-	let json = "{\"asset\":{\"version\":\"2.0\"},"
-	json.push("\"buffers\":[{\"byteLength\":${bin_len}}],")
-	json.push("\"bufferViews\":[")
-	json.push("{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len},\"target\":34962},")
-	json.push("{\"buffer\":0,\"byteOffset\":${norm_off},\"byteLength\":${norm_len},\"target\":34962},")
-	json.push("{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len},\"target\":34962},")
-	json.push("{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len},\"target\":34963}")
-	json.push("],\"accessors\":[")
-	json.push("{\"bufferView\":0,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC3\"},")
-	json.push("{\"bufferView\":1,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC3\"},")
-	json.push("{\"bufferView\":2,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC2\"},")
-	json.push("{\"bufferView\":3,\"componentType\":5125,\"count\":${icount},\"type\":\"SCALAR\"}")
-	json.push("],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],")
-	json.push("\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}")
-
-	let json_buf = std.bytes.Bytes.with_capacity(json.len() + 4u64)
-	json_buf.push_str(json)
-	while (json_buf.len() % 4u64) != 0u64 {
-		json_buf.push_byte(32u8)
-	}
-	let json_len = json_buf.len()
-	let total_len = (12u64 + 8u64 + json_len + 8u64 + bin_len).to_u32()
-
-	let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
-	out.push_u32_le(GLB_MAGIC)
-	out.push_u32_le(2u32)
-	out.push_u32_le(total_len)
-	out.push_u32_le(json_len.to_u32())
-	out.push_u32_le(GLB_CHUNK_JSON)
-	out.push_bytes(json_buf.view_of())
-	out.push_u32_le(bin_len.to_u32())
-	out.push_u32_le(GLB_CHUNK_BIN)
-	out.push_bytes(bin.view_of())
-	std.bytes.Bytes.into_vec(move out)
+	assets.encode_glb_scene(scene)
 }
 
 // ---------------------------------------------------------------------------
