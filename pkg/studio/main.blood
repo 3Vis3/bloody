@@ -128,27 +128,33 @@ priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std
 					}
 				}
 			}
-		} else if low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".tga") || low.ends_with(".bmp") || low.ends_with(".hdr") {
+		} else if low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".tga") || low.ends_with(".bmp") || low.ends_with(".hdr") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".dds") || low.ends_with(".ktx2") {
 			let raw = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => [] }
 			if !raw.is_empty() {
 				let decoded: Option<assets.TextureData> = if low.ends_with(".tga") {
 					assets.decode_tga_rgba8(raw.view_of())
 				} else if low.ends_with(".bmp") {
 					assets.decode_bmp_rgba8(raw.view_of())
+				} else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+					assets.decode_jpeg_rgba8(raw.view_of())
+				} else if low.ends_with(".dds") {
+					if assets.decode_dds(raw.view_of()) is .Some(ct) { assets.decompress_bcn_to_rgba8(ct, 0u64) } else { .None }
+				} else if low.ends_with(".ktx2") {
+					if assets.decode_ktx2(raw.view_of()) is .Some(ct) { assets.decompress_bcn_to_rgba8(ct, 0u64) } else { .None }
 				} else if low.ends_with(".hdr") {
 					if assets.decode_hdr_rgbe(raw.view_of()) is .Some(h) { .Some(hdr_to_rgba8(h)) } else { .None }
 				} else {
 					platform_native.decode_image_rgba8(raw.view_of())
 				}
 				if decoded is .Some(td) {
-					let fmt = if low.ends_with(".hdr") { "HDR" } else if low.ends_with(".tga") { "TGA" } else if low.ends_with(".bmp") { "BMP" } else if low.ends_with(".webp") { "WEBP" } else { "PNG" }
+					let fmt = if low.ends_with(".hdr") { "HDR" } else if low.ends_with(".dds") { "DDS" } else if low.ends_with(".ktx2") { "KTX2" } else if low.ends_with(".jpg") || low.ends_with(".jpeg") { "JPEG" } else if low.ends_with(".tga") { "TGA" } else if low.ends_with(".bmp") { "BMP" } else if low.ends_with(".webp") { "WEBP" } else { "PNG" }
 					let t_idx = st.tex_ws.textures.len()
 					let dims = "${td.width}x${td.height}"
 					st.tex_ws.textures.push(studio.TextureEntry { name: ent.name.clone(), format: fmt.clone(), is_srgb: !low.ends_with(".hdr"), data: move td })
 					st.assets_ws.items.push(studio.AssetItem {
 						name: ent.name.clone(),
 						path: full.clone(),
-						category: if low.ends_with(".png") || low.ends_with(".webp") { studio.ASSET_CAT_IMAGES } else { studio.ASSET_CAT_TEXTURES },
+						category: if low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".jpg") || low.ends_with(".jpeg") { studio.ASSET_CAT_IMAGES } else { studio.ASSET_CAT_TEXTURES },
 						format: fmt,
 						metrics: dims,
 						status: "disk",
@@ -156,16 +162,17 @@ priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std
 					})
 				}
 			}
-		} else if low.ends_with(".wav") {
+		} else if low.ends_with(".wav") || low.ends_with(".flac") || low.ends_with(".qoa") {
 			let raw = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => [] }
 			if !raw.is_empty() {
-				if assets.decode_wav_pcm(raw.view_of()) is .Some(clip) {
+				if assets.decode_audio_auto(raw.view_of()) is .Some(clip) {
 					let ch = if clip.channels > 0u16 { clip.channels.to_u64() } else { 1u64 }
 					let sr = if clip.sample_rate > 0u32 { clip.sample_rate } else { 44100u32 }
 					let frames = clip.samples.len() / ch
 					let dur = frames.to_f32() / sr.to_f32()
 					let (peaks, peak_amp) = studio.compute_waveform_peaks(clip.samples.view_of(), 64u64)
 					let a_idx = st.assets_ws.audio_clips.len()
+					let afmt = if low.ends_with(".flac") { "FLAC" } else if low.ends_with(".qoa") { "QOA" } else { "WAV" }
 					st.assets_ws.audio_clips.push(studio.AudioAssetData {
 						name: ent.name.clone(),
 						clip: move clip,
@@ -177,7 +184,7 @@ priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std
 						name: ent.name.clone(),
 						path: full.clone(),
 						category: studio.ASSET_CAT_AUDIO,
-						format: "WAV",
+						format: afmt,
 						metrics: "${sr}Hz ${ch}ch",
 						status: "disk",
 						ref_idx: a_idx,
@@ -886,6 +893,17 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							let demo_bus_gains: Vec<f32> = [0.85f32, 0.65f32, 0.90f32, 0.50f32]
 							let demo_cat = assets.MediaCatalog.default_engine_catalog()
 							merge_remote_media_catalog(mut st, demo_cat.clone())
+							let demo_rt = scripting.ScriptRuntime.new(10000u64, 32u64)
+							let loaded_script = try {
+								demo_rt.load_source("orbit_mod", "fn on_tick(dt, tick) { return tick + 1 }")?
+								true
+							} catch {
+								e => {
+									st.console_lines.push("<- script load error: ${e}")
+									false
+								}
+							}
+							let _ = loaded_script
 							st.extensions = [
 								anim.studio_extension(
 									st.anim_ws.skeleton,
@@ -898,6 +916,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								),
 								agent.assets_studio_extension(demo_cat),
 								audio_api.studio_extension(2u64, st.assets_ws.audio_clips.len(), 0.9f32, demo_bus_gains.view_of(), audio_api.MixerMute.Active, false),
+								scripting.studio_extension(demo_rt, false),
 								diagnostics.studio_extension(demo_prof, 3u64, 2u64, false),
 							]
 
