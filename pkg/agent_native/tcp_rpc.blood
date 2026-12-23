@@ -36,6 +36,7 @@ pub linear struct agent_native.RpcServer {
 	pub app_title: str
 	pub paused: bool
 	pub requests_served: u64
+	pub extensions: agent.ExtensionRegistry
 }
 
 /// Binds a non-blocking TCP JSON-RPC listener on `127.0.0.1:port` (`0` = OS-assigned port).
@@ -53,7 +54,18 @@ pub fn agent_native.RpcServer.bind_loopback(port: u16, app_title: str) -> agent_
 		app_title: app_title.clone(),
 		paused: false,
 		requests_served: 0u64,
+		extensions: agent.ExtensionRegistry.new(),
 	}
+}
+
+/// Registers or updates a pluggable module's Studio extension on this live RPC server.
+pub fn agent_native.RpcServer.register_extension(mut srv: agent_native.RpcServer, move ext: agent.StudioExtension) {
+	srv.extensions.upsert(move ext)
+}
+
+/// Drains queued module extension commands invoked by Bloody Studio or coding agents.
+pub fn agent_native.RpcServer.drain_ext_invocations(mut srv: agent_native.RpcServer) -> Vec<agent.ExtInvocation> {
+	srv.extensions.drain_invocations()
 }
 
 pub fn agent_native.RpcServer.close(move srv: agent_native.RpcServer) needs { std.sys.Net } {
@@ -67,6 +79,7 @@ pub fn agent_native.RpcServer.close(move srv: agent_native.RpcServer) needs { st
 priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 	srv_title: str,
 	mut paused: bool,
+	mut extensions: agent.ExtensionRegistry,
 	frame_us: u64,
 	mut session: agent.AgentSession,
 	mut w: W,
@@ -81,6 +94,13 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 				response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: 0u64, ok: false, result_json: "", error: "invalid_rpc_json" }),
 				control: .None,
 			}
+		}
+	}
+
+	if extensions.handle_rpc(req.clone(), tick) is .Some(ext_resp) {
+		return agent.RpcDispatchOut {
+			response_json: std.json.encode(ext_resp),
+			control: .None,
 		}
 	}
 
@@ -207,7 +227,7 @@ pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
 				let trimmed = match line_opt { .Some(s) => s.trim(), .None => "{}" }
 				if !trimmed.is_empty() {
 					let p_flag = srv.paused
-					let out = dispatch_studio_or_agent(srv.app_title, mut p_flag, frame_us, mut session, mut w, trimmed, tick)
+					let out = dispatch_studio_or_agent(srv.app_title, mut p_flag, mut srv.extensions, frame_us, mut session, mut w, trimmed, tick)
 					srv.paused = p_flag
 					if out.control is .Some(ctrl) {
 						on_control(mut w, move ctrl, mut tick)
@@ -379,6 +399,18 @@ pub fn agent_native.RpcClient.redo(mut cli: agent_native.RpcClient) -> bool need
 pub fn agent_native.RpcClient.step(mut cli: agent_native.RpcClient, ticks: u64) -> bool needs { std.sys.Net } {
 	let params = std.json.encode(agent.StepParams { ticks: ticks })
 	let .Some(resp) = cli.call("sim.step", params) else { return false }
+	resp.ok
+}
+
+pub fn agent_native.RpcClient.fetch_extensions(mut cli: agent_native.RpcClient) -> Vec<agent.StudioExtension> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("studio.extensions", "{}") else { return [] }
+	if !resp.ok { return [] }
+	try { std.json.decode<Vec<agent.StudioExtension>>(resp.result_json)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn agent_native.RpcClient.invoke_extension(mut cli: agent_native.RpcClient, ext_id: str, command_id: str, params_json: str) -> bool needs { std.sys.Net } {
+	let params = std.json.encode(agent.ExtInvokeParams { ext_id: ext_id.clone(), command_id: command_id.clone(), params_json: params_json.clone() })
+	let .Some(resp) = cli.call("studio.ext_invoke", params) else { return false }
 	resp.ok
 }
 

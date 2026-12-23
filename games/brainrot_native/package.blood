@@ -16,5 +16,6 @@ Package {
 		Dep { name: "agent" }
 		Dep { name: "agent_native" }
 		Dep { name: "editor" }
+		Dep { name: "gas" }
 	]
 }

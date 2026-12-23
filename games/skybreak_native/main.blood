@@ -74,6 +74,22 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									defer agent_native.RpcServer.close(move srv)
 									let session = agent.AgentSession.new()
 									let tick: u64 = 12u64
+									let show_bvh = false
+									let show_cells = true
+									let phys_contacts: u64 = 4u64
+									let part = world_stream.WorldPartition.new(128.0, 1i32, 2i32, 3u64)
+									for cx in -1i32..2i32 {
+										for cz in -1i32..2i32 {
+											part.loaded_cells.insert(world_stream.CellCoord { cx: cx, cy: 0i32, cz: cz })
+										}
+									}
+									for hx in -2i32..3i32 {
+										part.hlod_cells.insert(world_stream.CellCoord { cx: hx, cy: 0i32, cz: -2i32 })
+										part.hlod_cells.insert(world_stream.CellCoord { cx: hx, cy: 0i32, cz: 2i32 })
+									}
+									let body_n = ecs.Reflect.live_entities(w).len()
+									srv.register_extension(physics3d.studio_extension(body_n, body_n * 2u64 + 1u64, phys_contacts, show_bvh))
+									srv.register_extension(world_stream.studio_extension(part, show_cells))
 									std.sys.Stdio.write_out("skybreak_native: rpc_listening=127.0.0.1:${srv.port}\n")?
 									while srv.requests_served < max_reqs {
 										let _ = srv.poll_once(mut session, mut w, mut tick, 15100u64) { mut world, move ctrl, mut t =>
@@ -89,6 +105,24 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 													skybreak_sim.step_tick(mut world, frame, skybreak_sim.STEP, t)
 												}
 											}
+										}
+										let invs = srv.drain_ext_invocations()
+										for ii in 0..invs.len() {
+											let inv = invs[ii]
+											if inv.ext_id == "bloody.physics3d" && inv.command_id == "toggle_bvh" {
+												show_bvh = !show_bvh
+											} else if inv.ext_id == "bloody.physics3d" && inv.command_id == "step_physics" {
+												phys_contacts += 1u64
+											} else if inv.ext_id == "bloody.world_stream" && inv.command_id == "toggle_cells" {
+												show_cells = !show_cells
+											} else if inv.ext_id == "bloody.world_stream" && inv.command_id == "sync_cells" {
+												part.loaded_cells.insert(world_stream.CellCoord { cx: 2i32, cy: 0i32, cz: 0i32 })
+											}
+										}
+										if !invs.is_empty() {
+											let cur_n = ecs.Reflect.live_entities(w).len()
+											srv.register_extension(physics3d.studio_extension(cur_n, cur_n * 2u64 + 1u64, phys_contacts, show_bvh))
+											srv.register_extension(world_stream.studio_extension(part, show_cells))
 										}
 									}
 									return 0u8

@@ -84,6 +84,10 @@ priv fn sync_from_remote(mut cli: agent_native.RpcClient, mut st: studio.State) 
 	} else {
 		st.inspector_rows = []
 	}
+	st.extensions = cli.fetch_extensions()
+	if st.selected_ext_idx >= st.extensions.len() && !st.extensions.is_empty() {
+		st.selected_ext_idx = 0u64
+	}
 }
 
 priv fn run_remote_action(mut cli: agent_native.RpcClient, mut st: studio.State, act: studio.Action) needs { std.sys.Net } {
@@ -136,6 +140,23 @@ priv fn run_remote_action(mut cli: agent_native.RpcClient, mut st: studio.State,
 		studio.Action.SelectEntity { idx } => {
 			st.selected_idx = idx
 			sync_from_remote(mut cli, mut st)
+		}
+		studio.Action.SelectExtension { idx } => {
+			st.selected_ext_idx = idx
+			if idx < st.extensions.len() {
+				st.console_lines.push("-> studio.ext_select ${st.extensions[idx].id}")
+			}
+		}
+		studio.Action.InvokeExtCommand { ext_idx, cmd_idx } => {
+			if ext_idx < st.extensions.len() && cmd_idx < st.extensions[ext_idx].commands.len() {
+				let ext_id = st.extensions[ext_idx].id.clone()
+				let cmd_id = st.extensions[ext_idx].commands[cmd_idx].id.clone()
+				let p_json = st.extensions[ext_idx].commands[cmd_idx].params_json.clone()
+				st.console_lines.push("-> studio.ext_invoke ${ext_id}.${cmd_id}")
+				let ok = cli.invoke_extension(ext_id, cmd_id, p_json)
+				st.console_lines.push("<- ext_invoke ok=${ok}")
+				sync_from_remote(mut cli, mut st)
+			}
 		}
 		studio.Action.GizmoPick { axis } => {
 			st.gizmo.active_axis = axis
@@ -190,6 +211,17 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							let _ = cli.step(1u64)
 							sync_from_remote(mut cli, mut st)
 							st.console_lines.push("-> sim.step {ticks:1}  <- tick=${st.tick}")
+							if !st.extensions.is_empty() {
+								st.console_lines.push("<- discovered ${st.extensions.len()} module extensions")
+								if !st.extensions[0].commands.is_empty() {
+									let eid = st.extensions[0].id.clone()
+									let cid = st.extensions[0].commands[0].id.clone()
+									let ok_ext = cli.invoke_extension(eid.clone(), cid.clone(), "{}")
+									st.console_lines.push("-> studio.ext_invoke ${eid}.${cid}  <- ok=${ok_ext}")
+									// Step once more or re-fetch so server updates live extension metrics/overlays
+									sync_from_remote(mut cli, mut st)
+								}
+							}
 
 							provide { gpu_native.Gpu.Native(dev) } {
 								let rw = render.RenderWorld.new()
@@ -247,7 +279,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
 								std.sys.Fs.write(out_path, png)?
 								let errs = gpu_native.device_error_count(dev)
-								std.sys.Stdio.write_out("bloody_studio: mode=attach port=${port} title=${st.app_title} entities=${st.entities.len()} tables=${st.schema.tables.len()} tick=${st.tick} wgpu_errors=${errs} png=${out_path} png_bytes=${png.len()}\n")?
+								std.sys.Stdio.write_out("bloody_studio: mode=attach port=${port} title=${st.app_title} entities=${st.entities.len()} tables=${st.schema.tables.len()} extensions=${st.extensions.len()} tick=${st.tick} wgpu_errors=${errs} png=${out_path} png_bytes=${png.len()}\n")?
 								if errs == 0u32 { return 0u8 } else { return 1u8 }
 							}
 						}

@@ -1,0 +1,80 @@
+namespace gas;
+
+// ---------------------------------------------------------------------------
+// Bloody Studio Extension Provider for `pkg/gas` (`caps: []`)
+// Exposes active Gameplay Ability System effects, hierarchical tag counts,
+// prediction controls, and aura-radius viewport overlays to Bloody Studio.
+// ---------------------------------------------------------------------------
+
+pub fn gas.studio_extension(
+	active_effects: u64,
+	tag_count: u64,
+	ability_count: u64,
+	show_aura: bool,
+) -> agent.StudioExtension {
+	let overlays: Vec<agent.ExtOverlay> = []
+	if show_aura {
+		overlays.push(agent.ExtOverlay {
+			kind: "ring",
+			x0: 0.44f32,
+			y0: 0.56f32,
+			x1: 0.14f32,
+			y1: 0.22f32,
+			label: "BOON AURA",
+			r: 0.98f32,
+			g: 0.72f32,
+			b: 0.20f32,
+			a: 0.90f32,
+		})
+		overlays.push(agent.ExtOverlay {
+			kind: "ring",
+			x0: 0.68f32,
+			y0: 0.42f32,
+			x1: 0.18f32,
+			y1: 0.26f32,
+			label: "RITUAL ZONE",
+			r: 0.95f32,
+			g: 0.30f32,
+			b: 0.36f32,
+			a: 0.88f32,
+		})
+		overlays.push(agent.ExtOverlay {
+			kind: "badge",
+			x0: 0.03f32,
+			y0: 0.05f32,
+			x1: 0.03f32,
+			y1: 0.05f32,
+			label: "GAS ACTIVE: ${active_effects} FX / ${tag_count} TAGS",
+			r: 0.98f32,
+			g: 0.72f32,
+			b: 0.20f32,
+			a: 0.96f32,
+		})
+	}
+	let aura_txt = if show_aura { "ACTIVE" } else { "HIDDEN" }
+	agent.StudioExtension {
+		id: "bloody.gas",
+		name: "Gameplay Abilities",
+		version: "0.1",
+		dock: "inspector",
+		commands: [
+			agent.ExtCommand { id: "step_effects", label: "STEP GAS", accent: "green" },
+			agent.ExtCommand { id: "toggle_aura", label: "AURA RING", accent: "amber" },
+		],
+		metrics: [
+			agent.ExtMetric { label: "active_effects", value: "${active_effects}", status: "ok" },
+			agent.ExtMetric { label: "tag_bindings", value: "${tag_count}", status: "info" },
+			agent.ExtMetric { label: "abilities", value: "${ability_count}", status: "info" },
+			agent.ExtMetric { label: "aura_overlay", value: aura_txt, status: if show_aura { "ok" } else { "warn" } },
+		],
+		overlays: overlays,
+	}
+}
+
+test "gas studio extension describes effects, commands, and aura overlays" {
+	let ext = gas.studio_extension(4u64, 12u64, 6u64, true)
+	assert(ext.id == "bloody.gas")
+	assert(ext.commands.len() == 2u64)
+	assert(ext.metrics[0].value == "4" && ext.metrics[1].value == "12")
+	assert(ext.overlays.len() == 3u64 && ext.overlays[0].kind == "ring")
+}

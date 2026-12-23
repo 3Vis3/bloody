@@ -4,5 +4,6 @@ Package {
 	test_caps: [.Scheduler]
 	deps: [
 		Dep { name: "ecs" }
+		Dep { name: "agent" }
 	]
 }

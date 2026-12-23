@@ -16,7 +16,7 @@ Bloody is a zero-unsafe, agent-first game engine written in [Blood](https://bloo
 - **Whole-world value semantics and determinism.** Every `World` clones, compares with NaN-normalizing `ecs.CanonicalEq`, snapshots to JSON or `bind.Pack`, and runs the same code under `Serial`, `Tasks.Deterministic`, and `PoolTasks`.
 - **Linear GPU typestates and swappable layers.** `service Gpu` enforces leak-free resource lifetimes across 14 `linear` handle types, with `Gpu.Sim` for headless tests, `Gpu.Native` over `wgpu-native` v29 (Vulkan and Metal), and a zero-import `Gpu.Wasm` pull ABI for `wasm32-unknown-unknown`.
 - **64-bit large-world coordinates.** `spatial.WorldPos` stores `f64` coordinates and projects camera-relative `f32` matrices during render extraction.
-- **Unified agent and editor transactions.** Coding agents over JSON-RPC 2.0 (`pkg/agent`) and the built-in graphical and terminal editor (`pkg/editor`) share one transaction log with row-level undo and redo.
+- **Unified agent, editor, and module extension protocol.** Coding agents over JSON-RPC 2.0 (`pkg/agent`), the in-process editor (`pkg/editor`), and Bloody Studio (`pkg/studio`) share one transaction log with row-level undo and redo. Any `caps: []` engine module can emit `agent.StudioExtension` descriptors (telemetry metrics, clickable commands, and normalized viewport debug overlays) discovered over `studio.extensions` and executed over `studio.ext_invoke` with zero UI or GPU dependencies in the module.
 - **Formal checks in `blood test`.** Core invariants in `pkg/ecs`, `pkg/assets`, `pkg/net`, and `pkg/world_stream` run `verify.spec` finite model checks alongside unit tests and `@budget(max_heap_allocs: 0)` checks.
 
 ## Package layout
@@ -57,7 +57,7 @@ All 31 packages live under `pkg/` and follow a strict split between the lean cor
 
 - **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 Vulkan/Metal, swapchains, compute, readback), `pkg/platform_native` (X11 windows, Linux `evdev` 4-controller hot-plug and `FF_RUMBLE` haptics, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice ALSA synth and sampled PCM/DSP mixer), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer` over OS sockets).
 - **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge, WebGPU host executor, browser `navigator.getGamepads()` and dual-rumble bridge), `pkg/wasm_smoke`.
-- **Agent and editor tooling**: `pkg/agent`, `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server and client), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D/3D viewport transform gizmos), `pkg/studio` (standalone game-agnostic desktop Studio app that attaches over TCP to any running Bloody game), `pkg/test_runner`.
+- **Agent and editor tooling**: `pkg/agent` (JSON-RPC 2.0 protocol, row-level undo/redo, and declarative `StudioExtension` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server and client with extension routing), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D/3D viewport transform gizmos), `pkg/studio` (standalone game-agnostic desktop Studio app that attaches over TCP and dynamically renders module extensions, commands, and viewport overlays), `pkg/test_runner`.
 
 ## Example games
 
@@ -72,7 +72,7 @@ Thirteen game packages under `games/` exercise every engine layer without encodi
 
 Prerequisites: Blood `v0.0.19` on `PATH`, Clang 16+, `lld` (`ld.lld` and `wasm-ld`), and `wgpu-native` v29 in `/usr/local` for native GPU builds.
 
-1. Check all packages and run the full test suite (`114` tests across `pkg/` and `games/`):
+1. Check all packages and run the full test suite (`122` tests across `pkg/` and `games/`):
 
 ```sh
 blood check

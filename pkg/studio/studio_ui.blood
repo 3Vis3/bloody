@@ -22,6 +22,8 @@ pub enum studio.Action {
 	Undo
 	Redo
 	SelectEntity { pub idx: u64 }
+	SelectExtension { pub idx: u64 }
+	InvokeExtCommand { pub ext_idx: u64, pub cmd_idx: u64 }
 	GizmoPick { pub axis: u32 }
 }
 
@@ -53,6 +55,8 @@ pub struct studio.State {
 	pub entities: Vec<ecs.Entity>
 	pub selected_idx: u64
 	pub inspector_rows: Vec<agent_native.EntityRowJson>
+	pub extensions: Vec<agent.StudioExtension>
+	pub selected_ext_idx: u64
 	pub console_lines: Vec<str>
 	pub profiler_us: Vec<u64>
 	pub gizmo: editor.ViewportGizmo
@@ -75,6 +79,8 @@ pub fn studio.State.new(endpoint: str, app_title: str) -> studio.State {
 		entities: [],
 		selected_idx: 0u64,
 		inspector_rows: [],
+		extensions: [],
+		selected_ext_idx: 0u64,
 		console_lines: [],
 		profiler_us: [15800u64, 16100u64, 15900u64, 16400u64, 15500u64, 16200u64, 15700u64, 16050u64, 16600u64, 15950u64, 15800u64, 16120u64],
 		gizmo: editor.ViewportGizmo {
@@ -99,6 +105,103 @@ priv fn push_rect_px(mut rw: render.RenderWorld, x: f32, y: f32, w: f32, h: f32,
 	let (x0, y0) = px_to_ndc(x, y, vw, vh)
 	let (x1, y1) = px_to_ndc(x + w, y + h, vw, vh)
 	rw.push_poly_2d(x0, y0, x1, y0, x1, y1, x0, y1, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, false)
+}
+
+priv fn push_line_px(mut rw: render.RenderWorld, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, col: render.Color, vw: f32, vh: f32) {
+	let dx = x1 - x0
+	let dy = y1 - y0
+	let dist = std.f32.sqrt(dx * dx + dy * dy)
+	if dist < 0.001f32 { return () }
+	let nx = (-dy / dist) * (thick * 0.5f32)
+	let ny = (dx / dist) * (thick * 0.5f32)
+	let (ax, ay) = px_to_ndc(x0 + nx, y0 + ny, vw, vh)
+	let (bx, by) = px_to_ndc(x1 + nx, y1 + ny, vw, vh)
+	let (cx, cy) = px_to_ndc(x1 - nx, y1 - ny, vw, vh)
+	let (dx2, dy2) = px_to_ndc(x0 - nx, y0 - ny, vw, vh)
+	rw.push_poly_2d(ax, ay, bx, by, cx, cy, dx2, dy2, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, col, false)
+}
+
+priv fn accent_color_by_name(name: str) -> render.Color {
+	if name == "green" || name == "ok" {
+		render.Color.rgb(0.196f32, 0.827f32, 0.451f32)
+	} else if name == "amber" || name == "warn" {
+		render.Color.rgb(0.976f32, 0.690f32, 0.184f32)
+	} else if name == "red" || name == "error" {
+		render.Color.rgb(0.937f32, 0.302f32, 0.341f32)
+	} else {
+		render.Color.rgb(0.275f32, 0.569f32, 0.996f32)
+	}
+}
+
+priv fn push_ext_overlays(
+	mut rw: render.RenderWorld,
+	exts: Vec<agent.StudioExtension>,
+	fonts: studio.Fonts,
+	img_x: f32, img_y: f32, img_w: f32, img_h: f32,
+	vw: f32, vh: f32,
+) {
+	for ei in 0..exts.len() {
+		let ext = exts[ei]
+		for oi in 0..ext.overlays.len() {
+			let ov = ext.overlays[oi]
+			let col = render.Color.rgba(ov.r, ov.g, ov.b, ov.a)
+			if ov.kind == "box" {
+				let bx0 = img_x + ov.x0 * img_w
+				let by0 = img_y + ov.y0 * img_h
+				let bx1 = img_x + ov.x1 * img_w
+				let by1 = img_y + ov.y1 * img_h
+				let bw = bx1 - bx0
+				let bh = by1 - by0
+				if bw > 2.0f32 && bh > 2.0f32 {
+					push_rect_px(mut rw, bx0, by0, bw, bh, render.Color.rgba(ov.r, ov.g, ov.b, 0.08f32), vw, vh)
+					push_rect_px(mut rw, bx0, by0, bw, 2.0f32, col, vw, vh)
+					push_rect_px(mut rw, bx0, by1 - 2.0f32, bw, 2.0f32, col, vw, vh)
+					push_rect_px(mut rw, bx0, by0, 2.0f32, bh, col, vw, vh)
+					push_rect_px(mut rw, bx1 - 2.0f32, by0, 2.0f32, bh, col, vw, vh)
+					if !ov.label.is_empty() {
+						let lw = std.f32.max(58.0f32, ov.label.len().to_f32() * 6.8f32 + 12.0f32)
+						push_rect_px(mut rw, bx0, by0, lw, 16.0f32, render.Color.rgba(0.05f32, 0.07f32, 0.11f32, 0.88f32), vw, vh)
+						render.push_text_px(mut rw, fonts.solid, bx0 + 5.0f32, by0 + 3.0f32, 10.0f32, 0u32, ov.label, col, vw, vh)
+					}
+				}
+			} else if ov.kind == "ring" {
+				let cx = img_x + ov.x0 * img_w
+				let cy = img_y + ov.y0 * img_h
+				let rx_px = ov.x1 * img_w
+				let ry_px = ov.y1 * img_h
+				let segs: u32 = 32u32
+				let two_pi = 6.2831853f32
+				for si in 0u32..segs {
+					let a0 = (si.to_f32() / segs.to_f32()) * two_pi
+					let a1 = ((si + 1u32).to_f32() / segs.to_f32()) * two_pi
+					let px0 = cx + std.f32.cos(a0) * rx_px
+					let py0 = cy + std.f32.sin(a0) * ry_px
+					let px1 = cx + std.f32.cos(a1) * rx_px
+					let py1 = cy + std.f32.sin(a1) * ry_px
+					push_line_px(mut rw, px0, py0, px1, py1, 2.4f32, col, vw, vh)
+				}
+				if !ov.label.is_empty() {
+					let lw = std.f32.max(58.0f32, ov.label.len().to_f32() * 6.8f32 + 12.0f32)
+					push_rect_px(mut rw, cx - lw * 0.5f32, cy - ry_px - 18.0f32, lw, 16.0f32, render.Color.rgba(0.05f32, 0.07f32, 0.11f32, 0.90f32), vw, vh)
+					render.push_text_px(mut rw, fonts.solid, cx, cy - ry_px - 15.0f32, 10.0f32, 1u32, ov.label, col, vw, vh)
+				}
+			} else if ov.kind == "line" {
+				let lx0 = img_x + ov.x0 * img_w
+				let ly0 = img_y + ov.y0 * img_h
+				let lx1 = img_x + ov.x1 * img_w
+				let ly1 = img_y + ov.y1 * img_h
+				push_line_px(mut rw, lx0, ly0, lx1, ly1, 1.8f32, col, vw, vh)
+			} else if ov.kind == "badge" && !ov.label.is_empty() {
+				let bx = img_x + ov.x0 * img_w
+				let by = img_y + ov.y0 * img_h
+				let bw = std.f32.max(96.0f32, ov.label.len().to_f32() * 6.6f32 + 22.0f32)
+				render.push_rounded_panel_px(mut rw, bx, by, bw, 20.0f32, 4.0f32, 1.1f32, render.Color.rgba(0.05f32, 0.07f32, 0.12f32, 0.90f32), col, vw, vh)
+				let (dx, dy) = px_to_ndc(bx + 9.0f32, by + 10.0f32, vw, vh)
+				rw.push_circle_2d(dx, dy, 3.2f32 / (vw * 0.5f32), 3.2f32 / (vh * 0.5f32), col)
+				render.push_text_px(mut rw, fonts.solid, bx + 17.0f32, by + 5.0f32, 10.0f32, 0u32, ov.label, render.Color.rgb(0.96f32, 0.98f32, 1.0f32), vw, vh)
+			}
+		}
+	}
 }
 
 priv fn push_pill_button(
@@ -258,6 +361,11 @@ pub fn studio.build_render_world(st: studio.State, mut rw: render.RenderWorld, f
 		rw.push_poly_2d(ix0, iy0, ix1, iy0, ix1, iy1, ix0, iy1, render.TEX_NEON_GRID, 0.0f32, 0.0f32, 8.0f32, 4.5f32, render.Color.rgb(0.20f32, 0.28f32, 0.42f32), false)
 	}
 
+	// Dynamic module viewport overlays (BVH boxes, World Partition grids, GAS aura rings, badges)
+	if !st.extensions.is_empty() {
+		push_ext_overlays(mut rw, st.extensions, fonts, img_x, img_y, img_w, img_h, vw, vh)
+	}
+
 	// Interactive 2D/3D Transform Gizmo overlay inside live viewport!
 	editor.draw_viewport_gizmo(mut rw, st.gizmo, fonts.ui, vw, vh)
 
@@ -265,9 +373,11 @@ pub fn studio.build_render_world(st: studio.State, mut rw: render.RenderWorld, f
 	push_rect_px(mut rw, vx + 1.0f32, vy + vh_box - 28.0f32, vw_box - 2.0f32, 27.0f32, render.Color.rgba(0.06f32, 0.075f32, 0.11f32, 0.96f32), vw, vh)
 	render.push_text_px(mut rw, fonts.solid, vx + 12.0f32, vy + vh_box - 20.0f32, 11.0f32, 0u32, "LMB Pick/Drag Gizmo  |  W Move  E Scale  Space Pause  Z Undo  Y Redo", text_dim, vw, vh)
 
-	// ---- RIGHT DOCK: LIVE COMPONENT INSPECTOR (964..1272, 56..546) ----
-	let rx = 964.0f32; let ry = 56.0f32; let rw_box = 308.0f32; let rh_box = 490.0f32
-	render.push_rounded_panel_px(mut rw, rx, ry, rw_box, rh_box, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
+	// ---- RIGHT DOCK: LIVE COMPONENT INSPECTOR + MODULE EXTENSIONS (964..1272, 56..546) ----
+	let rx = 964.0f32; let ry = 56.0f32; let rw_box = 308.0f32
+	let has_exts = !st.extensions.is_empty()
+	let insp_h = if has_exts { 278.0f32 } else { 490.0f32 }
+	render.push_rounded_panel_px(mut rw, rx, ry, rw_box, insp_h, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
 	push_rect_px(mut rw, rx + 1.0f32, ry + 1.0f32, rw_box - 2.0f32, 30.0f32, header_bg, vw, vh)
 	render.push_text_px(mut rw, fonts.solid, rx + 12.0f32, ry + 9.0f32, 12.5f32, 0u32, "INSPECTOR", text_hi, vw, vh)
 	let sel_label = if st.selected_idx < st.entities.len() {
@@ -279,12 +389,12 @@ pub fn studio.build_render_world(st: studio.State, mut rw: render.RenderWorld, f
 
 	let cur_y = ry + 38.0f32
 	for ri in 0..st.inspector_rows.len() {
-		if cur_y > ry + rh_box - 42.0f32 { break }
+		if cur_y > ry + insp_h - 38.0f32 { break }
 		let row = st.inspector_rows[ri]
-		let fields = split_json_fields(row.json_value, 6u64)
+		let fields = split_json_fields(row.json_value, if has_exts { 4u64 } else { 6u64 })
 		let card_h = 26.0f32 + fields.len().to_f32() * 19.0f32 + 6.0f32
-		if cur_y + card_h > ry + rh_box - 8.0f32 {
-			card_h = (ry + rh_box - 8.0f32) - cur_y
+		if cur_y + card_h > ry + insp_h - 6.0f32 {
+			card_h = (ry + insp_h - 6.0f32) - cur_y
 		}
 		render.push_rounded_panel_px(mut rw, rx + 8.0f32, cur_y, rw_box - 16.0f32, card_h, 5.0f32, 1.0f32, render.Color.rgb(0.059f32, 0.075f32, 0.110f32), render.Color.rgb(0.16f32, 0.21f32, 0.30f32), vw, vh)
 		push_rect_px(mut rw, rx + 9.0f32, cur_y + 1.0f32, rw_box - 18.0f32, 22.0f32, render.Color.rgb(0.11f32, 0.15f32, 0.23f32), vw, vh)
@@ -300,6 +410,56 @@ pub fn studio.build_render_world(st: studio.State, mut rw: render.RenderWorld, f
 			fy = fy + 19.0f32
 		}
 		cur_y = cur_y + card_h + 8.0f32
+	}
+
+	// ---- RIGHT-LOWER DOCK: DYNAMIC MODULE EXTENSIONS (964..1272, 342..546) ----
+	if has_exts {
+		let ey = 342.0f32
+		let eh = 204.0f32
+		render.push_rounded_panel_px(mut rw, rx, ey, rw_box, eh, 7.0f32, 1.2f32, panel_bg, border_col, vw, vh)
+		push_rect_px(mut rw, rx + 1.0f32, ey + 1.0f32, rw_box - 2.0f32, 28.0f32, header_bg, vw, vh)
+		render.push_text_px(mut rw, fonts.solid, rx + 12.0f32, ey + 8.0f32, 12.0f32, 0u32, "EXTENSIONS", text_hi, vw, vh)
+		let mod_suffix = if st.extensions.len() == 1u64 { "MODULE" } else { "MODULES" }
+		render.push_text_px(mut rw, fonts.solid, rx + rw_box - 12.0f32, ey + 8.0f32, 11.0f32, 2u32, "${st.extensions.len()} ${mod_suffix}", accent_amber, vw, vh)
+
+		// Module selector pills (up to 3 tabs)
+		let tab_n = if st.extensions.len() < 3u64 { st.extensions.len() } else { 3u64 }
+		let gap = 6.0f32
+		let tab_w = (rw_box - 16.0f32 - gap * (tab_n.to_f32() - 1.0f32)) / tab_n.to_f32()
+		let max_chars = std.f32.max(10.0f32, (tab_w - 14.0f32) / 7.2f32).to_u64()
+		let active_ext_idx = if st.selected_ext_idx < st.extensions.len() { st.selected_ext_idx } else { 0u64 }
+		for ti in 0u64..tab_n {
+			let tx = rx + 8.0f32 + ti.to_f32() * (tab_w + gap)
+			let t_act = ti == active_ext_idx
+			let t_name = st.extensions[ti].name
+			let t_lab = if t_name.len() > max_chars { t_name[0u64..max_chars].clone() } else { t_name }
+			push_pill_button(mut rw, fonts, tx, ey + 34.0f32, tab_w, 25.0f32, t_lab, t_act, accent_amber, vw, vh)
+		}
+
+		// Active extension metrics card
+		let ext = st.extensions[active_ext_idx]
+		let m_card_y = ey + 65.0f32
+		let m_card_h = 94.0f32
+		render.push_rounded_panel_px(mut rw, rx + 8.0f32, m_card_y, rw_box - 16.0f32, m_card_h, 5.0f32, 1.0f32, render.Color.rgb(0.059f32, 0.075f32, 0.110f32), render.Color.rgb(0.16f32, 0.21f32, 0.30f32), vw, vh)
+		let max_m = if ext.metrics.len() < 4u64 { ext.metrics.len() } else { 4u64 }
+		for mi in 0u64..max_m {
+			let m = ext.metrics[mi]
+			let my = m_card_y + 8.0f32 + mi.to_f32() * 21.0f32
+			let vcol = if m.status == "info" { text_hi } else { accent_color_by_name(m.status) }
+			render.push_text_px(mut rw, fonts.solid, rx + 16.0f32, my, 11.0f32, 0u32, m.label, text_mid, vw, vh)
+			render.push_text_px(mut rw, fonts.solid, rx + rw_box - 16.0f32, my, 11.0f32, 2u32, m.value, vcol, vw, vh)
+		}
+
+		// Active extension command buttons (up to 2 side-by-side)
+		let cmd_n = if ext.commands.len() < 2u64 { ext.commands.len() } else { 2u64 }
+		if cmd_n > 0u64 {
+			let cw = (rw_box - 16.0f32 - gap * (cmd_n.to_f32() - 1.0f32)) / cmd_n.to_f32()
+			for ci in 0u64..cmd_n {
+				let c = ext.commands[ci]
+				let cx = rx + 8.0f32 + ci.to_f32() * (cw + gap)
+				push_pill_button(mut rw, fonts, cx, ey + 166.0f32, cw, 28.0f32, c.label, true, accent_color_by_name(c.accent), vw, vh)
+			}
+		}
 	}
 
 	// ---- BOTTOM DOCK: TRANSACTION CONSOLE + LIVE PROFILER (8..1272, 554..712) ----
@@ -373,6 +533,35 @@ pub fn studio.hit_test_click(st: studio.State, px: f32, py: f32) -> studio.Actio
 			return studio.Action.SelectEntity { idx: idx }
 		}
 	}
+	// Module extension tabs & command buttons (right-lower dock)
+	if !st.extensions.is_empty() {
+		let rx = 964.0f32
+		let rw_box = 308.0f32
+		let ey = 342.0f32
+		let gap = 6.0f32
+		let tab_n = if st.extensions.len() < 3u64 { st.extensions.len() } else { 3u64 }
+		if py >= ey + 34.0f32 && py <= ey + 59.0f32 && px >= rx + 8.0f32 && px <= rx + rw_box - 8.0f32 {
+			let tab_w = (rw_box - 16.0f32 - gap * (tab_n.to_f32() - 1.0f32)) / tab_n.to_f32()
+			for ti in 0u64..tab_n {
+				let tx = rx + 8.0f32 + ti.to_f32() * (tab_w + gap)
+				if px >= tx && px <= tx + tab_w {
+					return studio.Action.SelectExtension { idx: ti }
+				}
+			}
+		}
+		let active_ext_idx = if st.selected_ext_idx < st.extensions.len() { st.selected_ext_idx } else { 0u64 }
+		let ext = st.extensions[active_ext_idx]
+		let cmd_n = if ext.commands.len() < 2u64 { ext.commands.len() } else { 2u64 }
+		if cmd_n > 0u64 && py >= ey + 166.0f32 && py <= ey + 194.0f32 && px >= rx + 8.0f32 && px <= rx + rw_box - 8.0f32 {
+			let cw = (rw_box - 16.0f32 - gap * (cmd_n.to_f32() - 1.0f32)) / cmd_n.to_f32()
+			for ci in 0u64..cmd_n {
+				let cx = rx + 8.0f32 + ci.to_f32() * (cw + gap)
+				if px >= cx && px <= cx + cw {
+					return studio.Action.InvokeExtCommand { ext_idx: active_ext_idx, cmd_idx: ci }
+				}
+			}
+		}
+	}
 	// Viewport gizmo hit-test
 	let axis = editor.hit_test_viewport_gizmo(st.gizmo, px, py)
 	if axis != editor.GIZMO_AXIS_NONE {
@@ -387,6 +576,31 @@ test "studio ui layout, hit testing, and render world build" {
 	st.entities.push(ecs.Entity { index: 0u32, gen: 0u32 })
 	st.entities.push(ecs.Entity { index: 1u32, gen: 0u32 })
 	st.inspector_rows.push(agent_native.EntityRowJson { table_idx: 0u64, table_name: "transforms", json_value: "{\"px\":12.5,\"py\":4.0}" })
+	st.extensions.push(agent.StudioExtension {
+		id: "bloody.physics3d",
+		name: "Physics 3D",
+		version: "0.1",
+		dock: "inspector",
+		commands: [
+			agent.ExtCommand { id: "toggle_bvh", label: "TOGGLE BVH", accent: "amber" },
+			agent.ExtCommand { id: "step_physics", label: "STEP 3D", accent: "blue" },
+		],
+		metrics: [agent.ExtMetric { label: "bodies", value: "32", status: "ok" }],
+		overlays: [
+			agent.ExtOverlay { kind: "box", x0: 0.2f32, y0: 0.2f32, x1: 0.7f32, y1: 0.7f32, label: "BVH" },
+			agent.ExtOverlay { kind: "ring", x0: 0.5f32, y0: 0.5f32, x1: 0.1f32, y1: 0.15f32, label: "AURA" },
+			agent.ExtOverlay { kind: "badge", x0: 0.04f32, y0: 0.04f32, x1: 0.04f32, y1: 0.04f32, label: "EXT OK" },
+		],
+	})
+	st.extensions.push(agent.StudioExtension {
+		id: "bloody.world_stream",
+		name: "World Partition",
+		version: "0.1",
+		dock: "inspector",
+		commands: [agent.ExtCommand { id: "sync_cells", label: "SYNC CELLS", accent: "green" }],
+		metrics: [agent.ExtMetric { label: "loaded_cells", value: "9", status: "ok" }],
+		overlays: [],
+	})
 	st.console_lines.push("-> world.schema")
 	st.console_lines.push("<- ok: 1 tables")
 
@@ -394,9 +608,11 @@ test "studio ui layout, hit testing, and render world build" {
 	assert(studio.hit_test_click(st, 620.0f32, 22.0f32) == studio.Action.SetGizmoTranslate)
 	assert(studio.hit_test_click(st, 830.0f32, 22.0f32) == studio.Action.Undo)
 	assert(studio.hit_test_click(st, 80.0f32, 155.0f32) == studio.Action.SelectEntity { idx: 1u64 })
+	assert(studio.hit_test_click(st, 1180.0f32, 388.0f32) == studio.Action.SelectExtension { idx: 1u64 })
+	assert(studio.hit_test_click(st, 1020.0f32, 520.0f32) == studio.Action.InvokeExtCommand { ext_idx: 0u64, cmd_idx: 0u64 })
 	assert(studio.hit_test_click(st, 650.0f32, 312.0f32) == studio.Action.GizmoPick { axis: editor.GIZMO_AXIS_X })
 
 	let rw = render.RenderWorld.new()
 	studio.build_render_world(st, mut rw, studio.Fonts.fallback())
-	assert(rw.quads_2d.len() > 25u64)
+	assert(rw.quads_2d.len() > 45u64)
 }

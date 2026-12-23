@@ -195,6 +195,9 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								defer agent_native.RpcServer.close(move srv)
 								let session = agent.AgentSession.new()
 								let tick: u64 = 22u64
+								let active_fx: u64 = 3u64
+								let show_aura = true
+								srv.register_extension(gas.studio_extension(active_fx, 12u64, 6u64, show_aura))
 								std.sys.Stdio.write_out("brainrot_native: rpc_listening=127.0.0.1:${srv.port}\n")?
 								while srv.requests_served < max_reqs {
 									let _ = srv.poll_once(mut session, mut w, mut tick, 14200u64) { mut world, move ctrl, mut t =>
@@ -210,6 +213,18 @@ pub fn brainrot_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												brainrot_sim.step_tick(mut world, [frame], brainrot_sim.STEP, t)
 											}
 										}
+									}
+									let invs = srv.drain_ext_invocations()
+									for ii in 0..invs.len() {
+										let inv = invs[ii]
+										if inv.ext_id == "bloody.gas" && inv.command_id == "step_effects" {
+											active_fx += 1u64
+										} else if inv.ext_id == "bloody.gas" && inv.command_id == "toggle_aura" {
+											show_aura = !show_aura
+										}
+									}
+									if !invs.is_empty() {
+										srv.register_extension(gas.studio_extension(active_fx, 12u64, 6u64, show_aura))
 									}
 								}
 								return 0u8
