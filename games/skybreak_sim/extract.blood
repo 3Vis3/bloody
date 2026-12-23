@@ -79,174 +79,14 @@ pub fn skybreak_sim.push_workshop_hud_styled(
 	font_ui: render.FontAtlas,
 	font_display: render.FontAtlas,
 ) {
-	let vw = 1280.0f32
-	let vh = 720.0f32
-	let panel_bg = skybreak_sim.rgba(0.10f32, 0.12f32, 0.20f32, 0.84f32)
-	let panel_dk = skybreak_sim.rgba(0.08f32, 0.10f32, 0.17f32, 0.90f32)
-	let border_subtle = skybreak_sim.rgba(0.36f32, 0.42f32, 0.56f32, 0.72f32)
-	let white = skybreak_sim.rgb(0.97f32, 0.98f32, 1.0f32)
-	let muted = skybreak_sim.rgb(0.72f32, 0.76f32, 0.85f32)
-	let cyan = skybreak_sim.rgb(0.34f32, 0.96f32, 0.96f32)
-	let shield_c = skybreak_sim.rgb(0.42f32, 0.86f32, 0.98f32)
-	let hp_c = skybreak_sim.rgb(0.38f32, 0.86f32, 0.52f32)
-	let gold = skybreak_sim.rgb(0.99f32, 0.85f32, 0.28f32)
-	let ink = skybreak_sim.rgb(0.10f32, 0.11f32, 0.16f32)
-
-	// 1. Top-left Pause icon button (`||`)
-	render.push_rounded_panel_px(mut rw, 24.0f32, 20.0f32, 38.0f32, 38.0f32, 9.0f32, 1.5f32, panel_bg, border_subtle, vw, vh)
-	render.push_rounded_rect_px(mut rw, 36.5f32, 30.0f32, 4.5f32, 18.0f32, 1.5f32, white, vw, vh)
-	render.push_rounded_rect_px(mut rw, 45.0f32, 30.0f32, 4.5f32, 18.0f32, 1.5f32, white, vw, vh)
-
-	// 2. Top-center Compass strip (`N  0°`)
-	render.push_rounded_panel_px(mut rw, 586.0f32, 20.0f32, 108.0f32, 36.0f32, 10.0f32, 1.5f32, panel_bg, border_subtle, vw, vh)
-	hud_rect(mut rw, 639.0f32, 25.0f32, 2.0f32, 26.0f32, skybreak_sim.rgba(0.65f32, 0.70f32, 0.82f32, 0.45f32))
-	render.push_text_px(mut rw, font_display, 612.0f32, 29.0f32, 18.0f32, 1u32, "N", white, vw, vh)
-	let yaw_str = "${yaw_deg}"
-	let yaw_w = render.measure_text_px(font_display, yaw_str, 18.0f32)
-	render.push_text_px(mut rw, font_display, 663.0f32, 29.0f32, 18.0f32, 1u32, yaw_str, white, vw, vh)
-	hud_ring(mut rw, 663.0f32 + yaw_w * 0.5f32 + 5.5f32, 32.0f32, 3.0f32, 0.36f32, white)
-
-	// 3. Top-right Circular Island Minimap + `Workshop 1` pill badge
-	let mx = 1168.0f32
-	let my = 108.0f32
-	let mr = 86.0f32
-	hud_circle(mut rw, mx, my, mr, skybreak_sim.rgb(0.17f32, 0.36f32, 0.56f32))
-	hud_circle(mut rw, mx, my, mr * 0.86f32, skybreak_sim.rgb(0.26f32, 0.56f32, 0.52f32))
-	// Island green landmasses & sandy shoals inside circular minimap
-	hud_circle(mut rw, mx - 8.0f32, my - 4.0f32, mr * 0.74f32, skybreak_sim.rgb(0.36f32, 0.67f32, 0.36f32))
-	hud_circle(mut rw, mx + 22.0f32, my + 8.0f32, mr * 0.52f32, skybreak_sim.rgb(0.42f32, 0.73f32, 0.38f32))
-	hud_circle(mut rw, mx - 24.0f32, my + 18.0f32, mr * 0.42f32, skybreak_sim.rgb(0.34f32, 0.64f32, 0.38f32))
-	// Small golden town plazas on minimap
-	hud_rect(mut rw, mx - 38.0f32, my - 38.0f32, 16.0f32, 12.0f32, skybreak_sim.rgb(0.84f32, 0.78f32, 0.46f32))
-	hud_rect(mut rw, mx + 20.0f32, my - 34.0f32, 16.0f32, 12.0f32, skybreak_sim.rgb(0.84f32, 0.78f32, 0.46f32))
-	hud_rect(mut rw, mx - 36.0f32, my + 24.0f32, 16.0f32, 12.0f32, skybreak_sim.rgb(0.84f32, 0.78f32, 0.46f32))
-	hud_rect(mut rw, mx + 22.0f32, my + 24.0f32, 16.0f32, 12.0f32, skybreak_sim.rgb(0.84f32, 0.78f32, 0.46f32))
-	// Central skyrail hub & glowing white player marker
-	hud_circle(mut rw, mx, my, 10.0f32, skybreak_sim.rgb(0.34f32, 0.86f32, 0.88f32))
-	hud_circle(mut rw, mx, my + 48.0f32, 5.5f32, white)
-	hud_ring(mut rw, mx, my, mr + 2.0f32, 0.06f32, skybreak_sim.rgba(0.95f32, 0.96f32, 1.0f32, 0.92f32))
-	// `Workshop  1` pill underneath minimap
-	render.push_rounded_panel_px(mut rw, 1082.0f32, 206.0f32, 172.0f32, 36.0f32, 10.0f32, 1.5f32, panel_dk, border_subtle, vw, vh)
-	render.push_text_px(mut rw, font_ui, 1100.0f32, 215.0f32, 16.0f32, 0u32, "Workshop", white, vw, vh)
-	render.push_text_px(mut rw, font_display, 1236.0f32, 214.0f32, 17.0f32, 2u32, "${alive_count}", cyan, vw, vh)
-
-	// 4. Left-middle `SHELTER  6 PCS` blueprint info card
-	let piece_name = match active_piece {
-		0u32 => "SHELTER",
-		1u32 => "LOOKOUT",
-		2u32 => "BRIDGE",
-		_ => "STAIRS",
-	}
-	let piece_pcs = match active_piece {
-		0u32 => "6 PCS",
-		1u32 => "8 PCS",
-		2u32 => "4 PCS",
-		_ => "3 PCS",
-	}
-	render.push_rounded_panel_px(mut rw, 36.0f32, 250.0f32, 224.0f32, 138.0f32, 12.0f32, 1.5f32, panel_dk, border_subtle, vw, vh)
-	// Cyan house icon + title
-	render.push_rounded_rect_px(mut rw, 52.0f32, 267.0f32, 16.0f32, 14.0f32, 3.0f32, cyan, vw, vh)
-	render.push_text_px(mut rw, font_display, 76.0f32, 265.0f32, 18.0f32, 0u32, piece_name, white, vw, vh)
-	render.push_text_px(mut rw, font_ui, 244.0f32, 268.0f32, 13.0f32, 2u32, piece_pcs, muted, vw, vh)
-	render.push_text_px(mut rw, font_ui, 52.0f32, 295.0f32, 13.0f32, 0u32, "Door, window and roof", muted, vw, vh)
-	// 6-segment piece bar (first segment glowing golden yellow!)
-	for seg in 0..6 {
-		let sx = 52.0f32 + seg.to_f32() * 32.0f32
-		let scol = if seg == 0 { gold } else { skybreak_sim.rgba(0.38f32, 0.42f32, 0.54f32, 0.7f32) }
-		render.push_rounded_rect_px(mut rw, sx, 318.0f32, 28.0f32, 5.5f32, 2.0f32, scol, vw, vh)
-	}
-	render.push_text_px(mut rw, font_ui, 52.0f32, 336.0f32, 13.0f32, 0u32, "READY", cyan, vw, vh)
-	render.push_text_px(mut rw, font_ui, 244.0f32, 336.0f32, 13.0f32, 2u32, "UNLIMITED", white, vw, vh)
-	render.push_text_px(mut rw, font_ui, 52.0f32, 360.0f32, 11.5f32, 0u32, "Click to build   R Rotate", muted, vw, vh)
-
-	// 5. Bottom-left Shield (25) & HP (100) bars + stamina underline
-	let bar_x = 58.0f32
-	let bar_w = 214.0f32
-	let sh_ratio = std.f32.clamp(shield / 100.0f32, 0.0f32, 1.0f32)
-	let hp_ratio = std.f32.clamp(hp / 100.0f32, 0.0f32, 1.0f32)
-	// Shield diamond icon + bar
-	rw.push_diamond_2d(px_x(44.0f32), px_y(638.0f32), px_w(7.0f32), px_h(7.0f32), white)
-	render.push_rounded_rect_px(mut rw, bar_x, 631.0f32, bar_w, 13.0f32, 4.0f32, skybreak_sim.rgba(0.10f32, 0.14f32, 0.22f32, 0.82f32), vw, vh)
-	if bar_w * sh_ratio > 2.0f32 {
-		render.push_rounded_rect_px(mut rw, bar_x, 631.0f32, bar_w * sh_ratio, 13.0f32, 4.0f32, shield_c, vw, vh)
-	}
-	render.push_text_px(mut rw, font_display, bar_x + bar_w + 10.0f32, 629.0f32, 15.0f32, 0u32, "${shield.to_i32()}", white, vw, vh)
-	// Heart circle icon + HP bar
-	hud_circle(mut rw, 44.0f32, 661.0f32, 6.5f32, white)
-	render.push_rounded_rect_px(mut rw, bar_x, 654.0f32, bar_w, 13.0f32, 4.0f32, skybreak_sim.rgba(0.10f32, 0.14f32, 0.22f32, 0.82f32), vw, vh)
-	if bar_w * hp_ratio > 2.0f32 {
-		render.push_rounded_rect_px(mut rw, bar_x, 654.0f32, bar_w * hp_ratio, 13.0f32, 4.0f32, hp_c, vw, vh)
-	}
-	render.push_text_px(mut rw, font_display, bar_x + bar_w + 10.0f32, 652.0f32, 15.0f32, 0u32, "${hp.to_i32()}", white, vw, vh)
-	// Thin white sprint/stamina bar below HP
-	render.push_rounded_rect_px(mut rw, bar_x, 675.0f32, bar_w, 3.5f32, 1.5f32, white, vw, vh)
-
-	// 6. Bottom-right Quick-Build Controls Cluster
-	// Row A: Utility keycaps (H, L, I)
-	render.push_rounded_panel_px(mut rw, 1004.0f32, 492.0f32, 74.0f32, 40.0f32, 9.0f32, 1.5f32, panel_bg, border_subtle, vw, vh)
-	render.push_text_px(mut rw, font_ui, 1041.0f32, 503.0f32, 16.0f32, 1u32, "H", white, vw, vh)
-	render.push_rounded_panel_px(mut rw, 1086.0f32, 492.0f32, 74.0f32, 40.0f32, 9.0f32, 1.5f32, panel_bg, border_subtle, vw, vh)
-	render.push_text_px(mut rw, font_ui, 1123.0f32, 503.0f32, 16.0f32, 1u32, "L", white, vw, vh)
-	render.push_rounded_panel_px(mut rw, 1168.0f32, 492.0f32, 74.0f32, 40.0f32, 9.0f32, 1.5f32, panel_bg, border_subtle, vw, vh)
-	render.push_text_px(mut rw, font_ui, 1205.0f32, 503.0f32, 16.0f32, 1u32, "I", white, vw, vh)
-
-	// Row B: Bright gold `8 PIECES` badge + `[B] ALLOY | TIMBER | STONE` material selector
-	render.push_rounded_rect_px(mut rw, 882.0f32, 542.0f32, 118.0f32, 42.0f32, 9.0f32, gold, vw, vh)
-	render.push_text_px(mut rw, font_ui, 941.0f32, 554.0f32, 15.0f32, 1u32, "8 PIECES", ink, vw, vh)
-	render.push_rounded_panel_px(mut rw, 1008.0f32, 542.0f32, 234.0f32, 42.0f32, 9.0f32, 1.5f32, panel_dk, border_subtle, vw, vh)
-	render.push_text_px(mut rw, font_ui, 1022.0f32, 555.0f32, 14.0f32, 1u32, "B", white, vw, vh)
-	// Highlighted active material pill
-	let mat_x = match active_mat {
-		0u32 => 1038.0f32,
-		1u32 => 1106.0f32,
-		_ => 1174.0f32,
-	}
-	render.push_rounded_rect_px(mut rw, mat_x, 548.0f32, 64.0f32, 30.0f32, 6.0f32, skybreak_sim.rgba(0.24f32, 0.56f32, 0.72f32, 0.80f32), vw, vh)
-	render.push_text_px(mut rw, font_ui, 1070.0f32, 556.0f32, 12.0f32, 1u32, "ALLOY", if active_mat == 0u32 { cyan } else { muted }, vw, vh)
-	render.push_text_px(mut rw, font_ui, 1138.0f32, 556.0f32, 12.0f32, 1u32, "TIMBER", if active_mat == 1u32 { gold } else { muted }, vw, vh)
-	render.push_text_px(mut rw, font_ui, 1206.0f32, 556.0f32, 12.0f32, 1u32, "STONE", if active_mat == 2u32 { white } else { muted }, vw, vh)
-
-	// Row C: 4 Quick-Build Hotbar Cards (Z SHELTER, X LOOKOUT, C BRIDGE, N STAIRS) with distinct icons!
-	let keys = ["Z", "X", "C", "N"]
-	let labels = ["SHELTER", "LOOKOUT", "BRIDGE", "STAIRS"]
-	for i in 0..4u64 {
-		let cx = 970.0f32 + i.to_f32() * 69.0f32
-		let is_act = i.to_u32() == active_piece
-		let bcol = if is_act { white } else { border_subtle }
-		let bgcol = if is_act { skybreak_sim.rgba(0.14f32, 0.24f32, 0.36f32, 0.92f32) } else { panel_dk }
-		render.push_rounded_panel_px(mut rw, cx, 594.0f32, 63.0f32, 66.0f32, 9.0f32, if is_act { 2.5f32 } else { 1.5f32 }, bgcol, bcol, vw, vh)
-		render.push_text_px(mut rw, font_ui, cx + 7.0f32, 599.0f32, 11.5f32, 0u32, keys[i], white, vw, vh)
-		let ic = if is_act { cyan } else { skybreak_sim.rgb(0.45f32, 0.78f32, 0.85f32) }
-		if i == 0u64 {
-			// Shelter house silhouette icon
-			hud_rect(mut rw, cx + 22.0f32, 622.0f32, 19.0f32, 12.0f32, ic)
-			rw.push_tri_2d(px_x(cx + 19.0f32), px_y(622.0f32), px_x(cx + 44.0f32), px_y(622.0f32), px_x(cx + 31.5f32), px_y(611.0f32), ic, false)
-		} else if i == 1u64 {
-			// Lookout tower icon
-			hud_rect(mut rw, cx + 28.0f32, 620.0f32, 7.0f32, 14.0f32, ic)
-			hud_rect(mut rw, cx + 21.0f32, 613.0f32, 21.0f32, 7.0f32, ic)
-		} else if i == 2u64 {
-			// Bridge arch icon
-			hud_rect(mut rw, cx + 18.0f32, 622.0f32, 27.0f32, 5.0f32, ic)
-			hud_rect(mut rw, cx + 21.0f32, 616.0f32, 4.0f32, 16.0f32, ic)
-			hud_rect(mut rw, cx + 38.0f32, 616.0f32, 4.0f32, 16.0f32, ic)
-		} else {
-			// Ascending stairs icon
-			hud_rect(mut rw, cx + 19.0f32, 628.0f32, 8.0f32, 5.0f32, ic)
-			hud_rect(mut rw, cx + 26.0f32, 622.0f32, 8.0f32, 11.0f32, ic)
-			hud_rect(mut rw, cx + 33.0f32, 616.0f32, 8.0f32, 17.0f32, ic)
-		}
-		render.push_text_px(mut rw, font_ui, cx + 31.5f32, 643.0f32, 10.0f32, 1u32, labels[i], if is_act { white } else { muted }, vw, vh)
-	}
-
-	// Bottom caption line (crisp outlined display font aligned cleanly inside 1280px margin!)
-	render.push_text_px(mut rw, font_display, 1242.0f32, 675.0f32, 12.5f32, 2u32, "R ROTATE   Q EXIT BUILD   M MAP   G MARK", white, vw, vh)
-
-	// 7. Crisp Center 4-Tick Crosshair
-	hud_rect(mut rw, 639.0f32, 344.0f32, 2.0f32, 10.0f32, white)
-	hud_rect(mut rw, 639.0f32, 366.0f32, 2.0f32, 10.0f32, white)
-	hud_rect(mut rw, 624.0f32, 359.0f32, 10.0f32, 2.0f32, white)
-	hud_rect(mut rw, 646.0f32, 359.0f32, 10.0f32, 2.0f32, white)
+	let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+	w.runners.hp[0] = hp
+	w.runners.shield[0] = shield
+	w.runners.active_piece[0] = active_piece
+	w.runners.active_mat[0] = active_mat
+	w.runners.yaw[0] = -(yaw_deg.to_f32() * 0.01745329f32)
+	w.match_state.alive_count[0] = alive_count
+	skybreak_sim.push_live_hud_styled(mut rw, w, font_ui, font_display)
 }
 
 /// Renders the full 1:1 Skybreak Workshop HUD matching `quick-build.jpg` (zero-FFI fallback font wrapper).
@@ -270,6 +110,360 @@ pub fn skybreak_sim.push_workshop_hud(
 		render.FontAtlas.fallback(),
 		render.FontAtlas.fallback(),
 	)
+}
+
+// ---------------------------------------------------------------------------
+// Live chase camera, ECS entity extraction, and data-driven HUD
+// ---------------------------------------------------------------------------
+
+priv fn push_cindercrown_live_terrain(mut sc: render.SkyScene) {
+	let step = 4.0f32
+	for ix in -18i32..18i32 {
+		for iz in -14i32..14i32 {
+			let x0 = ix.to_f32() * step
+			let x1 = (ix + 1i32).to_f32() * step
+			let z0 = iz.to_f32() * step
+			let z1 = (iz + 1i32).to_f32() * step
+			let xm = (x0 + x1) * 0.5f32
+			let zm = (z0 + z1) * 0.5f32
+			let channel_x = std.f32.sin(zm * 0.25f32) * 1.4f32
+			let pool_dx = xm - 0.5f32
+			let pool_dz = zm - 19.5f32
+			let lava = (zm > 2.0f32 && zm < 20.0f32 && std.f32.abs(xm - channel_x) < 2.4f32) || pool_dx * pool_dx + pool_dz * pool_dz < 40.96f32
+			let lift = if lava { 0.08f32 } else { -0.10f32 }
+			let y00 = skybreak_sim.terrain_height(2u32, x0, z0) + lift
+			let y10 = skybreak_sim.terrain_height(2u32, x1, z0) + lift
+			let y11 = skybreak_sim.terrain_height(2u32, x1, z1) + lift
+			let y01 = skybreak_sim.terrain_height(2u32, x0, z1) + lift
+			let facet = std.f32.sin(xm * 0.17f32) * std.f32.cos(zm * 0.13f32)
+			let col = if lava {
+				skybreak_sim.rgb(1.0f32, 0.42f32 + facet * 0.12f32, 0.08f32)
+			} else {
+				skybreak_sim.rgb(0.22f32 + facet * 0.045f32, 0.17f32 + facet * 0.025f32, 0.25f32 + facet * 0.04f32)
+			}
+			let emissive = if lava { 1.35f32 } else { 0.0f32 }
+			sc.opaque.push_tri_flat(v3e(x0, y00, z0), v3e(x0, y01, z1), v3e(x1, y10, z0), col, emissive)
+			sc.opaque.push_tri_flat(v3e(x1, y10, z0), v3e(x0, y01, z1), v3e(x1, y11, z1), col, emissive)
+		}
+	}
+}
+
+priv fn apply_live_camera(mut sc: render.SkyScene, w: skybreak_sim.SkybreakWorld) {
+	if w.runners.len() == 0u64 || w.match_state.len() == 0u64 { return () }
+	let island = w.match_state.island[0]
+	let rx = w.runners.x[0]
+	let ry = w.runners.y[0]
+	let rz = w.runners.z[0]
+	let yaw = w.runners.yaw[0]
+	let pitch = w.runners.pitch[0]
+	let aiming = w.runners.aiming[0]
+	let gliding = w.runners.gliding[0]
+	let crouching = w.runners.crouching[0]
+	let driving = w.runners.in_vehicle[0] >= 0i32
+	let shoulder = if aiming { 0.68f32 } else { 1.04f32 }
+	let lift = if driving {
+		1.45f32
+	} else if gliding {
+		1.84f32
+	} else if crouching {
+		0.44f32
+	} else {
+		0.69f32
+	}
+	let boom = if driving {
+		6.8f32
+	} else if gliding {
+		7.0f32
+	} else if aiming {
+		2.35f32
+	} else {
+		4.65f32
+	}
+	let cp = std.f32.cos(pitch)
+	let dx = -std.f32.sin(yaw) * cp
+	let dy = std.f32.sin(pitch)
+	let dz = -std.f32.cos(yaw) * cp
+	let right_x = std.f32.cos(yaw)
+	let right_z = -std.f32.sin(yaw)
+	let target_y = ry + if crouching { 1.0f32 } else { 1.35f32 }
+	let eye_x = rx - dx * boom + right_x * shoulder
+	let eye_y = target_y + lift - dy * boom
+	let eye_z = rz - dz * boom + right_z * shoulder
+	let ground_eye = skybreak_sim.terrain_height(island, eye_x, eye_z) + 0.35f32
+	let clamped_eye_y = if eye_y < ground_eye { ground_eye } else { eye_y }
+	let fov_deg = if w.runners.cam_fov[0] > 1.0f32 { w.runners.cam_fov[0] } else { 67.0f32 }
+	sc.camera = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: v3e(eye_x, clamped_eye_y, eye_z),
+		target: v3e(rx + dx * 10.0f32, target_y + dy * 10.0f32, rz + dz * 10.0f32),
+		up: v3e(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: fov_deg * 0.01745329f32,
+		z_near: 0.1f32,
+		z_far: 420.0f32,
+	}
+}
+
+priv fn push_live_entities(mut sc: render.SkyScene, w: skybreak_sim.SkybreakWorld) {
+	skybreak_sim.apply_live_camera(mut sc, w)
+	let island = if w.match_state.len() > 0u64 { w.match_state.island[0] } else { 0u32 }
+	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
+	for ri in 0..w.runners.len() {
+		if !w.runners.alive[ri] { continue }
+		if w.runners.is_bot[ri] {
+			skybreak_sim.push_simple_bot(mut sc.opaque, w.runners.x[ri], w.runners.y[ri], w.runners.z[ri], w.runners.yaw[ri], w.runners.scarf_phase[ri], clock * 8.0f32 + ri.to_f32())
+		} else {
+			skybreak_sim.push_live_runner(
+				mut sc.opaque,
+				mut sc.translucent,
+				mut sc.additive,
+				w.runners.x[ri], w.runners.y[ri], w.runners.z[ri],
+				w.runners.yaw[ri],
+				w.runners.scarf_phase[ri],
+				clock * 8.0f32 + ri.to_f32(),
+				skybreak_sim.LiveRunnerVisual {
+					is_bot: false,
+					gliding: w.runners.gliding[ri],
+					crouching: w.runners.crouching[ri],
+					build_mode: w.runners.build_mode[ri],
+					active_weapon: w.runners.active_weapon[ri],
+				},
+			)
+		}
+	}
+	for bi in 0..w.builds.len() {
+		if w.builds.is_preview[bi] {
+			if w.runners.len() > 0u64 && w.runners.build_mode[0] {
+				skybreak_sim.push_build_preview(mut sc.translucent, w.builds.kind[bi], w.builds.x[bi], w.builds.y[bi], w.builds.z[bi], w.builds.yaw[bi], w.runners.preview_valid[0])
+			}
+		} else {
+			skybreak_sim.push_placed_build(mut sc.opaque, w.builds.kind[bi], w.builds.x[bi], w.builds.y[bi], w.builds.z[bi], w.builds.yaw[bi], w.builds.mat[bi])
+		}
+	}
+	for vi in 0..w.vehicles.len() {
+		skybreak_sim.push_live_buggy(mut sc.opaque, mut sc.translucent, w.vehicles.x[vi], w.vehicles.y[vi], w.vehicles.z[vi], w.vehicles.yaw[vi], 1.0f32, w.vehicles.kind[vi])
+	}
+	for ci in 0..w.chests.len() {
+		skybreak_sim.push_live_loot_chest(mut sc.opaque, mut sc.additive, w.chests.x[ci], w.chests.y[ci], w.chests.z[ci], w.chests.yaw[ci], 0.92f32, w.chests.opened[ci])
+	}
+	for ti in 0..w.tracers.len() {
+		if w.tracers.ttl[ti] <= 0.0f32 { continue }
+		let alpha = std.f32.clamp(w.tracers.ttl[ti] / std.f32.max(0.001f32, w.tracers.max_ttl[ti]), 0.0f32, 1.0f32)
+		let col = skybreak_sim.rgba(w.tracers.r[ti], w.tracers.g[ti], w.tracers.b[ti], alpha)
+		let a = v3e(w.tracers.x0[ti], w.tracers.y0[ti], w.tracers.z0[ti])
+		let b = v3e(w.tracers.x1[ti], w.tracers.y1[ti], w.tracers.z1[ti])
+		skybreak_sim.push_tracer_beam(mut sc.additive, a, b, 0.025f32 + alpha * 0.035f32, col)
+	}
+	if w.match_state.len() > 0u64 {
+		skybreak_sim.push_storm_curtain(mut sc.translucent, mut sc.additive, w.match_state.storm_cx[0], w.match_state.storm_cz[0], w.match_state.storm_r[0], clock)
+		if island == skybreak_sim.ISLAND_CINDER_CROWN {
+			let thermal_y = skybreak_sim.terrain_height(island, 0.0f32, 10.5f32)
+			skybreak_sim.push_thermal_updraft(mut sc.additive, 0.0f32, thermal_y, 10.5f32, 2.4f32, 18.0f32, clock)
+			let pad_y = skybreak_sim.terrain_height(island, -18.5f32, 18.2f32)
+			skybreak_sim.push_thermal_updraft(mut sc.additive, -18.5f32, pad_y, 18.2f32, 1.8f32, 14.0f32, clock + 1.7f32)
+		}
+	}
+}
+
+priv fn hud_line(mut rw: render.RenderWorld, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, col: render.Color) {
+	let dx = x1 - x0
+	let dy = y1 - y0
+	let len = std.f32.sqrt(dx * dx + dy * dy)
+	if len <= 0.001f32 { return () }
+	let nx = -dy / len * width * 0.5f32
+	let ny = dx / len * width * 0.5f32
+	rw.push_tri_2d(px_x(x0 + nx), px_y(y0 + ny), px_x(x1 + nx), px_y(y1 + ny), px_x(x1 - nx), px_y(y1 - ny), col, false)
+	rw.push_tri_2d(px_x(x0 + nx), px_y(y0 + ny), px_x(x1 - nx), px_y(y1 - ny), px_x(x0 - nx), px_y(y0 - ny), col, false)
+}
+
+priv fn hud_bar(mut rw: render.RenderWorld, x: f32, y: f32, w: f32, h: f32, ratio: f32, col: render.Color) {
+	render.push_rounded_rect_px(mut rw, x, y, w, h, 4.0f32, skybreak_sim.rgba(0.08f32, 0.11f32, 0.18f32, 0.92f32), 1280.0f32, 720.0f32)
+	let fill_w = w * std.f32.clamp(ratio, 0.0f32, 1.0f32)
+	if fill_w > 2.0f32 {
+		render.push_rounded_rect_px(mut rw, x, y, fill_w, h, 4.0f32, col, 1280.0f32, 720.0f32)
+	}
+}
+
+priv fn push_live_hud_styled(
+	mut rw: render.RenderWorld,
+	w: skybreak_sim.SkybreakWorld,
+	font_ui: render.FontAtlas,
+	font_display: render.FontAtlas,
+) {
+	if w.runners.len() == 0u64 || w.match_state.len() == 0u64 { return () }
+	let vw = 1280.0f32
+	let vh = 720.0f32
+	let panel = skybreak_sim.rgba(0.07f32, 0.09f32, 0.16f32, 0.86f32)
+	let border = skybreak_sim.rgba(0.38f32, 0.46f32, 0.62f32, 0.72f32)
+	let white = skybreak_sim.rgb(0.97f32, 0.98f32, 1.0f32)
+	let muted = skybreak_sim.rgb(0.66f32, 0.73f32, 0.84f32)
+	let cyan = skybreak_sim.rgb(0.37f32, 1.0f32, 0.93f32)
+	let gold = skybreak_sim.rgb(1.0f32, 0.84f32, 0.28f32)
+	let red = skybreak_sim.rgb(1.0f32, 0.33f32, 0.38f32)
+	let violet = skybreak_sim.rgb(0.64f32, 0.36f32, 1.0f32)
+	let island = w.match_state.island[0]
+	let island_name = match island {
+		0u32 => "DUSKFALL",
+		1u32 => "JADE COAST",
+		2u32 => "CINDER CROWN",
+		_ => "FROSTBELL",
+	}
+	let alive = w.match_state.alive_count[0]
+	let elims = w.runners.elims[0]
+	let phase_number = w.match_state.storm_phase[0] + 1u32
+	let alive_text = "ALIVE ${alive}   ELIMS ${elims}"
+	let phase_text = "STORM ${phase_number}/6"
+	render.push_rounded_panel_px(mut rw, 24.0f32, 20.0f32, 282.0f32, 82.0f32, 10.0f32, 1.5f32, panel, border, vw, vh)
+	render.push_text_px(mut rw, font_display, 40.0f32, 30.0f32, 19.0f32, 0u32, island_name, white, vw, vh)
+	render.push_text_px(mut rw, font_ui, 40.0f32, 57.0f32, 13.0f32, 0u32, alive_text, cyan, vw, vh)
+	render.push_text_px(mut rw, font_ui, 40.0f32, 78.0f32, 12.0f32, 0u32, phase_text, violet, vw, vh)
+
+	// Compass labels scroll continuously through adjacent headings around the current yaw.
+	let heading_raw = -w.runners.yaw[0] * 57.29578f32
+	let heading_exact = heading_raw - std.f32.floor(heading_raw / 360.0f32) * 360.0f32
+	let heading = heading_exact.to_i32() % 360i32
+	let sector = heading_exact / 45.0f32
+	let center_real = std.f32.floor(sector + 0.5f32)
+	let center_dir = (center_real.to_i32() % 8i32 + 8i32) % 8i32
+	let scroll = sector - center_real
+	let directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+	render.push_rounded_panel_px(mut rw, 482.0f32, 20.0f32, 316.0f32, 64.0f32, 10.0f32, 1.5f32, panel, border, vw, vh)
+	for offset in -2i32..3i32 {
+		let dir_index = (center_dir + offset + 8i32) % 8i32
+		let x = 640.0f32 + (offset.to_f32() - scroll) * 58.0f32
+		let col = if offset == 0i32 { white } else { muted }
+		let size = if offset == 0i32 { 18.0f32 } else { 13.0f32 }
+		render.push_text_px(mut rw, font_display, x, 27.0f32, size, 1u32, directions[dir_index.to_u64()], col, vw, vh)
+	}
+	let heading_text = "${heading}"
+	render.push_text_px(mut rw, font_ui, 640.0f32, 57.0f32, 12.0f32, 1u32, heading_text, cyan, vw, vh)
+	hud_rect(mut rw, 639.0f32, 23.0f32, 2.0f32, 32.0f32, gold)
+
+	// World-fixed radar with live actors, pickups, vehicles, and storm boundary.
+	let mx = 1156.0f32
+	let my = 122.0f32
+	let mr = 82.0f32
+	let map_scale = mr / 156.0f32
+	hud_circle(mut rw, mx, my, mr, skybreak_sim.rgba(0.08f32, 0.16f32, 0.24f32, 0.90f32))
+	hud_circle(mut rw, mx, my, mr * 0.88f32, skybreak_sim.rgba(0.20f32, 0.42f32, 0.34f32, 0.72f32))
+	let storm_x = mx + w.match_state.storm_cx[0] * map_scale
+	let storm_y = my + w.match_state.storm_cz[0] * map_scale
+	hud_ring(mut rw, storm_x, storm_y, w.match_state.storm_r[0] * map_scale, 0.035f32, violet)
+	for ri in 0..w.runners.len() {
+		if !w.runners.alive[ri] || !w.runners.is_bot[ri] { continue }
+		let bx = mx + std.f32.clamp(w.runners.x[ri], -156.0f32, 156.0f32) * map_scale
+		let by = my + std.f32.clamp(w.runners.z[ri], -156.0f32, 156.0f32) * map_scale
+		hud_circle(mut rw, bx, by, 3.8f32, red)
+	}
+	for vi in 0..w.vehicles.len() {
+		let vx = mx + std.f32.clamp(w.vehicles.x[vi], -156.0f32, 156.0f32) * map_scale
+		let vy = my + std.f32.clamp(w.vehicles.z[vi], -156.0f32, 156.0f32) * map_scale
+		hud_circle(mut rw, vx, vy, 4.0f32, cyan)
+	}
+	for ci in 0..w.chests.len() {
+		if w.chests.opened[ci] { continue }
+		let cx = mx + std.f32.clamp(w.chests.x[ci], -156.0f32, 156.0f32) * map_scale
+		let cy = my + std.f32.clamp(w.chests.z[ci], -156.0f32, 156.0f32) * map_scale
+		hud_circle(mut rw, cx, cy, 3.4f32, gold)
+	}
+	let hx = mx + std.f32.clamp(w.runners.x[0], -156.0f32, 156.0f32) * map_scale
+	let hy = my + std.f32.clamp(w.runners.z[0], -156.0f32, 156.0f32) * map_scale
+	let yaw = w.runners.yaw[0]
+	let fx = -std.f32.sin(yaw)
+	let fy = -std.f32.cos(yaw)
+	let rx = std.f32.cos(yaw)
+	let ry = -std.f32.sin(yaw)
+	rw.push_tri_2d(px_x(hx + fx * 9.0f32), px_y(hy + fy * 9.0f32), px_x(hx - fx * 5.0f32 - rx * 5.0f32), px_y(hy - fy * 5.0f32 - ry * 5.0f32), px_x(hx - fx * 5.0f32 + rx * 5.0f32), px_y(hy - fy * 5.0f32 + ry * 5.0f32), white, false)
+	hud_ring(mut rw, mx, my, mr + 2.0f32, 0.055f32, border)
+
+	// Health, shield, and energy bars use the live runner values.
+	let hp = w.runners.hp[0]
+	let shield = w.runners.shield[0]
+	let energy = w.runners.energy[0]
+	let hp_text = "HP ${hp.to_i32()}"
+	let shield_text = "SHIELD ${shield.to_i32()}"
+	let energy_text = "ENERGY ${energy.to_i32()}"
+	render.push_rounded_panel_px(mut rw, 24.0f32, 576.0f32, 342.0f32, 120.0f32, 10.0f32, 1.5f32, panel, border, vw, vh)
+	render.push_text_px(mut rw, font_ui, 40.0f32, 588.0f32, 12.0f32, 0u32, shield_text, skybreak_sim.rgb(0.42f32, 0.86f32, 0.98f32), vw, vh)
+	hud_bar(mut rw, 132.0f32, 590.0f32, 214.0f32, 11.0f32, shield / std.f32.max(1.0f32, w.runners.max_shield[0]), skybreak_sim.rgb(0.42f32, 0.86f32, 0.98f32))
+	render.push_text_px(mut rw, font_ui, 40.0f32, 618.0f32, 12.0f32, 0u32, hp_text, skybreak_sim.rgb(0.38f32, 0.90f32, 0.52f32), vw, vh)
+	hud_bar(mut rw, 132.0f32, 620.0f32, 214.0f32, 11.0f32, hp / std.f32.max(1.0f32, w.runners.max_hp[0]), skybreak_sim.rgb(0.38f32, 0.90f32, 0.52f32))
+	render.push_text_px(mut rw, font_ui, 40.0f32, 648.0f32, 12.0f32, 0u32, energy_text, gold, vw, vh)
+	hud_bar(mut rw, 132.0f32, 650.0f32, 214.0f32, 11.0f32, energy / 100.0f32, gold)
+	let meds = w.runners.meds[0]
+	let cells = w.runners.shield_cells[0]
+	let inventory_text = "MEDS ${meds}   CELLS ${cells}"
+	render.push_text_px(mut rw, font_ui, 40.0f32, 676.0f32, 11.0f32, 0u32, inventory_text, muted, vw, vh)
+
+	// Mode, weapon or build piece, ammunition, and exact material counts.
+	let build_mode = w.runners.build_mode[0]
+	let mode_text = if build_mode { "BUILD" } else { "COMBAT" }
+	let piece_names = ["SHELTER", "LOOKOUT", "BRIDGE", "STAIRS"]
+	let weapon_names = ["PULSE", "SCATTER", "PRISM"]
+	let weapon_slot_names = ["PULSE", "SCATTER", "PRISM", ""]
+	let material_names = ["ALLOY", "TIMBER", "STONE"]
+	let active_piece = w.runners.active_piece[0]
+	let active_mat = w.runners.active_mat[0]
+	let active_weapon = w.runners.active_weapon[0]
+	let primary_name = if build_mode { piece_names[active_piece.to_u64()] } else { weapon_names[active_weapon.to_u64()] }
+	let ammo = match active_weapon {
+		skybreak_sim.WEAP_PULSE => w.runners.ammo_pulse[0],
+		skybreak_sim.WEAP_SCATTER => w.runners.ammo_scatter[0],
+		_ => w.runners.ammo_prism[0],
+	}
+	let ammo_text = if w.runners.reload_timer[0] > 0.0f32 { "RELOADING" } else { "${ammo}" }
+	let material_count = match active_mat {
+		skybreak_sim.MAT_ALLOY => w.runners.alloy[0],
+		skybreak_sim.MAT_TIMBER => w.runners.timber[0],
+		_ => w.runners.stone[0],
+	}
+	let secondary_text = if build_mode { "${material_names[active_mat.to_u64()]} ${material_count}" } else { ammo_text }
+	let alloy = w.runners.alloy[0]
+	let timber = w.runners.timber[0]
+	let stone = w.runners.stone[0]
+	let material_text = "ALLOY ${alloy}   TIMBER ${timber}   STONE ${stone}"
+	render.push_rounded_panel_px(mut rw, 772.0f32, 548.0f32, 484.0f32, 148.0f32, 10.0f32, 1.5f32, panel, border, vw, vh)
+	render.push_text_px(mut rw, font_display, 792.0f32, 560.0f32, 18.0f32, 0u32, mode_text, if build_mode { cyan } else { gold }, vw, vh)
+	render.push_text_px(mut rw, font_display, 792.0f32, 588.0f32, 16.0f32, 0u32, primary_name, white, vw, vh)
+	render.push_text_px(mut rw, font_ui, 1080.0f32, 590.0f32, 14.0f32, 0u32, secondary_text, if w.runners.reload_timer[0] > 0.0f32 { red } else { cyan }, vw, vh)
+	render.push_text_px(mut rw, font_ui, 792.0f32, 618.0f32, 12.0f32, 0u32, material_text, muted, vw, vh)
+	let slot_labels = if build_mode { piece_names } else { weapon_slot_names }
+	for i in 0..4u64 {
+		if !build_mode && i >= 3u64 { continue }
+		let x = 792.0f32 + i.to_f32() * 112.0f32
+		let active = i.to_u32() == if build_mode { active_piece } else { active_weapon }
+		let slot_col = if active { skybreak_sim.rgba(0.20f32, 0.62f32, 0.66f32, 0.88f32) } else { skybreak_sim.rgba(0.12f32, 0.16f32, 0.25f32, 0.90f32) }
+		render.push_rounded_panel_px(mut rw, x, 648.0f32, 102.0f32, 32.0f32, 6.0f32, if active { 2.0f32 } else { 1.0f32 }, slot_col, if active { cyan } else { border }, vw, vh)
+		render.push_text_px(mut rw, font_ui, x + 51.0f32, 657.0f32, 10.0f32, 1u32, slot_labels[i], if active { white } else { muted }, vw, vh)
+	}
+
+	// Crosshair, gold hit marker, and damage or storm vignette.
+	let storm_dx = w.runners.x[0] - w.match_state.storm_cx[0]
+	let storm_dz = w.runners.z[0] - w.match_state.storm_cz[0]
+	let outside = storm_dx * storm_dx + storm_dz * storm_dz > w.match_state.storm_r[0] * w.match_state.storm_r[0]
+	let speed = std.f32.sqrt(w.runners.vx[0] * w.runners.vx[0] + w.runners.vz[0] * w.runners.vz[0])
+	let gap = if w.runners.aiming[0] { 4.0f32 } else { 8.0f32 + std.f32.min(10.0f32, speed * 0.35f32) }
+	let cross_col = if outside { red } else if build_mode { cyan } else { white }
+	hud_rect(mut rw, 639.0f32, 360.0f32 - gap - 10.0f32, 2.0f32, 10.0f32, cross_col)
+	hud_rect(mut rw, 639.0f32, 360.0f32 + gap, 2.0f32, 10.0f32, cross_col)
+	hud_rect(mut rw, 640.0f32 - gap - 10.0f32, 359.0f32, 10.0f32, 2.0f32, cross_col)
+	hud_rect(mut rw, 640.0f32 + gap, 359.0f32, 10.0f32, 2.0f32, cross_col)
+	if w.runners.hit_marker_timer[0] > 0.0f32 {
+		for sx in 0..2 {
+			let sign_x = if sx == 0 { -1.0f32 } else { 1.0f32 }
+			for sy in 0..2 {
+				let sign_y = if sy == 0 { -1.0f32 } else { 1.0f32 }
+				hud_line(mut rw, 640.0f32 + sign_x * 7.0f32, 360.0f32 + sign_y * 7.0f32, 640.0f32 + sign_x * 15.0f32, 360.0f32 + sign_y * 15.0f32, 2.4f32, gold)
+			}
+		}
+	}
+	if w.runners.damage_flash[0] > 0.0f32 || outside {
+		let alpha = if w.runners.damage_flash[0] > 0.0f32 { 0.34f32 } else { 0.20f32 }
+		let vignette = skybreak_sim.rgba(1.0f32, 0.08f32, 0.12f32, alpha)
+		hud_rect(mut rw, 0.0f32, 0.0f32, 1280.0f32, 24.0f32, vignette)
+		hud_rect(mut rw, 0.0f32, 696.0f32, 1280.0f32, 24.0f32, vignette)
+		hud_rect(mut rw, 0.0f32, 0.0f32, 22.0f32, 720.0f32, vignette)
+		hud_rect(mut rw, 1258.0f32, 0.0f32, 22.0f32, 720.0f32, vignette)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -318,9 +512,9 @@ pub fn skybreak_sim.build_scene_quickbuild_with_fonts(w: skybreak_sim.SkybreakWo
 	}
 
 	// Faceted rolling Duskfall lush sunlit green meadow terrain (smooth organic color shading, zero checkerboard!)
-	let nx: i32 = 28i32
-	let nz: i32 = 28i32
-	let step: f32 = 3.2f32
+	let nx: i32 = 21i32
+	let nz: i32 = 20i32
+	let step: f32 = 4.0f32
 	for ix in -nx..nx {
 		for iz in -nz..10i32 {
 			let x0 = ix.to_f32() * step; let x1 = (ix + 1i32).to_f32() * step
@@ -334,6 +528,19 @@ pub fn skybreak_sim.build_scene_quickbuild_with_fonts(w: skybreak_sim.SkybreakWo
 			let c_grass = skybreak_sim.rgb(0.36f32 + t * 0.14f32, 0.59f32 + t * 0.16f32, 0.29f32 + t * 0.05f32)
 			sc.opaque.push_tri_flat(v3e(x0, y00, z0), v3e(x0, y01, z1), v3e(x1, y10, z0), c_grass, 0.0f32)
 			sc.opaque.push_tri_flat(v3e(x1, y10, z0), v3e(x0, y01, z1), v3e(x1, y11, z1), c_grass, 0.0f32)
+		}
+	}
+
+	// Eastern shoreline water uses the same sheen path as the coastal islands.
+	for ix in 10i32..18i32 {
+		for iz in -6i32..6i32 {
+			let x0 = ix.to_f32() * 8.0f32
+			let x1 = (ix + 1i32).to_f32() * 8.0f32
+			let z0 = iz.to_f32() * 8.0f32
+			let z1 = (iz + 1i32).to_f32() * 8.0f32
+			let wave = std.f32.sin(z0 * 0.12f32 + x0 * 0.05f32) * 0.025f32
+			let wc = skybreak_sim.rgb(0.20f32 + wave, 0.52f32 + wave, 0.68f32 + wave)
+			sc.opaque.push_quad_flat_ex(v3e(x0, -0.72f32, z0), v3e(x0, -0.72f32, z1), v3e(x1, -0.72f32, z1), v3e(x1, -0.72f32, z0), wc, wc, wc, wc, 0.12f32, -1.0f32)
 		}
 	}
 
@@ -397,41 +604,39 @@ pub fn skybreak_sim.build_scene_quickbuild_with_fonts(w: skybreak_sim.SkybreakWo
 	sc.opaque.push_prism_colored(16.5f32, skybreak_sim.terrain_height(0u32, 16.5f32, -12.0f32) - 0.2f32, -12.0f32, 2.2f32, 1.5f32, 1.4f32, 0.9f32, 1.2f32, 0.4f32, 6u32, rock_c, rock_hi, 0.0f32)
 	sc.opaque.push_prism_colored(-1.2f32, skybreak_sim.terrain_height(0u32, -1.2f32, -18.0f32) - 0.2f32, -18.0f32, 1.5f32, 1.2f32, 0.9f32, 0.7f32, 0.9f32, 1.1f32, 5u32, rock_c, rock_hi, 0.0f32)
 
-	// Right midground: Dunefox hover-buggy!
-	if w.vehicles.len() > 0u64 {
-		for vi in 0..w.vehicles.len() {
-			skybreak_sim.push_dunefox_buggy(mut sc.opaque, mut sc.translucent, w.vehicles.x[vi], w.vehicles.y[vi], w.vehicles.z[vi], w.vehicles.yaw[vi], 1.0f32)
-		}
-	} else {
-		skybreak_sim.push_dunefox_buggy(mut sc.opaque, mut sc.translucent, 5.2f32, skybreak_sim.terrain_height(0u32, 5.2f32, -4.8f32), -4.8f32, -1.42f32, 1.0f32)
-	}
-
-	// Placed solid builds + translucent cyan Shelter build hologram!
-	let has_preview = false
-	for bi in 0..w.builds.len() {
-		if w.builds.is_preview[bi] {
-			skybreak_sim.push_shelter_hologram(mut sc.translucent, w.builds.x[bi], w.builds.y[bi], w.builds.z[bi], w.builds.yaw[bi], 4.6f32, 3.1f32, 4.6f32, 1.35f32)
-			has_preview = true
+	if clock <= 0.0001f32 {
+		// Right midground: Dunefox hover-buggy!
+		if w.vehicles.len() > 0u64 {
+			for vi in 0..w.vehicles.len() {
+				skybreak_sim.push_dunefox_buggy(mut sc.opaque, mut sc.translucent, w.vehicles.x[vi], w.vehicles.y[vi], w.vehicles.z[vi], w.vehicles.yaw[vi], 1.0f32)
+			}
 		} else {
-			skybreak_sim.push_placed_build(mut sc.opaque, w.builds.kind[bi], w.builds.x[bi], w.builds.y[bi], w.builds.z[bi], w.builds.yaw[bi], w.builds.mat[bi])
+			skybreak_sim.push_dunefox_buggy(mut sc.opaque, mut sc.translucent, 5.2f32, skybreak_sim.terrain_height(0u32, 5.2f32, -4.8f32), -4.8f32, -1.42f32, 1.0f32)
 		}
-	}
-	if !has_preview {
-		skybreak_sim.push_shelter_hologram(mut sc.translucent, 0.0f32, skybreak_sim.terrain_height(0u32, 0.0f32, -3.4f32), -3.4f32, 0.0f32, 4.6f32, 3.1f32, 4.6f32, 1.35f32)
+
+		// Placed solid builds + translucent cyan Shelter build hologram!
+		let has_preview = false
+		for bi in 0..w.builds.len() {
+			if w.builds.is_preview[bi] {
+				skybreak_sim.push_shelter_hologram(mut sc.translucent, w.builds.x[bi], w.builds.y[bi], w.builds.z[bi], w.builds.yaw[bi], 4.6f32, 3.1f32, 4.6f32, 1.35f32)
+				has_preview = true
+			} else {
+				skybreak_sim.push_placed_build(mut sc.opaque, w.builds.kind[bi], w.builds.x[bi], w.builds.y[bi], w.builds.z[bi], w.builds.yaw[bi], w.builds.mat[bi])
+			}
+		}
+		if !has_preview {
+			skybreak_sim.push_shelter_hologram(mut sc.translucent, 0.0f32, skybreak_sim.terrain_height(0u32, 0.0f32, -3.4f32), -3.4f32, 0.0f32, 4.6f32, 3.1f32, 4.6f32, 1.35f32)
+		}
+
+		// Center Hero: Kitsune Runner standing right in front of the glowing Shelter hologram!
+		skybreak_sim.push_kitsune_runner(mut sc.opaque, mut sc.translucent, rx, ry, rz, ryaw, 1.0f32, scarf, 0.0f32)
 	}
 
-	// Center Hero: Kitsune Runner standing right in front of the glowing Shelter hologram!
-	skybreak_sim.push_kitsune_runner(mut sc.opaque, mut sc.translucent, rx, ry, rz, ryaw, 1.0f32, scarf, 0.0f32)
-
-	// Full Workshop HUD overlay (Pass 4)
-	let hp = if w.runners.len() > 0u64 { w.runners.hp[0] } else { 100.0f32 }
-	let shield = if w.runners.len() > 0u64 { w.runners.shield[0] } else { 25.0f32 }
-	let ap = if w.runners.len() > 0u64 { w.runners.active_piece[0] } else { 0u32 }
-	let am = if w.runners.len() > 0u64 { w.runners.active_mat[0] } else { 0u32 }
-	let alive = if w.match_state.len() > 0u64 { w.match_state.alive_count[0] } else { 1u32 }
-	let yaw_deg = ((ryaw * 57.29578f32).to_i32() % 360i32 + 360i32) % 360i32
 	let fonts = skybreak_sim.register_hud_fonts(mut sc.hud, font_pack)
-	skybreak_sim.push_workshop_hud_styled(mut sc.hud, hp, shield, ap, am, yaw_deg, alive, fonts.font_ui, fonts.font_display)
+	if clock > 0.0001f32 {
+		skybreak_sim.push_live_entities(mut sc, w)
+	}
+	skybreak_sim.push_live_hud_styled(mut sc.hud, w, fonts.font_ui, fonts.font_display)
 
 	sc
 }
@@ -444,7 +649,7 @@ pub fn skybreak_sim.build_scene_quickbuild(w: skybreak_sim.SkybreakWorld) -> ren
 // Scene 2: Jade Coast (`jade-coast.jpg`)
 // ---------------------------------------------------------------------------
 
-pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+pub fn skybreak_sim.build_scene_jadecoast_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render.SkyScene {
 	let sc = render.SkyScene.new()
 	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
 
@@ -486,9 +691,9 @@ pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> rend
 	}
 
 	// Smooth organically shaded emerald-teal coastal hillside sloping into sandy beach & ocean on +X
-	let step: f32 = 1.9f32
-	for ix in -20i32..18i32 {
-		for iz in -30i32..10i32 {
+	let step: f32 = 2.6f32
+	for ix in -19i32..19i32 {
+		for iz in -22i32..6i32 {
 			let x0 = ix.to_f32() * step; let x1 = (ix + 1i32).to_f32() * step
 			let z0 = iz.to_f32() * step; let z1 = (iz + 1i32).to_f32() * step
 			let y00 = skybreak_sim.terrain_height(1u32, x0, z0)
@@ -515,14 +720,14 @@ pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> rend
 
 	// Smooth shimmering turquoise-cerulean ocean plane + crisp white shoreline foam strips!
 	let wy = -0.85f32
-	for ix in 2i32..24i32 {
-		for iz in -34i32..8i32 {
-			let x0 = ix.to_f32() * 5.0f32; let x1 = (ix + 1i32).to_f32() * 5.0f32
-			let z0 = iz.to_f32() * 5.0f32; let z1 = (iz + 1i32).to_f32() * 5.0f32
+	for ix in 2i32..16i32 {
+		for iz in -23i32..1i32 {
+			let x0 = ix.to_f32() * 7.5f32; let x1 = (ix + 1i32).to_f32() * 7.5f32
+			let z0 = iz.to_f32() * 7.5f32; let z1 = (iz + 1i32).to_f32() * 7.5f32
 			let w_wave = std.f32.sin(z0 * 0.16f32 + x0 * 0.08f32) * 0.03f32
 			let dist_t = std.f32.clamp((-z0) / 140.0f32, 0.0f32, 1.0f32)
 			let wc = skybreak_sim.rgb(0.14f32 + dist_t * 0.22f32 + w_wave, 0.48f32 + dist_t * 0.18f32 + w_wave, 0.74f32 + dist_t * 0.12f32)
-			sc.opaque.push_quad_flat(v3e(x0, wy, z0), v3e(x0, wy, z1), v3e(x1, wy, z1), v3e(x1, wy, z0), wc, 0.10f32)
+			sc.opaque.push_quad_flat_ex(v3e(x0, wy, z0), v3e(x0, wy, z1), v3e(x1, wy, z1), v3e(x1, wy, z0), wc, wc, wc, wc, 0.10f32, -1.0f32)
 		}
 	}
 	// Crisp white foam wave lines parallel to coast
@@ -553,11 +758,13 @@ pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> rend
 	skybreak_sim.push_palm_tree(mut sc.opaque, -2.2f32, skybreak_sim.terrain_height(1u32, -2.2f32, -16.5f32), -16.5f32, 6.6f32, 0.4f32, 0.2f32, 0.9f32)
 	skybreak_sim.push_palm_tree(mut sc.opaque, 2.8f32, skybreak_sim.terrain_height(1u32, 2.8f32, -12.5f32), -12.5f32, 5.4f32, -0.35f32, -0.2f32, 2.7f32)
 
-	// Gleaming amber-gold loot chests along the hillside & beach
-	for ci in 0..w.chests.len() {
-		skybreak_sim.push_loot_chest(mut sc.opaque, mut sc.additive, w.chests.x[ci], w.chests.y[ci], w.chests.z[ci], w.chests.yaw[ci], 0.92f32)
+	if clock <= 0.0001f32 {
+		// Gleaming amber-gold loot chests along the hillside & beach
+		for ci in 0..w.chests.len() {
+			skybreak_sim.push_loot_chest(mut sc.opaque, mut sc.additive, w.chests.x[ci], w.chests.y[ci], w.chests.z[ci], w.chests.yaw[ci], 0.92f32)
+		}
+		skybreak_sim.push_loot_chest(mut sc.opaque, mut sc.additive, -7.2f32, skybreak_sim.terrain_height(1u32, -7.2f32, -5.2f32), -5.2f32, 0.6f32, 1.15f32)
 	}
-	skybreak_sim.push_loot_chest(mut sc.opaque, mut sc.additive, -7.2f32, skybreak_sim.terrain_height(1u32, -7.2f32, -5.2f32), -5.2f32, 0.6f32, 1.15f32)
 
 	// Rich angular stylized grass tufts & bright yellow wildflowers scattered across the emerald hillside!
 	let tuft_dk = skybreak_sim.rgb(0.08f32, 0.46f32, 0.36f32)
@@ -575,17 +782,27 @@ pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> rend
 		}
 	}
 
-	// Center Hero: Kitsune Runner with billowing crimson scarf facing up the coastal ridge!
-	skybreak_sim.push_kitsune_runner(mut sc.opaque, mut sc.translucent, rx, ry, rz, ryaw, 1.0f32, scarf, 0.3f32)
+	if clock <= 0.0001f32 {
+		// Center Hero: Kitsune Runner with billowing crimson scarf facing up the coastal ridge!
+		skybreak_sim.push_kitsune_runner(mut sc.opaque, mut sc.translucent, rx, ry, rz, ryaw, 1.0f32, scarf, 0.3f32)
+	} else {
+		skybreak_sim.push_live_entities(mut sc, w)
+		let fonts = skybreak_sim.register_hud_fonts(mut sc.hud, font_pack)
+		skybreak_sim.push_live_hud_styled(mut sc.hud, w, fonts.font_ui, fonts.font_display)
+	}
 
 	sc
+}
+
+pub fn skybreak_sim.build_scene_jadecoast(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+	skybreak_sim.build_scene_jadecoast_with_fonts(w, skybreak_sim.HudFontPack.fallback())
 }
 
 // ---------------------------------------------------------------------------
 // Scene 3: Cinder Crown (`cinder-crown.jpg`)
 // ---------------------------------------------------------------------------
 
-pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+pub fn skybreak_sim.build_scene_cindercrown_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render.SkyScene {
 	let sc = render.SkyScene.new()
 	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
 
@@ -621,14 +838,14 @@ pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> re
 	}
 
 	// Smooth shimmering dusk-lavender volcanic bay ocean (zero checkerboard!)
-	for ix in -20i32..20i32 {
-		for iz in -24i32..10i32 {
-			let x0 = ix.to_f32() * 9.0f32; let x1 = (ix + 1i32).to_f32() * 9.0f32
-			let z0 = iz.to_f32() * 9.0f32; let z1 = (iz + 1i32).to_f32() * 9.0f32
+	for ix in -6i32..6i32 {
+		for iz in -7i32..5i32 {
+			let x0 = ix.to_f32() * 30.0f32; let x1 = (ix + 1i32).to_f32() * 30.0f32
+			let z0 = iz.to_f32() * 30.0f32; let z1 = (iz + 1i32).to_f32() * 30.0f32
 			let dist_t = std.f32.clamp((-z0 + 18.0f32) / 180.0f32, 0.0f32, 1.0f32)
 			let ripple = std.f32.sin(z0 * 0.14f32 + x0 * 0.05f32) * 0.025f32
 			let wc = skybreak_sim.rgb(0.38f32 + dist_t * 0.34f32 + ripple, 0.41f32 + dist_t * 0.22f32 + ripple, 0.58f32 - dist_t * 0.08f32)
-			sc.opaque.push_quad_flat(v3e(x0, 0.0f32, z0), v3e(x0, 0.0f32, z1), v3e(x1, 0.0f32, z1), v3e(x1, 0.0f32, z0), wc, 0.12f32)
+			sc.opaque.push_quad_flat_ex(v3e(x0, 0.0f32, z0), v3e(x0, 0.0f32, z1), v3e(x1, 0.0f32, z1), v3e(x1, 0.0f32, z0), wc, wc, wc, wc, 0.12f32, -1.0f32)
 		}
 	}
 
@@ -641,13 +858,7 @@ pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> re
 	let ring_c = skybreak_sim.rgba(0.45f32, 0.96f32, 1.0f32, 0.85f32)
 	let n_ring: u32 = 36u32
 	let tau = 6.2831853f32
-	for ri in 0..n_ring {
-		let a0 = (ri.to_f32() / n_ring.to_f32()) * tau
-		let a1 = ((ri + 1u32).to_f32() / n_ring.to_f32()) * tau
-		let p0 = v3e(std.f32.cos(a0) * 32.0f32, 1.2f32, 16.0f32 + std.f32.sin(a0) * 20.0f32)
-		let p1 = v3e(std.f32.cos(a1) * 32.0f32, 1.2f32, 16.0f32 + std.f32.sin(a1) * 20.0f32)
-		sc.additive.push_wire_edge(p0, p1, 0.14f32, ring_c, 1.2f32)
-	}
+	skybreak_sim.push_flat_ring_ellipse(mut sc.additive, 0.0f32, 1.2f32, 16.0f32, 32.0f32, 20.0f32, 0.28f32, n_ring, ring_c, 1.2f32)
 
 	// Glowing molten lava river + bubbling circular magma crater pool in foreground center!
 	let lava_core = skybreak_sim.rgb(1.0f32, 0.84f32, 0.24f32)
@@ -717,7 +928,7 @@ pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> re
 		sc.opaque.push_box_colored(hx, 3.2f32, hz + 1.72f32, 2.6f32, 0.75f32, 0.08f32, 0.22f32, h_win, 1.1f32)
 	}
 	skybreak_sim.push_launch_gate(mut sc.opaque, -18.5f32, 1.8f32, 18.2f32, 0.45f32, 0.72f32)
-	if w.vehicles.len() > 0u64 {
+	if clock <= 0.0001f32 && w.vehicles.len() > 0u64 {
 		skybreak_sim.push_dunefox_buggy(mut sc.opaque, mut sc.translucent, w.vehicles.x[0], w.vehicles.y[0], w.vehicles.z[0], w.vehicles.yaw[0], 0.75f32)
 	}
 
@@ -740,14 +951,25 @@ pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> re
 	// HERO FLYING ELEMENT: Fiery Winged Sunbird Glider soaring mid-right with vivid glowing orange + cyan trails!
 	skybreak_sim.push_sunbird_glider(mut sc.opaque, mut sc.additive, 16.5f32, 18.5f32, 2.0f32, -1.25f32, -0.26f32, 2.05f32)
 
+	if clock > 0.0001f32 {
+		skybreak_sim.push_cindercrown_live_terrain(mut sc)
+		skybreak_sim.push_live_entities(mut sc, w)
+		let fonts = skybreak_sim.register_hud_fonts(mut sc.hud, font_pack)
+		skybreak_sim.push_live_hud_styled(mut sc.hud, w, fonts.font_ui, fonts.font_display)
+	}
+
 	sc
+}
+
+pub fn skybreak_sim.build_scene_cindercrown(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+	skybreak_sim.build_scene_cindercrown_with_fonts(w, skybreak_sim.HudFontPack.fallback())
 }
 
 // ---------------------------------------------------------------------------
 // Scene 4: Frostbell Peaks (`frostbell-peaks.jpg`)
 // ---------------------------------------------------------------------------
 
-pub fn skybreak_sim.build_scene_frostbell(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+pub fn skybreak_sim.build_scene_frostbell_with_fonts(w: skybreak_sim.SkybreakWorld, font_pack: skybreak_sim.HudFontPack) -> render.SkyScene {
 	let sc = render.SkyScene.new()
 	let clock = if w.match_state.len() > 0u64 { w.match_state.clock[0] } else { 0.0f32 }
 
@@ -785,9 +1007,9 @@ pub fn skybreak_sim.build_scene_frostbell(w: skybreak_sim.SkybreakWorld) -> rend
 
 	// Smooth faceted alpine snow slopes (zero checkerboard!)
 	let snow_hi = skybreak_sim.rgb(0.86f32, 0.93f32, 1.0f32)
-	let step: f32 = 2.4f32
-	for ix in -22i32..22i32 {
-		for iz in -24i32..10i32 {
+	let step: f32 = 2.8f32
+	for ix in -19i32..19i32 {
+		for iz in -20i32..8i32 {
 			let x0 = ix.to_f32() * step; let x1 = (ix + 1i32).to_f32() * step
 			let z0 = iz.to_f32() * step; let z1 = (iz + 1i32).to_f32() * step
 			let y00 = skybreak_sim.terrain_height(3u32, x0, z0)
@@ -910,7 +1132,17 @@ pub fn skybreak_sim.build_scene_frostbell(w: skybreak_sim.SkybreakWorld) -> rend
 	sc.opaque.push_cone_colored(34.0f32, 29.0f32, -48.0f32, 7.5f32, -13.0f32, 6u32, snow_hi, m_lo, 0.0f32)
 	sc.opaque.push_cone_colored(34.0f32, 29.0f32, -48.0f32, 2.2f32, 7.5f32, 5u32, skybreak_sim.rgb(0.28f32, 0.86f32, 0.96f32), skybreak_sim.rgb(0.65f32, 1.0f32, 1.0f32), 1.0f32)
 
+	if clock > 0.0001f32 {
+		skybreak_sim.push_live_entities(mut sc, w)
+		let fonts = skybreak_sim.register_hud_fonts(mut sc.hud, font_pack)
+		skybreak_sim.push_live_hud_styled(mut sc.hud, w, fonts.font_ui, fonts.font_display)
+	}
+
 	sc
+}
+
+pub fn skybreak_sim.build_scene_frostbell(w: skybreak_sim.SkybreakWorld) -> render.SkyScene {
+	skybreak_sim.build_scene_frostbell_with_fonts(w, skybreak_sim.HudFontPack.fallback())
 }
 
 /// Dispatches to the active island's full 3D+HUD SkyScene using optional TrueType fonts.
@@ -918,9 +1150,9 @@ pub fn skybreak_sim.extract_sky_scene_with_fonts(w: skybreak_sim.SkybreakWorld, 
 	let island = if w.match_state.len() > 0u64 { w.match_state.island[0] } else { 0u32 }
 	match island {
 		0u32 => skybreak_sim.build_scene_quickbuild_with_fonts(w, font_pack),
-		1u32 => skybreak_sim.build_scene_jadecoast(w),
-		2u32 => skybreak_sim.build_scene_cindercrown(w),
-		_ => skybreak_sim.build_scene_frostbell(w),
+		1u32 => skybreak_sim.build_scene_jadecoast_with_fonts(w, font_pack),
+		2u32 => skybreak_sim.build_scene_cindercrown_with_fonts(w, font_pack),
+		_ => skybreak_sim.build_scene_frostbell_with_fonts(w, font_pack),
 	}
 }
 
@@ -962,10 +1194,7 @@ pub fn skybreak_sim.extract_2d_view(w: skybreak_sim.SkybreakWorld) -> render.Ren
 	}
 	let hp = if w.runners.len() > 0u64 { w.runners.hp[0] } else { 100.0f32 }
 	let shield = if w.runners.len() > 0u64 { w.runners.shield[0] } else { 25.0f32 }
-	let ap = if w.runners.len() > 0u64 { w.runners.active_piece[0] } else { 0u32 }
-	let am = if w.runners.len() > 0u64 { w.runners.active_mat[0] } else { 0u32 }
-	let alive = if w.match_state.len() > 0u64 { w.match_state.alive_count[0] } else { 1u32 }
-	skybreak_sim.push_workshop_hud(mut rw, hp, shield, ap, am, 0i32, alive)
+	skybreak_sim.push_live_hud_styled(mut rw, w, render.FontAtlas.fallback(), render.FontAtlas.fallback())
 	rw.hud_lines.push("SKYBREAK (Bloody Engine) | Island=${if w.match_state.len() > 0u64 { w.match_state.island[0] } else { 0u32 }} | HP=${hp.to_i32()} SH=${shield.to_i32()} | Builds=${w.builds.len()}")
 	rw
 }
