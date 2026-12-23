@@ -1,0 +1,527 @@
+namespace assets;
+
+// ---------------------------------------------------------------------------
+// 1. AssetGraph Query Helpers
+// ---------------------------------------------------------------------------
+
+pub fn assets.AssetGraph.find_node_by_name(g: assets.AssetGraph, name: str) -> Option<u32> {
+	for i in 0..g.names.len() {
+		if g.names[i] == name && i < g.nodes.len() {
+			return .Some(g.nodes[i])
+		}
+	}
+	.None
+}
+
+pub fn assets.AssetGraph.direct_deps(g: assets.AssetGraph, id: u32) -> Vec<u32> {
+	let out: Vec<u32> = []
+	for i in 0..g.edges.len() {
+		if g.edges[i].asset == id && !out.contains(g.edges[i].dep) {
+			out.push(g.edges[i].dep)
+		}
+	}
+	out
+}
+
+pub fn assets.AssetGraph.direct_dependents(g: assets.AssetGraph, dep_id: u32) -> Vec<u32> {
+	let out: Vec<u32> = []
+	for i in 0..g.edges.len() {
+		if g.edges[i].dep == dep_id && !out.contains(g.edges[i].asset) {
+			out.push(g.edges[i].asset)
+		}
+	}
+	out
+}
+
+/// Returns all transitive dependency names of `name` (excluding `name` itself).
+pub fn assets.AssetGraph.transitive_deps_names(g: assets.AssetGraph, name: str) -> Vec<str> {
+	let .Some(root) = g.find_node_by_name(name) else {
+		return []
+	}
+	let visited = Set.new<u32>()
+	let _ = visited.insert(root)
+	let queue: Vec<u32> = [root]
+	let out: Vec<str> = []
+	let head: u64 = 0u64
+	while head < queue.len() {
+		let cur = queue[head]
+		head += 1u64
+		for i in 0..g.edges.len() {
+			if g.edges[i].asset == cur {
+				let dep = g.edges[i].dep
+				if visited.insert(dep) {
+					queue.push(dep)
+					out.push(g.name_of(dep))
+				}
+			}
+		}
+	}
+	out
+}
+
+/// Returns all transitive downstream dependent asset names of `dep_name` (excluding `dep_name` itself).
+pub fn assets.AssetGraph.transitive_dependents_names(g: assets.AssetGraph, dep_name: str) -> Vec<str> {
+	let .Some(root) = g.find_node_by_name(dep_name) else {
+		return []
+	}
+	let visited = Set.new<u32>()
+	let _ = visited.insert(root)
+	let queue: Vec<u32> = [root]
+	let out: Vec<str> = []
+	let head: u64 = 0u64
+	while head < queue.len() {
+		let cur = queue[head]
+		head += 1u64
+		for i in 0..g.edges.len() {
+			if g.edges[i].dep == cur {
+				let dependent = g.edges[i].asset
+				if visited.insert(dependent) {
+					queue.push(dependent)
+					out.push(g.name_of(dependent))
+				}
+			}
+		}
+	}
+	out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Asset Lifecycle: LoadState, AssetEvent, Weak/Strong Handles, Sub-Assets
+// ---------------------------------------------------------------------------
+
+/// Lifecycle loading state of an asset tracked by `AssetServerState`.
+@derive(std.Eq, std.Show, std.Json)
+pub enum assets.LoadState {
+	NotLoaded
+	Loading
+	Loaded
+	Failed(str)
+}
+
+/// Asset lifecycle event emitted by `AssetServerState`.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum assets.AssetEvent {
+	Added(assets.AssetId)
+	Modified(assets.AssetId)
+	Removed(assets.AssetId)
+	LoadedWithDependencies(assets.AssetId)
+}
+
+/// Distinguishes strong (owning) vs weak (non-owning) handle references.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum assets.HandleStrength {
+	Strong
+	Weak
+}
+
+/// Non-owning generational typed handle that does not prevent `collect_unused` reclamation.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct assets.WeakHandle<T> {
+	pub index: u32
+	pub gen: u32
+	pub id: assets.AssetId
+}
+
+pub fn assets.Handle.to_weak<T>(h: assets.Handle<T>) -> assets.WeakHandle<T> {
+	assets.WeakHandle<T> { index: h.index, gen: h.gen, id: h.id }
+}
+
+/// Upgrades a weak handle to a strong handle if the asset is still live and strongly referenced.
+pub fn assets.WeakHandle.upgrade<T>(
+	w: assets.WeakHandle<T>,
+	server: assets.AssetServerState,
+) -> Option<assets.Handle<T>> {
+	if server.strong_count(w.id) == 0u32 {
+		return .None
+	}
+	match server.load_state(w.id) {
+		assets.LoadState.NotLoaded => .None,
+		assets.LoadState.Failed(_) => .None,
+		assets.LoadState.Loading => .Some(assets.Handle<T> { index: w.index, gen: w.gen, id: w.id }),
+		assets.LoadState.Loaded => .Some(assets.Handle<T> { index: w.index, gen: w.gen, id: w.id }),
+	}
+}
+
+/// Parsed asset path supporting labeled sub-assets like `"model.glb#Mesh0"`.
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct assets.AssetPath {
+	pub path: str
+	pub label: Option<str> = .None
+}
+
+pub fn assets.AssetPath.parse(full: str) -> assets.AssetPath {
+	let found: Option<u64> = try {
+		Option.Some(full.find("#")?)
+	} catch {
+		std.NotFound { .. } => Option.None,
+	}
+	match found {
+		.Some(pos) => assets.AssetPath {
+			path: full[0u64..pos].clone(),
+			label: .Some(full[(pos + 1u64)..full.len()].clone()),
+		},
+		.None => assets.AssetPath {
+			path: full.clone(),
+			label: .None,
+		},
+	}
+}
+
+pub fn assets.AssetPath.to_str(p: assets.AssetPath) -> str {
+	match p.label {
+		.Some(lbl) => "${p.path}#${lbl}",
+		.None => p.path.clone(),
+	}
+}
+
+pub fn assets.AssetPath.sub_asset(base: str, label: str) -> str {
+	"${base}#${label}"
+}
+
+pub fn assets.AssetId.from_path(full_path: str) -> assets.AssetId {
+	let b = std.bytes.of_str(full_path)
+	assets.AssetId.from_bytes(b.view_of())
+}
+
+/// Tracks asset load states, strong/weak reference counts, labeled sub-assets,
+/// lifecycle events, and recursive dependency state over `assets.AssetGraph`.
+pub struct assets.AssetServerState {
+	pub states: Map<assets.AssetId, assets.LoadState>
+	pub strong_refs: Map<assets.AssetId, u32>
+	pub weak_refs: Map<assets.AssetId, u32>
+	pub path_to_id: Map<str, assets.AssetId>
+	pub id_to_path: Map<assets.AssetId, str>
+	pub sub_assets: Map<str, Vec<str>>
+	pub events: Vec<assets.AssetEvent>
+	pub deps_notified: Set<assets.AssetId>
+}
+
+pub fn assets.AssetServerState.new() -> assets.AssetServerState {
+	assets.AssetServerState {
+		states: Map.new<assets.AssetId, assets.LoadState>(),
+		strong_refs: Map.new<assets.AssetId, u32>(),
+		weak_refs: Map.new<assets.AssetId, u32>(),
+		path_to_id: Map.new<str, assets.AssetId>(),
+		id_to_path: Map.new<assets.AssetId, str>(),
+		sub_assets: Map.new<str, Vec<str>>(),
+		events: [],
+		deps_notified: Set.new<assets.AssetId>(),
+	}
+}
+
+/// Registers an asset path (including labeled sub-asset paths like `"model.glb#Mesh0"`).
+pub fn assets.AssetServerState.register_path(
+	mut s: assets.AssetServerState,
+	full_path: str,
+	id: assets.AssetId,
+) {
+	s.path_to_id.insert(full_path.clone(), id)
+	s.id_to_path.insert(id, full_path.clone())
+	let parsed = assets.AssetPath.parse(full_path)
+	if parsed.label.is_some() {
+		let subs = s.sub_assets.lookup(parsed.path) ?? Vec.new<str>()
+		if !subs.contains(full_path) {
+			subs.push(full_path.clone())
+		}
+		s.sub_assets.insert(parsed.path, move subs)
+	}
+}
+
+/// Registers a labeled sub-asset under `parent_path` (e.g. `"model.glb"` + `"Mesh0"` -> `"model.glb#Mesh0"`).
+pub fn assets.AssetServerState.register_sub_asset(
+	mut s: assets.AssetServerState,
+	parent_path: str,
+	label: str,
+	id: assets.AssetId,
+) -> str {
+	let full = assets.AssetPath.sub_asset(parent_path, label)
+	s.register_path(full, id)
+	full
+}
+
+pub fn assets.AssetServerState.resolve_path(
+	s: assets.AssetServerState,
+	full_path: str,
+) -> Option<assets.AssetId> {
+	s.path_to_id.lookup(full_path)
+}
+
+pub fn assets.AssetServerState.sub_asset_paths(
+	s: assets.AssetServerState,
+	parent_path: str,
+) -> Vec<str> {
+	s.sub_assets.lookup(parent_path) ?? Vec.new<str>()
+}
+
+pub fn assets.AssetServerState.load_state(
+	s: assets.AssetServerState,
+	id: assets.AssetId,
+) -> assets.LoadState {
+	s.states.lookup(id) ?? assets.LoadState.NotLoaded
+}
+
+pub fn assets.AssetServerState.set_loading(mut s: assets.AssetServerState, id: assets.AssetId) {
+	s.states.insert(id, assets.LoadState.Loading)
+	let _ = s.deps_notified.remove(id)
+}
+
+pub fn assets.AssetServerState.set_loaded(mut s: assets.AssetServerState, id: assets.AssetId) {
+	let was_loaded = match s.states.lookup(id) {
+		.Some(assets.LoadState.Loaded) => true,
+		_ => false,
+	}
+	s.states.insert(id, assets.LoadState.Loaded)
+	let _ = s.deps_notified.remove(id)
+	if was_loaded {
+		s.events.push(assets.AssetEvent.Modified(id))
+	} else {
+		s.events.push(assets.AssetEvent.Added(id))
+	}
+}
+
+pub fn assets.AssetServerState.set_failed(
+	mut s: assets.AssetServerState,
+	id: assets.AssetId,
+	reason: str,
+) {
+	s.states.insert(id, assets.LoadState.Failed(reason.clone()))
+	let _ = s.deps_notified.remove(id)
+}
+
+/// Increments the strong reference count for `id` and returns the updated count.
+pub fn assets.AssetServerState.retain(mut s: assets.AssetServerState, id: assets.AssetId) -> u32 {
+	let next = (s.strong_refs.lookup(id) ?? 0u32) + 1u32
+	s.strong_refs.insert(id, next)
+	next
+}
+
+/// Decrements the strong reference count for `id` (clamped at 0) and returns the updated count.
+pub fn assets.AssetServerState.release(mut s: assets.AssetServerState, id: assets.AssetId) -> u32 {
+	let cur = s.strong_refs.lookup(id) ?? 0u32
+	let next = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+	if next == 0u32 {
+		let _ = s.strong_refs.remove(id)
+	} else {
+		s.strong_refs.insert(id, next)
+	}
+	next
+}
+
+/// Increments the weak reference count for `id` (does not prevent collection).
+pub fn assets.AssetServerState.retain_weak(mut s: assets.AssetServerState, id: assets.AssetId) -> u32 {
+	let next = (s.weak_refs.lookup(id) ?? 0u32) + 1u32
+	s.weak_refs.insert(id, next)
+	next
+}
+
+/// Decrements the weak reference count for `id` (clamped at 0).
+pub fn assets.AssetServerState.release_weak(mut s: assets.AssetServerState, id: assets.AssetId) -> u32 {
+	let cur = s.weak_refs.lookup(id) ?? 0u32
+	let next = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+	if next == 0u32 {
+		let _ = s.weak_refs.remove(id)
+	} else {
+		s.weak_refs.insert(id, next)
+	}
+	next
+}
+
+/// Retains either a strong or weak reference according to `strength`.
+pub fn assets.AssetServerState.retain_with(
+	mut s: assets.AssetServerState,
+	id: assets.AssetId,
+	strength: assets.HandleStrength,
+) -> u32 {
+	match strength {
+		assets.HandleStrength.Strong => s.retain(id),
+		assets.HandleStrength.Weak => s.retain_weak(id),
+	}
+}
+
+/// Releases either a strong or weak reference according to `strength`.
+pub fn assets.AssetServerState.release_with(
+	mut s: assets.AssetServerState,
+	id: assets.AssetId,
+	strength: assets.HandleStrength,
+) -> u32 {
+	match strength {
+		assets.HandleStrength.Strong => s.release(id),
+		assets.HandleStrength.Weak => s.release_weak(id),
+	}
+}
+
+pub fn assets.AssetServerState.strong_count(s: assets.AssetServerState, id: assets.AssetId) -> u32 {
+	s.strong_refs.lookup(id) ?? 0u32
+}
+
+pub fn assets.AssetServerState.weak_count(s: assets.AssetServerState, id: assets.AssetId) -> u32 {
+	s.weak_refs.lookup(id) ?? 0u32
+}
+
+/// Reclaims all tracked assets whose strong reference count is zero (weak references do not keep assets alive),
+/// emitting `AssetEvent.Removed(id)` for each collected asset and returning the collected `AssetId` list.
+pub fn assets.AssetServerState.collect_unused(mut s: assets.AssetServerState) -> Vec<assets.AssetId> {
+	let keys = s.states.keys_view()
+	let dead: Vec<assets.AssetId> = []
+	for i in 0..keys.len() {
+		let id = keys[i]
+		if (s.strong_refs.lookup(id) ?? 0u32) == 0u32 {
+			dead.push(id)
+		}
+	}
+	for i in 0..dead.len() {
+		let id = dead[i]
+		let _ = s.states.remove(id)
+		let _ = s.strong_refs.remove(id)
+		let _ = s.deps_notified.remove(id)
+		if s.id_to_path.remove(id) is .Some(p) {
+			let _ = s.path_to_id.remove(p)
+		}
+		s.events.push(assets.AssetEvent.Removed(id))
+	}
+	dead
+}
+
+/// Computes the recursive load state of `id` across all transitive dependencies in `graph`.
+pub fn assets.AssetServerState.recursive_load_state(
+	s: assets.AssetServerState,
+	id: assets.AssetId,
+	graph: assets.AssetGraph,
+) -> assets.LoadState {
+	let self_state = s.load_state(id)
+	match self_state {
+		assets.LoadState.NotLoaded => return assets.LoadState.NotLoaded,
+		assets.LoadState.Failed(err) => return assets.LoadState.Failed(err.clone()),
+		assets.LoadState.Loading => {}
+		assets.LoadState.Loaded => {}
+	}
+	let has_pending_dep = false
+	if s.id_to_path.lookup(id) is .Some(path) {
+		let deps = graph.transitive_deps_names(path)
+		for i in 0..deps.len() {
+			let dep_name = deps[i]
+			let dep_state = if s.path_to_id.lookup(dep_name) is .Some(dep_id) {
+				s.load_state(dep_id)
+			} else {
+				assets.LoadState.NotLoaded
+			}
+			match dep_state {
+				assets.LoadState.Failed(err) => return assets.LoadState.Failed(err.clone()),
+				assets.LoadState.NotLoaded => { has_pending_dep = true }
+				assets.LoadState.Loading => { has_pending_dep = true }
+				assets.LoadState.Loaded => {}
+			}
+		}
+	}
+	if has_pending_dep {
+		return assets.LoadState.Loading
+	}
+	self_state
+}
+
+/// Emits `AssetEvent.LoadedWithDependencies(id)` once for every `Loaded` asset whose transitive
+/// dependency graph in `graph` is fully `Loaded`, returning newly ready asset IDs.
+pub fn assets.AssetServerState.sync_loaded_with_dependencies(
+	mut s: assets.AssetServerState,
+	graph: assets.AssetGraph,
+) -> Vec<assets.AssetId> {
+	let keys = s.states.keys_view()
+	let ready: Vec<assets.AssetId> = []
+	for i in 0..keys.len() {
+		let id = keys[i]
+		if !s.deps_notified.contains(id) {
+			if s.recursive_load_state(id, graph) == assets.LoadState.Loaded {
+				let _ = s.deps_notified.insert(id)
+				s.events.push(assets.AssetEvent.LoadedWithDependencies(id))
+				ready.push(id)
+			}
+		}
+	}
+	ready
+}
+
+/// Drains and returns all queued `assets.AssetEvent` items in emission order.
+pub fn assets.AssetServerState.drain_events(mut s: assets.AssetServerState) -> Vec<assets.AssetEvent> {
+	std.mem.take(mut s.events)
+}
+
+// ---------------------------------------------------------------------------
+// 3. AssetDecodeKern: Serial (Wasm-clean) & Pool (Parallel Native) Decoding
+// ---------------------------------------------------------------------------
+
+/// Batch asset decoding service.
+/// `Serial` has zero `std.tasks` dependency so Wasm builds stay clean;
+/// `Pool` fans out pure-Blood decoding across `std.tasks.Tasks` worker threads on native.
+pub service AssetDecodeKern {
+	fn decode_wav_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.AudioClipData>>
+	fn decode_gltf_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.GltfSceneData>>
+	fn decode_image_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.TextureData>>
+	fn decode_hdr_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.HdrImageData>>
+	fn hash_bytes_batch(inputs: [Vec<u8>]) -> Vec<assets.AssetId>
+}
+
+pub layer AssetDecodeKern.Serial: AssetDecodeKern {
+	fn decode_wav_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.AudioClipData>> {
+		let out: Vec<Option<assets.AudioClipData>> = Vec.with_capacity<Option<assets.AudioClipData>>(inputs.len())
+		for i in 0..inputs.len() {
+			out.push(assets.decode_wav_pcm(inputs[i].view_of()))
+		}
+		out
+	}
+	fn decode_gltf_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.GltfSceneData>> {
+		let out: Vec<Option<assets.GltfSceneData>> = Vec.with_capacity<Option<assets.GltfSceneData>>(inputs.len())
+		for i in 0..inputs.len() {
+			out.push(assets.decode_gltf_scene(inputs[i].view_of()))
+		}
+		out
+	}
+	fn decode_image_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.TextureData>> {
+		let out: Vec<Option<assets.TextureData>> = Vec.with_capacity<Option<assets.TextureData>>(inputs.len())
+		for i in 0..inputs.len() {
+			out.push(assets.decode_image_auto(inputs[i].view_of()))
+		}
+		out
+	}
+	fn decode_hdr_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.HdrImageData>> {
+		let out: Vec<Option<assets.HdrImageData>> = Vec.with_capacity<Option<assets.HdrImageData>>(inputs.len())
+		for i in 0..inputs.len() {
+			out.push(assets.decode_hdr_rgbe(inputs[i].view_of()))
+		}
+		out
+	}
+	fn hash_bytes_batch(inputs: [Vec<u8>]) -> Vec<assets.AssetId> {
+		let out: Vec<assets.AssetId> = Vec.with_capacity<assets.AssetId>(inputs.len())
+		for i in 0..inputs.len() {
+			out.push(assets.AssetId.from_bytes(inputs[i].view_of()))
+		}
+		out
+	}
+}
+
+pub layer AssetDecodeKern.Pool: AssetDecodeKern needs { std.tasks.Tasks } {
+	fn decode_wav_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.AudioClipData>> {
+		std.tasks.par_map(inputs) { item =>
+			assets.decode_wav_pcm(item.view_of())
+		}
+	}
+	fn decode_gltf_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.GltfSceneData>> {
+		std.tasks.par_map(inputs) { item =>
+			assets.decode_gltf_scene(item.view_of())
+		}
+	}
+	fn decode_image_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.TextureData>> {
+		std.tasks.par_map(inputs) { item =>
+			assets.decode_image_auto(item.view_of())
+		}
+	}
+	fn decode_hdr_batch(inputs: [Vec<u8>]) -> Vec<Option<assets.HdrImageData>> {
+		std.tasks.par_map(inputs) { item =>
+			assets.decode_hdr_rgbe(item.view_of())
+		}
+	}
+	fn hash_bytes_batch(inputs: [Vec<u8>]) -> Vec<assets.AssetId> {
+		std.tasks.par_map(inputs) { item =>
+			assets.AssetId.from_bytes(item.view_of())
+		}
+	}
+}

@@ -34,7 +34,7 @@ priv fn fourcc_eq(data: [u8], off: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool 
 	data[off] == b0 && data[off + 1u64] == b1 && data[off + 2u64] == b2 && data[off + 3u64] == b3
 }
 
-/// Decodes RIFF/WAVE PCM (8-bit unsigned, 16-bit signed LE, 32-bit IEEE float; mono or stereo+)
+/// Decodes RIFF/WAVE PCM (8-bit unsigned, 16-bit signed LE, 24-bit signed LE, 32-bit IEEE float; mono or stereo+)
 /// into normalized `f32` samples while skipping unknown chunks (`LIST`, `JUNK`, `fact`, etc.).
 pub fn assets.decode_wav_pcm(data: [u8]) -> Option<assets.AudioClipData> {
 	if data.len() < 12u64 {
@@ -119,6 +119,28 @@ pub fn assets.decode_wav_pcm(data: [u8]) -> Option<assets.AudioClipData> {
 		})
 	}
 
+	if audio_format == 1u16 && bits_per_sample == 24u16 {
+		let count = data_len / 3u64
+		let samples: Vec<f32> = Vec.with_capacity<f32>(count)
+		for i in 0..count {
+			let o = data_off + i * 3u64
+			let raw = data[o].to_u32()
+				| (data[o + 1u64].to_u32() << 8u32)
+				| (data[o + 2u64].to_u32() << 16u32)
+			let signed_v = if (raw & 8388608u32) != 0u32 {
+				raw.to_i32() - 16777216i32
+			} else {
+				raw.to_i32()
+			}
+			samples.push(signed_v.to_f32() / 8388608.0f32)
+		}
+		return .Some(assets.AudioClipData {
+			sample_rate: sample_rate,
+			channels: channels,
+			samples: samples,
+		})
+	}
+
 	if audio_format == 3u16 && bits_per_sample == 32u16 {
 		let count = data_len / 4u64
 		let samples: Vec<f32> = Vec.with_capacity<f32>(count)
@@ -167,6 +189,40 @@ pub fn assets.encode_wav_pcm16(clip: assets.AudioClipData) -> Vec<u8> {
 	std.bytes.Bytes.into_vec(move out)
 }
 
+/// Encodes `AudioClipData` into a RIFF/WAVE 24-bit signed LE PCM byte stream.
+pub fn assets.encode_wav_pcm24(clip: assets.AudioClipData) -> Vec<u8> {
+	let ch = if clip.channels == 0u16 { 1u16 } else { clip.channels }
+	let sr = if clip.sample_rate == 0u32 { 44100u32 } else { clip.sample_rate }
+	let data_bytes = (clip.samples.len() * 3u64).to_u32()
+	let block_align = ch * 3u16
+	let byte_rate = sr * block_align.to_u32()
+	let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+
+	out.push_str("RIFF")
+	out.push_u32_le(36u32 + data_bytes)
+	out.push_str("WAVE")
+	out.push_str("fmt ")
+	out.push_u32_le(16u32)
+	out.push_u16_le(1u16)
+	out.push_u16_le(ch)
+	out.push_u32_le(sr)
+	out.push_u32_le(byte_rate)
+	out.push_u16_le(block_align)
+	out.push_u16_le(24u16)
+	out.push_str("data")
+	out.push_u32_le(data_bytes)
+
+	for i in 0..clip.samples.len() {
+		let clamped = std.f32.clamp(clip.samples[i], -1.0f32, 1.0f32)
+		let scaled = std.f32.round(clamped * 8388607.0f32).to_i32()
+		let bits = if scaled < 0i32 { (scaled + 16777216i32).to_u32() } else { scaled.to_u32() }
+		out.push_byte((bits & 255u32).to_u8())
+		out.push_byte(((bits >> 8u32) & 255u32).to_u8())
+		out.push_byte(((bits >> 16u32) & 255u32).to_u8())
+	}
+	std.bytes.Bytes.into_vec(move out)
+}
+
 /// Encodes `AudioClipData` into a RIFF/WAVE 32-bit IEEE float PCM byte stream.
 pub fn assets.encode_wav_f32(clip: assets.AudioClipData) -> Vec<u8> {
 	let ch = if clip.channels == 0u16 { 1u16 } else { clip.channels }
@@ -204,13 +260,16 @@ priv const GLB_MAGIC: u32 = 0x46546C67u32
 priv const GLB_CHUNK_JSON: u32 = 0x4E4F534Au32
 priv const GLB_CHUNK_BIN: u32 = 0x004E4942u32
 
+priv const GLTF_COMP_BYTE: u32 = 5120u32
 priv const GLTF_COMP_UNSIGNED_BYTE: u32 = 5121u32
+priv const GLTF_COMP_SHORT: u32 = 5122u32
 priv const GLTF_COMP_UNSIGNED_SHORT: u32 = 5123u32
 priv const GLTF_COMP_UNSIGNED_INT: u32 = 5125u32
 priv const GLTF_COMP_FLOAT: u32 = 5126u32
 
 @derive(Copy, std.Eq, std.Show)
 priv struct GlbBufferView {
+	pub buffer: u64
 	pub byte_offset: u64
 	pub byte_length: u64
 	pub byte_stride: u64
@@ -232,10 +291,11 @@ priv fn parse_buffer_views(root: std.json.Cursor) -> Vec<GlbBufferView> fails { 
 	}
 	let cur = arr
 	while cur.next_elem()? is .Some(item) {
+		let buf_idx = item.u64_or("buffer", 0u64)?
 		let off = item.u64_or("byteOffset", 0u64)?
 		let len = item.u64_or("byteLength", 0u64)?
 		let stride = item.u64_or("byteStride", 0u64)?
-		out.push(GlbBufferView { byte_offset: off, byte_length: len, byte_stride: stride })
+		out.push(GlbBufferView { buffer: buf_idx, byte_offset: off, byte_length: len, byte_stride: stride })
 	}
 	out
 }
@@ -661,6 +721,1236 @@ pub fn assets.encode_minimal_glb(mesh: assets.MeshData) -> Vec<u8> {
 	out.push_u32_le(GLB_CHUNK_BIN)
 	out.push_bytes(bin.view_of())
 	std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Pure-Blood Base64 Codec & Full glTF 2.0 / GLB Scene Decoder
+// ---------------------------------------------------------------------------
+
+priv fn b64_val(c: u8) -> i32 {
+	if c >= 65u8 && c <= 90u8 {
+		(c - 65u8).to_i32()
+	} else if c >= 97u8 && c <= 122u8 {
+		(c - 97u8 + 26u8).to_i32()
+	} else if c >= 48u8 && c <= 57u8 {
+		(c - 48u8 + 52u8).to_i32()
+	} else if c == 43u8 {
+		62i32
+	} else if c == 47u8 {
+		63i32
+	} else {
+		-1i32
+	}
+}
+
+priv fn b64_char(v: u8) -> u8 {
+	if v < 26u8 {
+		65u8 + v
+	} else if v < 52u8 {
+		97u8 + (v - 26u8)
+	} else if v < 62u8 {
+		48u8 + (v - 52u8)
+	} else if v == 62u8 {
+		43u8
+	} else {
+		47u8
+	}
+}
+
+/// Pure-Blood RFC 4648 base64 decoder (ignores ASCII whitespace).
+pub fn assets.decode_base64(input: [u8]) -> Option<Vec<u8>> {
+	let out: Vec<u8> = Vec.with_capacity<u8>((input.len() / 4u64) * 3u64 + 3u64)
+	let quad: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+	let qlen: u64 = 0u64
+	let pad: u64 = 0u64
+	for i in 0..input.len() {
+		let c = input[i]
+		if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+			continue
+		}
+		if c == 61u8 {
+			if qlen < 2u64 {
+				return .None
+			}
+			quad[qlen] = 0i32
+			qlen += 1u64
+			pad += 1u64
+		} else {
+			if pad > 0u64 {
+				return .None
+			}
+			let v = b64_val(c)
+			if v < 0i32 {
+				return .None
+			}
+			quad[qlen] = v
+			qlen += 1u64
+		}
+		if qlen == 4u64 {
+			let n = (quad[0].to_u32() << 18u32)
+				| (quad[1].to_u32() << 12u32)
+				| (quad[2].to_u32() << 6u32)
+				| quad[3].to_u32()
+			out.push(((n >> 16u32) & 255u32).to_u8())
+			if pad < 2u64 {
+				out.push(((n >> 8u32) & 255u32).to_u8())
+			}
+			if pad < 1u64 {
+				out.push((n & 255u32).to_u8())
+			}
+			qlen = 0u64
+			pad = 0u64
+		}
+	}
+	if qlen != 0u64 {
+		return .None
+	}
+	.Some(out)
+}
+
+/// Pure-Blood RFC 4648 base64 encoder.
+pub fn assets.encode_base64(input: [u8]) -> str {
+	let out = std.bytes.Bytes.with_capacity(((input.len() + 2u64) / 3u64) * 4u64)
+	let i: u64 = 0u64
+	while i < input.len() {
+		let rem = input.len() - i
+		let b0 = input[i].to_u32()
+		let b1 = if rem > 1u64 { input[i + 1u64].to_u32() } else { 0u32 }
+		let b2 = if rem > 2u64 { input[i + 2u64].to_u32() } else { 0u32 }
+		let n = (b0 << 16u32) | (b1 << 8u32) | b2
+		out.push_byte(b64_char(((n >> 18u32) & 63u32).to_u8()))
+		out.push_byte(b64_char(((n >> 12u32) & 63u32).to_u8()))
+		if rem > 1u64 {
+			out.push_byte(b64_char(((n >> 6u32) & 63u32).to_u8()))
+		} else {
+			out.push_byte(61u8)
+		}
+		if rem > 2u64 {
+			out.push_byte(b64_char((n & 63u32).to_u8()))
+		} else {
+			out.push_byte(61u8)
+		}
+		i += 3u64
+	}
+	try {
+		out.to_str()?
+	} catch {
+		std.Malformed { .. } => "<invalid-base64>",
+	}
+}
+
+priv fn decode_data_uri(uri: str) -> Option<(str, Vec<u8>)> {
+	if !uri.starts_with("data:") {
+		return .None
+	}
+	let marker = ";base64,"
+	let idx = try {
+		uri.find(marker)?
+	} catch {
+		std.NotFound { .. } => return .None,
+	}
+	let mime = uri[5u64..idx].clone()
+	let payload_start = idx + marker.len()
+	let payload_str = uri[payload_start..uri.len()].clone()
+	let payload_bytes = std.bytes.of_str(payload_str)
+	let .Some(decoded) = assets.decode_base64(payload_bytes.view_of()) else {
+		return .None
+	}
+	.Some((mime, decoded))
+}
+
+/// 4-joint bone indices for skinned glTF vertices (`JOINTS_0`).
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct assets.JointIndices4 {
+	pub j0: u16 = 0u16
+	pub j1: u16 = 0u16
+	pub j2: u16 = 0u16
+	pub j3: u16 = 0u16
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum assets.GltfAlphaMode {
+	Opaque
+	Mask
+	Blend
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum assets.GltfInterpolation {
+	Linear
+	Step
+	CubicSpline
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum assets.GltfTargetPath {
+	Translation
+	Rotation
+	Scale
+	Weights
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct assets.GltfScene {
+	pub name: str = ""
+	pub nodes: Vec<u32> = []
+}
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct assets.GltfNode {
+	pub name: str = ""
+	pub parent: i32 = -1i32
+	pub children: Vec<u32> = []
+	pub mesh: Option<u32> = .None
+	pub skin: Option<u32> = .None
+	pub translation: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub rotation: spatial.Quat = spatial.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+	pub scale: spatial.Vec3 = spatial.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+	pub matrix: Option<spatial.Mat4> = .None
+	pub weights: Vec<f32> = []
+}
+
+/// Returns the local 4x4 transform matrix of a `GltfNode` (`matrix` if specified, else `T * R * S`).
+pub fn assets.GltfNode.local_matrix(node: assets.GltfNode) -> spatial.Mat4 {
+	if node.matrix is .Some(m) {
+		return m
+	}
+	let t = spatial.Mat4.translation(node.translation)
+	let r = node.rotation.to_mat4()
+	let s = spatial.Mat4.scale(node.scale)
+	t.mul(r).mul(s)
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct assets.GltfMaterial {
+	pub name: str = ""
+	pub base_color_factor: spatial.Vec4 = spatial.Vec4 { x: 1.0f32, y: 1.0f32, z: 1.0f32, w: 1.0f32 }
+	pub metallic_factor: f32 = 1.0f32
+	pub roughness_factor: f32 = 1.0f32
+	pub emissive_factor: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub alpha_mode: assets.GltfAlphaMode = assets.GltfAlphaMode.Opaque
+	pub alpha_cutoff: f32 = 0.5f32
+	pub double_sided: bool = false
+	pub base_color_texture: Option<u32> = .None
+	pub metallic_roughness_texture: Option<u32> = .None
+	pub normal_texture: Option<u32> = .None
+	pub occlusion_texture: Option<u32> = .None
+	pub emissive_texture: Option<u32> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct assets.GltfImage {
+	pub name: str = ""
+	pub uri: str = ""
+	pub mime_type: str = ""
+	pub buffer_view: Option<u32> = .None
+	pub data: Vec<u8> = []
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct assets.GltfTexture {
+	pub name: str = ""
+	pub source: Option<u32> = .None
+	pub sampler: Option<u32> = .None
+}
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct assets.GltfMorphTarget {
+	pub positions: Vec<spatial.Vec3> = []
+	pub normals: Vec<spatial.Vec3> = []
+	pub tangents: Vec<spatial.Vec3> = []
+}
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct assets.GltfPrimitive {
+	pub mesh: assets.MeshData
+	pub material: Option<u32> = .None
+	pub mode: u32 = 4u32
+	pub tangents: Vec<spatial.Vec4> = []
+	pub colors: Vec<spatial.Vec4> = []
+	pub joints: Vec<assets.JointIndices4> = []
+	pub weights: Vec<spatial.Vec4> = []
+	pub targets: Vec<assets.GltfMorphTarget> = []
+}
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct assets.GltfMesh {
+	pub name: str = ""
+	pub primitives: Vec<assets.GltfPrimitive> = []
+	pub weights: Vec<f32> = []
+}
+
+@derive(ecs.CanonicalEq, std.Show)
+pub struct assets.GltfSkin {
+	pub name: str = ""
+	pub skeleton: Option<u32> = .None
+	pub joints: Vec<u32> = []
+	pub inverse_bind_matrices: Vec<spatial.Mat4> = []
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct assets.GltfAnimSampler {
+	pub input_times: Vec<f32> = []
+	pub output_values: Vec<f32> = []
+	pub output_components: u32 = 1u32
+	pub interpolation: assets.GltfInterpolation = assets.GltfInterpolation.Linear
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct assets.GltfAnimChannel {
+	pub sampler: u32
+	pub target_node: Option<u32> = .None
+	pub target_path: assets.GltfTargetPath = assets.GltfTargetPath.Translation
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct assets.GltfAnimation {
+	pub name: str = ""
+	pub samplers: Vec<assets.GltfAnimSampler> = []
+	pub channels: Vec<assets.GltfAnimChannel> = []
+}
+
+/// Complete decoded glTF 2.0 / GLB scene graph with meshes, PBR materials, skins, animations, and images.
+@derive(std.Show)
+pub struct assets.GltfSceneData {
+	pub default_scene: Option<u32> = .None
+	pub scenes: Vec<assets.GltfScene> = []
+	pub nodes: Vec<assets.GltfNode> = []
+	pub meshes: Vec<assets.GltfMesh> = []
+	pub materials: Vec<assets.GltfMaterial> = []
+	pub textures: Vec<assets.GltfTexture> = []
+	pub images: Vec<assets.GltfImage> = []
+	pub skins: Vec<assets.GltfSkin> = []
+	pub animations: Vec<assets.GltfAnimation> = []
+}
+
+priv fn gltf_comp_size(ctype: u32) -> u64 {
+	match ctype {
+		5120u32 => 1u64,
+		5121u32 => 1u64,
+		5122u32 => 2u64,
+		5123u32 => 2u64,
+		5125u32 => 4u64,
+		5126u32 => 4u64,
+		_ => 0u64,
+	}
+}
+
+priv fn gltf_type_components(acc_type: str) -> u64 {
+	if acc_type == "SCALAR" {
+		1u64
+	} else if acc_type == "VEC2" {
+		2u64
+	} else if acc_type == "VEC3" {
+		3u64
+	} else if acc_type == "VEC4" {
+		4u64
+	} else if acc_type == "MAT2" {
+		4u64
+	} else if acc_type == "MAT3" {
+		9u64
+	} else if acc_type == "MAT4" {
+		16u64
+	} else {
+		0u64
+	}
+}
+
+priv fn gltf_read_norm_f32(buf: [u8], off: u64, ctype: u32) -> f32 {
+	match ctype {
+		5126u32 => read_f32_le(buf, off),
+		5121u32 => buf[off].to_f32() / 255.0f32,
+		5123u32 => read_u16_le(buf, off).to_f32() / 65535.0f32,
+		5120u32 => {
+			let b = buf[off].to_i32()
+			let sv = if b >= 128i32 { b - 256i32 } else { b }
+			let f = sv.to_f32() / 127.0f32
+			if f < -1.0f32 { -1.0f32 } else { f }
+		}
+		5122u32 => {
+			let u = read_u16_le(buf, off).to_i32()
+			let sv = if u >= 32768i32 { u - 65536i32 } else { u }
+			let f = sv.to_f32() / 32767.0f32
+			if f < -1.0f32 { -1.0f32 } else { f }
+		}
+		_ => 0.0f32,
+	}
+}
+
+priv fn gltf_accessor_span(
+	buffers: Vec<Vec<u8>>,
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+	elem_bytes: u64,
+) -> Option<(u64, u64, u64, u64)> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	let .Some(bv_idx) = acc.buffer_view else {
+		return .None
+	}
+	if bv_idx >= bvs.len() {
+		return .None
+	}
+	let bv = bvs[bv_idx]
+	if bv.buffer >= buffers.len() {
+		return .None
+	}
+	let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { elem_bytes }
+	if stride < elem_bytes {
+		return .None
+	}
+	let base = bv.byte_offset + acc.byte_offset
+	if acc.count > 0u64 {
+		let last_end = base + (acc.count - 1u64) * stride + elem_bytes
+		let buf_len = buffers[bv.buffer].len()
+		if last_end > buf_len || last_end > bv.byte_offset + bv.byte_length {
+			return .None
+		}
+	}
+	.Some((bv.buffer, base, stride, acc.count))
+}
+
+priv fn gltf_read_vec3(
+	buffers: Vec<Vec<u8>>,
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<Vec<spatial.Vec3>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	if acc.component_type != GLTF_COMP_FLOAT || acc.acc_type != "VEC3" {
+		return .None
+	}
+	let .Some(span) = gltf_accessor_span(buffers, bvs, accs, acc_idx, 12u64) else {
+		return .None
+	}
+	let (bidx, base, stride, count) = span
+	let bin = buffers[bidx].view_of()
+	let out: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(count)
+	for i in 0..count {
+		let o = base + i * stride
+		out.push(spatial.Vec3.new(read_f32_le(bin, o), read_f32_le(bin, o + 4u64), read_f32_le(bin, o + 8u64)))
+	}
+	.Some(out)
+}
+
+priv fn gltf_read_vec2(
+	buffers: Vec<Vec<u8>>,
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<Vec<spatial.Vec2>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	if acc.component_type != GLTF_COMP_FLOAT || acc.acc_type != "VEC2" {
+		return .None
+	}
+	let .Some(span) = gltf_accessor_span(buffers, bvs, accs, acc_idx, 8u64) else {
+		return .None
+	}
+	let (bidx, base, stride, count) = span
+	let bin = buffers[bidx].view_of()
+	let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(count)
+	for i in 0..count {
+		let o = base + i * stride
+		out.push(spatial.Vec2.new(read_f32_le(bin, o), read_f32_le(bin, o + 4u64)))
+	}
+	.Some(out)
+}
+
+priv fn gltf_read_vec4_norm(
+	buffers: Vec<Vec<u8>>,
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+	allow_vec3: bool,
+) -> Option<Vec<spatial.Vec4>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	let comps = if acc.acc_type == "VEC4" {
+		4u64
+	} else if allow_vec3 && acc.acc_type == "VEC3" {
+		3u64
+	} else {
+		return .None
+	}
+	let csize = gltf_comp_size(acc.component_type)
+	if csize == 0u64 {
+		return .None
+	}
+	let .Some(span) = gltf_accessor_span(buffers, bvs, accs, acc_idx, comps * csize) else {
+		return .None
+	}
+	let (bidx, base, stride, count) = span
+	let bin = buffers[bidx].view_of()
+	let out: Vec<spatial.Vec4> = Vec.with_capacity<spatial.Vec4>(count)
+	for i in 0..count {
+		let o = base + i * stride
+		let x = gltf_read_norm_f32(bin, o, acc.component_type)
+		let y = gltf_read_norm_f32(bin, o + csize, acc.component_type)
+		let z = gltf_read_norm_f32(bin, o + csize * 2u64, acc.component_type)
+		let w = if comps == 4u64 { gltf_read_norm_f32(bin, o + csize * 3u64, acc.component_type) } else { 1.0f32 }
+		out.push(spatial.Vec4 { x: x, y: y, z: z, w: w })
+	}
+	.Some(out)
+}
+
+priv fn gltf_read_joints4(
+	buffers: Vec<Vec<u8>>,
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<Vec<assets.JointIndices4>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	if acc.acc_type != "VEC4" {
+		return .None
+	}
+	let csize = match acc.component_type {
+		5121u32 => 1u64,
+		5123u32 => 2u64,
+		_ => return .None,
+	}
+	let .Some(span) = gltf_accessor_span(buffers, bvs, accs, acc_idx, 4u64 * csize) else {
+		return .None
+	}
+	let (bidx, base, stride, count) = span
+	let bin = buffers[bidx].view_of()
+	let out: Vec<assets.JointIndices4> = Vec.with_capacity<assets.JointIndices4>(count)
+	for i in 0..count {
+		let o = base + i * stride
+		if acc.component_type == GLTF_COMP_UNSIGNED_BYTE {
+			out.push(assets.JointIndices4 {
+				j0: bin[o].to_u16(),
+				j1: bin[o + 1u64].to_u16(),
+				j2: bin[o + 2u64].to_u16(),
+				j3: bin[o + 3u64].to_u16(),
+			})
+		} else {
+			out.push(assets.JointIndices4 {
+				j0: read_u16_le(bin, o),
+				j1: read_u16_le(bin, o + 2u64),
+				j2: read_u16_le(bin, o + 4u64),
+				j3: read_u16_le(bin, o + 6u64),
+			})
+		}
+	}
+	.Some(out)
+}
+
+priv fn gltf_read_indices(
+	buffers: Vec<Vec<u8>>,
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<Vec<u32>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	let elem_bytes: u64 = match acc.component_type {
+		5121u32 => 1u64,
+		5123u32 => 2u64,
+		5125u32 => 4u64,
+		_ => return .None,
+	}
+	let .Some(span) = gltf_accessor_span(buffers, bvs, accs, acc_idx, elem_bytes) else {
+		return .None
+	}
+	let (bidx, base, stride, count) = span
+	let bin = buffers[bidx].view_of()
+	let out: Vec<u32> = Vec.with_capacity<u32>(count)
+	for i in 0..count {
+		let o = base + i * stride
+		let idx_val: u32 = match acc.component_type {
+			5121u32 => bin[o].to_u32(),
+			5123u32 => read_u16_le(bin, o).to_u32(),
+			5125u32 => read_u32_le(bin, o),
+			_ => 0u32,
+		}
+		out.push(idx_val)
+	}
+	.Some(out)
+}
+
+priv fn gltf_read_mat4(
+	buffers: Vec<Vec<u8>>,
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<Vec<spatial.Mat4>> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	if acc.component_type != GLTF_COMP_FLOAT || acc.acc_type != "MAT4" {
+		return .None
+	}
+	let .Some(span) = gltf_accessor_span(buffers, bvs, accs, acc_idx, 64u64) else {
+		return .None
+	}
+	let (bidx, base, stride, count) = span
+	let bin = buffers[bidx].view_of()
+	let out: Vec<spatial.Mat4> = Vec.with_capacity<spatial.Mat4>(count)
+	for i in 0..count {
+		let o = base + i * stride
+		let m: [f32; 16] = [
+			read_f32_le(bin, o), read_f32_le(bin, o + 4u64), read_f32_le(bin, o + 8u64), read_f32_le(bin, o + 12u64),
+			read_f32_le(bin, o + 16u64), read_f32_le(bin, o + 20u64), read_f32_le(bin, o + 24u64), read_f32_le(bin, o + 28u64),
+			read_f32_le(bin, o + 32u64), read_f32_le(bin, o + 36u64), read_f32_le(bin, o + 40u64), read_f32_le(bin, o + 44u64),
+			read_f32_le(bin, o + 48u64), read_f32_le(bin, o + 52u64), read_f32_le(bin, o + 56u64), read_f32_le(bin, o + 60u64),
+		]
+		out.push(spatial.Mat4 { m: m })
+	}
+	.Some(out)
+}
+
+priv fn gltf_read_flat_floats(
+	buffers: Vec<Vec<u8>>,
+	bvs: Vec<GlbBufferView>,
+	accs: Vec<GlbAccessor>,
+	acc_idx: u64,
+) -> Option<(u32, Vec<f32>)> {
+	if acc_idx >= accs.len() {
+		return .None
+	}
+	let acc = accs[acc_idx]
+	let comps = gltf_type_components(acc.acc_type)
+	let csize = gltf_comp_size(acc.component_type)
+	if comps == 0u64 || csize == 0u64 {
+		return .None
+	}
+	let .Some(span) = gltf_accessor_span(buffers, bvs, accs, acc_idx, comps * csize) else {
+		return .None
+	}
+	let (bidx, base, stride, count) = span
+	let bin = buffers[bidx].view_of()
+	let out: Vec<f32> = Vec.with_capacity<f32>(count * comps)
+	for i in 0..count {
+		let o = base + i * stride
+		for c in 0..comps {
+			out.push(gltf_read_norm_f32(bin, o + c * csize, acc.component_type))
+		}
+	}
+	.Some((comps.to_u32(), out))
+}
+
+priv fn parse_u32_array(arr_cur: std.json.Cursor) -> Vec<u32> fails { std.json.Bad } {
+	let out: Vec<u32> = []
+	let cur = arr_cur
+	while cur.next_elem()? is .Some(item) {
+		out.push(item.as_u64()?.to_u32())
+	}
+	out
+}
+
+priv fn parse_f32_array(arr_cur: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
+	let out: Vec<f32> = []
+	let cur = arr_cur
+	while cur.next_elem()? is .Some(item) {
+		out.push(item.as_f64()?.to_f32())
+	}
+	out
+}
+
+priv fn parse_opt_tex_index(obj: std.json.Cursor, field: str) -> Option<u32> fails { std.json.Bad } {
+	if obj.opt_field(field)? is .Some(info) {
+		if info.opt_u64("index")? is .Some(idx) {
+			return .Some(idx.to_u32())
+		}
+	}
+	.None
+}
+
+priv fn resolve_gltf_buffers(root: std.json.Cursor, glb_bin: Vec<u8>) -> Vec<Vec<u8>> fails { std.json.Bad } {
+	let out: Vec<Vec<u8>> = []
+	if root.opt_field("buffers")? is .Some(arr) {
+		let cur = arr
+		let idx: u64 = 0u64
+		while cur.next_elem()? is .Some(item) {
+			if item.opt_str("uri")? is .Some(uri) {
+				if decode_data_uri(uri) is .Some(pair) {
+					let (_mime, bytes) = pair
+					out.push(move bytes)
+				} else if idx == 0u64 && !glb_bin.is_empty() {
+					out.push(glb_bin.clone())
+				} else {
+					out.push(Vec.new<u8>())
+				}
+			} else if idx == 0u64 && !glb_bin.is_empty() {
+				out.push(glb_bin.clone())
+			} else {
+				out.push(Vec.new<u8>())
+			}
+			idx += 1u64
+		}
+	} else if !glb_bin.is_empty() {
+		out.push(glb_bin.clone())
+	}
+	out
+}
+
+priv fn decode_gltf_scene_inner(json_bytes: [u8], glb_bin: Vec<u8>) -> Option<assets.GltfSceneData> fails { std.json.Bad } {
+	let root = std.json.Cursor.new(json_bytes)
+	if root.kind()? != std.json.Kind.Object {
+		return .None
+	}
+	// Validate glTF asset header if present
+	if root.opt_field("asset")? is .Some(asset_obj) {
+		let ver = asset_obj.str_or("version", "2.0")?
+		if !ver.starts_with("2.") {
+			return .None
+		}
+	}
+
+	let buffers = resolve_gltf_buffers(root, glb_bin)?
+	let bvs = parse_buffer_views(root)?
+	let accs = parse_accessors(root)?
+
+	// 1. Scenes
+	let default_scene: Option<u32> = if root.opt_u64("scene")? is .Some(sc) { .Some(sc.to_u32()) } else { .None }
+	let scenes: Vec<assets.GltfScene> = []
+	if root.opt_field("scenes")? is .Some(scenes_arr) {
+		let scur = scenes_arr
+		while scur.next_elem()? is .Some(sobj) {
+			let sname = sobj.str_or("name", "")?
+			let snodes = if sobj.opt_field("nodes")? is .Some(narr) {
+				parse_u32_array(narr)?
+			} else {
+				Vec.new<u32>()
+			}
+			scenes.push(assets.GltfScene { name: sname, nodes: snodes })
+		}
+	}
+
+	// 2. Nodes (TRS, matrix, children -> parent back-links)
+	let nodes: Vec<assets.GltfNode> = []
+	if root.opt_field("nodes")? is .Some(nodes_arr) {
+		let ncur = nodes_arr
+		while ncur.next_elem()? is .Some(nobj) {
+			let nname = nobj.str_or("name", "")?
+			let children = if nobj.opt_field("children")? is .Some(carr) {
+				parse_u32_array(carr)?
+			} else {
+				Vec.new<u32>()
+			}
+			let mesh_opt: Option<u32> = if nobj.opt_u64("mesh")? is .Some(mi) { .Some(mi.to_u32()) } else { .None }
+			let skin_opt: Option<u32> = if nobj.opt_u64("skin")? is .Some(si) { .Some(si.to_u32()) } else { .None }
+			let trans = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+			if nobj.opt_field("translation")? is .Some(tarr) {
+				let tv = parse_f32_array(tarr)?
+				if tv.len() == 3u64 {
+					trans = spatial.Vec3 { x: tv[0], y: tv[1], z: tv[2] }
+				}
+			}
+			let rot = spatial.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+			if nobj.opt_field("rotation")? is .Some(rarr) {
+				let rv = parse_f32_array(rarr)?
+				if rv.len() == 4u64 {
+					rot = spatial.Quat { x: rv[0], y: rv[1], z: rv[2], w: rv[3] }
+				}
+			}
+			let scl = spatial.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+			if nobj.opt_field("scale")? is .Some(sarr) {
+				let sv = parse_f32_array(sarr)?
+				if sv.len() == 3u64 {
+					scl = spatial.Vec3 { x: sv[0], y: sv[1], z: sv[2] }
+				}
+			}
+			let mat_opt: Option<spatial.Mat4> = if nobj.opt_field("matrix")? is .Some(marr) {
+				let mv = parse_f32_array(marr)?
+				if mv.len() == 16u64 {
+					.Some(spatial.Mat4 {
+						m: [
+							mv[0], mv[1], mv[2], mv[3],
+							mv[4], mv[5], mv[6], mv[7],
+							mv[8], mv[9], mv[10], mv[11],
+							mv[12], mv[13], mv[14], mv[15],
+						],
+					})
+				} else {
+					.None
+				}
+			} else {
+				.None
+			}
+			let weights = if nobj.opt_field("weights")? is .Some(warr) {
+				parse_f32_array(warr)?
+			} else {
+				Vec.new<f32>()
+			}
+			nodes.push(assets.GltfNode {
+				name: nname,
+				parent: -1i32,
+				children: children,
+				mesh: mesh_opt,
+				skin: skin_opt,
+				translation: trans,
+				rotation: rot,
+				scale: scl,
+				matrix: mat_opt,
+				weights: weights,
+			})
+		}
+	}
+	for p in 0..nodes.len() {
+		let ch = nodes[p].children.clone()
+		for ci in 0..ch.len() {
+			let cidx = ch[ci].to_u64()
+			if cidx < nodes.len() {
+				nodes[cidx].parent = p.to_i32()
+			}
+		}
+	}
+
+	// 3. Materials (PBR metallic-roughness)
+	let materials: Vec<assets.GltfMaterial> = []
+	if root.opt_field("materials")? is .Some(mats_arr) {
+		let mcur = mats_arr
+		while mcur.next_elem()? is .Some(mobj) {
+			let mat = assets.GltfMaterial { name: mobj.str_or("name", "")? }
+			if mobj.opt_field("pbrMetallicRoughness")? is .Some(pbr) {
+				if pbr.opt_field("baseColorFactor")? is .Some(bc) {
+					let v = parse_f32_array(bc)?
+					if v.len() == 4u64 {
+						mat.base_color_factor = spatial.Vec4 { x: v[0], y: v[1], z: v[2], w: v[3] }
+					}
+				}
+				mat.metallic_factor = pbr.f64_or("metallicFactor", 1.0)?.to_f32()
+				mat.roughness_factor = pbr.f64_or("roughnessFactor", 1.0)?.to_f32()
+				mat.base_color_texture = parse_opt_tex_index(pbr, "baseColorTexture")?
+				mat.metallic_roughness_texture = parse_opt_tex_index(pbr, "metallicRoughnessTexture")?
+			}
+			if mobj.opt_field("emissiveFactor")? is .Some(ef) {
+				let v = parse_f32_array(ef)?
+				if v.len() == 3u64 {
+					mat.emissive_factor = spatial.Vec3 { x: v[0], y: v[1], z: v[2] }
+				}
+			}
+			let amode = mobj.str_or("alphaMode", "OPAQUE")?
+			mat.alpha_mode = if amode == "MASK" {
+				assets.GltfAlphaMode.Mask
+			} else if amode == "BLEND" {
+				assets.GltfAlphaMode.Blend
+			} else {
+				assets.GltfAlphaMode.Opaque
+			}
+			mat.alpha_cutoff = mobj.f64_or("alphaCutoff", 0.5)?.to_f32()
+			mat.double_sided = mobj.bool_or("doubleSided", false)?
+			mat.normal_texture = parse_opt_tex_index(mobj, "normalTexture")?
+			mat.occlusion_texture = parse_opt_tex_index(mobj, "occlusionTexture")?
+			mat.emissive_texture = parse_opt_tex_index(mobj, "emissiveTexture")?
+			materials.push(mat)
+		}
+	}
+
+	// 4. Textures
+	let textures: Vec<assets.GltfTexture> = []
+	if root.opt_field("textures")? is .Some(tex_arr) {
+		let tcur = tex_arr
+		while tcur.next_elem()? is .Some(tobj) {
+			let src: Option<u32> = if tobj.opt_u64("source")? is .Some(s) { .Some(s.to_u32()) } else { .None }
+			let smp: Option<u32> = if tobj.opt_u64("sampler")? is .Some(s) { .Some(s.to_u32()) } else { .None }
+			textures.push(assets.GltfTexture {
+				name: tobj.str_or("name", "")?,
+				source: src,
+				sampler: smp,
+			})
+		}
+	}
+
+	// 5. Images (bufferView or data URI or external URI)
+	let images: Vec<assets.GltfImage> = []
+	if root.opt_field("images")? is .Some(img_arr) {
+		let icur = img_arr
+		while icur.next_elem()? is .Some(iobj) {
+			let iname = iobj.str_or("name", "")?
+			let iuri = iobj.str_or("uri", "")?
+			let imime = iobj.str_or("mimeType", "")?
+			let ibv: Option<u32> = if iobj.opt_u64("bufferView")? is .Some(bv) { .Some(bv.to_u32()) } else { .None }
+			let idata: Vec<u8> = []
+			if ibv is .Some(bv_u32) {
+				let bv_idx = bv_u32.to_u64()
+				if bv_idx < bvs.len() {
+					let bv = bvs[bv_idx]
+					if bv.buffer < buffers.len() && bv.byte_offset + bv.byte_length <= buffers[bv.buffer].len() {
+						let src_buf = buffers[bv.buffer]
+						let slice_out = Vec.with_capacity<u8>(bv.byte_length)
+						for k in 0..bv.byte_length {
+							slice_out.push(src_buf[bv.byte_offset + k])
+						}
+						idata = slice_out
+					}
+				}
+			} else if !iuri.is_empty() {
+				if decode_data_uri(iuri) is .Some(pair) {
+					let (dmime, dbytes) = pair
+					if imime.is_empty() {
+						imime = dmime
+					}
+					idata = dbytes
+				}
+			}
+			images.push(assets.GltfImage {
+				name: iname,
+				uri: iuri,
+				mime_type: imime,
+				buffer_view: ibv,
+				data: idata,
+			})
+		}
+	}
+
+	// 6. Meshes & Primitives (POSITION, NORMAL, TEXCOORD_0, TANGENT, COLOR_0, JOINTS_0, WEIGHTS_0, targets)
+	let meshes: Vec<assets.GltfMesh> = []
+	if root.opt_field("meshes")? is .Some(meshes_arr) {
+		let mcur = meshes_arr
+		while mcur.next_elem()? is .Some(mesh_obj) {
+			let mname = mesh_obj.str_or("name", "")?
+			let mweights = if mesh_obj.opt_field("weights")? is .Some(warr) {
+				parse_f32_array(warr)?
+			} else {
+				Vec.new<f32>()
+			}
+			let prims: Vec<assets.GltfPrimitive> = []
+			if mesh_obj.opt_field("primitives")? is .Some(prims_arr) {
+				let pcur = prims_arr
+				while pcur.next_elem()? is .Some(prim_obj) {
+					let .Some(attrs) = prim_obj.opt_field("attributes")? else {
+						return .None
+					}
+					let .Some(pos_idx) = attrs.opt_u64("POSITION")? else {
+						return .None
+					}
+					let .Some(positions) = gltf_read_vec3(buffers, bvs, accs, pos_idx) else {
+						return .None
+					}
+					let vcount = positions.len()
+
+					let indices: Vec<u32> = if prim_obj.opt_u64("indices")? is .Some(idx_acc) {
+						let .Some(loaded_idx) = gltf_read_indices(buffers, bvs, accs, idx_acc) else {
+							return .None
+						}
+						loaded_idx
+					} else {
+						let seq: Vec<u32> = Vec.with_capacity<u32>(vcount)
+						for i in 0..vcount {
+							seq.push(i.to_u32())
+						}
+						seq
+					}
+
+					let normals: Vec<spatial.Vec3> = if attrs.opt_u64("NORMAL")? is .Some(norm_idx) {
+						let .Some(loaded_n) = gltf_read_vec3(buffers, bvs, accs, norm_idx) else {
+							return .None
+						}
+						if loaded_n.len() != vcount {
+							return .None
+						}
+						loaded_n
+					} else {
+						compute_flat_normals(positions, indices)
+					}
+
+					let uvs: Vec<spatial.Vec2> = if attrs.opt_u64("TEXCOORD_0")? is .Some(uv_idx) {
+						let .Some(loaded_uv) = gltf_read_vec2(buffers, bvs, accs, uv_idx) else {
+							return .None
+						}
+						if loaded_uv.len() != vcount {
+							return .None
+						}
+						loaded_uv
+					} else {
+						let zeros: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(vcount)
+						for _ in 0..vcount {
+							zeros.push(spatial.Vec2.new(0.0f32, 0.0f32))
+						}
+						zeros
+					}
+
+					let tangents: Vec<spatial.Vec4> = if attrs.opt_u64("TANGENT")? is .Some(t_idx) {
+						gltf_read_vec4_norm(buffers, bvs, accs, t_idx, false) ?? Vec.new<spatial.Vec4>()
+					} else {
+						Vec.new<spatial.Vec4>()
+					}
+
+					let colors: Vec<spatial.Vec4> = if attrs.opt_u64("COLOR_0")? is .Some(c_idx) {
+						gltf_read_vec4_norm(buffers, bvs, accs, c_idx, true) ?? Vec.new<spatial.Vec4>()
+					} else {
+						Vec.new<spatial.Vec4>()
+					}
+
+					let joints: Vec<assets.JointIndices4> = if attrs.opt_u64("JOINTS_0")? is .Some(j_idx) {
+						gltf_read_joints4(buffers, bvs, accs, j_idx) ?? Vec.new<assets.JointIndices4>()
+					} else {
+						Vec.new<assets.JointIndices4>()
+					}
+
+					let weights: Vec<spatial.Vec4> = if attrs.opt_u64("WEIGHTS_0")? is .Some(w_idx) {
+						gltf_read_vec4_norm(buffers, bvs, accs, w_idx, false) ?? Vec.new<spatial.Vec4>()
+					} else {
+						Vec.new<spatial.Vec4>()
+					}
+
+					let targets: Vec<assets.GltfMorphTarget> = []
+					if prim_obj.opt_field("targets")? is .Some(tarr) {
+						let tcur = tarr
+						while tcur.next_elem()? is .Some(tobj) {
+							let tp = if tobj.opt_u64("POSITION")? is .Some(pi) {
+								gltf_read_vec3(buffers, bvs, accs, pi) ?? Vec.new<spatial.Vec3>()
+							} else {
+								Vec.new<spatial.Vec3>()
+							}
+							let tn = if tobj.opt_u64("NORMAL")? is .Some(ni) {
+								gltf_read_vec3(buffers, bvs, accs, ni) ?? Vec.new<spatial.Vec3>()
+							} else {
+								Vec.new<spatial.Vec3>()
+							}
+							let tt = if tobj.opt_u64("TANGENT")? is .Some(ti) {
+								gltf_read_vec3(buffers, bvs, accs, ti) ?? Vec.new<spatial.Vec3>()
+							} else {
+								Vec.new<spatial.Vec3>()
+							}
+							targets.push(assets.GltfMorphTarget { positions: tp, normals: tn, tangents: tt })
+						}
+					}
+
+					let verts: Vec<assets.Vertex3D> = Vec.with_capacity<assets.Vertex3D>(vcount)
+					for i in 0..vcount {
+						let p = positions[i]
+						let n = normals[i]
+						let uv = uvs[i]
+						verts.push(assets.Vertex3D {
+							px: p.x, py: p.y, pz: p.z,
+							nx: n.x, ny: n.y, nz: n.z,
+							u: uv.x, v: uv.y,
+						})
+					}
+					let mat_opt: Option<u32> = if prim_obj.opt_u64("material")? is .Some(mi) {
+						.Some(mi.to_u32())
+					} else {
+						.None
+					}
+					let mode = prim_obj.u64_or("mode", 4u64)?.to_u32()
+					prims.push(assets.GltfPrimitive {
+						mesh: assets.MeshData { vertices: verts, indices: indices },
+						material: mat_opt,
+						mode: mode,
+						tangents: tangents,
+						colors: colors,
+						joints: joints,
+						weights: weights,
+						targets: targets,
+					})
+				}
+			}
+			meshes.push(assets.GltfMesh { name: mname, primitives: prims, weights: mweights })
+		}
+	}
+
+	// 7. Skins
+	let skins: Vec<assets.GltfSkin> = []
+	if root.opt_field("skins")? is .Some(skins_arr) {
+		let skcur = skins_arr
+		while skcur.next_elem()? is .Some(skobj) {
+			let skname = skobj.str_or("name", "")?
+			let skel_opt: Option<u32> = if skobj.opt_u64("skeleton")? is .Some(si) { .Some(si.to_u32()) } else { .None }
+			let jnodes = if skobj.opt_field("joints")? is .Some(jarr) {
+				parse_u32_array(jarr)?
+			} else {
+				Vec.new<u32>()
+			}
+			let ibms: Vec<spatial.Mat4> = if skobj.opt_u64("inverseBindMatrices")? is .Some(ibm_acc) {
+				gltf_read_mat4(buffers, bvs, accs, ibm_acc) ?? Vec.new<spatial.Mat4>()
+			} else {
+				let ids = Vec.with_capacity<spatial.Mat4>(jnodes.len())
+				for _ in 0..jnodes.len() {
+					ids.push(spatial.Mat4.identity())
+				}
+				ids
+			}
+			skins.push(assets.GltfSkin {
+				name: skname,
+				skeleton: skel_opt,
+				joints: jnodes,
+				inverse_bind_matrices: ibms,
+			})
+		}
+	}
+
+	// 8. Animations (samplers + channels)
+	let animations: Vec<assets.GltfAnimation> = []
+	if root.opt_field("animations")? is .Some(anims_arr) {
+		let acur = anims_arr
+		while acur.next_elem()? is .Some(aobj) {
+			let aname = aobj.str_or("name", "")?
+			let samplers: Vec<assets.GltfAnimSampler> = []
+			if aobj.opt_field("samplers")? is .Some(sarr) {
+				let scur = sarr
+				while scur.next_elem()? is .Some(sobj) {
+					let times: Vec<f32> = if sobj.opt_u64("input")? is .Some(in_acc) {
+						if gltf_read_flat_floats(buffers, bvs, accs, in_acc) is .Some(pair) {
+							let (_c, vals) = pair
+							vals
+						} else {
+							Vec.new<f32>()
+						}
+					} else {
+						Vec.new<f32>()
+					}
+					let out_comps: u32 = 1u32
+					let out_vals: Vec<f32> = []
+					if sobj.opt_u64("output")? is .Some(out_acc) {
+						if gltf_read_flat_floats(buffers, bvs, accs, out_acc) is .Some(pair) {
+							let (c, vals) = pair
+							out_comps = c
+							out_vals = vals
+						}
+					}
+					let interp_s = sobj.str_or("interpolation", "LINEAR")?
+					let interp = if interp_s == "STEP" {
+						assets.GltfInterpolation.Step
+					} else if interp_s == "CUBICSPLINE" {
+						assets.GltfInterpolation.CubicSpline
+					} else {
+						assets.GltfInterpolation.Linear
+					}
+					samplers.push(assets.GltfAnimSampler {
+						input_times: times,
+						output_values: out_vals,
+						output_components: out_comps,
+						interpolation: interp,
+					})
+				}
+			}
+			let channels: Vec<assets.GltfAnimChannel> = []
+			if aobj.opt_field("channels")? is .Some(carr) {
+				let ccur = carr
+				while ccur.next_elem()? is .Some(cobj) {
+					let smp_idx = cobj.u64_or("sampler", 0u64)?.to_u32()
+					let tnode: Option<u32> = .None
+					let tpath = assets.GltfTargetPath.Translation
+					if cobj.opt_field("target")? is .Some(tobj) {
+						if tobj.opt_u64("node")? is .Some(ni) {
+							tnode = .Some(ni.to_u32())
+						}
+						let ps = tobj.str_or("path", "translation")?
+						tpath = if ps == "rotation" {
+							assets.GltfTargetPath.Rotation
+						} else if ps == "scale" {
+							assets.GltfTargetPath.Scale
+						} else if ps == "weights" {
+							assets.GltfTargetPath.Weights
+						} else {
+							assets.GltfTargetPath.Translation
+						}
+					}
+					channels.push(assets.GltfAnimChannel {
+						sampler: smp_idx,
+						target_node: tnode,
+						target_path: tpath,
+					})
+				}
+			}
+			animations.push(assets.GltfAnimation {
+				name: aname,
+				samplers: samplers,
+				channels: channels,
+			})
+		}
+	}
+
+	.Some(assets.GltfSceneData {
+		default_scene: default_scene,
+		scenes: scenes,
+		nodes: nodes,
+		meshes: meshes,
+		materials: materials,
+		textures: textures,
+		images: images,
+		skins: skins,
+		animations: animations,
+	})
+}
+
+/// Decodes either a binary glTF 2.0 (`.glb`) container OR a text `.gltf` JSON document
+/// (including `data:...;base64,...` buffer/image URIs) into a full `assets.GltfSceneData`.
+pub fn assets.decode_gltf_scene(bytes: [u8]) -> Option<assets.GltfSceneData> {
+	if bytes.len() == 0u64 {
+		return .None
+	}
+	// Check for binary .glb magic header ("glTF")
+	if bytes.len() >= 12u64 && read_u32_le(bytes, 0u64) == GLB_MAGIC {
+		let version = read_u32_le(bytes, 4u64)
+		let total_len = read_u32_le(bytes, 8u64).to_u64()
+		if version != 2u32 || total_len < 12u64 || total_len > bytes.len() {
+			return .None
+		}
+		let has_json = false
+		let json_start: u64 = 0u64
+		let json_end: u64 = 0u64
+		let has_bin = false
+		let bin_start: u64 = 0u64
+		let bin_end: u64 = 0u64
+		let off: u64 = 12u64
+		while off + 8u64 <= total_len {
+			let chunk_len = read_u32_le(bytes, off).to_u64()
+			let chunk_type = read_u32_le(bytes, off + 4u64)
+			let body = off + 8u64
+			if body + chunk_len > total_len {
+				return .None
+			}
+			if chunk_type == GLB_CHUNK_JSON && !has_json {
+				json_start = body
+				json_end = body + chunk_len
+				has_json = true
+			} else if chunk_type == GLB_CHUNK_BIN && !has_bin {
+				bin_start = body
+				bin_end = body + chunk_len
+				has_bin = true
+			}
+			off = body + chunk_len
+		}
+		if !has_json {
+			return .None
+		}
+		let json_vec = Vec.with_capacity<u8>(json_end - json_start)
+		for i in json_start..json_end {
+			json_vec.push(bytes[i])
+		}
+		let bin_vec: Vec<u8> = if has_bin {
+			let bv = Vec.with_capacity<u8>(bin_end - bin_start)
+			for i in bin_start..bin_end {
+				bv.push(bytes[i])
+			}
+			bv
+		} else {
+			[]
+		}
+		return try {
+			decode_gltf_scene_inner(json_vec.view_of(), bin_vec)?
+		} catch {
+			std.json.Bad { .. } => .None,
+		}
+	}
+
+	// Text .gltf JSON path
+	try {
+		decode_gltf_scene_inner(bytes, Vec.new<u8>())?
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
 }
 
 // ---------------------------------------------------------------------------

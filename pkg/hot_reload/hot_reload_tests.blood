@@ -95,3 +95,164 @@ test "FileWatcher.Null and FileWatcher.Mock drive DataAssetStore hot invalidatio
 	}
 	assert(updated.version == 2u32 && updated.source == "fn fs_v2() {}")
 }
+
+// ---- Soundness tests for schema_abi_hash across struct field add/remove/rename ----
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct hot_reload.ReloadUnitAdded {
+	pub x: f32
+	pub y: f32
+	pub team: u32
+	pub hp: f32 = 100.0f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct hot_reload.ReloadUnitRemoved {
+	pub x: f32
+	pub y: f32
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct hot_reload.ReloadUnitRenamed {
+	pub x: f32
+	pub y: f32
+	pub squad: u32 = 0u32
+}
+
+@derive(ecs.World)
+pub struct hot_reload.ReloadWorldAdded {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub units: hot_reload.ReloadUnitAdded.Columns
+}
+
+@derive(ecs.World)
+pub struct hot_reload.ReloadWorldRemoved {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub units: hot_reload.ReloadUnitRemoved.Columns
+}
+
+@derive(ecs.World)
+pub struct hot_reload.ReloadWorldRenamed {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub units: hot_reload.ReloadUnitRenamed.Columns
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestMaterialAsset {
+	pub shader_name: str
+	pub rev: u32
+}
+
+test "schema_abi_hash detects added, removed, and renamed component fields and triggers Migrated" {
+	let w1a = make_reload_world()
+	let e1 = ecs.Reflect.spawn_entity(mut w1a)
+	w1a.units.insert(e1, hot_reload.ReloadUnit { x: 1.0f32, y: 2.0f32, team: 1u32 }, 1u64)
+
+	// Different values and entity count, SAME component layout -> identical ABI hash
+	let w1b = make_reload_world()
+	let eb1 = ecs.Reflect.spawn_entity(mut w1b)
+	let eb2 = ecs.Reflect.spawn_entity(mut w1b)
+	w1b.units.insert(eb1, hot_reload.ReloadUnit { x: 99.0f32, y: -42.0f32, team: 7u32 }, 1u64)
+	w1b.units.insert(eb2, hot_reload.ReloadUnit { x: 3.0f32, y: 4.0f32, team: 9u32 }, 1u64)
+
+	let h1a = hot_reload.schema_abi_hash(w1a)
+	let h1b = hot_reload.schema_abi_hash(w1b)
+	assert(h1a == h1b)
+
+	// Added field `hp` in `units` table -> different ABI hash AND different snapshot_layout_hash
+	let w_add = hot_reload.ReloadWorldAdded {
+		entities: ecs.Entities.new(),
+		units: hot_reload.ReloadUnitAdded.Columns.new(),
+	}
+	let ea = ecs.Reflect.spawn_entity(mut w_add)
+	w_add.units.insert(ea, hot_reload.ReloadUnitAdded { x: 1.0f32, y: 2.0f32, team: 1u32, hp: 50.0f32 }, 1u64)
+	let h_add = hot_reload.schema_abi_hash(w_add)
+	assert(h_add != h1a)
+
+	// Removed field `team` -> different ABI hash
+	let w_rem = hot_reload.ReloadWorldRemoved {
+		entities: ecs.Entities.new(),
+		units: hot_reload.ReloadUnitRemoved.Columns.new(),
+	}
+	let er = ecs.Reflect.spawn_entity(mut w_rem)
+	w_rem.units.insert(er, hot_reload.ReloadUnitRemoved { x: 1.0f32, y: 2.0f32 }, 1u64)
+	let h_rem = hot_reload.schema_abi_hash(w_rem)
+	assert(h_rem != h1a && h_rem != h_add)
+
+	// Renamed field `team` -> `squad` -> different ABI hash
+	let w_ren = hot_reload.ReloadWorldRenamed {
+		entities: ecs.Entities.new(),
+		units: hot_reload.ReloadUnitRenamed.Columns.new(),
+	}
+	let ern = ecs.Reflect.spawn_entity(mut w_ren)
+	w_ren.units.insert(ern, hot_reload.ReloadUnitRenamed { x: 1.0f32, y: 2.0f32, squad: 1u32 }, 1u64)
+	let h_ren = hot_reload.schema_abi_hash(w_ren)
+	assert(h_ren != h1a && h_ren != h_add && h_ren != h_rem)
+
+	// Snapshot layout hash independently detects field structure even with identical world name
+	let s1 = ecs.Reflect.snapshot_json(w1a)
+	let s_add = ecs.Reflect.snapshot_json(w_add)
+	let s_ren = ecs.Reflect.snapshot_json(w_ren)
+	assert(hot_reload.snapshot_layout_hash("GameWorld", s1) != hot_reload.snapshot_layout_hash("GameWorld", s_add))
+	assert(hot_reload.snapshot_layout_hash("GameWorld", s1) != hot_reload.snapshot_layout_hash("GameWorld", s_ren))
+
+	// Applying reload from v1 snapshot into v2 added-field world triggers .Migrated and preserves data
+	let sess = hot_reload.ReloadSession.new(h1a)
+	let w_target = hot_reload.ReloadWorldAdded {
+		entities: ecs.Entities.new(),
+		units: hot_reload.ReloadUnitAdded.Columns.new(),
+	}
+	let outcome = hot_reload.apply_reload(mut sess, mut w_target, h_add, s1)
+	assert(outcome == hot_reload.ReloadOutcome.Migrated)
+	let .Some(migrated_u) = w_target.units.get(e1) else { assert(false); return () }
+	assert(migrated_u.x == 1.0f32 && migrated_u.y == 2.0f32 && migrated_u.team == 1u32 && migrated_u.hp == 100.0f32)
+}
+
+test "ChangeBatch fans out single poll across multiple DataAssetStores and invalidates transitive dependents" {
+	let shaders = assets.DataAssetStore.new<TestShaderAsset>()
+	let mats = assets.DataAssetStore.new<TestMaterialAsset>()
+
+	let sid1 = assets.AssetId.from_path("shaders/lit.wgsl#1")
+	let mid1 = assets.AssetId.from_path("materials/hero.mat#1")
+	let _ = shaders.insert_named("shaders/lit.wgsl", sid1, TestShaderAsset { version: 1u32, source: "v1" })
+	let _ = mats.insert_named("materials/hero.mat", mid1, TestMaterialAsset { shader_name: "shaders/lit.wgsl", rev: 1u32 })
+
+	let graph = assets.AssetGraph.new()
+	assert(graph.add_named_dep("materials/hero.mat", "shaders/lit.wgsl"))
+	assert(graph.add_named_dep("scenes/level1.scene", "materials/hero.mat"))
+	let _ = graph.add_named_node("audio/bgm.wav")
+
+	let wbox = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(wbox)
+	hot_reload.mock_watcher_push(wbox, "shaders/lit.wgsl")
+
+	provide { hot_reload.FileWatcher.Mock(wbox) } {
+		// Single poll_batch() call drains FileWatcher once
+		let batch = hot_reload.poll_batch()
+		assert(batch.len() == 1u64 && batch.contains("shaders/lit.wgsl"))
+		assert(hot_reload.FileWatcher.poll_changed().is_empty())
+
+		// Compute downstream dependents invalidated by shader change
+		let deps = hot_reload.invalidate_dependents(batch, graph)
+		assert(deps.len() == 2u64)
+		assert(deps.contains("materials/hero.mat"))
+		assert(deps.contains("scenes/level1.scene"))
+		assert(!deps.contains("audio/bgm.wav"))
+
+		// Expand batch with dependents and fan out to BOTH stores in the same tick!
+		let expanded = hot_reload.expand_batch_with_dependents(batch, graph)
+		let r_sh = hot_reload.reload_store_from_batch(expanded, mut shaders) { p =>
+			.Some((assets.AssetId.from_path("${p}#2"), TestShaderAsset { version: 2u32, source: "v2" }))
+		}
+		let r_mat = hot_reload.reload_store_from_batch(expanded, mut mats) { p =>
+			.Some((assets.AssetId.from_path("${p}#2"), TestMaterialAsset { shader_name: "shaders/lit.wgsl", rev: 2u32 }))
+		}
+		assert(r_sh == 1u64 && r_mat == 1u64)
+	}
+
+	assert(shaders.generation_of_name("shaders/lit.wgsl") == 2u32)
+	assert(mats.generation_of_name("materials/hero.mat") == 2u32)
+}

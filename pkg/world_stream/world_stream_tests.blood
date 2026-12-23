@@ -330,3 +330,260 @@ test "world_stream instantiate_prefab remaps 3-node ChildOf hierarchy and applie
 	let .Some(p_barrel2) = w.props.get(ents2[2]) else { assert(false); return () }
 	assert(p_barrel2.kind == 3u32 && p_barrel2.hp == 25.0f32)
 }
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct world_stream.TestLinkComp {
+	pub owner: ecs.Entity = ecs.ENTITY_INVALID
+	pub power: u32 = 10u32
+}
+
+@derive(ecs.World)
+pub struct world_stream.TestRichWorld {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub props: world_stream.TestProp.Columns
+	pub links: world_stream.TestLinkComp.Columns
+	pub child_of: ecs.Relation<ecs.ChildOf>
+	pub targeting: ecs.Relation<ecs.Targeting>
+}
+
+priv fn make_rich_world() -> world_stream.TestRichWorld {
+	world_stream.TestRichWorld {
+		entities: ecs.Entities.new(),
+		props: world_stream.TestProp.Columns.new(),
+		links: world_stream.TestLinkComp.Columns.new(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		targeting: ecs.Relation.new<ecs.Targeting>(),
+	}
+}
+
+test "EntityMapper remaps component payloads and arbitrary relations, plus field-level JSON merge and group_bits" {
+	let w = make_rich_world()
+	// Spawn a dummy entity so fresh prefab entities do NOT match local IDs 100/200/300
+	let _spacer = ecs.Reflect.spawn_entity(mut w)
+
+	let prefab = world_stream.PrefabDef {
+		name: "SquadUnit",
+		nodes: [
+			world_stream.PrefabNode {
+				local_id: 100u32,
+				parent_local: -1i32,
+				group_bits: 1u64, // group 0: core
+				rows: [
+					("props", std.json.encode(world_stream.TestProp { kind: 10u32, hp: 100.0f32 })),
+				],
+			},
+			world_stream.PrefabNode {
+				local_id: 200u32,
+				parent_local: 100i32,
+				group_bits: 1u64, // group 0: core
+				rows: [
+					("props", std.json.encode(world_stream.TestProp { kind: 20u32, hp: 50.0f32 })),
+					// Embeds local_id=100 inside component payload AND inside arbitrary `targeting` relation!
+					("links", std.json.encode(world_stream.TestLinkComp { owner: ecs.Entity { index: 100u32, gen: 0u32 }, power: 42u32 })),
+					("targeting", std.json.encode(ecs.Entity { index: 100u32, gen: 0u32 })),
+				],
+			},
+			world_stream.PrefabNode {
+				local_id: 300u32,
+				parent_local: 100i32,
+				group_bits: 2u64, // group 1: optional VFX/debug node
+				rows: [
+					("props", std.json.encode(world_stream.TestProp { kind: 30u32, hp: 1.0f32 })),
+				],
+			},
+		],
+		overrides: [],
+		field_overrides: [
+			// Field-level JSON merge updates ONLY `hp` on node 200 while preserving `kind: 20`!
+			world_stream.PrefabFieldOverride {
+				local_id: 200u32,
+				table_name: "props",
+				patch_json: "{\"hp\":777.0}",
+			},
+		],
+		children: [],
+	}
+
+	// Partial instantiation with mask = 1u64 excludes node 300 (group_bits = 2u64)
+	let inst = world_stream.instantiate_prefab_groups(mut w, prefab, .None, "child_of", 1u64, 1u64)
+	assert(inst.entities.len() == 2u64)
+	let e_leader = inst.entities[0]
+	let e_drone = inst.entities[1]
+	assert(e_leader.index != 100u32)
+
+	// Verify EntityMapper remapped BOTH component payload `links.owner` AND arbitrary relation `targeting`
+	let .Some(link) = w.links.get(e_drone) else { assert(false); return () }
+	assert(link.owner == e_leader && link.power == 42u32)
+	assert(w.targeting.has(e_drone, e_leader))
+	assert(w.child_of.has(e_drone, e_leader))
+
+	// Verify field-level merge preserved `kind == 20` while updating `hp == 777.0`
+	let .Some(drone_prop) = w.props.get(e_drone) else { assert(false); return () }
+	assert(drone_prop.kind == 20u32 && drone_prop.hp == 777.0f32)
+
+	// Clean despawn via PrefabInstance removes all spawned prefab entities (only _spacer remains)
+	let despawned = inst.despawn(mut w, 2u64)
+	assert(despawned == 2u64 && inst.entities.is_empty() && inst.root.is_none())
+	assert(w.entities.live_count == 1u64)
+}
+
+test "PrefabRegistry recursively expands nested prefabs with overrides and rejects cycles without leaks" {
+	let reg = world_stream.PrefabRegistry.new()
+	reg.register(world_stream.PrefabDef {
+		name: "Wheel",
+		nodes: [
+			world_stream.PrefabNode {
+				local_id: 1u32,
+				parent_local: -1i32,
+				group_bits: 1u64,
+				rows: [("props", std.json.encode(world_stream.TestProp { kind: 5u32, hp: 20.0f32 }))],
+			},
+		],
+	})
+	reg.register(world_stream.PrefabDef {
+		name: "Rover",
+		nodes: [
+			world_stream.PrefabNode {
+				local_id: 10u32,
+				parent_local: -1i32,
+				group_bits: 1u64,
+				rows: [("props", std.json.encode(world_stream.TestProp { kind: 1u32, hp: 200.0f32 }))],
+			},
+		],
+		children: [
+			world_stream.PrefabChildRef {
+				prefab_name: "Wheel",
+				parent_local: 10i32,
+				field_overrides: [
+					world_stream.PrefabFieldOverride {
+						local_id: 1u32,
+						table_name: "props",
+						patch_json: "{\"hp\":40.0}",
+					},
+				],
+			},
+			world_stream.PrefabChildRef {
+				prefab_name: "Wheel",
+				parent_local: 10i32,
+			},
+		],
+	})
+
+	assert(!reg.has_cycle("Rover"))
+	let w = make_rich_world()
+	let .Some(inst) = reg.instantiate(mut w, "Rover", .None, "child_of", 1u64, 1u64) else {
+		assert(false)
+		return ()
+	}
+	assert(inst.entities.len() == 3u64)
+	let e_chassis = inst.entities[0]
+	let e_wheel1 = inst.entities[1]
+	let e_wheel2 = inst.entities[2]
+	assert(w.child_of.has(e_wheel1, e_chassis))
+	assert(w.child_of.has(e_wheel2, e_chassis))
+	let .Some(pw1) = w.props.get(e_wheel1) else { assert(false); return () }
+	let .Some(pw2) = w.props.get(e_wheel2) else { assert(false); return () }
+	assert(pw1.kind == 5u32 && pw1.hp == 40.0f32)
+	assert(pw2.kind == 5u32 && pw2.hp == 20.0f32)
+	assert(inst.despawn(mut w, 2u64) == 3u64 && w.entities.live_count == 0u64)
+
+	// Register cyclic prefabs A -> B -> A and confirm cycle detection + zero leaked entities on failure
+	reg.register(world_stream.PrefabDef {
+		name: "CycleA",
+		nodes: [world_stream.PrefabNode { local_id: 1u32 }],
+		children: [world_stream.PrefabChildRef { prefab_name: "CycleB", parent_local: 1i32 }],
+	})
+	reg.register(world_stream.PrefabDef {
+		name: "CycleB",
+		nodes: [world_stream.PrefabNode { local_id: 1u32 }],
+		children: [world_stream.PrefabChildRef { prefab_name: "CycleA", parent_local: 1i32 }],
+	})
+	assert(reg.has_cycle("CycleA"))
+	assert(reg.instantiate(mut w, "CycleA", .None, "child_of", 1u64, 3u64).is_none())
+	assert(w.entities.live_count == 0u64)
+}
+
+test "WorldPartition supports hysteresis, per-tick spawn/despawn budgets, multi-level HLOD, and guid_to_entity" {
+	let part = world_stream.WorldPartition.new(100.0, 1i32, 4i32, 1u64)
+	part.set_unload_margin(1i32)
+	part.set_hlod_levels([2i32, 4i32])
+	let w = make_test_stream_world()
+
+	let c0 = world_stream.CellCoord { cx: 0i32, cy: 0i32, cz: 0i32, layer_id: 0u16, hlod_level: 0u8 }
+	part.register_record(world_stream.EntityRecord {
+		guid: "fort-det",
+		cell: c0,
+		rows: [("props", std.json.encode(world_stream.TestProp { kind: 1u32, hp: 100.0f32 }))],
+	})
+	part.register_record(world_stream.EntityRecord {
+		guid: "fort-hlod1",
+		cell: world_stream.hlod_cell_level(c0, 1u8),
+		rows: [("props", std.json.encode(world_stream.TestProp { kind: 11u32, hp: 10.0f32 }))],
+	})
+	part.register_record(world_stream.EntityRecord {
+		guid: "fort-hlod2",
+		cell: world_stream.hlod_cell_level(c0, 2u8),
+		rows: [("props", std.json.encode(world_stream.TestProp { kind: 22u32, hp: 1.0f32 }))],
+	})
+
+	// 1. At distance 0: loads detailed cell, guid_to_entity resolves "fort-det"
+	let s0: Vec<spatial.WorldPos> = [spatial.WorldPos.new(50.0, 0.0, 50.0)]
+	let _ = world_stream.sync_cells(mut part, mut w, s0.view_of(), 1u64)
+	assert(part.cell_state(c0) == world_stream.CellState.Loaded)
+	let .Some(e_det) = part.entity_by_guid("fort-det") else { assert(false); return () }
+	assert(w.entities.is_alive(e_det))
+
+	// 2. Move to distance 2 (== load_radius + unload_margin): hysteresis keeps c0 Loaded!
+	let s2: Vec<spatial.WorldPos> = [spatial.WorldPos.new(250.0, 0.0, 50.0)]
+	let _ = world_stream.sync_cells(mut part, mut w, s2.view_of(), 2u64)
+	assert(part.cell_state(c0) == world_stream.CellState.Loaded)
+	assert(part.entity_by_guid("fort-det").is_some())
+
+	// 3. Move to distance 3 (> load_radius + unload_margin, <= hlod_levels[1]=4): transitions to HLOD level 2
+	let s3: Vec<spatial.WorldPos> = [spatial.WorldPos.new(350.0, 0.0, 50.0)]
+	let _ = world_stream.sync_cells(mut part, mut w, s3.view_of(), 3u64)
+	assert(part.cell_state(c0) == world_stream.CellState.Hlod)
+	assert(part.cell_hlod_level_of(c0) == 2u8)
+	assert(part.entity_by_guid("fort-det").is_none())
+	assert(part.entity_by_guid("fort-hlod2").is_some())
+
+	// 4. Move closer to distance 2 (<= hlod_levels[0]=2): immediately upgrades to HLOD level 1
+	let _ = world_stream.sync_cells(mut part, mut w, s2.view_of(), 4u64)
+	assert(part.cell_state(c0) == world_stream.CellState.Hlod)
+	assert(part.cell_hlod_level_of(c0) == 1u8)
+	assert(part.entity_by_guid("fort-hlod1").is_some())
+	assert(part.entity_by_guid("fort-hlod2").is_none())
+
+	// 5. Move far away (distance 10): unloads cleanly, guid_to_entity empty
+	let s_far: Vec<spatial.WorldPos> = [spatial.WorldPos.new(1050.0, 0.0, 50.0)]
+	let _ = world_stream.sync_cells(mut part, mut w, s_far.view_of(), 5u64)
+	assert(part.cell_state(c0) == world_stream.CellState.Unloaded)
+	assert(part.guid_to_entity.len() == 0u64 && w.entities.live_count == 0u64)
+
+	// 6. Per-tick spawn & despawn budgets across 5 cells
+	let bpart = world_stream.WorldPartition.new(100.0, 5i32, 5i32, 1u64)
+	bpart.set_budgets(2u64, 2u64)
+	for cx in 0i32..5i32 {
+		bpart.register_record(world_stream.EntityRecord {
+			guid: "cell_${cx}",
+			cell: world_stream.CellCoord { cx: cx, cy: 0i32, cz: 0i32 },
+			rows: [("props", std.json.encode(world_stream.TestProp { kind: cx.to_u32(), hp: 10.0f32 }))],
+		})
+	}
+	let st_b1 = world_stream.sync_cells(mut bpart, mut w, s0.view_of(), 6u64)
+	assert(st_b1.spawned_entities == 2u64 && bpart.pending_spawns.len() == 3u64)
+	let st_b2 = world_stream.sync_cells(mut bpart, mut w, s0.view_of(), 7u64)
+	assert(st_b2.spawned_entities == 2u64 && bpart.pending_spawns.len() == 1u64)
+	let st_b3 = world_stream.sync_cells(mut bpart, mut w, s0.view_of(), 8u64)
+	assert(st_b3.spawned_entities == 1u64 && bpart.pending_spawns.is_empty() && st_b3.loaded_cells == 5u64)
+
+	// Now move far away and verify despawn budget drains 2 + 2 + 1 across 3 ticks
+	let far2: Vec<spatial.WorldPos> = [spatial.WorldPos.new(5000.0, 0.0, 0.0)]
+	let st_d1 = world_stream.sync_cells(mut bpart, mut w, far2.view_of(), 9u64)
+	assert(st_d1.despawned_entities == 2u64 && bpart.pending_despawns.len() == 3u64)
+	let st_d2 = world_stream.sync_cells(mut bpart, mut w, far2.view_of(), 10u64)
+	assert(st_d2.despawned_entities == 2u64 && bpart.pending_despawns.len() == 1u64)
+	let st_d3 = world_stream.sync_cells(mut bpart, mut w, far2.view_of(), 11u64)
+	assert(st_d3.despawned_entities == 1u64 && bpart.pending_despawns.is_empty() && w.entities.live_count == 0u64)
+}

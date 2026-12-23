@@ -203,3 +203,437 @@ test "DataAssetStore supports id and name lookup plus hot_replace" {
 	assert(v_new.damage == 40u32 && v_new.label == "Pulse Rifle v2")
 	assert(!store.hot_replace("weapons/missing", id1, TestWeaponSpec { damage: 1u32, fire_rate_hz: 1u32, label: "none" }))
 }
+
+test "wav 24-bit signed LE PCM round-trip preserves high-precision samples" {
+	let samples: Vec<f32> = [-1.0f32, -0.5f32, 0.0f32, 0.25f32, 0.75f32, 0.9999f32]
+	let clip = assets.AudioClipData {
+		sample_rate: 96000u32,
+		channels: 2u16,
+		samples: samples,
+	}
+	let wav24 = assets.encode_wav_pcm24(clip)
+	let .Some(dec) = assets.decode_wav_pcm(wav24.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(dec.sample_rate == 96000u32 && dec.channels == 2u16 && dec.samples.len() == 6u64)
+	for i in 0..6u64 {
+		assert(std.f32.abs(dec.samples[i] - clip.samples[i]) < 0.0001f32)
+	}
+}
+
+test "AssetServerState tracks ref counts, weak handles, sub-assets, events, and AssetGraph recursive load state" {
+	let srv = assets.AssetServerState.new()
+	let graph = assets.AssetGraph.new()
+	assert(graph.add_named_dep("scene.gltf", "model.glb"))
+	assert(graph.add_named_dep("model.glb", "model.glb#Mesh0"))
+	assert(graph.add_named_dep("model.glb", "textures/albedo.tga"))
+
+	let id_scene = assets.AssetId.from_path("scene.gltf")
+	let id_model = assets.AssetId.from_path("model.glb")
+	let id_mesh0 = assets.AssetId.from_path("model.glb#Mesh0")
+	let id_tex = assets.AssetId.from_path("textures/albedo.tga")
+
+	srv.register_path("scene.gltf", id_scene)
+	srv.register_path("model.glb", id_model)
+	let sub_path = srv.register_sub_asset("model.glb", "Mesh0", id_mesh0)
+	assert(sub_path == "model.glb#Mesh0")
+	srv.register_path("textures/albedo.tga", id_tex)
+
+	let parsed = assets.AssetPath.parse("model.glb#Mesh0")
+	assert(parsed.path == "model.glb" && parsed.label == .Some("Mesh0"))
+	assert(parsed.to_str() == "model.glb#Mesh0")
+	assert(srv.resolve_path("model.glb#Mesh0") == .Some(id_mesh0))
+	assert(srv.sub_asset_paths("model.glb").contains("model.glb#Mesh0"))
+
+	// Ref counting: strong keeps alive, weak does not
+	assert(srv.retain(id_scene) == 1u32)
+	assert(srv.retain(id_model) == 1u32)
+	assert(srv.retain(id_mesh0) == 1u32)
+	assert(srv.retain_weak(id_tex) == 1u32)
+	assert(srv.strong_count(id_tex) == 0u32 && srv.weak_count(id_tex) == 1u32)
+
+	let h_model = assets.Handle<assets.MeshData> { index: 0u32, gen: 1u32, id: id_model }
+	let w_model = h_model.to_weak()
+	let h_tex = assets.Handle<assets.TextureData> { index: 1u32, gen: 1u32, id: id_tex }
+	let w_tex = h_tex.to_weak()
+
+	srv.set_loading(id_scene)
+	srv.set_loaded(id_model)
+	srv.set_loaded(id_mesh0)
+	srv.set_loading(id_tex)
+
+	// Weak handle upgrades only when strongly referenced and live
+	assert(w_model.upgrade(srv).is_some())
+	assert(w_tex.upgrade(srv).is_none())
+
+	// Recursive load state: model.glb depends on tex which is still Loading
+	assert(srv.recursive_load_state(id_model, graph) == assets.LoadState.Loading)
+	assert(srv.recursive_load_state(id_scene, graph) == assets.LoadState.Loading)
+
+	// Fail tex -> recursive state of scene and model reports Failed
+	srv.set_failed(id_tex, "io_error")
+	assert(srv.recursive_load_state(id_scene, graph) == assets.LoadState.Failed("io_error"))
+
+	// Now load tex and scene -> all recursive load states become Loaded
+	srv.set_loaded(id_tex)
+	srv.set_loaded(id_scene)
+	assert(srv.recursive_load_state(id_model, graph) == assets.LoadState.Loaded)
+	assert(srv.recursive_load_state(id_scene, graph) == assets.LoadState.Loaded)
+
+	let ready = srv.sync_loaded_with_dependencies(graph)
+	assert(ready.contains(id_scene) && ready.contains(id_model))
+	// Second sync does not duplicate LoadedWithDependencies events
+	assert(srv.sync_loaded_with_dependencies(graph).is_empty())
+
+	// Reloading id_model emits Modified
+	srv.set_loaded(id_model)
+	let evs = srv.drain_events()
+	assert(evs.contains(assets.AssetEvent.Added(id_model)))
+	assert(evs.contains(assets.AssetEvent.Modified(id_model)))
+	assert(evs.contains(assets.AssetEvent.LoadedWithDependencies(id_scene)))
+
+	// collect_unused reclaims id_tex (only weak ref) while keeping strongly-retained assets
+	let collected = srv.collect_unused()
+	assert(collected.len() == 1u64 && collected[0] == id_tex)
+	assert(srv.load_state(id_tex) == assets.LoadState.NotLoaded)
+	let evs2 = srv.drain_events()
+	assert(evs2.len() == 1u64 && evs2[0] == assets.AssetEvent.Removed(id_tex))
+
+	// Releasing last strong ref of id_scene allows collection
+	assert(srv.release(id_scene) == 0u32)
+	let collected2 = srv.collect_unused()
+	assert(collected2.len() == 1u64 && collected2[0] == id_scene)
+}
+
+test "decode_gltf_scene parses full text glTF with base64 data URIs, PBR materials, skins, morph targets, and animations" {
+	// Build a single binary buffer holding:
+	// 0: 3 VEC3 positions (36B)
+	// 36: 3 VEC3 normals (36B)
+	// 72: 3 VEC2 uvs (24B)
+	// 96: 3 VEC4 tangents (48B)
+	// 144: 3 VEC4 u8 normalized colors (12B)
+	// 156: 3 VEC4 u8 joints (12B)
+	// 168: 3 VEC4 f32 weights (48B)
+	// 216: 3 VEC3 morph target position deltas (36B)
+	// 252: 3 u16 indices (6B + 2 pad = 8B) -> 260
+	// 260: 2 MAT4 inverseBindMatrices (128B) -> 388
+	// 388: 2 SCALAR keyframe times (8B) -> 396
+	// 396: 2 VEC3 translation values (24B) -> 420
+	// 420: 2 VEC4 rotation values (32B) -> 452
+	// 452: 6 VEC3 cubic spline scale values (72B) -> 524
+	// 524: 2 SCALAR morph weight values (8B) -> 532
+	let bin = std.bytes.Bytes.new()
+	// positions (3 x vec3)
+	let pos: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+	for i in 0..pos.len() { bin.push_u32_le(std.f32.to_bits(pos[i])) }
+	// normals (3 x vec3)
+	for _ in 0..3 {
+		bin.push_u32_le(std.f32.to_bits(0.0f32))
+		bin.push_u32_le(std.f32.to_bits(0.0f32))
+		bin.push_u32_le(std.f32.to_bits(1.0f32))
+	}
+	// uvs (3 x vec2)
+	let uvs: Vec<f32> = [0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32]
+	for i in 0..uvs.len() { bin.push_u32_le(std.f32.to_bits(uvs[i])) }
+	// tangents (3 x vec4)
+	for _ in 0..3 {
+		bin.push_u32_le(std.f32.to_bits(1.0f32))
+		bin.push_u32_le(std.f32.to_bits(0.0f32))
+		bin.push_u32_le(std.f32.to_bits(0.0f32))
+		bin.push_u32_le(std.f32.to_bits(1.0f32))
+	}
+	// colors (3 x vec4 u8 normalized)
+	for _ in 0..3 {
+		bin.push_byte(255u8); bin.push_byte(128u8); bin.push_byte(0u8); bin.push_byte(255u8)
+	}
+	// joints (3 x vec4 u8)
+	for _ in 0..3 {
+		bin.push_byte(0u8); bin.push_byte(1u8); bin.push_byte(0u8); bin.push_byte(0u8)
+	}
+	// weights (3 x vec4 f32)
+	for _ in 0..3 {
+		bin.push_u32_le(std.f32.to_bits(0.75f32))
+		bin.push_u32_le(std.f32.to_bits(0.25f32))
+		bin.push_u32_le(std.f32.to_bits(0.0f32))
+		bin.push_u32_le(std.f32.to_bits(0.0f32))
+	}
+	// morph target deltas (3 x vec3)
+	for _ in 0..3 {
+		bin.push_u32_le(std.f32.to_bits(0.0f32))
+		bin.push_u32_le(std.f32.to_bits(0.5f32))
+		bin.push_u32_le(std.f32.to_bits(0.0f32))
+	}
+	// indices (3 x u16 + 2B pad)
+	bin.push_u16_le(0u16); bin.push_u16_le(1u16); bin.push_u16_le(2u16); bin.push_u16_le(0u16)
+	// inverseBindMatrices (2 x mat4)
+	let ibm0 = spatial.Mat4.identity()
+	let ibm1 = spatial.Mat4.translation(spatial.Vec3.new(0.0f32, -2.0f32, 0.0f32))
+	ibm0.push_bytes_le(mut bin)
+	ibm1.push_bytes_le(mut bin)
+	// keyframe times (0.0, 1.0)
+	bin.push_u32_le(std.f32.to_bits(0.0f32))
+	bin.push_u32_le(std.f32.to_bits(1.0f32))
+	// translation keys: (0,0,0) -> (3,4,5)
+	let tr_keys: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 3.0f32, 4.0f32, 5.0f32]
+	for i in 0..tr_keys.len() { bin.push_u32_le(std.f32.to_bits(tr_keys[i])) }
+	// rotation keys: identity -> (0,1,0,0)
+	let rot_keys: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+	for i in 0..rot_keys.len() { bin.push_u32_le(std.f32.to_bits(rot_keys[i])) }
+	// cubic spline scale keys (2 keyframes x 3 vec3 = 18 floats)
+	for _ in 0..18 { bin.push_u32_le(std.f32.to_bits(1.0f32)) }
+	// morph weights (0.0 -> 1.0)
+	bin.push_u32_le(std.f32.to_bits(0.0f32))
+	bin.push_u32_le(std.f32.to_bits(1.0f32))
+
+	let bin_vec = std.bytes.Bytes.into_vec(move bin)
+	let b64_buf = assets.encode_base64(bin_vec.view_of())
+	let img_payload: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
+	let b64_img = assets.encode_base64(img_payload.view_of())
+
+	let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,"
+	json.push("\"scenes\":[{\"name\":\"Main\",\"nodes\":[0]}],")
+	json.push("\"nodes\":[")
+	json.push("{\"name\":\"Root\",\"children\":[1,2],\"translation\":[1,2,3],\"rotation\":[0,0,0,1],\"scale\":[2,2,2]},")
+	json.push("{\"name\":\"SkinnedMesh\",\"mesh\":0,\"skin\":0,\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,5,6,7,1]},")
+	json.push("{\"name\":\"Bone1\",\"translation\":[0,2,0]}")
+	json.push("],")
+	json.push("\"buffers\":[{\"byteLength\":${bin_vec.len()},\"uri\":\"data:application/octet-stream;base64,${b64_buf}\"}],")
+	json.push("\"bufferViews\":[")
+	json.push("{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},")
+	json.push("{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},")
+	json.push("{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},")
+	json.push("{\"buffer\":0,\"byteOffset\":96,\"byteLength\":48},")
+	json.push("{\"buffer\":0,\"byteOffset\":144,\"byteLength\":12},")
+	json.push("{\"buffer\":0,\"byteOffset\":156,\"byteLength\":12},")
+	json.push("{\"buffer\":0,\"byteOffset\":168,\"byteLength\":48},")
+	json.push("{\"buffer\":0,\"byteOffset\":216,\"byteLength\":36},")
+	json.push("{\"buffer\":0,\"byteOffset\":252,\"byteLength\":6},")
+	json.push("{\"buffer\":0,\"byteOffset\":260,\"byteLength\":128},")
+	json.push("{\"buffer\":0,\"byteOffset\":388,\"byteLength\":8},")
+	json.push("{\"buffer\":0,\"byteOffset\":396,\"byteLength\":24},")
+	json.push("{\"buffer\":0,\"byteOffset\":420,\"byteLength\":32},")
+	json.push("{\"buffer\":0,\"byteOffset\":452,\"byteLength\":72},")
+	json.push("{\"buffer\":0,\"byteOffset\":524,\"byteLength\":8}")
+	json.push("],\"accessors\":[")
+	json.push("{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+	json.push("{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+	json.push("{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},")
+	json.push("{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},")
+	json.push("{\"bufferView\":4,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},")
+	json.push("{\"bufferView\":5,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},")
+	json.push("{\"bufferView\":6,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},")
+	json.push("{\"bufferView\":7,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+	json.push("{\"bufferView\":8,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},")
+	json.push("{\"bufferView\":9,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},")
+	json.push("{\"bufferView\":10,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},")
+	json.push("{\"bufferView\":11,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},")
+	json.push("{\"bufferView\":12,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"},")
+	json.push("{\"bufferView\":13,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"},")
+	json.push("{\"bufferView\":14,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}")
+	json.push("],\"images\":[{\"name\":\"AlbedoImg\",\"uri\":\"data:image/png;base64,${b64_img}\"}],")
+	json.push("\"textures\":[{\"name\":\"AlbedoTex\",\"source\":0}],")
+	json.push("\"materials\":[{\"name\":\"ArmorPBR\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.2,0.1,0.9],\"metallicFactor\":0.75,\"roughnessFactor\":0.35,\"baseColorTexture\":{\"index\":0}},\"emissiveFactor\":[0.1,0.2,0.3],\"alphaMode\":\"MASK\",\"alphaCutoff\":0.4,\"doubleSided\":true}],")
+	json.push("\"meshes\":[{\"name\":\"HeroMesh\",\"weights\":[0.25],\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"TANGENT\":3,\"COLOR_0\":4,\"JOINTS_0\":5,\"WEIGHTS_0\":6},\"indices\":8,\"material\":0,\"targets\":[{\"POSITION\":7}]}]}],")
+	json.push("\"skins\":[{\"name\":\"HeroRig\",\"skeleton\":0,\"joints\":[0,2],\"inverseBindMatrices\":9}],")
+	json.push("\"animations\":[{\"name\":\"Walk\",\"samplers\":[")
+	json.push("{\"input\":10,\"output\":11,\"interpolation\":\"LINEAR\"},")
+	json.push("{\"input\":10,\"output\":12,\"interpolation\":\"STEP\"},")
+	json.push("{\"input\":10,\"output\":13,\"interpolation\":\"CUBICSPLINE\"},")
+	json.push("{\"input\":10,\"output\":14,\"interpolation\":\"LINEAR\"}")
+	json.push("],\"channels\":[")
+	json.push("{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}},")
+	json.push("{\"sampler\":1,\"target\":{\"node\":2,\"path\":\"rotation\"}},")
+	json.push("{\"sampler\":2,\"target\":{\"node\":0,\"path\":\"scale\"}},")
+	json.push("{\"sampler\":3,\"target\":{\"node\":1,\"path\":\"weights\"}}")
+	json.push("]}]}")
+
+	let json_bytes = std.bytes.of_str(json)
+	let .Some(sc) = assets.decode_gltf_scene(json_bytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(sc.default_scene == .Some(0u32))
+	assert(sc.scenes.len() == 1u64 && sc.scenes[0].name == "Main" && sc.scenes[0].nodes.len() == 1u64)
+
+	// Nodes & hierarchy + local_matrix
+	assert(sc.nodes.len() == 3u64)
+	assert(sc.nodes[0].parent == -1i32 && sc.nodes[1].parent == 0i32 && sc.nodes[2].parent == 0i32)
+	let m0 = sc.nodes[0].local_matrix()
+	assert(m0.m[12] == 1.0f32 && m0.m[13] == 2.0f32 && m0.m[14] == 3.0f32 && m0.m[0] == 2.0f32)
+	let m1 = sc.nodes[1].local_matrix()
+	assert(m1.m[12] == 5.0f32 && m1.m[13] == 6.0f32 && m1.m[14] == 7.0f32)
+
+	// Materials, Textures, Images
+	assert(sc.materials.len() == 1u64)
+	let mat = sc.materials[0]
+	assert(mat.name == "ArmorPBR" && mat.double_sided && mat.alpha_mode == assets.GltfAlphaMode.Mask)
+	assert(std.f32.abs(mat.metallic_factor - 0.75f32) < 0.001f32)
+	assert(std.f32.abs(mat.roughness_factor - 0.35f32) < 0.001f32)
+	assert(std.f32.abs(mat.base_color_factor.x - 0.8f32) < 0.001f32)
+	assert(std.f32.abs(mat.emissive_factor.z - 0.3f32) < 0.001f32)
+	assert(mat.base_color_texture == .Some(0u32))
+	assert(sc.textures.len() == 1u64 && sc.textures[0].source == .Some(0u32))
+	assert(sc.images.len() == 1u64 && sc.images[0].mime_type == "image/png" && sc.images[0].data == img_payload)
+
+	// Primitive attributes & morph targets
+	assert(sc.meshes.len() == 1u64 && sc.meshes[0].primitives.len() == 1u64)
+	let prim = sc.meshes[0].primitives[0]
+	assert(prim.material == .Some(0u32))
+	assert(prim.tangents.len() == 3u64 && prim.tangents[0].x == 1.0f32 && prim.tangents[0].w == 1.0f32)
+	assert(prim.colors.len() == 3u64 && prim.colors[0].x == 1.0f32 && std.f32.abs(prim.colors[0].y - (128.0f32 / 255.0f32)) < 0.01f32)
+	assert(prim.joints.len() == 3u64 && prim.joints[0].j0 == 0u16 && prim.joints[0].j1 == 1u16)
+	assert(prim.weights.len() == 3u64 && prim.weights[0].x == 0.75f32 && prim.weights[0].y == 0.25f32)
+	assert(prim.targets.len() == 1u64 && prim.targets[0].positions.len() == 3u64 && prim.targets[0].positions[0].y == 0.5f32)
+
+	// Skin & inverse bind matrices
+	assert(sc.skins.len() == 1u64 && sc.skins[0].joints.len() == 2u64)
+	assert(sc.skins[0].inverse_bind_matrices.len() == 2u64)
+	assert(sc.skins[0].inverse_bind_matrices[1].m[13] == -2.0f32)
+
+	// Animations (LINEAR, STEP, CUBICSPLINE, T/R/S/weights)
+	assert(sc.animations.len() == 1u64)
+	let anim = sc.animations[0]
+	assert(anim.name == "Walk" && anim.samplers.len() == 4u64 && anim.channels.len() == 4u64)
+	assert(anim.samplers[0].interpolation == assets.GltfInterpolation.Linear && anim.samplers[0].output_components == 3u32)
+	assert(anim.samplers[1].interpolation == assets.GltfInterpolation.Step && anim.samplers[1].output_components == 4u32)
+	assert(anim.samplers[2].interpolation == assets.GltfInterpolation.CubicSpline && anim.samplers[2].output_values.len() == 18u64)
+	assert(anim.channels[0].target_path == assets.GltfTargetPath.Translation)
+	assert(anim.channels[1].target_path == assets.GltfTargetPath.Rotation)
+	assert(anim.channels[2].target_path == assets.GltfTargetPath.Scale)
+	assert(anim.channels[3].target_path == assets.GltfTargetPath.Weights)
+
+	// Binary .glb also decodes via decode_gltf_scene
+	let glb_bytes = assets.encode_minimal_glb(assets.gen_quad_mesh())
+	let .Some(sc_glb) = assets.decode_gltf_scene(glb_bytes.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(sc_glb.meshes.len() == 1u64 && sc_glb.meshes[0].primitives[0].mesh.vertices.len() == 4u64)
+}
+
+test "pure-Blood TGA, BMP, and Radiance HDR RGBE decoders produce exact pixel outputs" {
+	// 1. TGA 2x2 RLE 32-bit BGRA, top-left origin (descriptor = 0x20)
+	// Row 0: 2x red (B=0,G=0,R=255,A=255) via RLE packet 0x81
+	// Row 1: literal green (0,255,0,200) and blue (255,0,0,128) via raw packet 0x01
+	let tga = std.bytes.Bytes.new()
+	tga.push_byte(0u8); tga.push_byte(0u8); tga.push_byte(10u8) // RLE true-color
+	for _ in 0..9 { tga.push_byte(0u8) }
+	tga.push_u16_le(2u16); tga.push_u16_le(2u16)
+	tga.push_byte(32u8); tga.push_byte(32u8) // 32bpp, top-left origin
+	tga.push_byte(129u8); tga.push_byte(0u8); tga.push_byte(0u8); tga.push_byte(255u8); tga.push_byte(255u8)
+	tga.push_byte(1u8)
+	tga.push_byte(0u8); tga.push_byte(255u8); tga.push_byte(0u8); tga.push_byte(200u8)
+	tga.push_byte(255u8); tga.push_byte(0u8); tga.push_byte(0u8); tga.push_byte(128u8)
+	let tga_vec = std.bytes.Bytes.into_vec(move tga)
+	let .Some(tga_img) = assets.decode_tga_rgba8(tga_vec.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(tga_img.width == 2u32 && tga_img.height == 2u32 && tga_img.rgba.len() == 16u64)
+	assert(tga_img.rgba[0] == 255u8 && tga_img.rgba[1] == 0u8 && tga_img.rgba[2] == 0u8 && tga_img.rgba[3] == 255u8)
+	assert(tga_img.rgba[8] == 0u8 && tga_img.rgba[9] == 255u8 && tga_img.rgba[10] == 0u8 && tga_img.rgba[11] == 200u8)
+	assert(tga_img.rgba[12] == 0u8 && tga_img.rgba[13] == 0u8 && tga_img.rgba[14] == 255u8 && tga_img.rgba[15] == 128u8)
+
+	// 2. BMP 2x2 24-bit bottom-up (row stride = 8 bytes with 2 bytes padding per row)
+	// Bottom row (y=1): blue, white; Top row (y=0): red, green
+	let bmp = std.bytes.Bytes.new()
+	bmp.push_str("BM")
+	bmp.push_u32_le(70u32) // 54 + 16
+	bmp.push_u32_le(0u32)
+	bmp.push_u32_le(54u32)
+	bmp.push_u32_le(40u32)
+	bmp.push_u32_le(2u32) // width = 2
+	bmp.push_u32_le(2u32) // height = 2 (bottom-up)
+	bmp.push_u16_le(1u16)
+	bmp.push_u16_le(24u16)
+	bmp.push_u32_le(0u32)
+	bmp.push_u32_le(16u32)
+	bmp.push_u32_le(0u32); bmp.push_u32_le(0u32); bmp.push_u32_le(0u32); bmp.push_u32_le(0u32)
+	// Bottom row (y=1): blue (255,0,0), white (255,255,255), 2 pad bytes
+	bmp.push_byte(255u8); bmp.push_byte(0u8); bmp.push_byte(0u8)
+	bmp.push_byte(255u8); bmp.push_byte(255u8); bmp.push_byte(255u8)
+	bmp.push_byte(0u8); bmp.push_byte(0u8)
+	// Top row (y=0): red (0,0,255), green (0,255,0), 2 pad bytes
+	bmp.push_byte(0u8); bmp.push_byte(0u8); bmp.push_byte(255u8)
+	bmp.push_byte(0u8); bmp.push_byte(255u8); bmp.push_byte(0u8)
+	bmp.push_byte(0u8); bmp.push_byte(0u8)
+	let bmp_vec = std.bytes.Bytes.into_vec(move bmp)
+	let .Some(bmp_img) = assets.decode_bmp_rgba8(bmp_vec.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(bmp_img.width == 2u32 && bmp_img.height == 2u32)
+	// Top-left (0,0) = red, Top-right (1,0) = green, Bottom-left (0,1) = blue, Bottom-right (1,1) = white
+	assert(bmp_img.rgba[0] == 255u8 && bmp_img.rgba[1] == 0u8 && bmp_img.rgba[2] == 0u8)
+	assert(bmp_img.rgba[4] == 0u8 && bmp_img.rgba[5] == 255u8 && bmp_img.rgba[6] == 0u8)
+	assert(bmp_img.rgba[8] == 0u8 && bmp_img.rgba[9] == 0u8 && bmp_img.rgba[10] == 255u8)
+	assert(bmp_img.rgba[12] == 255u8 && bmp_img.rgba[13] == 255u8 && bmp_img.rgba[14] == 255u8)
+
+	// 3. Radiance HDR (.hdr RGBE) 2x2: row 0 uncompressed, row 1 adaptive RLE
+	// RGBE (128, 0, 0, 131) -> 128 * 2^(131-136) = 128 * 2^-5 = 4.0 linear HDR red!
+	// RGBE (128, 128, 128, 128) -> 128 * 2^-8 = 0.5 linear gray!
+	let hdr = std.bytes.Bytes.new()
+	hdr.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n")
+	// Row 0 uncompressed: (4.0, 0, 0) and (0, 0, 0)
+	hdr.push_byte(128u8); hdr.push_byte(0u8); hdr.push_byte(0u8); hdr.push_byte(131u8)
+	hdr.push_byte(0u8); hdr.push_byte(0u8); hdr.push_byte(0u8); hdr.push_byte(0u8)
+	// Row 1 adaptive RLE (width = 2): header [2, 2, 0, 2], then R/G/B/E channels each run-of-2
+	hdr.push_byte(2u8); hdr.push_byte(2u8); hdr.push_byte(0u8); hdr.push_byte(2u8)
+	hdr.push_byte(130u8); hdr.push_byte(128u8) // R: 2x 128
+	hdr.push_byte(130u8); hdr.push_byte(128u8) // G: 2x 128
+	hdr.push_byte(130u8); hdr.push_byte(128u8) // B: 2x 128
+	hdr.push_byte(130u8); hdr.push_byte(128u8) // E: 2x 128
+	let hdr_vec = std.bytes.Bytes.into_vec(move hdr)
+	let .Some(hdr_img) = assets.decode_hdr_rgbe(hdr_vec.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(hdr_img.width == 2u32 && hdr_img.height == 2u32 && hdr_img.rgb.len() == 12u64)
+	assert(std.f32.abs(hdr_img.rgb[0] - 4.0f32) < 0.001f32 && hdr_img.rgb[1] == 0.0f32 && hdr_img.rgb[2] == 0.0f32)
+	assert(hdr_img.rgb[3] == 0.0f32 && hdr_img.rgb[4] == 0.0f32 && hdr_img.rgb[5] == 0.0f32)
+	assert(std.f32.abs(hdr_img.rgb[6] - 0.5f32) < 0.001f32 && std.f32.abs(hdr_img.rgb[11] - 0.5f32) < 0.001f32)
+}
+
+test "AssetDecodeKern Serial and Pool produce identical batch decode results" {
+	let clip = assets.AudioClipData { sample_rate: 44100u32, channels: 1u16, samples: [0.0f32, 0.5f32, -0.5f32] }
+	let wav_inputs: Vec<Vec<u8>> = [
+		assets.encode_wav_pcm16(clip),
+		assets.encode_wav_pcm24(clip),
+		assets.encode_wav_f32(clip),
+	]
+	let glb_inputs: Vec<Vec<u8>> = [
+		assets.encode_minimal_glb(assets.gen_quad_mesh()),
+		assets.encode_minimal_glb(assets.gen_cube_mesh()),
+	]
+
+	let serial_wav = provide { assets.AssetDecodeKern.Serial } {
+		assets.AssetDecodeKern.decode_wav_batch(wav_inputs.view_of())
+	}
+	let pool_wav = provide { std.tasks.PoolTasks } {
+		provide { assets.AssetDecodeKern.Pool } {
+			assets.AssetDecodeKern.decode_wav_batch(wav_inputs.view_of())
+		}
+	}
+	assert(serial_wav.len() == 3u64 && pool_wav.len() == 3u64)
+	assert(serial_wav[0].is_some() && pool_wav[0].is_some())
+	assert(serial_wav[1].is_some() && pool_wav[1].is_some())
+	assert(serial_wav[2].is_some() && pool_wav[2].is_some())
+
+	let serial_ids = provide { assets.AssetDecodeKern.Serial } {
+		assets.AssetDecodeKern.hash_bytes_batch(glb_inputs.view_of())
+	}
+	let pool_ids = provide { std.tasks.PoolTasks } {
+		provide { assets.AssetDecodeKern.Pool } {
+			assets.AssetDecodeKern.hash_bytes_batch(glb_inputs.view_of())
+		}
+	}
+	assert(serial_ids == pool_ids)
+
+	let pool_gltfs = provide { std.tasks.PoolTasks } {
+		provide { assets.AssetDecodeKern.Pool } {
+			assets.AssetDecodeKern.decode_gltf_batch(glb_inputs.view_of())
+		}
+	}
+	assert(pool_gltfs.len() == 2u64 && pool_gltfs[0].is_some() && pool_gltfs[1].is_some())
+}

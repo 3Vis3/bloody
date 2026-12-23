@@ -45,34 +45,72 @@ pub layer FileWatcher.Mock(box_id: u64): FileWatcher {
 	}
 }
 
-/// Polls changed file paths from `FileWatcher` and returns only paths present in `tracked_paths`.
-pub fn hot_reload.poll_tracked_changes(tracked_paths: [str]) -> Vec<str> needs { hot_reload.FileWatcher } {
-	let changed = hot_reload.FileWatcher.poll_changed()
-	let out: Vec<str> = []
-	for i in 0..changed.len() {
-		let p = changed[i].clone()
-		let matched = false
-		for j in 0..tracked_paths.len() {
-			if tracked_paths[j] == p {
-				matched = true
-			}
+// ---------------------------------------------------------------------------
+// 1b. Fan-Out ChangeBatch & Dependency Invalidation
+// ---------------------------------------------------------------------------
+
+/// Deduplicated batch of changed asset paths polled once per tick and fanned out
+/// across any number of typed `assets.DataAssetStore<T>` stores without dropping events.
+@derive(std.Eq, std.Show, std.Json)
+pub struct hot_reload.ChangeBatch {
+	pub paths: Vec<str> = []
+}
+
+pub fn hot_reload.ChangeBatch.new(raw_paths: Vec<str>) -> hot_reload.ChangeBatch {
+	let dedup: Vec<str> = []
+	let seen = Set.new<str>()
+	for i in 0..raw_paths.len() {
+		let p = raw_paths[i]
+		if seen.insert(p.clone()) {
+			dedup.push(p.clone())
 		}
-		if matched && !out.contains(p) {
-			out.push(p)
+	}
+	hot_reload.ChangeBatch { paths: dedup }
+}
+
+pub fn hot_reload.ChangeBatch.is_empty(b: hot_reload.ChangeBatch) -> bool {
+	b.paths.is_empty()
+}
+
+pub fn hot_reload.ChangeBatch.len(b: hot_reload.ChangeBatch) -> u64 {
+	b.paths.len()
+}
+
+pub fn hot_reload.ChangeBatch.contains(b: hot_reload.ChangeBatch, path: str) -> bool {
+	b.paths.contains(path)
+}
+
+pub fn hot_reload.ChangeBatch.matching(b: hot_reload.ChangeBatch, tracked_paths: [str]) -> Vec<str> {
+	let tracked = Set.new<str>()
+	for i in 0..tracked_paths.len() {
+		let _ = tracked.insert(tracked_paths[i].clone())
+	}
+	let out: Vec<str> = []
+	for i in 0..b.paths.len() {
+		let p = b.paths[i]
+		if tracked.contains(p) {
+			out.push(p.clone())
 		}
 	}
 	out
 }
 
-/// Polls changed asset names from `FileWatcher` and hot-replaces matching entries in `assets.DataAssetStore<T>`.
-pub fn hot_reload.reload_changed_assets<T>(
+/// Polls `FileWatcher.poll_changed()` once and returns a reusable, deduplicated `ChangeBatch`.
+pub fn hot_reload.poll_batch() -> hot_reload.ChangeBatch needs { hot_reload.FileWatcher } {
+	let raw = hot_reload.FileWatcher.poll_changed()
+	hot_reload.ChangeBatch.new(raw)
+}
+
+/// Hot-replaces matching entries in `store` from a previously polled `ChangeBatch`.
+/// Safe to invoke for multiple stores in the same tick without re-draining `FileWatcher`.
+pub fn hot_reload.reload_store_from_batch<T>(
+	batch: hot_reload.ChangeBatch,
 	mut store: assets.DataAssetStore<T>,
 	loader: (str) -> Option<(assets.AssetId, T)>,
-) -> u64 needs { hot_reload.FileWatcher } {
-	let changed = hot_reload.FileWatcher.poll_changed()
+) -> u64 {
 	let replaced: u64 = 0u64
-	for i in 0..changed.len() {
-		let name = changed[i].clone()
+	for i in 0..batch.paths.len() {
+		let name = batch.paths[i]
 		if store.id_of_name(name).is_some() {
 			if loader(name) is .Some(pair) {
 				let (new_id, new_val) = pair
@@ -83,6 +121,54 @@ pub fn hot_reload.reload_changed_assets<T>(
 		}
 	}
 	replaced
+}
+
+/// Walks reverse edges in `graph` to return all transitive downstream dependent asset names
+/// invalidated by the changed paths in `batch`.
+pub fn hot_reload.invalidate_dependents(
+	batch: hot_reload.ChangeBatch,
+	graph: assets.AssetGraph,
+) -> Vec<str> {
+	let out: Vec<str> = []
+	let seen = Set.new<str>()
+	for i in 0..batch.paths.len() {
+		let deps = graph.transitive_dependents_names(batch.paths[i])
+		for j in 0..deps.len() {
+			let d = deps[j]
+			if seen.insert(d.clone()) {
+				out.push(d.clone())
+			}
+		}
+	}
+	out
+}
+
+/// Returns a new `ChangeBatch` containing all directly changed paths plus their transitive dependents in `graph`.
+pub fn hot_reload.expand_batch_with_dependents(
+	batch: hot_reload.ChangeBatch,
+	graph: assets.AssetGraph,
+) -> hot_reload.ChangeBatch {
+	let combined = batch.paths.clone()
+	let downstream = hot_reload.invalidate_dependents(batch, graph)
+	for i in 0..downstream.len() {
+		combined.push(downstream[i].clone())
+	}
+	hot_reload.ChangeBatch.new(combined)
+}
+
+/// Polls changed file paths from `FileWatcher` and returns only paths present in `tracked_paths`.
+pub fn hot_reload.poll_tracked_changes(tracked_paths: [str]) -> Vec<str> needs { hot_reload.FileWatcher } {
+	let batch = hot_reload.poll_batch()
+	batch.matching(tracked_paths)
+}
+
+/// Polls changed asset names from `FileWatcher` and hot-replaces matching entries in `assets.DataAssetStore<T>`.
+pub fn hot_reload.reload_changed_assets<T>(
+	mut store: assets.DataAssetStore<T>,
+	loader: (str) -> Option<(assets.AssetId, T)>,
+) -> u64 needs { hot_reload.FileWatcher } {
+	let batch = hot_reload.poll_batch()
+	hot_reload.reload_store_from_batch(batch, mut store, loader)
 }
 
 // ---------------------------------------------------------------------------
@@ -115,8 +201,159 @@ pub fn hot_reload.ReloadSession.new(initial_abi_hash: u64) -> hot_reload.ReloadS
 	}
 }
 
-/// Computes a deterministic 64-bit schema ABI hash from a world's `ecs.Reflect` schema.
-pub fn hot_reload.schema_abi_hash<W: ecs.Reflect>(w: W) -> u64 {
+// ---- Recursive JSON Structural Layout Extractor for Sound Schema ABI Hashing ----
+
+priv enum JsonShape {
+	Unknown
+	Null
+	Bool
+	Number
+	Str
+	Array(Vec<JsonShape>)
+	Object(Vec<(str, JsonShape)>)
+}
+
+priv fn shape_of_cursor(cur: std.json.Cursor) -> JsonShape fails { std.json.Bad } {
+	match cur.kind()? {
+		std.json.Kind.Null => JsonShape.Null,
+		std.json.Kind.Bool => JsonShape.Bool,
+		std.json.Kind.Number => JsonShape.Number,
+		std.json.Kind.Str => JsonShape.Str,
+		std.json.Kind.Array => {
+			let ac = cur
+			let elem_shape = JsonShape.Unknown
+			let sampled: u64 = 0u64
+			while ac.next_elem()? is .Some(el) {
+				if sampled < 4u64 {
+					let es = shape_of_cursor(el)?
+					elem_shape = merge_shapes(move elem_shape, move es)
+					sampled += 1u64
+				}
+			}
+			let wrap: Vec<JsonShape> = [elem_shape]
+			JsonShape.Array(wrap)
+		}
+		std.json.Kind.Object => {
+			let oc = cur
+			let fields: Vec<(str, JsonShape)> = []
+			while oc.next_field()? is .Some(f) {
+				let k = f.key_str()?
+				let v = shape_of_cursor(f.value)?
+				fields.push((k, v))
+			}
+			JsonShape.Object(fields)
+		}
+	}
+}
+
+priv fn merge_shapes(move a: JsonShape, move b: JsonShape) -> JsonShape {
+	match a {
+		JsonShape.Unknown => return b,
+		JsonShape.Null => {
+			match b {
+				JsonShape.Unknown => return JsonShape.Null,
+				_ => return b,
+			}
+		}
+		JsonShape.Array(ae) => {
+			match b {
+				JsonShape.Array(be) => {
+					let sa = if ae.is_empty() { JsonShape.Unknown } else { ae[0].clone() }
+					let sb = if be.is_empty() { JsonShape.Unknown } else { be[0].clone() }
+					let merged: Vec<JsonShape> = [merge_shapes(move sa, move sb)]
+					return JsonShape.Array(merged)
+				}
+				_ => return JsonShape.Array(ae),
+			}
+		}
+		JsonShape.Object(af) => {
+			match b {
+				JsonShape.Object(bf) => {
+					let out = af.clone()
+					for i in 0..bf.len() {
+						let (bk, bv) = bf[i]
+						let found = for j in 0..out.len() {
+							let (ak, av) = out[j]
+							if ak == bk {
+								let a_owned = av.clone()
+								let b_owned = bv.clone()
+								out[j] = (ak.clone(), merge_shapes(move a_owned, move b_owned))
+								break true
+							}
+						} else {
+							false
+						}
+						if !found {
+							out.push((bk.clone(), bv.clone()))
+						}
+					}
+					return JsonShape.Object(out)
+				}
+				_ => return JsonShape.Object(af),
+			}
+		}
+		JsonShape.Bool => JsonShape.Bool,
+		JsonShape.Number => JsonShape.Number,
+		JsonShape.Str => JsonShape.Str,
+	}
+}
+
+priv fn write_shape_into(shape: JsonShape, mut out: std.bytes.Bytes) {
+	match shape {
+		JsonShape.Unknown => out.push_str("?"),
+		JsonShape.Null => out.push_str("N"),
+		JsonShape.Bool => out.push_str("B"),
+		JsonShape.Number => out.push_str("D"),
+		JsonShape.Str => out.push_str("S"),
+		JsonShape.Array(elems) => {
+			out.push_byte(91u8) // '['
+			if !elems.is_empty() {
+				write_shape_into(elems[0], mut out)
+			}
+			out.push_byte(93u8) // ']'
+		}
+		JsonShape.Object(fields) => {
+			out.push_byte(123u8) // '{'
+			for i in 0..fields.len() {
+				if i > 0u64 {
+					out.push_byte(44u8) // ','
+				}
+				let (k, v) = fields[i]
+				out.push_str(k)
+				out.push_byte(58u8) // ':'
+				write_shape_into(v, mut out)
+			}
+			out.push_byte(125u8) // '}'
+		}
+	}
+}
+
+priv fn shape_of_json_str(json: str) -> JsonShape {
+	let bytes = std.bytes.of_str(json)
+	let cur = std.json.Cursor.new(bytes.view_of())
+	try {
+		shape_of_cursor(cur)?
+	} catch {
+		std.json.Bad { .. } => JsonShape.Unknown,
+	}
+}
+
+priv fn blake3_u64(data: [u8]) -> u64 {
+	let d = std.hash.blake3(data)
+	d[0].to_u64()
+		| (d[1].to_u64() << 8u64)
+		| (d[2].to_u64() << 16u64)
+		| (d[3].to_u64() << 24u64)
+		| (d[4].to_u64() << 32u64)
+		| (d[5].to_u64() << 40u64)
+		| (d[6].to_u64() << 48u64)
+		| (d[7].to_u64() << 56u64)
+}
+
+/// Computes a deterministic 64-bit layout hash over a world's `ecs.Reflect` schema AND
+/// the recursive JSON field key/type structure of each table's component rows.
+/// Adding, removing, renaming, reordering, or changing the type of a struct field changes this hash.
+pub fn hot_reload.schema_layout_hash<W: ecs.Reflect>(w: W) -> u64 {
 	let schema = ecs.Reflect.world_schema(w)
 	let buf = std.bytes.Bytes.new()
 	buf.push_str(schema.name)
@@ -128,17 +365,54 @@ pub fn hot_reload.schema_abi_hash<W: ecs.Reflect>(w: W) -> u64 {
 		buf.push_str(t.storage)
 		buf.push_byte(58u8)
 		buf.push_str(t.policy)
+		buf.push_byte(58u8)
+
+		let table_shape = JsonShape.Unknown
+		let sample_limit = if t.row_count < 8u64 { t.row_count } else { 8u64 }
+		for r in 0..sample_limit {
+			if ecs.Reflect.entity_at(w, i, r) is .Some(e) {
+				if ecs.Reflect.get_json(w, i, e) is .Some(row_json) {
+					let rs = shape_of_json_str(row_json)
+					table_shape = merge_shapes(move table_shape, move rs)
+				}
+			}
+		}
+		write_shape_into(table_shape, mut buf)
 		buf.push_byte(10u8)
 	}
-	let d = std.hash.blake3(buf.view_of())
-	d[0].to_u64()
-		| (d[1].to_u64() << 8u64)
-		| (d[2].to_u64() << 16u64)
-		| (d[3].to_u64() << 24u64)
-		| (d[4].to_u64() << 32u64)
-		| (d[5].to_u64() << 40u64)
-		| (d[6].to_u64() << 48u64)
-		| (d[7].to_u64() << 56u64)
+	blake3_u64(buf.view_of())
+}
+
+/// Computes a deterministic 64-bit schema ABI hash from a world's `ecs.Reflect` schema and row field layout.
+pub fn hot_reload.schema_abi_hash<W: ecs.Reflect>(w: W) -> u64 {
+	hot_reload.schema_layout_hash(w)
+}
+
+/// Computes a deterministic 64-bit structural layout hash directly from a serialized `ecs.WorldSnapshot` JSON string.
+pub fn hot_reload.snapshot_layout_hash(world_name: str, snapshot_json: str) -> u64 {
+	let buf = std.bytes.Bytes.new()
+	buf.push_str(world_name)
+	buf.push_byte(0u8)
+	if ecs.world_snapshot_decode(snapshot_json) is .Some(snap) {
+		for i in 0..snap.tables.len() {
+			let nt = snap.tables[i]
+			buf.push_str(nt.name)
+			buf.push_byte(58u8)
+			let table_shape = JsonShape.Unknown
+			if ecs.table_snap_decode(nt.data) is .Some(ts) {
+				let limit = if ts.rows.len() < 8u64 { ts.rows.len() } else { 8u64 }
+				for r in 0..limit {
+					let rs = shape_of_json_str(ts.rows[r].data)
+					table_shape = merge_shapes(move table_shape, move rs)
+				}
+			} else {
+				table_shape = shape_of_json_str(nt.data)
+			}
+			write_shape_into(table_shape, mut buf)
+			buf.push_byte(10u8)
+		}
+	}
+	blake3_u64(buf.view_of())
 }
 
 /// Applies a hot reload step to world `w`.

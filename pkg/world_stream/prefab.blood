@@ -108,13 +108,328 @@ pub struct world_stream.PrefabOverride {
 	pub json_val: str
 }
 
-/// Nested prefab blueprint with optional sparse variant overrides.
+/// Field-level JSON merge override merging keys from `patch_json` into an existing component row JSON object.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct world_stream.PrefabFieldOverride {
+	pub local_id: u32
+	pub table_name: str
+	pub patch_json: str
+}
+
+/// Reference to a nested child prefab expanded recursively via `PrefabRegistry`.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct world_stream.PrefabChildRef {
+	pub prefab_name: str
+	pub parent_local: i32 = -1i32
+	pub group_bits: u64 = 1u64
+	pub overrides: Vec<world_stream.PrefabOverride> = []
+	pub field_overrides: Vec<world_stream.PrefabFieldOverride> = []
+}
+
+/// Nested prefab blueprint with optional sparse row overrides, field-level merge overrides, and child prefab refs.
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct world_stream.PrefabDef {
 	pub name: str
 	pub nodes: Vec<world_stream.PrefabNode> = []
 	pub overrides: Vec<world_stream.PrefabOverride> = []
+	pub field_overrides: Vec<world_stream.PrefabFieldOverride> = []
+	pub children: Vec<world_stream.PrefabChildRef> = []
 }
+
+/// Handle returned by prefab instantiation tracking all spawned world entities for clean despawn.
+@derive(std.Eq, std.Show, std.Json)
+pub struct world_stream.PrefabInstance {
+	pub prefab_name: str
+	pub root: Option<ecs.Entity> = .None
+	pub entities: Vec<ecs.Entity> = []
+}
+
+/// Despawns every entity owned by this `PrefabInstance` and clears the handle.
+pub fn world_stream.PrefabInstance.despawn<W: ecs.Reflect>(
+	mut inst: world_stream.PrefabInstance,
+	mut w: W,
+	tick: u64,
+) -> u64 {
+	let count: u64 = 0u64
+	for i in 0..inst.entities.len() {
+		if ecs.Reflect.despawn_entity(mut w, inst.entities[i], tick) {
+			count += 1u64
+		}
+	}
+	inst.entities.clear()
+	inst.root = .None
+	count
+}
+
+// ---------------------------------------------------------------------------
+// EntityMapper: Local-to-World Entity Remapping inside Arbitrary JSON Payloads
+// ---------------------------------------------------------------------------
+
+/// Maps prefab `local_id`s (and optional template `ecs.Entity` handles) to freshly spawned
+/// world `ecs.Entity` values, rewriting `{"index":...,"gen":...}` JSON objects anywhere
+/// inside component payloads and arbitrary relation tables.
+pub struct world_stream.EntityMapper {
+	pub local_to_world: Map<u32, ecs.Entity>
+	pub entity_to_world: Map<ecs.Entity, ecs.Entity>
+}
+
+pub fn world_stream.EntityMapper.new() -> world_stream.EntityMapper {
+	world_stream.EntityMapper {
+		local_to_world: Map.new<u32, ecs.Entity>(),
+		entity_to_world: Map.new<ecs.Entity, ecs.Entity>(),
+	}
+}
+
+pub fn world_stream.EntityMapper.insert(
+	mut m: world_stream.EntityMapper,
+	local_id: u32,
+	entity: ecs.Entity,
+) {
+	m.local_to_world.insert(local_id, entity)
+}
+
+pub fn world_stream.EntityMapper.insert_entity(
+	mut m: world_stream.EntityMapper,
+	src: ecs.Entity,
+	dst: ecs.Entity,
+) {
+	m.entity_to_world.insert(src, dst)
+}
+
+pub fn world_stream.EntityMapper.get(
+	m: world_stream.EntityMapper,
+	local_id: u32,
+) -> Option<ecs.Entity> {
+	m.local_to_world.lookup(local_id)
+}
+
+pub fn world_stream.EntityMapper.remap_entity(
+	m: world_stream.EntityMapper,
+	e: ecs.Entity,
+) -> Option<ecs.Entity> {
+	if m.entity_to_world.lookup(e) is .Some(mapped) {
+		return .Some(mapped)
+	}
+	m.local_to_world.lookup(e.index)
+}
+
+priv fn try_read_entity_object(obj_cur: std.json.Cursor) -> Option<ecs.Entity> fails { std.json.Bad } {
+	let c = obj_cur
+	let count: u64 = 0u64
+	let has_index = false
+	let has_gen = false
+	let idx_val: u32 = 0u32
+	let gen_val: u32 = 0u32
+	while c.next_field()? is .Some(f) {
+		count += 1u64
+		if count > 2u64 {
+			return .None
+		}
+		if f.key_eq("index") {
+			if f.value.kind()? != std.json.Kind.Number {
+				return .None
+			}
+			idx_val = f.value.as_u64()?.to_u32()
+			has_index = true
+		} else if f.key_eq("gen") {
+			if f.value.kind()? != std.json.Kind.Number {
+				return .None
+			}
+			gen_val = f.value.as_u64()?.to_u32()
+			has_gen = true
+		} else {
+			return .None
+		}
+	}
+	if count == 2u64 && has_index && has_gen {
+		.Some(ecs.Entity { index: idx_val, gen: gen_val })
+	} else {
+		.None
+	}
+}
+
+priv fn remap_cursor_into(
+	m: world_stream.EntityMapper,
+	cur: std.json.Cursor,
+	mut out: std.bytes.Bytes,
+) fails { std.json.Bad } {
+	match cur.kind()? {
+		std.json.Kind.Null => { out.push_bytes(cur.raw()?) }
+		std.json.Kind.Bool => { out.push_bytes(cur.raw()?) }
+		std.json.Kind.Number => { out.push_bytes(cur.raw()?) }
+		std.json.Kind.Str => { out.push_bytes(cur.raw()?) }
+		std.json.Kind.Array => {
+			out.push_byte(91u8) // '['
+			let ac = cur
+			let first = true
+			while ac.next_elem()? is .Some(elem) {
+				if !first {
+					out.push_byte(44u8) // ','
+				}
+				first = false
+				remap_cursor_into(m, elem, mut out)?
+			}
+			out.push_byte(93u8) // ']'
+		}
+		std.json.Kind.Object => {
+			if try_read_entity_object(cur)? is .Some(raw_ent) {
+				if m.remap_entity(raw_ent) is .Some(mapped) {
+					out.push_str("{\"index\":${mapped.index},\"gen\":${mapped.gen}}")
+					return ()
+				}
+				out.push_bytes(cur.raw()?)
+				return ()
+			}
+			out.push_byte(123u8) // '{'
+			let oc = cur
+			let first = true
+			while oc.next_field()? is .Some(f) {
+				if !first {
+					out.push_byte(44u8) // ','
+				}
+				first = false
+				out.push_byte(34u8) // '"'
+				out.push_bytes(f.key_raw)
+				out.push_byte(34u8) // '"'
+				out.push_byte(58u8) // ':'
+				remap_cursor_into(m, f.value, mut out)?
+			}
+			out.push_byte(125u8) // '}'
+		}
+	}
+}
+
+/// Recursively remaps all `ecs.Entity` JSON objects (`{"index":...,"gen":...}`) found inside `json`.
+pub fn world_stream.EntityMapper.remap_json(
+	m: world_stream.EntityMapper,
+	json: str,
+) -> str {
+	let bytes = std.bytes.of_str(json)
+	let cur = std.json.Cursor.new(bytes.view_of())
+	let out = std.bytes.Bytes.with_capacity(bytes.len() + 16u64)
+	let ok = try {
+		remap_cursor_into(m, cur, mut out)?
+		true
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+	if !ok {
+		return json.clone()
+	}
+	try {
+		out.to_str()?
+	} catch {
+		std.Malformed { .. } => json.clone(),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Field-Level JSON Object Merge Helper
+// ---------------------------------------------------------------------------
+
+priv struct JsonFieldRaw {
+	pub key: str
+	pub key_raw: Vec<u8>
+	pub val_raw: Vec<u8>
+}
+
+priv fn copy_slice_to_vec(s: [u8]) -> Vec<u8> {
+	let out = Vec.with_capacity<u8>(s.len())
+	for i in 0..s.len() {
+		out.push(s[i])
+	}
+	out
+}
+
+priv fn merge_json_cursors(
+	base_cur: std.json.Cursor,
+	patch_cur: std.json.Cursor,
+) -> Vec<u8> fails { std.json.Bad } {
+	if base_cur.kind()? != std.json.Kind.Object || patch_cur.kind()? != std.json.Kind.Object {
+		return copy_slice_to_vec(patch_cur.raw()?)
+	}
+	if try_read_entity_object(patch_cur)?.is_some() {
+		return copy_slice_to_vec(patch_cur.raw()?)
+	}
+
+	let fields: Vec<JsonFieldRaw> = []
+	let bc = base_cur
+	while bc.next_field()? is .Some(f) {
+		fields.push(JsonFieldRaw {
+			key: f.key_str()?,
+			key_raw: copy_slice_to_vec(f.key_raw),
+			val_raw: copy_slice_to_vec(f.value.raw()?),
+		})
+	}
+
+	let pc = patch_cur
+	while pc.next_field()? is .Some(pf) {
+		let pkey = pf.key_str()?
+		let pval_raw = pf.value.raw()?
+		let found_idx: Option<u64> = .None
+		for i in 0..fields.len() {
+			if fields[i].key == pkey {
+				found_idx = .Some(i)
+				break
+			}
+		}
+		if found_idx is .Some(idx) {
+			let base_sub = std.json.Cursor.new(fields[idx].val_raw.view_of())
+			let patch_sub = pf.value
+			if base_sub.kind()? == std.json.Kind.Object && patch_sub.kind()? == std.json.Kind.Object {
+				fields[idx].val_raw = merge_json_cursors(base_sub, patch_sub)?
+			} else {
+				fields[idx].val_raw = copy_slice_to_vec(pval_raw)
+			}
+		} else {
+			fields.push(JsonFieldRaw {
+				key: pkey,
+				key_raw: copy_slice_to_vec(pf.key_raw),
+				val_raw: copy_slice_to_vec(pval_raw),
+			})
+		}
+	}
+
+	let out = std.bytes.Bytes.new()
+	out.push_byte(123u8) // '{'
+	for i in 0..fields.len() {
+		if i > 0u64 {
+			out.push_byte(44u8) // ','
+		}
+		out.push_byte(34u8) // '"'
+		out.push_bytes(fields[i].key_raw.view_of())
+		out.push_byte(34u8) // '"'
+		out.push_byte(58u8) // ':'
+		out.push_bytes(fields[i].val_raw.view_of())
+	}
+	out.push_byte(125u8) // '}'
+	std.bytes.Bytes.into_vec(move out)
+}
+
+/// Merges JSON object keys from `patch_json` into `base_json` (recursively for nested objects).
+pub fn world_stream.merge_json_objects(base_json: str, patch_json: str) -> str {
+	let b_bytes = std.bytes.of_str(base_json)
+	let p_bytes = std.bytes.of_str(patch_json)
+	let b_cur = std.json.Cursor.new(b_bytes.view_of())
+	let p_cur = std.json.Cursor.new(p_bytes.view_of())
+	let merged: Option<Vec<u8>> = try {
+		Option.Some(merge_json_cursors(b_cur, p_cur)?)
+	} catch {
+		std.json.Bad { .. } => Option.None,
+	}
+	let .Some(vec) = merged else {
+		return patch_json.clone()
+	}
+	try {
+		vec.into_str()?
+	} catch {
+		std.Malformed { .. } => patch_json.clone(),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Prefab Utilities & Instantiation
+// ---------------------------------------------------------------------------
 
 /// Computes a deterministic content-addressed `assets.AssetId` for a `PrefabDef`.
 pub fn world_stream.prefab_asset_id(prefab: world_stream.PrefabDef) -> assets.AssetId {
@@ -123,7 +438,7 @@ pub fn world_stream.prefab_asset_id(prefab: world_stream.PrefabDef) -> assets.As
 	assets.AssetId.from_bytes(bytes.view_of())
 }
 
-/// Produces a derived prefab variant by appending sparse overrides to `base`.
+/// Produces a derived prefab variant by appending sparse whole-row overrides to `base`.
 pub fn world_stream.PrefabDef.with_overrides(
 	base: world_stream.PrefabDef,
 	name: str,
@@ -137,58 +452,128 @@ pub fn world_stream.PrefabDef.with_overrides(
 		name: name.clone(),
 		nodes: base.nodes.clone(),
 		overrides: merged,
+		field_overrides: base.field_overrides.clone(),
+		children: base.children.clone(),
 	}
 }
 
-/// Instantiates a nested `PrefabDef` into any `@derive(ecs.World)` implementing `ecs.Reflect`,
-/// allocating fresh `ecs.Entity` IDs, applying base rows + sparse variant overrides,
-/// and remapping all local `ChildOf` links into world `ecs.Entity` pairs.
-pub fn world_stream.instantiate_prefab<W: ecs.Reflect>(
+/// Produces a derived prefab variant by appending field-level JSON merge overrides to `base`.
+pub fn world_stream.PrefabDef.with_field_overrides(
+	base: world_stream.PrefabDef,
+	name: str,
+	extra_field_overrides: Vec<world_stream.PrefabFieldOverride>,
+) -> world_stream.PrefabDef {
+	let merged = base.field_overrides.clone()
+	for i in 0..extra_field_overrides.len() {
+		merged.push(extra_field_overrides[i].clone())
+	}
+	world_stream.PrefabDef {
+		name: name.clone(),
+		nodes: base.nodes.clone(),
+		overrides: base.overrides.clone(),
+		field_overrides: merged,
+		children: base.children.clone(),
+	}
+}
+
+priv fn instantiate_prefab_core<W: ecs.Reflect>(
 	mut w: W,
 	prefab: world_stream.PrefabDef,
 	parent: Option<ecs.Entity>,
 	child_table_name: str,
+	include_group_mask: u64,
 	tick: u64,
-) -> Vec<ecs.Entity> {
-	let n = prefab.nodes.len()
-	let spawned: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(n)
-	let id_map = Map.new<u32, ecs.Entity>()
-
-	// Pass 1: Allocate fresh world entity IDs and record local_id -> Entity remapping
-	for i in 0..n {
-		let e = ecs.Reflect.spawn_entity(mut w)
-		spawned.push(e)
-		id_map.insert(prefab.nodes[i].local_id, e)
+) -> (world_stream.PrefabInstance, world_stream.EntityMapper) {
+	let selected_indices: Vec<u64> = []
+	for i in 0..prefab.nodes.len() {
+		if (prefab.nodes[i].group_bits & include_group_mask) != 0u64 {
+			selected_indices.push(i)
+		}
 	}
 
-	// Pass 2: Populate base component rows, then apply sparse variant overrides in order
-	for i in 0..n {
-		let node = prefab.nodes[i]
-		let e = spawned[i]
+	let n = selected_indices.len()
+	let spawned: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(n)
+	let mapper = world_stream.EntityMapper.new()
+
+	// Pass 1: Allocate fresh world entity IDs and build EntityMapper
+	for si in 0..n {
+		let node_idx = selected_indices[si]
+		let e = ecs.Reflect.spawn_entity(mut w)
+		spawned.push(e)
+		mapper.insert(prefab.nodes[node_idx].local_id, e)
+	}
+
+	// Pass 2: Build effective component rows (base + whole-row overrides + field-level JSON merges),
+	// remap all embedded ecs.Entity JSON references, and apply via ecs.Reflect.set_json
+	for si in 0..n {
+		let node = prefab.nodes[selected_indices[si]]
+		let e = spawned[si]
+
+		let row_tables: Vec<str> = []
+		let row_jsons: Vec<str> = []
+
 		for r in 0..node.rows.len() {
 			let (tname, jval) = node.rows[r]
-			if ecs.find_table_by_name(w, tname) is .Some(tidx) {
-				let _ = ecs.Reflect.set_json(mut w, tidx, e, jval, tick)
-			}
+			row_tables.push(tname.clone())
+			row_jsons.push(jval.clone())
 		}
+
+		// Apply whole-row overrides
 		for o in 0..prefab.overrides.len() {
 			let ov = prefab.overrides[o]
 			if ov.local_id == node.local_id {
-				if ecs.find_table_by_name(w, ov.table_name) is .Some(tidx) {
-					let _ = ecs.Reflect.set_json(mut w, tidx, e, ov.json_val, tick)
+				let replaced = false
+				for ri in 0..row_tables.len() {
+					if row_tables[ri] == ov.table_name {
+						row_jsons[ri] = ov.json_val.clone()
+						replaced = true
+					}
 				}
+				if !replaced {
+					row_tables.push(ov.table_name.clone())
+					row_jsons.push(ov.json_val.clone())
+				}
+			}
+		}
+
+		// Apply field-level JSON merge overrides
+		for fo in 0..prefab.field_overrides.len() {
+			let fov = prefab.field_overrides[fo]
+			if fov.local_id == node.local_id {
+				let merged_existing = false
+				for ri in 0..row_tables.len() {
+					if row_tables[ri] == fov.table_name {
+						row_jsons[ri] = world_stream.merge_json_objects(row_jsons[ri], fov.patch_json)
+						merged_existing = true
+					}
+				}
+				if !merged_existing {
+					row_tables.push(fov.table_name.clone())
+					row_jsons.push(fov.patch_json.clone())
+				}
+			}
+		}
+
+		// Remap entity references in every component & relation row and commit to world
+		for ri in 0..row_tables.len() {
+			if ecs.find_table_by_name(w, row_tables[ri]) is .Some(tidx) {
+				let remapped = mapper.remap_json(row_jsons[ri])
+				let _ = ecs.Reflect.set_json(mut w, tidx, e, remapped, tick)
 			}
 		}
 	}
 
 	// Pass 3: Remap local parent_local links (and optional external root parent) into ChildOf table
 	if ecs.find_table_by_name(w, child_table_name) is .Some(child_tidx) {
-		for i in 0..n {
-			let node = prefab.nodes[i]
-			let e = spawned[i]
+		for si in 0..n {
+			let node = prefab.nodes[selected_indices[si]]
+			let e = spawned[si]
 			if node.parent_local >= 0i32 {
-				if id_map.lookup(node.parent_local.to_u32()) is .Some(p_ent) {
+				if mapper.get(node.parent_local.to_u32()) is .Some(p_ent) {
 					let p_json = std.json.encode(p_ent)
+					let _ = ecs.Reflect.set_json(mut w, child_tidx, e, p_json, tick)
+				} else if parent is .Some(ext_parent) {
+					let p_json = std.json.encode(ext_parent)
 					let _ = ecs.Reflect.set_json(mut w, child_tidx, e, p_json, tick)
 				}
 			} else if parent is .Some(ext_parent) {
@@ -198,5 +583,257 @@ pub fn world_stream.instantiate_prefab<W: ecs.Reflect>(
 		}
 	}
 
-	spawned
+	let root_ent: Option<ecs.Entity> = if spawned.is_empty() { Option.None } else { Option.Some(spawned[0]) }
+	let inst = world_stream.PrefabInstance {
+		prefab_name: prefab.name.clone(),
+		root: root_ent,
+		entities: spawned,
+	}
+	(inst, mapper)
+}
+
+/// Instantiates nodes of `prefab` whose `group_bits` intersect `include_group_mask`,
+/// remapping all entity JSON references and returning a `PrefabInstance` handle.
+pub fn world_stream.instantiate_prefab_groups<W: ecs.Reflect>(
+	mut w: W,
+	prefab: world_stream.PrefabDef,
+	parent: Option<ecs.Entity>,
+	child_table_name: str,
+	include_group_mask: u64,
+	tick: u64,
+) -> world_stream.PrefabInstance {
+	let (inst, _mapper) = instantiate_prefab_core(
+		mut w,
+		prefab,
+		parent,
+		child_table_name,
+		include_group_mask,
+		tick,
+	)
+	inst
+}
+
+/// Instantiates a `PrefabDef` into any `@derive(ecs.World)` implementing `ecs.Reflect`,
+/// allocating fresh `ecs.Entity` IDs, applying base rows + sparse row/field overrides,
+/// and remapping all entity JSON payloads and `ChildOf` links into world `ecs.Entity` pairs.
+pub fn world_stream.instantiate_prefab<W: ecs.Reflect>(
+	mut w: W,
+	prefab: world_stream.PrefabDef,
+	parent: Option<ecs.Entity>,
+	child_table_name: str,
+	tick: u64,
+) -> Vec<ecs.Entity> {
+	let inst = world_stream.instantiate_prefab_groups(
+		mut w,
+		prefab,
+		parent,
+		child_table_name,
+		18446744073709551615u64,
+		tick,
+	)
+	inst.entities
+}
+
+// ---------------------------------------------------------------------------
+// PrefabRegistry: Nested Prefab Expansion with Cycle Detection
+// ---------------------------------------------------------------------------
+
+/// Named catalog of `PrefabDef` blueprints supporting recursive nested `PrefabChildRef` expansion
+/// with deterministic cycle detection and leak-free failure rollback.
+pub struct world_stream.PrefabRegistry {
+	pub prefabs: Map<str, world_stream.PrefabDef>
+}
+
+pub fn world_stream.PrefabRegistry.new() -> world_stream.PrefabRegistry {
+	world_stream.PrefabRegistry {
+		prefabs: Map.new<str, world_stream.PrefabDef>(),
+	}
+}
+
+pub fn world_stream.PrefabRegistry.register(
+	mut reg: world_stream.PrefabRegistry,
+	move prefab: world_stream.PrefabDef,
+) {
+	let key = prefab.name.clone()
+	reg.prefabs.insert(key, move prefab)
+}
+
+pub fn world_stream.PrefabRegistry.get(
+	reg: world_stream.PrefabRegistry,
+	name: str,
+) -> Option<world_stream.PrefabDef> {
+	reg.prefabs.lookup(name)
+}
+
+pub fn world_stream.PrefabRegistry.contains(
+	reg: world_stream.PrefabRegistry,
+	name: str,
+) -> bool {
+	reg.prefabs.contains(name)
+}
+
+priv fn registry_check_cycle(
+	reg: world_stream.PrefabRegistry,
+	name: str,
+	mut visiting: Set<str>,
+	mut done: Set<str>,
+) -> bool {
+	if visiting.contains(name) {
+		return true
+	}
+	if done.contains(name) {
+		return false
+	}
+	let .Some(def) = reg.prefabs.lookup(name) else {
+		return false
+	}
+	let _ = visiting.insert(name.clone())
+	for i in 0..def.children.len() {
+		if registry_check_cycle(reg, def.children[i].prefab_name, mut visiting, mut done) {
+			return true
+		}
+	}
+	let _ = visiting.remove(name)
+	let _ = done.insert(name.clone())
+	false
+}
+
+/// Returns `true` if expanding `root_name` encounters a nested prefab cycle.
+pub fn world_stream.PrefabRegistry.has_cycle(
+	reg: world_stream.PrefabRegistry,
+	root_name: str,
+) -> bool {
+	let visiting = Set.new<str>()
+	let done = Set.new<str>()
+	registry_check_cycle(reg, root_name, mut visiting, mut done)
+}
+
+priv fn registry_expand_recursive<W: ecs.Reflect>(
+	reg: world_stream.PrefabRegistry,
+	mut w: W,
+	prefab_name: str,
+	extra_overrides: Vec<world_stream.PrefabOverride>,
+	extra_field_overrides: Vec<world_stream.PrefabFieldOverride>,
+	parent: Option<ecs.Entity>,
+	child_table_name: str,
+	include_group_mask: u64,
+	tick: u64,
+	mut visiting: Set<str>,
+	mut all_entities: Vec<ecs.Entity>,
+) -> Option<Option<ecs.Entity>> {
+	if visiting.contains(prefab_name) {
+		return .None
+	}
+	let .Some(base_def) = reg.prefabs.lookup(prefab_name) else {
+		return .None
+	}
+	let _ = visiting.insert(prefab_name.clone())
+
+	let eff_def = if extra_overrides.is_empty() && extra_field_overrides.is_empty() {
+		base_def
+	} else {
+		let merged_ov = base_def.overrides.clone()
+		for i in 0..extra_overrides.len() {
+			merged_ov.push(extra_overrides[i].clone())
+		}
+		let merged_fov = base_def.field_overrides.clone()
+		for i in 0..extra_field_overrides.len() {
+			merged_fov.push(extra_field_overrides[i].clone())
+		}
+		world_stream.PrefabDef {
+			name: base_def.name.clone(),
+			nodes: base_def.nodes.clone(),
+			overrides: merged_ov,
+			field_overrides: merged_fov,
+			children: base_def.children.clone(),
+		}
+	}
+
+	let (inst, mapper) = instantiate_prefab_core(
+		mut w,
+		eff_def.clone(),
+		parent,
+		child_table_name,
+		include_group_mask,
+		tick,
+	)
+	for i in 0..inst.entities.len() {
+		all_entities.push(inst.entities[i])
+	}
+
+	for ci in 0..eff_def.children.len() {
+		let cref = eff_def.children[ci]
+		if (cref.group_bits & include_group_mask) == 0u64 {
+			continue
+		}
+		let child_parent = if cref.parent_local >= 0i32 {
+			if mapper.get(cref.parent_local.to_u32()) is .Some(pe) {
+				Option.Some(pe)
+			} else {
+				parent
+			}
+		} else {
+			parent
+		}
+		let .Some(_child_root) = registry_expand_recursive(
+			reg,
+			mut w,
+			cref.prefab_name,
+			cref.overrides,
+			cref.field_overrides,
+			child_parent,
+			child_table_name,
+			include_group_mask,
+			tick,
+			mut visiting,
+			mut all_entities,
+		) else {
+			let _ = visiting.remove(prefab_name)
+			return .None
+		}
+	}
+
+	let _ = visiting.remove(prefab_name)
+	.Some(inst.root)
+}
+
+/// Recursively instantiates `prefab_name` and all nested `PrefabChildRef` descendants matching `include_group_mask`.
+/// Returns `.None` and rolls back any spawned entities cleanly if a cycle or missing nested prefab is detected.
+pub fn world_stream.PrefabRegistry.instantiate<W: ecs.Reflect>(
+	reg: world_stream.PrefabRegistry,
+	mut w: W,
+	prefab_name: str,
+	parent: Option<ecs.Entity>,
+	child_table_name: str,
+	include_group_mask: u64,
+	tick: u64,
+) -> Option<world_stream.PrefabInstance> {
+	let visiting = Set.new<str>()
+	let all_entities: Vec<ecs.Entity> = []
+	let res = registry_expand_recursive(
+		reg,
+		mut w,
+		prefab_name,
+		Vec.new<world_stream.PrefabOverride>(),
+		Vec.new<world_stream.PrefabFieldOverride>(),
+		parent,
+		child_table_name,
+		include_group_mask,
+		tick,
+		mut visiting,
+		mut all_entities,
+	)
+	match res {
+		.Some(root_ent) => .Some(world_stream.PrefabInstance {
+			prefab_name: prefab_name.clone(),
+			root: root_ent,
+			entities: all_entities,
+		}),
+		.None => {
+			for i in 0..all_entities.len() {
+				let _ = ecs.Reflect.despawn_entity(mut w, all_entities[i], tick)
+			}
+			.None
+		}
+	}
 }

@@ -104,15 +104,25 @@ pub struct world_stream.StreamStats {
 }
 
 /// Spatial world partition manager with 64-bit world coordinates, DataLayer bitmask filtering,
-/// HLOD fallback cells, and dynamic entity streaming via `ecs.Reflect`.
+/// configurable hysteresis, per-tick spawn/despawn budgets, multi-level HLOD, GUID entity index,
+/// and dynamic entity streaming via `ecs.Reflect`.
 pub struct world_stream.WorldPartition {
 	pub cell_size: f64
 	pub load_radius: i32
 	pub hlod_radius: i32
 	pub active_layers: u64
+	pub unload_margin: i32 = 0i32
+	pub max_spawns_per_tick: u64 = 0u64
+	pub max_despawns_per_tick: u64 = 0u64
+	pub hlod_levels: Vec<i32> = []
 	pub loaded_cells: Set<world_stream.CellCoord>
 	pub hlod_cells: Set<world_stream.CellCoord>
+	pub cell_hlod_level: Map<world_stream.CellCoord, u8>
+	pub pending_spawns: Vec<world_stream.CellCoord>
+	pub pending_despawns: Vec<world_stream.CellCoord>
 	pub cell_entities: Map<world_stream.CellCoord, Vec<ecs.Entity>>
+	pub cell_guids: Map<world_stream.CellCoord, Vec<str>>
+	pub guid_to_entity: Map<str, ecs.Entity>
 	pub records: Map<world_stream.CellCoord, Vec<world_stream.EntityRecord>>
 }
 
@@ -130,11 +140,61 @@ pub fn world_stream.WorldPartition.new(
 		load_radius: lr,
 		hlod_radius: hr,
 		active_layers: active_layers,
+		unload_margin: 0i32,
+		max_spawns_per_tick: 0u64,
+		max_despawns_per_tick: 0u64,
+		hlod_levels: [],
 		loaded_cells: Set.new<world_stream.CellCoord>(),
 		hlod_cells: Set.new<world_stream.CellCoord>(),
+		cell_hlod_level: Map.new<world_stream.CellCoord, u8>(),
+		pending_spawns: [],
+		pending_despawns: [],
 		cell_entities: Map.new<world_stream.CellCoord, Vec<ecs.Entity>>(),
+		cell_guids: Map.new<world_stream.CellCoord, Vec<str>>(),
+		guid_to_entity: Map.new<str, ecs.Entity>(),
 		records: Map.new<world_stream.CellCoord, Vec<world_stream.EntityRecord>>(),
 	}
+}
+
+pub fn world_stream.WorldPartition.set_unload_margin(
+	mut part: world_stream.WorldPartition,
+	margin: i32,
+) {
+	part.unload_margin = if margin < 0i32 { 0i32 } else { margin }
+}
+
+pub fn world_stream.WorldPartition.set_budgets(
+	mut part: world_stream.WorldPartition,
+	max_spawns: u64,
+	max_despawns: u64,
+) {
+	part.max_spawns_per_tick = max_spawns
+	part.max_despawns_per_tick = max_despawns
+}
+
+pub fn world_stream.WorldPartition.set_hlod_levels(
+	mut part: world_stream.WorldPartition,
+	levels: Vec<i32>,
+) {
+	part.hlod_levels = levels.clone()
+}
+
+pub fn world_stream.WorldPartition.entity_by_guid(
+	part: world_stream.WorldPartition,
+	guid: str,
+) -> Option<ecs.Entity> {
+	part.guid_to_entity.lookup(guid)
+}
+
+pub fn world_stream.WorldPartition.cell_hlod_level_of(
+	part: world_stream.WorldPartition,
+	cell: world_stream.CellCoord,
+) -> u8 {
+	let base = world_stream.base_cell(cell)
+	if !part.hlod_cells.contains(base) {
+		return 0u8
+	}
+	part.cell_hlod_level.lookup(base) ?? 1u8
 }
 
 priv fn floor_f64_i32(v: f64) -> i32 {
@@ -186,6 +246,16 @@ pub fn world_stream.hlod_cell(c: world_stream.CellCoord) -> world_stream.CellCoo
 		cz: c.cz,
 		layer_id: c.layer_id,
 		hlod_level: 1u8,
+	}
+}
+
+pub fn world_stream.hlod_cell_level(c: world_stream.CellCoord, level: u8) -> world_stream.CellCoord {
+	world_stream.CellCoord {
+		cx: c.cx,
+		cy: c.cy,
+		cz: c.cz,
+		layer_id: c.layer_id,
+		hlod_level: if level == 0u8 { 1u8 } else { level },
 	}
 }
 
@@ -254,12 +324,93 @@ pub fn world_stream.desired_cell_state(
 	}
 }
 
-priv fn spawn_records<W: ecs.Reflect>(
+priv fn desired_cell_target(
+	part: world_stream.WorldPartition,
+	base: world_stream.CellCoord,
+	sources: [spatial.WorldPos],
+) -> (world_stream.CellState, u8) {
+	if base.layer_id >= 64u16 {
+		return (world_stream.CellState.Unloaded, 0u8)
+	}
+	if ((part.active_layers >> base.layer_id.to_u64()) & 1u64) == 0u64 {
+		return (world_stream.CellState.Unloaded, 0u8)
+	}
+	if sources.len() == 0u64 {
+		return (world_stream.CellState.Unloaded, 0u8)
+	}
+
+	let best_dist = 2147483647i32
+	for i in 0..sources.len() {
+		let sc = world_stream.world_pos_to_cell(sources[i], part.cell_size, base.layer_id, 0u8)
+		let d = max3_i32(abs_i32(base.cx - sc.cx), abs_i32(base.cy - sc.cy), abs_i32(base.cz - sc.cz))
+		if d < best_dist {
+			best_dist = d
+		}
+	}
+
+	let raw_state = world_stream.CellState.Unloaded
+	let raw_level: u8 = 0u8
+	if best_dist <= part.load_radius {
+		raw_state = world_stream.CellState.Loaded
+		raw_level = 0u8
+	} else if !part.hlod_levels.is_empty() {
+		for k in 0..part.hlod_levels.len() {
+			if best_dist <= part.hlod_levels[k] {
+				raw_state = world_stream.CellState.Hlod
+				raw_level = (k + 1u64).to_u8()
+				break
+			}
+		}
+	} else if best_dist <= part.hlod_radius {
+		raw_state = world_stream.CellState.Hlod
+		raw_level = 1u8
+	}
+
+	let margin = if part.unload_margin > 0i32 { part.unload_margin } else { 0i32 }
+	if margin == 0i32 {
+		return (raw_state, raw_level)
+	}
+
+	let cur_state = part.cell_state(base)
+	match cur_state {
+		world_stream.CellState.Unloaded => (raw_state, raw_level),
+		world_stream.CellState.Loaded => {
+			if best_dist <= part.load_radius + margin {
+				(world_stream.CellState.Loaded, 0u8)
+			} else {
+				(raw_state, raw_level)
+			}
+		}
+		world_stream.CellState.Hlod => {
+			let cur_lvl = part.cell_hlod_level_of(base)
+			if raw_state == world_stream.CellState.Loaded {
+				return (world_stream.CellState.Loaded, 0u8)
+			}
+			if raw_state == world_stream.CellState.Hlod && raw_level < cur_lvl {
+				return (world_stream.CellState.Hlod, raw_level)
+			}
+			let cur_r = if !part.hlod_levels.is_empty() && cur_lvl >= 1u8 && (cur_lvl - 1u8).to_u64() < part.hlod_levels.len() {
+				part.hlod_levels[(cur_lvl - 1u8).to_u64()]
+			} else {
+				part.hlod_radius
+			}
+			if best_dist <= cur_r + margin {
+				(world_stream.CellState.Hlod, cur_lvl)
+			} else {
+				(raw_state, raw_level)
+			}
+		}
+	}
+}
+
+priv fn spawn_records_indexed<W: ecs.Reflect>(
+	mut part: world_stream.WorldPartition,
 	mut w: W,
 	recs: Vec<world_stream.EntityRecord>,
 	tick: u64,
-) -> Vec<ecs.Entity> {
+) -> (Vec<ecs.Entity>, Vec<str>) {
 	let spawned: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(recs.len())
+	let guids: Vec<str> = Vec.with_capacity<str>(recs.len())
 	for i in 0..recs.len() {
 		let e = ecs.Reflect.spawn_entity(mut w)
 		let rows = recs[i].rows
@@ -269,23 +420,34 @@ priv fn spawn_records<W: ecs.Reflect>(
 				let _ = ecs.Reflect.set_json(mut w, tidx, e, jval, tick)
 			}
 		}
+		if !recs[i].guid.is_empty() {
+			part.guid_to_entity.insert(recs[i].guid.clone(), e)
+			guids.push(recs[i].guid.clone())
+		}
 		spawned.push(e)
 	}
-	spawned
+	(spawned, guids)
 }
 
-/// Applies a single atomic cell state transition (`Unloaded <-> Hlod <-> Loaded`),
-/// guaranteeing old entities are fully despawned before any new level entities spawn.
-pub fn world_stream.transition_cell<W: ecs.Reflect>(
+/// Applies an atomic cell state and HLOD level transition (`Unloaded <-> Hlod(level) <-> Loaded`),
+/// despawning previous entities and updating `guid_to_entity` before spawning new records.
+pub fn world_stream.transition_cell_level<W: ecs.Reflect>(
 	mut part: world_stream.WorldPartition,
 	mut w: W,
 	cell: world_stream.CellCoord,
 	want: world_stream.CellState,
+	want_hlod_level: u8,
 	tick: u64,
 ) -> (u64, u64) {
 	let base = world_stream.base_cell(cell)
 	let cur = part.cell_state(base)
-	if cur == want {
+	let cur_lvl = part.cell_hlod_level_of(base)
+	let eff_lvl: u8 = match want {
+		world_stream.CellState.Hlod => if want_hlod_level == 0u8 { 1u8 } else { want_hlod_level },
+		world_stream.CellState.Loaded => 0u8,
+		world_stream.CellState.Unloaded => 0u8,
+	}
+	if cur == want && cur_lvl == eff_lvl {
 		return (0u64, 0u64)
 	}
 
@@ -297,79 +459,135 @@ pub fn world_stream.transition_cell<W: ecs.Reflect>(
 			}
 		}
 	}
+	if part.cell_guids.remove(base) is .Some(old_guids) {
+		for i in 0..old_guids.len() {
+			let _ = part.guid_to_entity.remove(old_guids[i])
+		}
+	}
 	let _ = part.loaded_cells.remove(base)
 	let _ = part.hlod_cells.remove(base)
+	let _ = part.cell_hlod_level.remove(base)
 
 	let spawned_count: u64 = 0u64
 	match want {
 		world_stream.CellState.Loaded => {
 			let recs = part.records.lookup(base) ?? Vec.new<world_stream.EntityRecord>()
-			let ents = spawn_records(mut w, recs, tick)
+			let (ents, guids) = spawn_records_indexed(mut part, mut w, recs, tick)
 			spawned_count = ents.len()
 			if !ents.is_empty() {
 				part.cell_entities.insert(base, move ents)
+			}
+			if !guids.is_empty() {
+				part.cell_guids.insert(base, move guids)
 			}
 			let _ = part.loaded_cells.insert(base)
 		}
 		world_stream.CellState.Hlod => {
-			let hk = world_stream.hlod_cell(base)
+			let hk = world_stream.hlod_cell_level(base, eff_lvl)
 			let recs = part.records.lookup(hk) ?? Vec.new<world_stream.EntityRecord>()
-			let ents = spawn_records(mut w, recs, tick)
+			let (ents, guids) = spawn_records_indexed(mut part, mut w, recs, tick)
 			spawned_count = ents.len()
 			if !ents.is_empty() {
 				part.cell_entities.insert(base, move ents)
 			}
+			if !guids.is_empty() {
+				part.cell_guids.insert(base, move guids)
+			}
 			let _ = part.hlod_cells.insert(base)
+			part.cell_hlod_level.insert(base, eff_lvl)
 		}
 		world_stream.CellState.Unloaded => {}
 	}
 	(spawned_count, despawned)
 }
 
-/// Synchronizes all partition cells around `sources`, spawning incoming cells,
-/// transitioning distant cells to HLOD, and despawning far or inactive-layer cells.
+/// Applies a single atomic cell state transition (`Unloaded <-> Hlod <-> Loaded`),
+/// guaranteeing old entities are fully despawned before any new level entities spawn.
+pub fn world_stream.transition_cell<W: ecs.Reflect>(
+	mut part: world_stream.WorldPartition,
+	mut w: W,
+	cell: world_stream.CellCoord,
+	want: world_stream.CellState,
+	tick: u64,
+) -> (u64, u64) {
+	world_stream.transition_cell_level(mut part, mut w, cell, want, 1u8, tick)
+}
+
+priv fn planned_spawn_count(
+	part: world_stream.WorldPartition,
+	base: world_stream.CellCoord,
+	want: world_stream.CellState,
+	want_lvl: u8,
+) -> u64 {
+	match want {
+		world_stream.CellState.Loaded => {
+			if part.records.get_view(base) is .Some(recs) { recs.len() } else { 0u64 }
+		}
+		world_stream.CellState.Hlod => {
+			let hk = world_stream.hlod_cell_level(base, want_lvl)
+			if part.records.get_view(hk) is .Some(recs) { recs.len() } else { 0u64 }
+		}
+		world_stream.CellState.Unloaded => 0u64,
+	}
+}
+
+/// Synchronizes all partition cells around `sources` in O(N) using hash-set candidate deduplication,
+/// enforcing configurable hysteresis (`unload_margin`), multi-level HLOD (`hlod_levels`),
+/// and per-tick spawn/despawn budgets (`max_spawns_per_tick`, `max_despawns_per_tick`).
 pub fn world_stream.sync_cells<W: ecs.Reflect>(
 	mut part: world_stream.WorldPartition,
 	mut w: W,
 	sources: [spatial.WorldPos],
 	tick: u64,
 ) -> world_stream.StreamStats {
-	let candidates: Vec<world_stream.CellCoord> = []
+	let candidate_set = Set.new<world_stream.CellCoord>()
 	let rkeys = part.records.keys_view()
 	for i in 0..rkeys.len() {
-		let b = world_stream.base_cell(rkeys[i])
-		if !candidates.contains(b) {
-			candidates.push(b)
-		}
+		let _ = candidate_set.insert(world_stream.base_cell(rkeys[i]))
 	}
 	let lkeys = part.loaded_cells.items_view()
 	for i in 0..lkeys.len() {
-		let b = world_stream.base_cell(lkeys[i])
-		if !candidates.contains(b) {
-			candidates.push(b)
-		}
+		let _ = candidate_set.insert(world_stream.base_cell(lkeys[i]))
 	}
 	let hkeys = part.hlod_cells.items_view()
 	for i in 0..hkeys.len() {
-		let b = world_stream.base_cell(hkeys[i])
-		if !candidates.contains(b) {
-			candidates.push(b)
-		}
+		let _ = candidate_set.insert(world_stream.base_cell(hkeys[i]))
 	}
 
+	part.pending_spawns.clear()
+	part.pending_despawns.clear()
+
+	let candidates = candidate_set.items_view()
 	let total_spawned: u64 = 0u64
 	let total_despawned: u64 = 0u64
 	for i in 0..candidates.len() {
 		let base = candidates[i]
-		let want = world_stream.desired_cell_state(
-			base,
-			part.cell_size,
-			part.load_radius,
-			part.hlod_radius,
-			part.active_layers,
-			sources,
-		)
-		let (sp, desp) = world_stream.transition_cell(mut part, mut w, base, want, tick)
+		let (want, want_lvl) = desired_cell_target(part, base, sources)
+		let cur = part.cell_state(base)
+		let cur_lvl = part.cell_hlod_level_of(base)
+		if cur == want && cur_lvl == want_lvl {
+			continue
+		}
+
+		let will_despawn = if part.cell_entities.get_view(base) is .Some(ents) { ents.len() } else { 0u64 }
+		let will_spawn = planned_spawn_count(part, base, want, want_lvl)
+
+		if part.max_despawns_per_tick > 0u64 && will_despawn > 0u64 {
+			if total_despawned >= part.max_despawns_per_tick
+				|| (total_despawned > 0u64 && total_despawned + will_despawn > part.max_despawns_per_tick) {
+				part.pending_despawns.push(base)
+				continue
+			}
+		}
+		if part.max_spawns_per_tick > 0u64 && will_spawn > 0u64 {
+			if total_spawned >= part.max_spawns_per_tick
+				|| (total_spawned > 0u64 && total_spawned + will_spawn > part.max_spawns_per_tick) {
+				part.pending_spawns.push(base)
+				continue
+			}
+		}
+
+		let (sp, desp) = world_stream.transition_cell_level(mut part, mut w, base, want, want_lvl, tick)
 		total_spawned += sp
 		total_despawned += desp
 	}

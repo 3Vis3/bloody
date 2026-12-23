@@ -1,10 +1,12 @@
 namespace hot_reload_native;
 
-/// Native OS file-watcher FFI shim (`inotify` on Linux, `kqueue` on macOS, `stat` fallback).
+/// Native OS file-watcher FFI shim (`inotify` on Linux, `kqueue` on macOS, `ReadDirectoryChangesW` on Windows).
 pub extern service WatcherShim {
 	fn watcher_new() -> u64 = "bhr_watcher_new"
 	fn watcher_destroy(handle: u64) = "bhr_watcher_destroy"
 	fn watcher_watch(handle: u64, path: [u8]) -> u32 = "bhr_watcher_watch"
+	fn watcher_watch_recursive(handle: u64, path: [u8]) -> u32 = "bhr_watcher_watch_recursive"
+	fn watcher_unwatch(handle: u64, path: [u8]) -> u32 = "bhr_watcher_unwatch"
 	fn watcher_poll(handle: u64) -> u32 = "bhr_watcher_poll"
 	fn watcher_get_len(handle: u64, idx: u32) -> u32 = "bhr_watcher_get_len"
 	fn watcher_copy_path(handle: u64, idx: u32, mut dst: [u8]) -> u32 = "bhr_watcher_copy_path"
@@ -22,6 +24,24 @@ pub fn hot_reload_native.watcher_watch(w: u64, path: str) -> bool needs { hot_re
 	}
 	let raw = std.bytes.of_str(path)
 	hot_reload_native.WatcherShim.watcher_watch(w, raw.view_of()) != 0u32
+}
+
+/// Registers a directory `path` and all nested subdirectories recursively on the native OS file watcher.
+pub fn hot_reload_native.watcher_watch_recursive(w: u64, path: str) -> bool needs { hot_reload_native.WatcherShim } {
+	if w == 0u64 || path.is_empty() {
+		return false
+	}
+	let raw = std.bytes.of_str(path)
+	hot_reload_native.WatcherShim.watcher_watch_recursive(w, raw.view_of()) != 0u32
+}
+
+/// Removes a previously watched file or directory (and recursive child watches) from `w`.
+pub fn hot_reload_native.watcher_unwatch(w: u64, path: str) -> bool needs { hot_reload_native.WatcherShim } {
+	if w == 0u64 || path.is_empty() {
+		return false
+	}
+	let raw = std.bytes.of_str(path)
+	hot_reload_native.WatcherShim.watcher_unwatch(w, raw.view_of()) != 0u32
 }
 
 /// Releases all OS watch descriptors and heap state held by `w`.
@@ -140,6 +160,54 @@ test "hot_reload_native resolves full child paths when watching a directory" {
 			std.sys.write_text(child, "hello_dir_watch")?
 			let changed = hot_reload.FileWatcher.poll_changed()
 			assert(changed.contains(child))
+			// Deleting a watched directory child emits its path
+			std.sys.Fs.remove(child)?
+			let deleted = hot_reload.FileWatcher.poll_changed()
+			assert(deleted.contains(child))
+		}
+	}
+}
+
+test "hot_reload_native supports watcher_unwatch and recursive subdirectory watching" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (pid, seq) = std.sys.Fs.temp_seed("bloody_watch_rec")
+		let root = "/tmp/bloody_watch_rec_${pid}_${seq}"
+		let sub = "${root}/shaders/pbr"
+		let file_a = "${sub}/lit.wgsl"
+		let new_dir = "${root}/materials"
+		let file_b = "${new_dir}/hero.json"
+		std.sys.Fs.make_dir_all(sub)?
+		defer {
+			let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+		}
+
+		let w = hot_reload_native.watcher_new()
+		assert(w != 0u64)
+		defer hot_reload_native.watcher_destroy(w)
+		assert(hot_reload_native.watcher_watch_recursive(w, root))
+
+		provide { hot_reload_native.FileWatcher.Native(w) } {
+			// Idle poll returns empty cleanly
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+
+			// Creating a file inside a pre-existing nested subdirectory fires immediately
+			std.sys.write_text(file_a, "fn main() {}")?
+			let c1 = hot_reload.FileWatcher.poll_changed()
+			assert(c1.contains(file_a))
+
+			// Creating a brand-new subdirectory + file inside it is also picked up automatically
+			std.sys.Fs.make_dir_all(new_dir)?
+			std.sys.write_text(file_b, "{\"roughness\":0.5}")?
+			let c2 = hot_reload.FileWatcher.poll_changed()
+			assert(c2.contains(file_b))
+
+			// Unwatching root stops delivering events for root and its nested subdirectories
+			assert(hot_reload_native.watcher_unwatch(w, root))
+			assert(!hot_reload_native.watcher_unwatch(w, root))
+			std.sys.write_text(file_a, "fn main_v2() {}")?
+			let file_c = "${sub}/after_unwatch.wgsl"
+			std.sys.write_text(file_c, "ignored")?
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
 		}
 	}
 }
