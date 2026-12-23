@@ -290,6 +290,75 @@ priv fn sync_workspace_gpu_previews(
 	}
 }
 
+priv fn media_kind_to_asset_cat(kind: assets.MediaKind) -> u32 {
+	match kind {
+		.Model => studio.ASSET_CAT_MODELS,
+		.Texture => studio.ASSET_CAT_TEXTURES,
+		.Image => studio.ASSET_CAT_IMAGES,
+		.Audio => studio.ASSET_CAT_AUDIO,
+		.Video => studio.ASSET_CAT_VIDEO,
+		.Animation => studio.ASSET_CAT_ANIMATIONS,
+		.Scene => studio.ASSET_CAT_SCENES,
+		.Font => studio.ASSET_CAT_FONTS,
+		_ => studio.ASSET_CAT_SCENES,
+	}
+}
+
+priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalog) {
+	for ci in 0u64..cat.entries.len() {
+		let entry = cat.entries[ci]
+		let exists = for ei in 0u64..st.assets_ws.items.len() {
+			if st.assets_ws.items[ei].path == entry.path && !entry.path.is_empty() {
+				break true
+			}
+			if st.assets_ws.items[ei].name == entry.name {
+				break true
+			}
+		} else {
+			false
+		}
+		if exists { continue }
+		let cat_id = media_kind_to_asset_cat(entry.kind)
+		let metric = if entry.width > 0u32 && entry.height > 0u32 {
+			"${entry.width}x${entry.height}"
+		} else if entry.sample_rate > 0u32 {
+			"${entry.sample_rate / 1000u32}kHz"
+		} else if entry.triangle_count > 0u32 {
+			"${entry.triangle_count} tris"
+		} else if entry.bone_count > 0u32 {
+			"${entry.bone_count} bones"
+		} else {
+			"${entry.byte_size}B"
+		}
+		let ref_idx: u64 = 0u64
+		if cat_id == studio.ASSET_CAT_AUDIO && !entry.waveform_peaks.is_empty() {
+			ref_idx = st.assets_ws.audio_clips.len()
+			let sr = if entry.sample_rate > 0u32 { entry.sample_rate } else { 48000u32 }
+			let ch = if entry.channels > 0u16 { entry.channels } else { 1u16 }
+			let max_p = 0.0f32
+			for pi in 0u64..entry.waveform_peaks.len() {
+				if entry.waveform_peaks[pi] > max_p { max_p = entry.waveform_peaks[pi] }
+			}
+			st.assets_ws.audio_clips.push(studio.AudioAssetData {
+				name: entry.name.clone(),
+				clip: assets.AudioClipData { sample_rate: sr, channels: ch, samples: [] },
+				peaks: entry.waveform_peaks.clone(),
+				duration_sec: if entry.duration_s > 0.0f32 { entry.duration_s } else { 1.0f32 },
+				peak_amp: max_p,
+			})
+		}
+		st.assets_ws.items.push(studio.AssetItem {
+			name: entry.name.clone(),
+			path: entry.path.clone(),
+			category: cat_id,
+			format: entry.format.clone(),
+			metrics: metric,
+			status: if entry.load_state.is_empty() { "rpc" } else { entry.load_state.clone() },
+			ref_idx: ref_idx,
+		})
+	}
+}
+
 priv fn sync_from_remote(mut cli: agent_native.RpcClient, mut st: studio.State) needs { std.sys.Net } {
 	if cli.fetch_status() is .Some(s) {
 		st.attached_live = true
@@ -333,6 +402,9 @@ priv fn sync_from_remote(mut cli: agent_native.RpcClient, mut st: studio.State) 
 	st.extensions = cli.fetch_extensions()
 	if st.selected_ext_idx >= st.extensions.len() && !st.extensions.is_empty() {
 		st.selected_ext_idx = 0u64
+	}
+	if cli.fetch_media_catalog() is .Some(cat) {
+		merge_remote_media_catalog(mut st, cat)
 	}
 }
 
@@ -800,6 +872,34 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								"-> gizmo.translate axis=X delta=+0.25",
 							]
 							st.viewport_label = "GGX PBR, PCF shadows, ACES HDR"
+							let demo_prof = diagnostics.Profiler.new(32u64)
+							demo_prof.record_frame(diagnostics.FrameMetrics {
+								tick: tick,
+								frame_us: 14850u64,
+								draw_batches: 6u32,
+								total_instances: 14u32,
+								total_triangles: 1840u64,
+								entity_count: 3u64,
+								table_count: 2u64,
+								est_bytes: 2048u64,
+							})
+							let demo_bus_gains: Vec<f32> = [0.85f32, 0.65f32, 0.90f32, 0.50f32]
+							let demo_cat = assets.MediaCatalog.default_engine_catalog()
+							merge_remote_media_catalog(mut st, demo_cat.clone())
+							st.extensions = [
+								anim.studio_extension(
+									st.anim_ws.skeleton,
+									st.anim_ws.clips.view_of(),
+									st.anim_ws.selected_clip,
+									st.anim_ws.playhead_sec,
+									anim.PlaybackState.Playing,
+									st.anim_ws.speed,
+									false,
+								),
+								agent.assets_studio_extension(demo_cat),
+								audio_api.studio_extension(2u64, st.assets_ws.audio_clips.len(), 0.9f32, demo_bus_gains.view_of(), audio_api.MixerMute.Active, false),
+								diagnostics.studio_extension(demo_prof, 3u64, 2u64, false),
+							]
 
 							let dev = gpu_native.device_init(false)?
 							defer gpu_native.device_shutdown(dev)
