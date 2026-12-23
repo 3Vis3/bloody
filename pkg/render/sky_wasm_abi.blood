@@ -1,0 +1,152 @@
+namespace render;
+
+// ---------------------------------------------------------------------------
+// SKY3 v1 Binary Pull-ABI Encoder (game-agnostic, little-endian)
+//
+// Header (48 bytes = 12 x u32 LE):
+//   [0]  magic (0x33594B53 "SKY3")
+//   [4]  version (1)
+//   [8]  width
+//   [12] height
+//   [16] opaque_vcount (48B vertices)
+//   [20] translucent_vcount (48B vertices, sorted back-to-front)
+//   [24] additive_vcount (48B vertices, sorted back-to-front)
+//   [28] hud_vcount (40B 2D vertices)
+//   [32] hud_run_count (16B HUD draw runs)
+//   [36] flags (0)
+//   [40] reserved0 (0)
+//   [44] reserved1 (0)
+//
+// Body (immediately after byte 48):
+//   1. 192 bytes: sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
+//   2. 176 bytes: sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
+//   3. opaque_vcount * 48 bytes: sky_pack_verts(scene.opaque.verts)
+//   4. translucent_vcount * 48 bytes: sky_pack_verts_sorted(scene.translucent.verts, eye)
+//   5. additive_vcount * 48 bytes: sky_pack_verts_sorted(scene.additive.verts, eye)
+//   6. hud_vcount * 40 bytes: build_2d_vertex_bytes(scene.hud.quads_2d)
+//   7. hud_run_count * 16 bytes: merged HUD runs (first_vert, vert_count, tex_id, additive)
+// ---------------------------------------------------------------------------
+
+pub const render.SKY3_MAGIC: u32 = 0x33594B53u32
+pub const render.SKY3_VERSION: u32 = 1u32
+
+@derive(Copy, std.Show)
+pub struct render.SkyWasmFrameStats {
+	pub total_bytes: u32
+	pub opaque_tris: u32
+	pub translucent_tris: u32
+	pub additive_tris: u32
+	pub hud_quads: u32
+	pub hud_runs: u32
+}
+
+/// Returns the built-in font atlas as RGBA8 texture data for Wasm HUD text rendering.
+pub fn render.default_font_atlas_rgba8() -> assets.TextureData {
+	assets.gen_font_atlas_texture()
+}
+
+/// Computes merged HUD draw runs from consecutive quads sharing (tex_id, additive).
+/// Returns (run_first_vert, run_vert_count, run_tex_id, run_additive) parallel arrays.
+priv fn sky_compute_hud_runs(quads: Vec<render.Quad2D>) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
+	let run_first: Vec<u32> = []
+	let run_count: Vec<u32> = []
+	let run_tex: Vec<u32> = []
+	let run_add: Vec<u32> = []
+	for i in 0..quads.len() {
+		let q = quads[i]
+		let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
+		let add_u32 = if q.additive { 1u32 } else { 0u32 }
+		let n = run_first.len()
+		if n > 0u64 && run_tex[n - 1u64] == tid && run_add[n - 1u64] == add_u32 {
+			run_count[n - 1u64] = run_count[n - 1u64] + 6u32
+		} else {
+			run_first.push((i * 6u64).to_u32())
+			run_count.push(6u32)
+			run_tex.push(tid)
+			run_add.push(add_u32)
+		}
+	}
+	(run_first, run_count, run_tex, run_add)
+}
+
+/// Encodes a SkyScene into the SKY3 v1 binary pull-ABI format. Returns a fresh buffer.
+pub fn render.encode_sky_scene_wasm(scene: render.SkyScene, width: u32, height: u32) -> Vec<u8> {
+	let out: Vec<u8> = []
+	render.encode_sky_scene_wasm_stats(scene, width, height, mut out)
+	out
+}
+
+/// Encodes a SkyScene into the SKY3 v1 binary pull-ABI format, writing into `out`.
+/// Clears `out` first so callers can reuse one buffer across frames with zero heap churn.
+/// Returns frame statistics for the encoded scene.
+pub fn render.encode_sky_scene_wasm_stats(
+	scene: render.SkyScene,
+	width: u32,
+	height: u32,
+	mut out: Vec<u8>,
+) -> render.SkyWasmFrameStats {
+	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
+
+	// Pack all body sections
+	let dome_bytes = render.sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
+	let u3d_bytes = render.sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
+	let op_bytes = render.sky_pack_verts(scene.opaque.verts)
+	let tr_bytes = render.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
+	let ad_bytes = render.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
+	let (hud_bytes, hud_vcount) = render.build_2d_vertex_bytes(scene.hud.quads_2d)
+	let (run_first, run_count, run_tex, run_add) = sky_compute_hud_runs(scene.hud.quads_2d)
+
+	let op_vcount = scene.opaque.verts.len().to_u32()
+	let tr_vcount = (scene.translucent.verts.len() / 3u64 * 3u64).to_u32()
+	let ad_vcount = (scene.additive.verts.len() / 3u64 * 3u64).to_u32()
+	let hud_run_count = run_first.len().to_u32()
+
+	// Build the complete frame in a Bytes buffer
+	let total = 48u64 + dome_bytes.len() + u3d_bytes.len() + op_bytes.len() + tr_bytes.len() + ad_bytes.len() + hud_bytes.len() + run_first.len() * 16u64
+	let buf = std.bytes.Bytes.with_capacity(total)
+
+	// Header (48 bytes = 12 x u32 LE)
+	buf.push_u32_le(render.SKY3_MAGIC)
+	buf.push_u32_le(render.SKY3_VERSION)
+	buf.push_u32_le(width)
+	buf.push_u32_le(height)
+	buf.push_u32_le(op_vcount)
+	buf.push_u32_le(tr_vcount)
+	buf.push_u32_le(ad_vcount)
+	buf.push_u32_le(hud_vcount)
+	buf.push_u32_le(hud_run_count)
+	buf.push_u32_le(0u32)
+	buf.push_u32_le(0u32)
+	buf.push_u32_le(0u32)
+
+	// Body
+	buf.push_bytes(dome_bytes.view_of())
+	buf.push_bytes(u3d_bytes.view_of())
+	buf.push_bytes(op_bytes.view_of())
+	buf.push_bytes(tr_bytes.view_of())
+	buf.push_bytes(ad_bytes.view_of())
+	buf.push_bytes(hud_bytes.view_of())
+	for r in 0..run_first.len() {
+		buf.push_u32_le(run_first[r])
+		buf.push_u32_le(run_count[r])
+		buf.push_u32_le(run_tex[r])
+		buf.push_u32_le(run_add[r])
+	}
+
+	let frame = std.bytes.Bytes.into_vec(move buf)
+
+	// Copy into out, reusing its capacity
+	out.clear()
+	for i in 0..frame.len() {
+		out.push(frame[i])
+	}
+
+	render.SkyWasmFrameStats {
+		total_bytes: frame.len().to_u32(),
+		opaque_tris: op_vcount / 3u32,
+		translucent_tris: tr_vcount / 3u32,
+		additive_tris: ad_vcount / 3u32,
+		hud_quads: scene.hud.quads_2d.len().to_u32(),
+		hud_runs: hud_run_count,
+	}
+}

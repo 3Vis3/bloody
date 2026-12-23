@@ -676,7 +676,7 @@ fn fs_color3d(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
 	rgb = mix(rgb, in.color.rgb * (1.0 + max(emissive - 0.8, 0.0) * 0.35), em_t);
 
 	var alpha = in.color.a;
-	// Optional procedural triplanar holographic grid overlay when mat.y > 0.5
+	// Screen-space anti-aliased holographic grid overlay when mat.y > 0.5
 	if (in.mat.y > 0.5) {
 		let freq = in.mat.y;
 		let an = abs(n);
@@ -687,12 +687,29 @@ fn fs_color3d(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
 			uv = in.world_pos.zy;
 		}
 		let g = abs(fract(uv * freq + 0.5) - 0.5);
-		let line_x = 1.0 - smoothstep(0.015, 0.055, g.x);
-		let line_y = 1.0 - smoothstep(0.015, 0.055, g.y);
+		let fw = max(fwidth(uv * freq), vec2<f32>(0.008));
+		let line_x = 1.0 - smoothstep(fw.x * 0.6, fw.x * 1.9, g.x);
+		let line_y = 1.0 - smoothstep(fw.y * 0.6, fw.y * 1.9, g.y);
 		let grid = max(line_x, line_y);
 		let scan = 1.0 - smoothstep(0.0, 0.12, abs(fract(in.world_pos.y * 0.35 - scene.horizon_clock.w * 0.35) - 0.5));
 		alpha = clamp(alpha + grid * 0.42 + scan * 0.14, 0.0, 0.96);
 		rgb = in.color.rgb * (0.95 + grid * 0.45 + scan * 0.25);
+	}
+
+	// Game-agnostic stylized water sheen when mat.y < -0.5
+	if (in.mat.y < -0.5) {
+		let clock = scene.horizon_clock.w;
+		let wave_n = normalize(n + vec3<f32>(
+			sin(in.world_pos.x * 1.7 + clock * 1.3) * 0.06,
+			0.0,
+			cos(in.world_pos.z * 1.9 + clock * 1.1) * 0.06
+		));
+		let fresnel = pow(1.0 - max(dot(wave_n, v), 0.0), 4.0);
+		let sky_refl = mix(scene.fog_color_pad.rgb, scene.horizon_clock.rgb, 0.55);
+		let sun_spec = pow(max(dot(reflect(-v, wave_n), l), 0.0), 28.0);
+		let shimmer = 0.5 + 0.5 * sin(in.world_pos.x * 3.1 + in.world_pos.z * 2.3 + clock * 2.2);
+		rgb = mix(rgb, sky_refl, fresnel * 0.55) + scene.sun_light_pad.rgb * sun_spec * 0.8 + scene.horizon_clock.rgb * shimmer * 0.06;
+		alpha = clamp(alpha + fresnel * 0.15, 0.0, 0.92);
 	}
 
 	// Smooth horizon distance fog (attenuated on strong emissive surfaces)
@@ -709,16 +726,16 @@ fn fs_color3d(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
 // Internal Packing, Sorting, and Texture Resolution Helpers
 // ---------------------------------------------------------------------------
 
-priv fn sky_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+pub fn render.sky_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
 	out.push_u32_le(std.f32.to_bits(v))
 }
 
-priv fn sky_align_bpr(width: u32) -> u32 {
+pub fn render.sky_align_bpr(width: u32) -> u32 {
 	let raw = width * 4u32
 	((raw + 255u32) / 256u32) * 256u32
 }
 
-priv fn sky_strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
+pub fn render.sky_strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
 	let row_bytes = width.to_u64() * 4u64
 	let out: Vec<u8> = Vec.with_capacity<u8>(row_bytes * height.to_u64())
 	for y in 0..height.to_u64() {
@@ -730,7 +747,7 @@ priv fn sky_strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32
 	out
 }
 
-priv fn sky_resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> assets.TextureData {
+pub fn render.sky_resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> assets.TextureData {
 	if tex_id >= 100u32 {
 		let idx = (tex_id - 100u32).to_u64()
 		if idx < rw.custom_textures.len() {
@@ -749,14 +766,14 @@ priv fn sky_resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> assets.
 	}
 }
 
-priv fn sky_pack_verts(verts: Vec<render.ColorVert3D>) -> Vec<u8> {
+pub fn render.sky_pack_verts(verts: Vec<render.ColorVert3D>) -> Vec<u8> {
 	let out = std.bytes.Bytes.with_capacity(verts.len() * 48u64)
 	for i in 0..verts.len() {
 		let v = verts[i]
-		sky_push_f32_le(mut out, v.px); sky_push_f32_le(mut out, v.py); sky_push_f32_le(mut out, v.pz)
-		sky_push_f32_le(mut out, v.nx); sky_push_f32_le(mut out, v.ny); sky_push_f32_le(mut out, v.nz)
-		sky_push_f32_le(mut out, v.r); sky_push_f32_le(mut out, v.g); sky_push_f32_le(mut out, v.b); sky_push_f32_le(mut out, v.a)
-		sky_push_f32_le(mut out, v.emissive); sky_push_f32_le(mut out, v.grid_freq)
+		render.sky_push_f32_le(mut out, v.px); render.sky_push_f32_le(mut out, v.py); render.sky_push_f32_le(mut out, v.pz)
+		render.sky_push_f32_le(mut out, v.nx); render.sky_push_f32_le(mut out, v.ny); render.sky_push_f32_le(mut out, v.nz)
+		render.sky_push_f32_le(mut out, v.r); render.sky_push_f32_le(mut out, v.g); render.sky_push_f32_le(mut out, v.b); render.sky_push_f32_le(mut out, v.a)
+		render.sky_push_f32_le(mut out, v.emissive); render.sky_push_f32_le(mut out, v.grid_freq)
 	}
 	std.bytes.Bytes.into_vec(move out)
 }
@@ -769,10 +786,10 @@ priv struct SkyTriKey {
 
 /// Sorts triangles back-to-front relative to `eye` so overlapping translucent and additive
 /// surfaces blend in exact painter's order even when depth writes are enabled.
-priv fn sky_pack_verts_sorted(verts: Vec<render.ColorVert3D>, eye: spatial.Vec3) -> Vec<u8> {
+pub fn render.sky_pack_verts_sorted(verts: Vec<render.ColorVert3D>, eye: spatial.Vec3) -> Vec<u8> {
 	let n_tris = verts.len() / 3u64
 	if n_tris <= 1u64 {
-		return sky_pack_verts(verts)
+		return render.sky_pack_verts(verts)
 	}
 	let keys: Vec<SkyTriKey> = Vec.with_capacity<SkyTriKey>(n_tris)
 	for ti in 0..n_tris {
@@ -798,16 +815,16 @@ priv fn sky_pack_verts_sorted(verts: Vec<render.ColorVert3D>, eye: spatial.Vec3)
 		let base = keys[ki].tri_idx * 3u64
 		for k in 0..3u64 {
 			let v = verts[base + k]
-			sky_push_f32_le(mut out, v.px); sky_push_f32_le(mut out, v.py); sky_push_f32_le(mut out, v.pz)
-			sky_push_f32_le(mut out, v.nx); sky_push_f32_le(mut out, v.ny); sky_push_f32_le(mut out, v.nz)
-			sky_push_f32_le(mut out, v.r); sky_push_f32_le(mut out, v.g); sky_push_f32_le(mut out, v.b); sky_push_f32_le(mut out, v.a)
-			sky_push_f32_le(mut out, v.emissive); sky_push_f32_le(mut out, v.grid_freq)
+			render.sky_push_f32_le(mut out, v.px); render.sky_push_f32_le(mut out, v.py); render.sky_push_f32_le(mut out, v.pz)
+			render.sky_push_f32_le(mut out, v.nx); render.sky_push_f32_le(mut out, v.ny); render.sky_push_f32_le(mut out, v.nz)
+			render.sky_push_f32_le(mut out, v.r); render.sky_push_f32_le(mut out, v.g); render.sky_push_f32_le(mut out, v.b); render.sky_push_f32_le(mut out, v.a)
+			render.sky_push_f32_le(mut out, v.emissive); render.sky_push_f32_le(mut out, v.grid_freq)
 		}
 	}
 	std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn sky_pack_dome_uniforms(sky: render.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
+pub fn render.sky_pack_dome_uniforms(sky: render.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
 	let fwd = cam.target.sub(cam.eye).normalize()
 	let right = fwd.cross(cam.up).normalize()
 	let up = right.cross(fwd).normalize()
@@ -817,33 +834,33 @@ priv fn sky_pack_dome_uniforms(sky: render.SkyConfig, cam: render.Camera3D, aspe
 	let sun_d = spatial.Vec3.new(sky.sun_dir_x, sky.sun_dir_y, sky.sun_dir_z).normalize()
 
 	let u = std.bytes.Bytes.with_capacity(192u64)
-	sky_push_f32_le(mut u, right.x); sky_push_f32_le(mut u, right.y); sky_push_f32_le(mut u, right.z); sky_push_f32_le(mut u, tan_x)
-	sky_push_f32_le(mut u, up.x); sky_push_f32_le(mut u, up.y); sky_push_f32_le(mut u, up.z); sky_push_f32_le(mut u, tan_y)
-	sky_push_f32_le(mut u, fwd.x); sky_push_f32_le(mut u, fwd.y); sky_push_f32_le(mut u, fwd.z); sky_push_f32_le(mut u, sky.night_factor)
-	sky_push_f32_le(mut u, sky.zenith_r); sky_push_f32_le(mut u, sky.zenith_g); sky_push_f32_le(mut u, sky.zenith_b); sky_push_f32_le(mut u, sky.clock)
-	sky_push_f32_le(mut u, sky.mid_r); sky_push_f32_le(mut u, sky.mid_g); sky_push_f32_le(mut u, sky.mid_b); sky_push_f32_le(mut u, sky.cloud_density)
-	sky_push_f32_le(mut u, sky.horizon_r); sky_push_f32_le(mut u, sky.horizon_g); sky_push_f32_le(mut u, sky.horizon_b); sky_push_f32_le(mut u, sky.sun_size)
-	sky_push_f32_le(mut u, sun_d.x); sky_push_f32_le(mut u, sun_d.y); sky_push_f32_le(mut u, sun_d.z); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.sun_r); sky_push_f32_le(mut u, sky.sun_g); sky_push_f32_le(mut u, sky.sun_b); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.cloud_r); sky_push_f32_le(mut u, sky.cloud_g); sky_push_f32_le(mut u, sky.cloud_b); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.cloud_glow_r); sky_push_f32_le(mut u, sky.cloud_glow_g); sky_push_f32_le(mut u, sky.cloud_glow_b); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.aurora_r); sky_push_f32_le(mut u, sky.aurora_g); sky_push_f32_le(mut u, sky.aurora_b); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.fog_r); sky_push_f32_le(mut u, sky.fog_g); sky_push_f32_le(mut u, sky.fog_b); sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, right.x); render.sky_push_f32_le(mut u, right.y); render.sky_push_f32_le(mut u, right.z); render.sky_push_f32_le(mut u, tan_x)
+	render.sky_push_f32_le(mut u, up.x); render.sky_push_f32_le(mut u, up.y); render.sky_push_f32_le(mut u, up.z); render.sky_push_f32_le(mut u, tan_y)
+	render.sky_push_f32_le(mut u, fwd.x); render.sky_push_f32_le(mut u, fwd.y); render.sky_push_f32_le(mut u, fwd.z); render.sky_push_f32_le(mut u, sky.night_factor)
+	render.sky_push_f32_le(mut u, sky.zenith_r); render.sky_push_f32_le(mut u, sky.zenith_g); render.sky_push_f32_le(mut u, sky.zenith_b); render.sky_push_f32_le(mut u, sky.clock)
+	render.sky_push_f32_le(mut u, sky.mid_r); render.sky_push_f32_le(mut u, sky.mid_g); render.sky_push_f32_le(mut u, sky.mid_b); render.sky_push_f32_le(mut u, sky.cloud_density)
+	render.sky_push_f32_le(mut u, sky.horizon_r); render.sky_push_f32_le(mut u, sky.horizon_g); render.sky_push_f32_le(mut u, sky.horizon_b); render.sky_push_f32_le(mut u, sky.sun_size)
+	render.sky_push_f32_le(mut u, sun_d.x); render.sky_push_f32_le(mut u, sun_d.y); render.sky_push_f32_le(mut u, sun_d.z); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.sun_r); render.sky_push_f32_le(mut u, sky.sun_g); render.sky_push_f32_le(mut u, sky.sun_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.cloud_r); render.sky_push_f32_le(mut u, sky.cloud_g); render.sky_push_f32_le(mut u, sky.cloud_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.cloud_glow_r); render.sky_push_f32_le(mut u, sky.cloud_glow_g); render.sky_push_f32_le(mut u, sky.cloud_glow_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.aurora_r); render.sky_push_f32_le(mut u, sky.aurora_g); render.sky_push_f32_le(mut u, sky.aurora_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.fog_r); render.sky_push_f32_le(mut u, sky.fog_g); render.sky_push_f32_le(mut u, sky.fog_b); render.sky_push_f32_le(mut u, 0.0f32)
 	std.bytes.Bytes.into_vec(move u)
 }
 
-priv fn sky_pack_3d_uniforms(sky: render.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
+pub fn render.sky_pack_3d_uniforms(sky: render.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
 	let vp = cam.view_proj(aspect)
 	let sun_d = spatial.Vec3.new(sky.sun_dir_x, sky.sun_dir_y, sky.sun_dir_z).normalize()
 	let u = std.bytes.Bytes.with_capacity(176u64)
 	vp.push_bytes_le(mut u)
-	sky_push_f32_le(mut u, cam.eye.x); sky_push_f32_le(mut u, cam.eye.y); sky_push_f32_le(mut u, cam.eye.z); sky_push_f32_le(mut u, sky.fog_start)
-	sky_push_f32_le(mut u, sun_d.x); sky_push_f32_le(mut u, sun_d.y); sky_push_f32_le(mut u, sun_d.z); sky_push_f32_le(mut u, sky.fog_end)
-	sky_push_f32_le(mut u, sky.sun_light_r); sky_push_f32_le(mut u, sky.sun_light_g); sky_push_f32_le(mut u, sky.sun_light_b); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.ambient_sky_r); sky_push_f32_le(mut u, sky.ambient_sky_g); sky_push_f32_le(mut u, sky.ambient_sky_b); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.ambient_ground_r); sky_push_f32_le(mut u, sky.ambient_ground_g); sky_push_f32_le(mut u, sky.ambient_ground_b); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.fog_r); sky_push_f32_le(mut u, sky.fog_g); sky_push_f32_le(mut u, sky.fog_b); sky_push_f32_le(mut u, 0.0f32)
-	sky_push_f32_le(mut u, sky.horizon_r); sky_push_f32_le(mut u, sky.horizon_g); sky_push_f32_le(mut u, sky.horizon_b); sky_push_f32_le(mut u, sky.clock)
+	render.sky_push_f32_le(mut u, cam.eye.x); render.sky_push_f32_le(mut u, cam.eye.y); render.sky_push_f32_le(mut u, cam.eye.z); render.sky_push_f32_le(mut u, sky.fog_start)
+	render.sky_push_f32_le(mut u, sun_d.x); render.sky_push_f32_le(mut u, sun_d.y); render.sky_push_f32_le(mut u, sun_d.z); render.sky_push_f32_le(mut u, sky.fog_end)
+	render.sky_push_f32_le(mut u, sky.sun_light_r); render.sky_push_f32_le(mut u, sky.sun_light_g); render.sky_push_f32_le(mut u, sky.sun_light_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.ambient_sky_r); render.sky_push_f32_le(mut u, sky.ambient_sky_g); render.sky_push_f32_le(mut u, sky.ambient_sky_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.ambient_ground_r); render.sky_push_f32_le(mut u, sky.ambient_ground_g); render.sky_push_f32_le(mut u, sky.ambient_ground_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.fog_r); render.sky_push_f32_le(mut u, sky.fog_g); render.sky_push_f32_le(mut u, sky.fog_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.horizon_r); render.sky_push_f32_le(mut u, sky.horizon_g); render.sky_push_f32_le(mut u, sky.horizon_b); render.sky_push_f32_le(mut u, sky.clock)
 	std.bytes.Bytes.into_vec(move u)
 }
 
@@ -930,7 +947,7 @@ priv fn sky_encode_scene_into(
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_hud_add)
 
 	// Uniform buffers & bind groups
-	let u_sky_bytes = sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
+	let u_sky_bytes = render.sky_pack_dome_uniforms(scene.sky, scene.camera, aspect)
 	let u_sky_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
 		size: u_sky_bytes.len(), usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
 	})?
@@ -942,7 +959,7 @@ priv fn sky_encode_scene_into(
 	let bg_sky = gpu_api.Gpu.build_bind_group(move bgb_sky)
 	defer gpu_api.Gpu.destroy_bind_group(move bg_sky)
 
-	let u_3d_bytes = sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
+	let u_3d_bytes = render.sky_pack_3d_uniforms(scene.sky, scene.camera, aspect)
 	let u_3d_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
 		size: u_3d_bytes.len(), usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
 	})?
@@ -955,9 +972,9 @@ priv fn sky_encode_scene_into(
 	defer gpu_api.Gpu.destroy_bind_group(move bg_3d)
 
 	// Combine opaque + sorted translucent + sorted additive into one 3D vertex buffer
-	let op_bytes = sky_pack_verts(scene.opaque.verts)
-	let tr_bytes = sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
-	let ad_bytes = sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
+	let op_bytes = render.sky_pack_verts(scene.opaque.verts)
+	let tr_bytes = render.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
+	let ad_bytes = render.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
 	let op_vcount = scene.opaque.verts.len().to_u32()
 	let tr_vcount = (scene.translucent.verts.len() / 3u64 * 3u64).to_u32()
 	let ad_vcount = (scene.additive.verts.len() / 3u64 * 3u64).to_u32()
@@ -1002,7 +1019,7 @@ priv fn sky_encode_scene_into(
 		}
 		if !found {
 			unique_ids.push(tid)
-			let td = sky_resolve_texture_data(scene.hud, tid)
+			let td = render.sky_resolve_texture_data(scene.hud, tid)
 			let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 				width: td.width, height: td.height, format: .Rgba8Unorm,
 				usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
@@ -1120,7 +1137,7 @@ priv fn sky_encode_scene_into(
 
 /// Renders a complete 3D SkyScene (sky dome + opaque + translucent + additive + 2D HUD) offscreen to RGBA8.
 pub fn render.render_sky_scene_offscreen(scene: render.SkyScene, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let bpr = sky_align_bpr(width)
+	let bpr = render.sky_align_bpr(width)
 	let buf_size = bpr.to_u64() * height.to_u64()
 
 	let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
@@ -1147,7 +1164,7 @@ pub fn render.render_sky_scene_offscreen(scene: render.SkyScene, width: u32, hei
 	for _ in 0..buf_size { padded.push(0u8) }
 	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
 	let _ = gpu_api.readback_finish(move poll)
-	sky_strip_row_padding(padded, width, height, bpr)
+	render.sky_strip_row_padding(padded, width, height, bpr)
 }
 
 /// Renders a complete 3D SkyScene directly onto the live OS window swapchain surface.
