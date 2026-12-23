@@ -577,3 +577,279 @@ test "World derive supports kind=resource singletons across schema, Reflect, des
 	assert(w.config.score == 999u64)
 	assert(w.hits.curr_len() == 1u64)
 }
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub enum ecs.TestGameState {
+	Menu
+	Playing
+	Paused
+}
+
+@derive(ecs.World)
+pub struct ecs.TestTrackedWorld {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub balls: ecs.TestBall.Columns
+	pub paddles: ecs.Sparse<ecs.TestPaddle>
+	pub dense_paddles: ecs.Dense<ecs.TestPaddle>
+	pub child_of: ecs.Relation<ecs.ChildOf>
+	@ecs.World(kind: "resource", policy: "replicate=all")
+	pub config: ecs.Resource<ecs.TestGameConfig>
+	@ecs.World(kind: "resource")
+	pub state: ecs.StateMachine<ecs.TestGameState>
+}
+
+priv fn make_test_tracked_world() -> ecs.TestTrackedWorld {
+	ecs.TestTrackedWorld {
+		entities: ecs.Entities.new(),
+		balls: ecs.TestBall.Columns.new(),
+		paddles: ecs.Sparse.new<ecs.TestPaddle>(),
+		dense_paddles: ecs.Dense.new<ecs.TestPaddle>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		config: ecs.Resource.new(ecs.TestGameConfig { gravity: -9.8f32, score: 0u64, paused: false }, 1u64),
+		state: ecs.StateMachine.new(ecs.TestGameState.Menu),
+	}
+}
+
+test "per-row change detection and removal logs on Columns, Dense, and Sparse" {
+	let es = ecs.Entities.new()
+	let e1 = es.spawn()
+	let e2 = es.spawn()
+	let e3 = es.spawn()
+
+	// Columns
+	let cols = ecs.TestBall.Columns.new()
+	cols.insert(e1, ecs.TestBall { x: 1.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	cols.insert(e2, ecs.TestBall { x: 2.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 2u64)
+	cols.insert(e3, ecs.TestBall { x: 3.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 3u64)
+	assert(cols.added_since(0u64).len() == 3u64)
+	assert(cols.added_since(1u64).len() == 2u64 && !cols.added_since(1u64).contains(e1))
+	assert(cols.added_since(2u64).len() == 1u64 && cols.added_since(2u64)[0] == e3)
+
+	// Update e1 at tick 5: added_tick stays 1, changed_tick becomes 5
+	cols.insert(e1, ecs.TestBall { x: 10.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 5u64)
+	assert(cols.added_since(3u64).is_empty())
+	let ch = cols.changed_since(4u64)
+	assert(ch.len() == 1u64 && ch[0] == e1)
+
+	// Explicit mark_row_changed after direct column write
+	cols.x[1] = 20.0f32
+	assert(cols.mark_row_changed(e2, 6u64))
+	assert(!cols.mark_row_changed(ecs.ENTITY_INVALID, 6u64))
+	let ch6 = cols.changed_since(5u64)
+	assert(ch6.len() == 1u64 && ch6[0] == e2 && cols.epoch == 6u64)
+
+	// Remove e1 (row 0) swaps e3 (row 2) into row 0 and preserves e3's added/changed ticks (3)
+	assert(cols.remove(e1, 7u64))
+	let rm = cols.removed_since(6u64)
+	assert(rm.len() == 1u64 && rm[0] == e1)
+	assert(cols.removed_since(7u64).is_empty())
+	assert(cols.added_since(2u64).len() == 1u64 && cols.added_since(2u64)[0] == e3)
+	cols.clear_removed()
+	assert(cols.removed_since(0u64).is_empty())
+
+	// Dense
+	let dense = ecs.Dense.new<ecs.TestPaddle>()
+	dense.insert(e1, ecs.TestPaddle { side: 0u8, y: 1.0f32, speed: 5.0f32 }, 2u64)
+	dense.insert(e2, ecs.TestPaddle { side: 1u8, y: 2.0f32, speed: 5.0f32 }, 4u64)
+	assert(dense.added_since(2u64).len() == 1u64 && dense.added_since(2u64)[0] == e2)
+	assert(dense.mark_row_changed(e1, 5u64))
+	assert(dense.changed_since(4u64).len() == 1u64 && dense.changed_since(4u64)[0] == e1)
+	assert(dense.remove(e1, 8u64))
+	assert(dense.removed_since(7u64).len() == 1u64 && dense.removed_since(7u64)[0] == e1)
+	assert(dense.added_since(3u64).len() == 1u64 && dense.added_since(3u64)[0] == e2)
+	dense.clear_removed()
+	assert(dense.removed_since(0u64).is_empty())
+
+	// Sparse
+	let sparse = ecs.Sparse.new<ecs.TestPaddle>()
+	sparse.insert(e1, ecs.TestPaddle { side: 0u8, y: 1.0f32, speed: 5.0f32 }, 1u64)
+	sparse.insert(e2, ecs.TestPaddle { side: 1u8, y: 2.0f32, speed: 5.0f32 }, 3u64)
+	sparse.insert(e1, ecs.TestPaddle { side: 0u8, y: 9.0f32, speed: 5.0f32 }, 6u64)
+	assert(sparse.added_since(2u64).len() == 1u64 && sparse.added_since(2u64)[0] == e2)
+	assert(sparse.changed_since(5u64).len() == 1u64 && sparse.changed_since(5u64)[0] == e1)
+	assert(sparse.remove(e2, 9u64))
+	assert(sparse.removed_since(8u64).len() == 1u64 && sparse.removed_since(8u64)[0] == e2)
+	sparse.clear_removed()
+	assert(sparse.removed_since(0u64).is_empty())
+}
+
+test "Resource change ticks integrate with World derive Reflect and snapshots" {
+	let w = make_test_tracked_world()
+	let .Some(cfg_idx) = ecs.find_table_by_name(w, "config") else { assert(false); return () }
+	assert(ecs.Reflect.table_epoch(w, cfg_idx) == 1u64)
+	assert(w.config.is_added_since(0u64))
+	assert(!w.config.is_changed_since(1u64))
+
+	w.config.set(ecs.TestGameConfig { gravity: -12.0f32, score: 50u64, paused: false }, 4u64)
+	assert(ecs.Reflect.table_epoch(w, cfg_idx) == 4u64)
+	assert(w.config.is_changed_since(3u64))
+	assert(!w.config.is_added_since(1u64))
+
+	// Reflect.set_json accepts raw inner JSON and updates changed_tick
+	assert(ecs.Reflect.set_json(mut w, cfg_idx, ecs.ENTITY_INVALID, "{\"gravity\":-5.0,\"score\":123,\"paused\":true}", 9u64))
+	assert(w.config.value.score == 123u64 && w.config.value.paused)
+	assert(ecs.Reflect.table_epoch(w, cfg_idx) == 9u64)
+
+	// World schema reports live resource epoch
+	let ws = ecs.Reflect.world_schema(w)
+	assert(ws.tables[cfg_idx].epoch == 9u64)
+
+	// Snapshot + restore preserves resource ticks
+	let snap = ecs.Reflect.snapshot_json(w)
+	let w2 = make_test_tracked_world()
+	assert(ecs.Reflect.restore_json(mut w2, snap, 10u64))
+	assert(w2.config == w.config)
+	assert(ecs.Reflect.table_epoch(w2, cfg_idx) == 9u64)
+}
+
+test "EventQueue 2-update retention and independent EventCursors" {
+	let q = ecs.EventQueue.with_capacity<ecs.TestHitEvent>(8u64)
+	let c_fast = ecs.EventCursor.new()
+	let c_slow = ecs.EventCursor.new()
+	let c_lagged = ecs.EventCursor.new()
+
+	// Frame 1: send 2 events, swap
+	q.send(ecs.TestHitEvent { attacker: 1u32, target: 2u32, damage: 10.0f32 })
+	q.send(ecs.TestHitEvent { attacker: 2u32, target: 3u32, damage: 20.0f32 })
+	q.swap_buffers()
+	assert(q.unread_count(c_fast) == 2u64)
+	let r1 = q.read_cursor(mut c_fast)
+	assert(r1.len() == 2u64 && r1[0].damage == 10.0f32 && r1[1].damage == 20.0f32)
+	assert(q.unread_count(c_fast) == 0u64)
+
+	// Frame 2: send 1 event, swap. Frame 1 events move into prev and stay readable for c_slow!
+	q.send(ecs.TestHitEvent { attacker: 4u32, target: 5u32, damage: 30.0f32 })
+	q.swap_buffers()
+	assert(q.prev_len() == 2u64 && q.curr_len() == 1u64)
+	assert(q.unread_count(c_fast) == 1u64)
+	assert(q.unread_count(c_slow) == 3u64)
+
+	let rf2 = q.read_cursor(mut c_fast)
+	assert(rf2.len() == 1u64 && rf2[0].damage == 30.0f32)
+
+	let rs2 = q.read_cursor(mut c_slow)
+	assert(rs2.len() == 3u64 && rs2[0].damage == 10.0f32 && rs2[1].damage == 20.0f32 && rs2[2].damage == 30.0f32)
+	assert(q.unread_count(c_slow) == 0u64)
+
+	// Frame 3: swap again drops Frame 1 events (base_seq advances to 2); c_lagged clamps cleanly
+	q.swap_buffers()
+	assert(q.base_seq == 2u64 && q.prev_len() == 1u64 && q.curr_len() == 0u64)
+	assert(q.unread_count(c_lagged) == 1u64)
+	let rl = q.read_cursor(mut c_lagged)
+	assert(rl.len() == 1u64 && rl[0].damage == 30.0f32)
+	assert(c_lagged.next_seq == 3u64)
+}
+
+test "CommandBuffer deferred Spawn, SetJson, RemoveRow, Despawn, and DespawnRecursive" {
+	let w = make_test_tracked_world()
+	let root = ecs.Reflect.spawn_entity(mut w)
+	let child = ecs.Reflect.spawn_entity(mut w)
+	let grand = ecs.Reflect.spawn_entity(mut w)
+	w.balls.insert(root, ecs.TestBall { x: 1.0f32, y: 1.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.balls.insert(child, ecs.TestBall { x: 2.0f32, y: 2.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.balls.insert(grand, ecs.TestBall { x: 3.0f32, y: 3.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	assert(w.child_of.set_parent(child, root, 1u64))
+	assert(w.child_of.set_parent(grand, child, 1u64))
+
+	let cmds = ecs.CommandBuffer.new()
+	let p_new = cmds.spawn()
+	cmds.set_json("balls", p_new, "{\"x\":7.0,\"y\":8.0,\"vx\":1.0,\"vy\":-1.0}")
+	cmds.set_json("paddles", p_new, "{\"side\":1,\"y\":4.0,\"speed\":9.0}")
+	cmds.remove_row("paddles", p_new)
+	cmds.despawn_recursive(root, "child_of")
+
+	let cmds_copy = cmds.clone()
+	assert(cmds_copy.len() == 5u64)
+
+	let spawned = ecs.apply_commands(mut w, mut cmds, 5u64)
+	assert(cmds.is_empty())
+	assert(spawned.len() == 1u64)
+	let ne = spawned[0]
+	assert(ecs.Reflect.is_entity_alive(w, ne))
+	let .Some(b) = w.balls.get(ne) else { assert(false); return () }
+	assert(b.x == 7.0f32 && b.y == 8.0f32)
+	assert(!w.paddles.has(ne))
+	assert(w.paddles.removed_since(4u64).contains(ne))
+
+	// Root, child, and grandchild were all recursively despawned
+	assert(!ecs.Reflect.is_entity_alive(w, root))
+	assert(!ecs.Reflect.is_entity_alive(w, child))
+	assert(!ecs.Reflect.is_entity_alive(w, grand))
+	assert(w.balls.len() == 1u64)
+}
+
+test "StateMachine queued transitions, enter/exit edges, and JSON roundtrip" {
+	let sm = ecs.StateMachine.new(ecs.TestGameState.Menu)
+	assert(sm.in_state(ecs.TestGameState.Menu))
+	assert(!sm.just_entered(ecs.TestGameState.Menu))
+	assert(!sm.just_exited(ecs.TestGameState.Menu))
+
+	// Queueing does not mutate current until apply
+	sm.queue(ecs.TestGameState.Playing)
+	assert(sm.in_state(ecs.TestGameState.Menu))
+	assert(sm.apply(10u64))
+	assert(sm.in_state(ecs.TestGameState.Playing))
+	assert(sm.just_entered(ecs.TestGameState.Playing))
+	assert(sm.just_exited(ecs.TestGameState.Menu))
+	assert(sm.transition_tick == 10u64)
+
+	// Next tick with no transition clears edge flags
+	assert(!sm.apply(11u64))
+	assert(sm.in_state(ecs.TestGameState.Playing))
+	assert(!sm.just_entered(ecs.TestGameState.Playing))
+	assert(!sm.just_exited(ecs.TestGameState.Menu))
+
+	// Queueing current state is a no-op
+	sm.queue(ecs.TestGameState.Playing)
+	assert(!sm.apply(12u64))
+	assert(!sm.just_entered(ecs.TestGameState.Playing))
+
+	let enc = std.json.encode(sm)
+	let dec = std.json.decode<ecs.StateMachine<ecs.TestGameState>>(enc)?
+	assert(dec == sm)
+}
+
+test "Relation.set_parent, despawn_recursive, QueryFilter, filter_entities, and intersect_entities" {
+	let w = make_test_tracked_world()
+	let a = ecs.Reflect.spawn_entity(mut w)
+	let b = ecs.Reflect.spawn_entity(mut w)
+	let c = ecs.Reflect.spawn_entity(mut w)
+	let d = ecs.Reflect.spawn_entity(mut w)
+
+	// set_parent replaces existing parent and rejects cycles without losing old parent
+	assert(w.child_of.set_parent(b, a, 1u64))
+	assert(w.child_of.set_parent(c, b, 1u64))
+	assert(!w.child_of.set_parent(a, c, 2u64)) // cycle rejected
+	assert(w.child_of.parent_of(b) == .Some(a))
+	// Reparent c from b to d
+	assert(w.child_of.set_parent(c, d, 3u64))
+	assert(w.child_of.parent_of(c) == .Some(d))
+	assert(!w.child_of.has(c, b))
+
+	// Populate tables for QueryFilter and intersect_entities
+	w.balls.insert(a, ecs.TestBall { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.balls.insert(b, ecs.TestBall { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.balls.insert(c, ecs.TestBall { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 }, 1u64)
+	w.paddles.insert(b, ecs.TestPaddle { side: 0u8, y: 0.0f32, speed: 1.0f32 }, 1u64)
+	w.paddles.insert(c, ecs.TestPaddle { side: 1u8, y: 0.0f32, speed: 1.0f32 }, 1u64)
+	w.dense_paddles.insert(c, ecs.TestPaddle { side: 1u8, y: 0.0f32, speed: 1.0f32 }, 1u64)
+
+	// balls=0, paddles=1, dense_paddles=2
+	let flt = ecs.QueryFilter.empty()
+	flt.with_bit(0u64)
+	flt.with_bit(1u64)
+	flt.without_bit(2u64)
+	let matched = ecs.filter_entities(w, w.entities.live_entities().view_of(), flt)
+	assert(matched.len() == 1u64 && matched[0] == b)
+
+	let joined = ecs.intersect_entities(w.balls.entities.view_of(), w.paddles.entities.view_of())
+	assert(joined.len() == 2u64 && joined[0] == b && joined[1] == c)
+
+	// despawn_recursive removes a and its child b, leaving c and d alive
+	let rel_snap = w.child_of.clone()
+	let n_rm = ecs.despawn_recursive(mut w, rel_snap, a, 5u64)
+	assert(n_rm == 2u64)
+	assert(!ecs.Reflect.is_entity_alive(w, a) && !ecs.Reflect.is_entity_alive(w, b))
+	assert(ecs.Reflect.is_entity_alive(w, c) && ecs.Reflect.is_entity_alive(w, d))
+}

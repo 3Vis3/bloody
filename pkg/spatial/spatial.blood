@@ -117,6 +117,120 @@ pub fn spatial.Mat4.rotate_x(rad: f32) -> spatial.Mat4 {
 	}
 }
 
+pub fn spatial.Mat4.rotate_z(rad: f32) -> spatial.Mat4 {
+	let c = std.f32.cos(rad)
+	let s = std.f32.sin(rad)
+	spatial.Mat4 {
+		m: [
+			c, s, 0.0f32, 0.0f32,
+			-s, c, 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, 1.0f32, 0.0f32,
+			0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		],
+	}
+}
+
+pub fn spatial.Mat4.transpose(a: spatial.Mat4) -> spatial.Mat4 {
+	spatial.Mat4 {
+		m: [
+			a.m[0], a.m[4], a.m[8], a.m[12],
+			a.m[1], a.m[5], a.m[9], a.m[13],
+			a.m[2], a.m[6], a.m[10], a.m[14],
+			a.m[3], a.m[7], a.m[11], a.m[15],
+		],
+	}
+}
+
+/// Computes the 4x4 matrix inverse using exact 2x2 sub-determinant cofactors, returning `.None` if singular.
+pub fn spatial.Mat4.inverse(a: spatial.Mat4) -> Option<spatial.Mat4> {
+	let m0 = a.m[0]
+	let m1 = a.m[1]
+	let m2 = a.m[2]
+	let m3 = a.m[3]
+	let m4 = a.m[4]
+	let m5 = a.m[5]
+	let m6 = a.m[6]
+	let m7 = a.m[7]
+	let m8 = a.m[8]
+	let m9 = a.m[9]
+	let m10 = a.m[10]
+	let m11 = a.m[11]
+	let m12 = a.m[12]
+	let m13 = a.m[13]
+	let m14 = a.m[14]
+	let m15 = a.m[15]
+
+	let s0 = m0 * m5 - m4 * m1
+	let s1 = m0 * m6 - m4 * m2
+	let s2 = m0 * m7 - m4 * m3
+	let s3 = m1 * m6 - m5 * m2
+	let s4 = m1 * m7 - m5 * m3
+	let s5 = m2 * m7 - m6 * m3
+
+	let c5 = m10 * m15 - m14 * m11
+	let c4 = m9 * m15 - m13 * m11
+	let c3 = m9 * m14 - m13 * m10
+	let c2 = m8 * m15 - m12 * m11
+	let c1 = m8 * m14 - m12 * m10
+	let c0 = m8 * m13 - m12 * m9
+
+	let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+	if std.f32.abs(det) <= 0.000000000001f32 {
+		return .None
+	}
+	let inv_det = 1.0f32 / det
+	.Some(spatial.Mat4 {
+		m: [
+			(m5 * c5 - m6 * c4 + m7 * c3) * inv_det,
+			(-m1 * c5 + m2 * c4 - m3 * c3) * inv_det,
+			(m13 * s5 - m14 * s4 + m15 * s3) * inv_det,
+			(-m9 * s5 + m10 * s4 - m11 * s3) * inv_det,
+			(-m4 * c5 + m6 * c2 - m7 * c1) * inv_det,
+			(m0 * c5 - m2 * c2 + m3 * c1) * inv_det,
+			(-m12 * s5 + m14 * s2 - m15 * s1) * inv_det,
+			(m8 * s5 - m10 * s2 + m11 * s1) * inv_det,
+			(m4 * c4 - m5 * c2 + m7 * c0) * inv_det,
+			(-m0 * c4 + m1 * c2 - m3 * c0) * inv_det,
+			(m12 * s4 - m13 * s2 + m15 * s0) * inv_det,
+			(-m8 * s4 + m9 * s2 - m11 * s0) * inv_det,
+			(-m4 * c3 + m5 * c1 - m6 * c0) * inv_det,
+			(m0 * c3 - m1 * c1 + m2 * c0) * inv_det,
+			(-m12 * s3 + m13 * s1 - m14 * s0) * inv_det,
+			(m8 * s3 - m9 * s1 + m10 * s0) * inv_det,
+		],
+	})
+}
+
+/// Right-handed orthographic projection for WebGPU clip-space depth `[0, 1]`.
+pub fn spatial.Mat4.orthographic_rh_zo(
+	left: f32,
+	right: f32,
+	bottom: f32,
+	top: f32,
+	z_near: f32,
+	z_far: f32,
+) -> spatial.Mat4 {
+	let rl = 1.0f32 / (right - left)
+	let tb = 1.0f32 / (top - bottom)
+	let fn_inv = 1.0f32 / (z_near - z_far)
+	spatial.Mat4 {
+		m: [
+			2.0f32 * rl, 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, 2.0f32 * tb, 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, fn_inv, 0.0f32,
+			-(right + left) * rl, -(top + bottom) * tb, z_near * fn_inv, 1.0f32,
+		],
+	}
+}
+
+/// Builds a column-major TRS matrix `T(pos) * R(rot) * S(scale)`.
+pub fn spatial.Mat4.from_trs(pos: spatial.Vec3, rot: spatial.Quat, scale: spatial.Vec3) -> spatial.Mat4 {
+	let tr = spatial.Mat4.translation(pos)
+	let rm = rot.to_mat4()
+	let sc = spatial.Mat4.scale(scale)
+	tr.mul(rm).mul(sc)
+}
+
 pub fn spatial.Mat4.mul(a: spatial.Mat4, b: spatial.Mat4) -> spatial.Mat4 {
 	let out: [f32; 16] = [
 		0.0f32, 0.0f32, 0.0f32, 0.0f32,
@@ -241,57 +355,98 @@ pub fn spatial.Transform3D.model_matrix_relative(t: spatial.Transform3D, origin:
 	tr.mul(ry).mul(rx).mul(sc)
 }
 
-/// Composes world-space `Transform3D` positions from local offsets along an acyclic `ChildOf` hierarchy.
+/// Topologically composes world-space `Transform3D` along `ChildOf` with full yaw+pitch rotation,
+/// cycle protection, and stale world row cleanup.
 pub fn spatial.propagate_child_transforms_3d(
 	local: spatial.Transform3D.Columns,
 	mut world: spatial.Transform3D.Columns,
 	child_of: ecs.Relation<ecs.ChildOf>,
 	tick: u64,
 ) {
-	let n = local.len()
-	for i in 0..n {
-		let e = local.entities[i]
-		let px = local.px[i]
-		let py = local.py[i]
-		let pz = local.pz[i]
-		let yaw = local.yaw[i]
-		let pitch = local.pitch[i]
-		let sx = local.sx[i]
-		let sy = local.sy[i]
-		let sz = local.sz[i]
-		// Walk ancestors along ChildOf (acyclic, bounded to 64 hops)
-		let cur = e
-		let hops: u64 = 0u64
-		while hops < 64u64 {
-			let parents = child_of.objects_of(cur)
-			if parents.is_empty() {
-				hops = 64u64
-			} else {
-				let p = parents[0]
-				if local.row_of(p) is .Some(prow) {
-					let pyaw = local.yaw[prow]
-					let c = std.f32.cos(pyaw).to_f64()
-					let s = std.f32.sin(pyaw).to_f64()
-					let rx = px * c - pz * s
-					let rz = px * s + pz * c
-					px = local.px[prow] + rx * local.sx[prow].to_f64()
-					py = local.py[prow] + py * local.sy[prow].to_f64()
-					pz = local.pz[prow] + rz * local.sz[prow].to_f64()
-					yaw = yaw + pyaw
-					pitch = pitch + local.pitch[prow]
-					sx = sx * local.sx[prow]
-					sy = sy * local.sy[prow]
-					sz = sz * local.sz[prow]
-				}
-				cur = p
-				hops += 1u64
-			}
+	// Remove world rows for entities no longer present in local.
+	let stale: Vec<ecs.Entity> = []
+	for i in 0..world.entities.len() {
+		let we = world.entities[i]
+		if local.row_of(we).is_none() {
+			stale.push(we)
 		}
-		world.insert(
-			e,
-			spatial.Transform3D { px: px, py: py, pz: pz, yaw: yaw, pitch: pitch, sx: sx, sy: sy, sz: sz },
-			tick,
-		)
+	}
+	for i in 0..stale.len() {
+		let _ = world.remove(stale[i], tick)
+	}
+
+	let n = local.len()
+	let resolved: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0..n {
+		resolved.push(false)
+	}
+
+	for i in 0..n {
+		if resolved[i] {
+			continue
+		}
+		let chain: Vec<u64> = []
+		let visiting = Set.new<u64>()
+		let cur_row = i
+		while !resolved[cur_row] && visiting.insert(cur_row) {
+			chain.push(cur_row)
+			let e = local.entities[cur_row]
+			let parents = child_of.objects_of(e)
+			if parents.is_empty() {
+				break
+			}
+			let .Some(prow) = local.row_of(parents[0]) else {
+				break
+			}
+			cur_row = prow
+		}
+		while !chain.is_empty() {
+			let row = chain.pop() catch { std.NotFound { .. } => 0u64 }
+			let e = local.entities[row]
+			let lpx = local.px[row]
+			let lpy = local.py[row]
+			let lpz = local.pz[row]
+			let lyaw = local.yaw[row]
+			let lpitch = local.pitch[row]
+			let lsx = local.sx[row]
+			let lsy = local.sy[row]
+			let lsz = local.sz[row]
+			let out_t = spatial.Transform3D {
+				px: lpx,
+				py: lpy,
+				pz: lpz,
+				yaw: lyaw,
+				pitch: lpitch,
+				sx: lsx,
+				sy: lsy,
+				sz: lsz,
+			}
+			let parents = child_of.objects_of(e)
+			if !parents.is_empty() {
+				if world.get(parents[0]) is .Some(pw) {
+					let pq = spatial.Quat.from_euler(pw.yaw, pw.pitch, 0.0f32)
+					let lq = spatial.Quat.from_euler(lyaw, lpitch, 0.0f32)
+					let wq = pq.mul(lq).normalize()
+					let (wyaw, wpitch, _) = wq.to_euler()
+					let sx_x = lpx * pw.sx.to_f64()
+					let sy_y = lpy * pw.sy.to_f64()
+					let sz_z = lpz * pw.sz.to_f64()
+					let (ox, oy, oz) = spatial.rotate_offset_f64(pq, sx_x, sy_y, sz_z)
+					out_t = spatial.Transform3D {
+						px: pw.px + ox,
+						py: pw.py + oy,
+						pz: pw.pz + oz,
+						yaw: wyaw,
+						pitch: wpitch,
+						sx: pw.sx * lsx,
+						sy: pw.sy * lsy,
+						sz: pw.sz * lsz,
+					}
+				}
+			}
+			world.insert(e, out_t, tick)
+			resolved[row] = true
+		}
 	}
 }
 
@@ -332,6 +487,35 @@ pub fn spatial.Aabb3D.intersects(a: spatial.Aabb3D, b: spatial.Aabb3D) -> bool {
 	a.min_x <= b.max_x && a.max_x >= b.min_x
 		&& a.min_y <= b.max_y && a.max_y >= b.min_y
 		&& a.min_z <= b.max_z && a.max_z >= b.min_z
+}
+
+pub fn spatial.Aabb3D.union(a: spatial.Aabb3D, b: spatial.Aabb3D) -> spatial.Aabb3D {
+	spatial.Aabb3D {
+		min_x: if a.min_x < b.min_x { a.min_x } else { b.min_x },
+		min_y: if a.min_y < b.min_y { a.min_y } else { b.min_y },
+		min_z: if a.min_z < b.min_z { a.min_z } else { b.min_z },
+		max_x: if a.max_x > b.max_x { a.max_x } else { b.max_x },
+		max_y: if a.max_y > b.max_y { a.max_y } else { b.max_y },
+		max_z: if a.max_z > b.max_z { a.max_z } else { b.max_z },
+	}
+}
+
+pub fn spatial.Aabb3D.surface_area(a: spatial.Aabb3D) -> f64 {
+	let dx = a.max_x - a.min_x
+	let dy = a.max_y - a.min_y
+	let dz = a.max_z - a.min_z
+	let ex = if dx > 0.0 { dx } else { 0.0 }
+	let ey = if dy > 0.0 { dy } else { 0.0 }
+	let ez = if dz > 0.0 { dz } else { 0.0 }
+	2.0 * (ex * ey + ey * ez + ez * ex)
+}
+
+pub fn spatial.Aabb3D.center(a: spatial.Aabb3D) -> spatial.WorldPos {
+	spatial.WorldPos {
+		x: (a.min_x + a.max_x) * 0.5,
+		y: (a.min_y + a.max_y) * 0.5,
+		z: (a.min_z + a.max_z) * 0.5,
+	}
 }
 
 @derive(Copy, std.Eq, std.Hash, std.Show)
@@ -404,32 +588,6 @@ pub fn spatial.SpatialGrid2D.query(g: spatial.SpatialGrid2D, bounds: spatial.Aab
 			cx += 1i64
 		}
 		cy += 1i64
-	}
-	out
-}
-
-/// Flat 3D spatial index for frustum culling and MMO spatial interest queries.
-@derive(Copy, ecs.CanonicalEq, std.Show)
-pub struct spatial.BvhEntry3D {
-	pub entity: ecs.Entity
-	pub bounds: spatial.Aabb3D
-}
-
-pub struct spatial.Bvh3D {
-	pub entries: Vec<spatial.BvhEntry3D>
-}
-
-pub fn spatial.Bvh3D.new() -> spatial.Bvh3D { spatial.Bvh3D { entries: [] } }
-pub fn spatial.Bvh3D.clear(mut b: spatial.Bvh3D) { b.entries.clear() }
-pub fn spatial.Bvh3D.insert(mut b: spatial.Bvh3D, e: ecs.Entity, bounds: spatial.Aabb3D) {
-	b.entries.push(spatial.BvhEntry3D { entity: e, bounds: bounds })
-}
-pub fn spatial.Bvh3D.query_box(b: spatial.Bvh3D, query: spatial.Aabb3D) -> Vec<ecs.Entity> {
-	let out: Vec<ecs.Entity> = []
-	for i in 0..b.entries.len() {
-		if b.entries[i].bounds.intersects(query) {
-			out.push(b.entries[i].entity)
-		}
 	}
 	out
 }

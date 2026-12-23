@@ -30,6 +30,13 @@ pub const input.KEY_TAB: u16 = 9u16
 pub const input.KEY_LSHIFT: u16 = 340u16
 pub const input.KEY_LCTRL: u16 = 341u16
 
+// Mouse button bitmask constants matching `InputFrame.pointer_buttons`.
+pub const input.MOUSE_LEFT: u8 = 1u8
+pub const input.MOUSE_RIGHT: u8 = 2u8
+pub const input.MOUSE_MIDDLE: u8 = 4u8
+pub const input.MOUSE_X1: u8 = 8u8
+pub const input.MOUSE_X2: u8 = 16u8
+
 /// Deterministic per-tick input snapshot recorded in traces and injected by agents.
 @derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct input.InputFrame {
@@ -46,6 +53,8 @@ pub struct input.InputFrame {
 	pub mouse_dx: f32 = 0.0f32
 	pub mouse_dy: f32 = 0.0f32
 	pub scroll_delta: f32 = 0.0f32
+	pub scroll_x: f32 = 0.0f32
+	pub text_utf8: str = ""
 }
 
 pub fn input.InputFrame.empty(tick: u64) -> input.InputFrame {
@@ -63,7 +72,37 @@ pub fn input.InputFrame.empty(tick: u64) -> input.InputFrame {
 		mouse_dx: 0.0f32,
 		mouse_dy: 0.0f32,
 		scroll_delta: 0.0f32,
+		scroll_x: 0.0f32,
+		text_utf8: "",
 	}
+}
+
+pub fn input.InputFrame.press_mouse(mut f: input.InputFrame, btn_mask: u8) {
+	f.pointer_buttons = f.pointer_buttons | btn_mask
+}
+
+pub fn input.InputFrame.release_mouse(mut f: input.InputFrame, btn_mask: u8) {
+	f.pointer_buttons = f.pointer_buttons & (btn_mask ^ 255u8)
+}
+
+pub fn input.InputFrame.is_mouse_down(f: input.InputFrame, btn_mask: u8) -> bool {
+	btn_mask != 0u8 && (f.pointer_buttons & btn_mask) == btn_mask
+}
+
+pub fn input.InputFrame.mouse_pressed_since(curr: input.InputFrame, prev: input.InputFrame, btn_mask: u8) -> bool {
+	curr.is_mouse_down(btn_mask) && !prev.is_mouse_down(btn_mask)
+}
+
+pub fn input.InputFrame.mouse_released_since(curr: input.InputFrame, prev: input.InputFrame, btn_mask: u8) -> bool {
+	!curr.is_mouse_down(btn_mask) && prev.is_mouse_down(btn_mask)
+}
+
+pub fn input.InputFrame.append_text(mut f: input.InputFrame, s: str) {
+	f.text_utf8.push(s)
+}
+
+pub fn input.InputFrame.clear_text(mut f: input.InputFrame) {
+	f.text_utf8 = ""
 }
 
 pub fn input.InputFrame.press_key(mut f: input.InputFrame, key: u16) {

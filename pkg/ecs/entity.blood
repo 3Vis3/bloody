@@ -168,6 +168,85 @@ pub fn ecs.Mask.bit_and(a: ecs.Mask, b: ecs.Mask) -> ecs.Mask {
 	}
 }
 
+pub fn ecs.Mask.is_empty(m: ecs.Mask) -> bool {
+	(m.w0 | m.w1 | m.w2 | m.w3) == 0u64
+}
+
+/// Mask-based entity filter matching entities that have all `with_mask` bits and no `without_mask` bits.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ecs.QueryFilter {
+	pub with_mask: ecs.Mask = ecs.Mask.empty()
+	pub without_mask: ecs.Mask = ecs.Mask.empty()
+}
+
+pub fn ecs.QueryFilter.empty() -> ecs.QueryFilter {
+	ecs.QueryFilter { with_mask: ecs.Mask.empty(), without_mask: ecs.Mask.empty() }
+}
+
+pub fn ecs.QueryFilter.with_bit(mut f: ecs.QueryFilter, bit: u64) {
+	f.with_mask.set(bit)
+}
+
+pub fn ecs.QueryFilter.without_bit(mut f: ecs.QueryFilter, bit: u64) {
+	f.without_mask.set(bit)
+}
+
+pub fn ecs.QueryFilter.matches(f: ecs.QueryFilter, mask: ecs.Mask) -> bool {
+	mask.has_all(f.with_mask) && mask.bit_and(f.without_mask).is_empty()
+}
+
+/// Records an entity removal along with the simulation tick when the row was removed.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct ecs.RemovedEntry {
+	pub entity: ecs.Entity
+	pub tick: u64
+}
+
+/// Change-tracked singleton resource wrapper for `@ecs.World(kind: "resource")` fields.
+@derive(Copy, std.Json, bind.Pack)
+pub struct ecs.Resource<T> {
+	pub value: T
+	pub added_tick: u64 = 0u64
+	pub changed_tick: u64 = 0u64
+}
+
+impl<T: std.Eq> std.Eq for ecs.Resource<T> {
+	fn eq(a: ecs.Resource<T>, b: ecs.Resource<T>) -> bool {
+		a.value == b.value && a.added_tick == b.added_tick && a.changed_tick == b.changed_tick
+	}
+}
+
+impl<T: std.Show> std.Show for ecs.Resource<T> {
+	fn show(x: ecs.Resource<T>, mut out: str) {
+		out.push("Resource(added=${x.added_tick}, changed=${x.changed_tick})")
+	}
+}
+
+pub fn ecs.Resource.new<T>(move value: T, tick: u64) -> ecs.Resource<T> {
+	ecs.Resource { value: move value, added_tick: tick, changed_tick: tick }
+}
+
+pub fn ecs.Resource.set<T>(mut r: ecs.Resource<T>, move value: T, tick: u64) {
+	r.value = move value
+	if tick >= r.changed_tick {
+		r.changed_tick = tick
+	}
+}
+
+pub fn ecs.Resource.mark_changed<T>(mut r: ecs.Resource<T>, tick: u64) {
+	if tick >= r.changed_tick {
+		r.changed_tick = tick
+	}
+}
+
+pub fn ecs.Resource.is_added_since<T>(r: ecs.Resource<T>, since_tick: u64) -> bool {
+	r.added_tick > since_tick
+}
+
+pub fn ecs.Resource.is_changed_since<T>(r: ecs.Resource<T>, since_tick: u64) -> bool {
+	r.changed_tick > since_tick
+}
+
 /// Canonical float equality normalizing all NaNs to one bit pattern and preserving -0.0 == 0.0.
 pub fn ecs.f32_canon_eq(a: f32, b: f32) -> bool {
 	if a != a && b != b {

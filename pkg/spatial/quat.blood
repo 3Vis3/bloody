@@ -43,6 +43,106 @@ pub fn spatial.Quat.conjugate(q: spatial.Quat) -> spatial.Quat {
 	spatial.Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
 }
 
+pub fn spatial.Quat.inverse(q: spatial.Quat) -> spatial.Quat {
+	let lsq = q.len_sq()
+	if lsq <= 0.000000000001f32 {
+		spatial.Quat.identity()
+	} else {
+		let inv = 1.0f32 / lsq
+		spatial.Quat { x: -q.x * inv, y: -q.y * inv, z: -q.z * inv, w: q.w * inv }
+	}
+}
+
+/// Extracts intrinsic YXZ Euler angles `(yaw, pitch, roll)` matching `Quat.from_euler`.
+pub fn spatial.Quat.to_euler(q: spatial.Quat) -> (f32, f32, f32) {
+	let m = q.to_mat4()
+	// Column-major elements: r00=m[0], r10=m[1], r20=m[2], r11=m[5], r02=m[8], r12=m[9], r22=m[10]
+	let sin_p = std.f32.clamp(-m.m[9], -1.0f32, 1.0f32)
+	let pitch = std.f32.asin(sin_p)
+	if std.f32.abs(m.m[9]) < 0.999999f32 {
+		let yaw = std.f32.atan2(m.m[8], m.m[10])
+		let roll = std.f32.atan2(m.m[1], m.m[5])
+		(yaw, pitch, roll)
+	} else {
+		let yaw = std.f32.atan2(-m.m[2], m.m[0])
+		(yaw, pitch, 0.0f32)
+	}
+}
+
+/// Constructs the shortest-arc unit quaternion rotating direction `from` onto `to`.
+pub fn spatial.Quat.from_rotation_arc(from: spatial.Vec3, to: spatial.Vec3) -> spatial.Quat {
+	let a = from.normalize()
+	let b = to.normalize()
+	if a.len_sq() <= 0.000001f32 || b.len_sq() <= 0.000001f32 {
+		return spatial.Quat.identity()
+	}
+	let d = a.dot(b)
+	if d >= 0.999999f32 {
+		return spatial.Quat.identity()
+	}
+	if d <= -0.999999f32 {
+		let ref_v = if std.f32.abs(a.x) < 0.9f32 {
+			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		} else {
+			spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+		}
+		let axis = a.cross(ref_v).normalize()
+		return spatial.Quat { x: axis.x, y: axis.y, z: axis.z, w: 0.0f32 }
+	}
+	let c = a.cross(b)
+	spatial.Quat { x: c.x, y: c.y, z: c.z, w: 1.0f32 + d }.normalize()
+}
+
+/// Extracts a unit rotation quaternion from the upper-left 3x3 basis of `mat`.
+pub fn spatial.Quat.from_mat4(mat: spatial.Mat4) -> spatial.Quat {
+	let c0 = spatial.Vec3.new(mat.m[0], mat.m[1], mat.m[2]).normalize()
+	let c1 = spatial.Vec3.new(mat.m[4], mat.m[5], mat.m[6]).normalize()
+	let c2 = spatial.Vec3.new(mat.m[8], mat.m[9], mat.m[10]).normalize()
+	let r00 = c0.x
+	let r10 = c0.y
+	let r20 = c0.z
+	let r01 = c1.x
+	let r11 = c1.y
+	let r21 = c1.z
+	let r02 = c2.x
+	let r12 = c2.y
+	let r22 = c2.z
+	let trace = r00 + r11 + r22
+	if trace > 0.0f32 {
+		let s = std.f32.sqrt(trace + 1.0f32) * 2.0f32
+		spatial.Quat {
+			x: (r21 - r12) / s,
+			y: (r02 - r20) / s,
+			z: (r10 - r01) / s,
+			w: 0.25f32 * s,
+		}.normalize()
+	} else if r00 > r11 && r00 > r22 {
+		let s = std.f32.sqrt(1.0f32 + r00 - r11 - r22) * 2.0f32
+		spatial.Quat {
+			x: 0.25f32 * s,
+			y: (r01 + r10) / s,
+			z: (r02 + r20) / s,
+			w: (r21 - r12) / s,
+		}.normalize()
+	} else if r11 > r22 {
+		let s = std.f32.sqrt(1.0f32 + r11 - r00 - r22) * 2.0f32
+		spatial.Quat {
+			x: (r01 + r10) / s,
+			y: 0.25f32 * s,
+			z: (r12 + r21) / s,
+			w: (r02 - r20) / s,
+		}.normalize()
+	} else {
+		let s = std.f32.sqrt(1.0f32 + r22 - r00 - r11) * 2.0f32
+		spatial.Quat {
+			x: (r02 + r20) / s,
+			y: (r12 + r21) / s,
+			z: 0.25f32 * s,
+			w: (r10 - r01) / s,
+		}.normalize()
+	}
+}
+
 pub fn spatial.Quat.from_axis_angle(axis: spatial.Vec3, angle_rad: f32) -> spatial.Quat {
 	let n = axis.normalize()
 	if n.len_sq() <= 0.000001f32 {
@@ -210,6 +310,301 @@ pub fn spatial.propagate_child_transforms_2d(
 				}
 			}
 			world.insert(e, out_t, tick)
+			resolved[row] = true
+		}
+	}
+}
+
+/// Rotates a 64-bit local offset vector by unit quaternion `q` preserving `f64` precision.
+pub fn spatial.rotate_offset_f64(q: spatial.Quat, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+	let m = q.to_mat4()
+	let rx = m.m[0].to_f64() * x + m.m[4].to_f64() * y + m.m[8].to_f64() * z
+	let ry = m.m[1].to_f64() * x + m.m[5].to_f64() * y + m.m[9].to_f64() * z
+	let rz = m.m[2].to_f64() * x + m.m[6].to_f64() * y + m.m[10].to_f64() * z
+	(rx, ry, rz)
+}
+
+/// Local 3D transform with 64-bit position, quaternion orientation, scale, and dirty flag.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct spatial.LocalTransform3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub rx: f32 = 0.0f32
+	pub ry: f32 = 0.0f32
+	pub rz: f32 = 0.0f32
+	pub rw: f32 = 1.0f32
+	pub sx: f32 = 1.0f32
+	pub sy: f32 = 1.0f32
+	pub sz: f32 = 1.0f32
+	pub dirty: u8 = 1u8
+}
+
+pub fn spatial.LocalTransform3D.from_trs(pos: spatial.WorldPos, rot: spatial.Quat, scale: spatial.Vec3) -> spatial.LocalTransform3D {
+	let q = rot.normalize()
+	spatial.LocalTransform3D {
+		px: pos.x,
+		py: pos.y,
+		pz: pos.z,
+		rx: q.x,
+		ry: q.y,
+		rz: q.z,
+		rw: q.w,
+		sx: scale.x,
+		sy: scale.y,
+		sz: scale.z,
+		dirty: 1u8,
+	}
+}
+
+pub fn spatial.LocalTransform3D.quat(t: spatial.LocalTransform3D) -> spatial.Quat {
+	spatial.Quat { x: t.rx, y: t.ry, z: t.rz, w: t.rw }
+}
+
+pub fn spatial.LocalTransform3D.world_pos(t: spatial.LocalTransform3D) -> spatial.WorldPos {
+	spatial.WorldPos { x: t.px, y: t.py, z: t.pz }
+}
+
+/// Resolved world-space 3D transform with 64-bit position, quaternion orientation, and scale.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct spatial.GlobalTransform3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub rx: f32 = 0.0f32
+	pub ry: f32 = 0.0f32
+	pub rz: f32 = 0.0f32
+	pub rw: f32 = 1.0f32
+	pub sx: f32 = 1.0f32
+	pub sy: f32 = 1.0f32
+	pub sz: f32 = 1.0f32
+}
+
+pub fn spatial.GlobalTransform3D.quat(t: spatial.GlobalTransform3D) -> spatial.Quat {
+	spatial.Quat { x: t.rx, y: t.ry, z: t.rz, w: t.rw }
+}
+
+pub fn spatial.GlobalTransform3D.world_pos(t: spatial.GlobalTransform3D) -> spatial.WorldPos {
+	spatial.WorldPos { x: t.px, y: t.py, z: t.pz }
+}
+
+pub fn spatial.GlobalTransform3D.model_matrix_relative(t: spatial.GlobalTransform3D, cam_origin: spatial.WorldPos) -> spatial.Mat4 {
+	spatial.Transform3D.model_matrix_quat(t.world_pos(), t.quat(), t.sx, t.sy, t.sz, cam_origin)
+}
+
+/// Clears all dirty flags on `local` after a transform propagation pass.
+pub fn spatial.clear_transform_dirty(mut local: spatial.LocalTransform3D.Columns) {
+	for d in mut local.dirty {
+		d = 0u8
+	}
+}
+
+/// Dirty-propagating 3D quaternion transform propagation over `ChildOf` with cycle protection and orphan cleanup.
+pub fn spatial.propagate_transforms_3d_quat(
+	local: spatial.LocalTransform3D.Columns,
+	mut world: spatial.GlobalTransform3D.Columns,
+	child_of: ecs.Relation<ecs.ChildOf>,
+	tick: u64,
+) {
+	// Remove orphaned world rows whose entities were removed from local.
+	let stale: Vec<ecs.Entity> = []
+	for i in 0..world.entities.len() {
+		let we = world.entities[i]
+		if local.row_of(we).is_none() {
+			stale.push(we)
+		}
+	}
+	for i in 0..stale.len() {
+		let _ = world.remove(stale[i], tick)
+	}
+
+	let n = local.len()
+	let rel_changed = child_of.epoch > world.epoch
+	let resolved: Vec<bool> = Vec.with_capacity<bool>(n)
+	let recomputed: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0..n {
+		resolved.push(false)
+		recomputed.push(false)
+	}
+
+	for i in 0..n {
+		if resolved[i] {
+			continue
+		}
+		let chain: Vec<u64> = []
+		let visiting = Set.new<u64>()
+		let cur_row = i
+		while !resolved[cur_row] && visiting.insert(cur_row) {
+			chain.push(cur_row)
+			let e = local.entities[cur_row]
+			let parents = child_of.objects_of(e)
+			if parents.is_empty() {
+				break
+			}
+			let .Some(prow) = local.row_of(parents[0]) else {
+				break
+			}
+			cur_row = prow
+		}
+		while !chain.is_empty() {
+			let row = chain.pop() catch { std.NotFound { .. } => 0u64 }
+			let e = local.entities[row]
+			let parents = child_of.objects_of(e)
+			let parent_recomputed = false
+			let has_local_parent = false
+			let parent_entity = ecs.ENTITY_INVALID
+			if !parents.is_empty() {
+				parent_entity = parents[0]
+				if local.row_of(parent_entity) is .Some(prow) {
+					has_local_parent = true
+					parent_recomputed = recomputed[prow]
+				}
+			}
+			let existing_wrow = world.row_of(e)
+			let local_changed = if existing_wrow is .Some(wrow) {
+				if row < local.changed_ticks.len() && wrow < world.changed_ticks.len() {
+					local.changed_ticks[row] > world.changed_ticks[wrow]
+				} else {
+					true
+				}
+			} else {
+				true
+			}
+			let needs_update = existing_wrow.is_none()
+				|| local.dirty[row] != 0u8
+				|| parent_recomputed
+				|| rel_changed
+				|| local_changed
+			if needs_update {
+				let lq = spatial.Quat {
+					x: local.rx[row],
+					y: local.ry[row],
+					z: local.rz[row],
+					w: local.rw[row],
+				}.normalize()
+				let out_g = spatial.GlobalTransform3D {
+					px: local.px[row],
+					py: local.py[row],
+					pz: local.pz[row],
+					rx: lq.x,
+					ry: lq.y,
+					rz: lq.z,
+					rw: lq.w,
+					sx: local.sx[row],
+					sy: local.sy[row],
+					sz: local.sz[row],
+				}
+				if has_local_parent {
+					if world.get(parent_entity) is .Some(pw) {
+						let pq = pw.quat().normalize()
+						let sx_x = local.px[row] * pw.sx.to_f64()
+						let sy_y = local.py[row] * pw.sy.to_f64()
+						let sz_z = local.pz[row] * pw.sz.to_f64()
+						let (ox, oy, oz) = spatial.rotate_offset_f64(pq, sx_x, sy_y, sz_z)
+						let wq = pq.mul(lq).normalize()
+						out_g = spatial.GlobalTransform3D {
+							px: pw.px + ox,
+							py: pw.py + oy,
+							pz: pw.pz + oz,
+							rx: wq.x,
+							ry: wq.y,
+							rz: wq.z,
+							rw: wq.w,
+							sx: pw.sx * local.sx[row],
+							sy: pw.sy * local.sy[row],
+							sz: pw.sz * local.sz[row],
+						}
+					}
+				}
+				world.insert(e, out_g, tick)
+				recomputed[row] = true
+			}
+			resolved[row] = true
+		}
+	}
+}
+
+pub const spatial.VIS_INHERITED: u8 = 0u8
+pub const spatial.VIS_VISIBLE: u8 = 1u8
+pub const spatial.VIS_HIDDEN: u8 = 2u8
+
+/// Hierarchical visibility component (`mode`: 0=Inherited, 1=Visible, 2=Hidden).
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct spatial.Visibility {
+	pub mode: u8 = 0u8
+	pub inherited_visible: u8 = 1u8
+	pub view_visible: u8 = 1u8
+}
+
+pub fn spatial.Visibility.inherited() -> spatial.Visibility {
+	spatial.Visibility { mode: spatial.VIS_INHERITED, inherited_visible: 1u8, view_visible: 1u8 }
+}
+
+pub fn spatial.Visibility.visible() -> spatial.Visibility {
+	spatial.Visibility { mode: spatial.VIS_VISIBLE, inherited_visible: 1u8, view_visible: 1u8 }
+}
+
+pub fn spatial.Visibility.hidden() -> spatial.Visibility {
+	spatial.Visibility { mode: spatial.VIS_HIDDEN, inherited_visible: 0u8, view_visible: 0u8 }
+}
+
+pub fn spatial.Visibility.is_visible(v: spatial.Visibility) -> bool {
+	v.inherited_visible != 0u8
+}
+
+/// Propagates `Visibility` hierarchically over `ChildOf` in topological order with cycle protection.
+pub fn spatial.propagate_visibility(
+	mut vis: spatial.Visibility.Columns,
+	child_of: ecs.Relation<ecs.ChildOf>,
+	tick: u64,
+) {
+	let n = vis.len()
+	let resolved: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0..n {
+		resolved.push(false)
+	}
+	for i in 0..n {
+		if resolved[i] {
+			continue
+		}
+		let chain: Vec<u64> = []
+		let visiting = Set.new<u64>()
+		let cur_row = i
+		while !resolved[cur_row] && visiting.insert(cur_row) {
+			chain.push(cur_row)
+			let e = vis.entities[cur_row]
+			let parents = child_of.objects_of(e)
+			if parents.is_empty() {
+				break
+			}
+			let .Some(prow) = vis.row_of(parents[0]) else {
+				break
+			}
+			cur_row = prow
+		}
+		while !chain.is_empty() {
+			let row = chain.pop() catch { std.NotFound { .. } => 0u64 }
+			let e = vis.entities[row]
+			let mode = vis.mode[row]
+			let next_vis = if mode == spatial.VIS_HIDDEN {
+				0u8
+			} else if mode == spatial.VIS_VISIBLE {
+				1u8
+			} else {
+				let parents = child_of.objects_of(e)
+				if parents.is_empty() {
+					1u8
+				} else if vis.row_of(parents[0]) is .Some(prow) {
+					vis.inherited_visible[prow]
+				} else {
+					1u8
+				}
+			}
+			if vis.inherited_visible[row] != next_vis || vis.view_visible[row] != next_vis {
+				vis.inherited_visible[row] = next_vis
+				vis.view_visible[row] = next_vis
+				let _ = vis.mark_row_changed(e, tick)
+			}
 			resolved[row] = true
 		}
 	}

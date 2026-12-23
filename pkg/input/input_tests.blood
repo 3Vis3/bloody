@@ -148,3 +148,137 @@ test "ActionScheme JSON rebinding overrides apply cleanly to digital and Composi
 	let (mx, my) = res.axis_2d("Move")
 	assert(approx_eq(mx, 0.0f32, 0.001f32) && approx_eq(my, 1.0f32, 0.001f32))
 }
+
+test "extended HID scancodes, mouse buttons, scroll_x, and UTF-8 text on InputFrame" {
+	let keys = input.HidKeys.empty()
+	keys.set(input.HID_F1)
+	keys.set(input.HID_F12)
+	keys.set(input.HID_KP_0)
+	keys.set(input.HID_KP_ENTER)
+	keys.set(input.HID_MINUS)
+	keys.set(input.HID_SLASH)
+	keys.set(input.HID_BACKSPACE)
+	keys.set(input.HID_DELETE)
+	keys.set(input.HID_TAB)
+	keys.set(input.HID_HOME)
+	keys.set(input.HID_END)
+	keys.set(input.HID_PAGE_UP)
+	keys.set(input.HID_PAGE_DOWN)
+	keys.set(input.HID_LMETA)
+	keys.set(input.HID_RMETA)
+	assert(keys.is_set(input.HID_F1) && keys.is_set(input.HID_F12) && keys.is_set(input.HID_KP_0))
+	assert(keys.is_set(input.HID_DELETE) && keys.is_set(input.HID_HOME) && keys.is_set(input.HID_PAGE_DOWN))
+	assert(keys.is_set(input.HID_LSUPER) && keys.is_set(input.HID_RSUPER))
+
+	let prev_f = input.InputFrame.empty(1u64)
+	prev_f.press_mouse(input.MOUSE_RIGHT)
+	let curr_f = input.InputFrame.empty(2u64)
+	curr_f.press_mouse(input.MOUSE_LEFT)
+	curr_f.press_mouse(input.MOUSE_X1)
+	curr_f.scroll_x = -0.5f32
+	curr_f.append_text("hi!")
+	assert(curr_f.is_mouse_down(input.MOUSE_LEFT) && curr_f.is_mouse_down(input.MOUSE_X1))
+	assert(curr_f.mouse_pressed_since(prev_f, input.MOUSE_LEFT))
+	assert(curr_f.mouse_released_since(prev_f, input.MOUSE_RIGHT))
+
+	let enc = std.json.encode(curr_f)
+	let dec = std.json.decode<input.InputFrame>(enc)?
+	assert(dec == curr_f && dec.scroll_x == -0.5f32 && dec.text_utf8 == "hi!")
+}
+
+test "resolve_scheme_with_pad_prev, MouseBinding, and ChordBinding edge detection" {
+	let scheme = input.ActionScheme.new("Gameplay")
+	scheme.add_context(input.ActionContext {
+		name: "Gameplay",
+		digital: [
+			input.DigitalBinding { action: "Jump", action_bit: 0u64, hid_key: input.HID_SPACE, alt_hid_key: 0u8, pad_button: input.PAD_SOUTH },
+		],
+		axes_2d: [],
+		mouse: [
+			input.MouseBinding { action: "Fire", action_bit: 1u64, button_mask: input.MOUSE_LEFT },
+		],
+		chords: [
+			input.ChordBinding { action: "Save", action_bit: 2u64, keys: [input.HID_LCTRL, input.HID_S] },
+		],
+	})
+	let ov: Vec<input.RebindOverride> = []
+	let empty_hid = input.HidKeys.empty()
+
+	// Frame 1: gamepad presses PAD_SOUTH, mouse presses LEFT, keyboard holds only LCTRL (chord incomplete)
+	let pad0 = input.GamepadState { connected: true, buttons: 0u32, lx: 0.0f32, ly: 0.0f32, rx: 0.0f32, ry: 0.0f32, lt: 0.0f32, rt: 0.0f32 }
+	let pad1 = pad0
+	pad1.set_button(input.PAD_SOUTH)
+	let hid1 = input.HidKeys.empty()
+	hid1.set(input.HID_LCTRL)
+
+	let r1 = input.resolve_scheme_with_mouse(scheme, ov.view_of(), hid1, empty_hid, pad1, pad0, input.MOUSE_LEFT, 0u8)
+	assert(r1.is_held(0u64) && r1.just_pressed(0u64) && !r1.just_released(0u64))
+	assert(r1.is_held(1u64) && r1.just_pressed(1u64))
+	assert(!r1.is_held(2u64))
+
+	// Frame 2: PAD_SOUTH held (no press edge), MOUSE_LEFT released, chord LCTRL+S completed
+	let hid2 = hid1
+	hid2.set(input.HID_S)
+	let r2 = input.resolve_scheme_with_mouse(scheme, ov.view_of(), hid2, hid1, pad1, pad1, 0u8, input.MOUSE_LEFT)
+	assert(r2.is_held(0u64) && !r2.just_pressed(0u64) && !r2.just_released(0u64))
+	assert(!r2.is_held(1u64) && r2.just_released(1u64))
+	assert(r2.is_held(2u64) && r2.just_pressed(2u64))
+
+	// Frame 3: PAD_SOUTH released via resolve_scheme_with_pad_prev
+	let r3 = input.resolve_scheme_with_pad_prev(scheme, ov.view_of(), empty_hid, hid2, pad0, pad1)
+	assert(!r3.is_held(0u64) && r3.just_released(0u64))
+	assert(!r3.is_held(2u64) && r3.just_released(2u64))
+}
+
+test "GamepadBank 4-slot connect/disconnect, button edges, and rumble countdown" {
+	let bank = input.GamepadBank.new()
+	assert(bank.connected_count() == 0u64)
+
+	// Connect slot 0 and slot 2
+	let p0 = input.GamepadState { connected: true, buttons: 0u32, lx: 0.0f32, ly: 0.0f32, rx: 0.0f32, ry: 0.0f32, lt: 0.0f32, rt: 0.0f32 }
+	p0.set_button(input.PAD_NORTH)
+	bank.set_state(0u64, p0)
+	bank.set_state(2u64, input.GamepadState { connected: true, buttons: 0u32, lx: 0.0f32, ly: 0.0f32, rx: 0.0f32, ry: 0.0f32, lt: 0.0f32, rt: 0.0f32 })
+	assert(bank.connected_count() == 2u64)
+	assert(bank.just_connected(0u64) && bank.just_connected(2u64))
+	assert(bank.button_pressed(0u64, input.PAD_NORTH))
+
+	bank.set_rumble(0u64, 0.8f32, 0.4f32, 2u32)
+	assert(bank.rumble[0].duration_ticks == 2u32 && approx_eq(bank.rumble[0].low_freq, 0.8f32, 0.001f32))
+
+	// Frame 2: disconnect slot 2, release PAD_NORTH on slot 0, tick rumble down to 1
+	bank.begin_frame()
+	p0.clear_button(input.PAD_NORTH)
+	bank.set_state(0u64, p0)
+	bank.set_state(2u64, input.GamepadState.disconnected())
+	assert(!bank.just_connected(0u64))
+	assert(bank.just_disconnected(2u64))
+	assert(bank.button_released(0u64, input.PAD_NORTH))
+	assert(bank.rumble[0].duration_ticks == 1u32 && approx_eq(bank.rumble[0].low_freq, 0.8f32, 0.001f32))
+
+	// Frame 3: rumble expires and resets motors to 0
+	bank.begin_frame()
+	assert(bank.rumble[0].duration_ticks == 0u32 && approx_eq(bank.rumble[0].low_freq, 0.0f32, 0.001f32) && approx_eq(bank.rumble[0].high_freq, 0.0f32, 0.001f32))
+}
+
+test "InputBuffer stores presses within tick window, consumes once, and expires stale inputs" {
+	let buf = input.InputBuffer.new(5u64)
+	buf.push_pressed((1u64 << 0u64) | (1u64 << 3u64), 10u64)
+	assert(buf.has_buffered(0u64, 10u64))
+	assert(buf.has_buffered(0u64, 15u64))
+	assert(!buf.has_buffered(0u64, 16u64))
+
+	// Consume action 0 at tick 14 succeeds once and removes it
+	assert(buf.consume(0u64, 14u64))
+	assert(!buf.consume(0u64, 14u64))
+	assert(buf.has_buffered(3u64, 15u64))
+
+	// Action 3 expires by tick 16
+	assert(!buf.consume(3u64, 16u64))
+
+	// JSON roundtrip
+	buf.push_action(7u64, 20u64)
+	let enc = std.json.encode(buf)
+	let dec = std.json.decode<input.InputBuffer>(enc)?
+	assert(dec == buf)
+}

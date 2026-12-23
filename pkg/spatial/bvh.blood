@@ -1,0 +1,573 @@
+namespace spatial;
+
+/// Normalized 3D plane `nx*x + ny*y + nz*z + d = 0` with inward-pointing normal.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct spatial.Plane3D {
+	pub nx: f64 = 0.0
+	pub ny: f64 = 1.0
+	pub nz: f64 = 0.0
+	pub d: f64 = 0.0
+}
+
+priv fn plane_from_raw(nx: f64, ny: f64, nz: f64, d: f64, origin: spatial.WorldPos) -> spatial.Plane3D {
+	let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+	if len <= 0.000000000001 {
+		return spatial.Plane3D { nx: 0.0, ny: 1.0, nz: 0.0, d: 0.0 }
+	}
+	let inv = 1.0 / len
+	let ux = nx * inv
+	let uy = ny * inv
+	let uz = nz * inv
+	let ud = d * inv - (ux * origin.x + uy * origin.y + uz * origin.z)
+	spatial.Plane3D { nx: ux, ny: uy, nz: uz, d: ud }
+}
+
+/// Six-plane 64-bit world-space view frustum for WebGPU `[0, 1]` clip depth.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct spatial.Frustum {
+	pub planes: [spatial.Plane3D; 6]
+}
+
+/// Extracts six world-space frustum planes from a camera-relative column-major `view_proj` matrix.
+pub fn spatial.Frustum.from_view_proj(vp: spatial.Mat4, origin: spatial.WorldPos) -> spatial.Frustum {
+	let r0x = vp.m[0].to_f64()
+	let r0y = vp.m[4].to_f64()
+	let r0z = vp.m[8].to_f64()
+	let r0w = vp.m[12].to_f64()
+
+	let r1x = vp.m[1].to_f64()
+	let r1y = vp.m[5].to_f64()
+	let r1z = vp.m[9].to_f64()
+	let r1w = vp.m[13].to_f64()
+
+	let r2x = vp.m[2].to_f64()
+	let r2y = vp.m[6].to_f64()
+	let r2z = vp.m[10].to_f64()
+	let r2w = vp.m[14].to_f64()
+
+	let r3x = vp.m[3].to_f64()
+	let r3y = vp.m[7].to_f64()
+	let r3z = vp.m[11].to_f64()
+	let r3w = vp.m[15].to_f64()
+
+	spatial.Frustum {
+		planes: [
+			plane_from_raw(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w, origin), // Left
+			plane_from_raw(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w, origin), // Right
+			plane_from_raw(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w, origin), // Bottom
+			plane_from_raw(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w, origin), // Top
+			plane_from_raw(r2x, r2y, r2z, r2w, origin),                         // Near (z >= 0)
+			plane_from_raw(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w, origin), // Far (z <= w)
+		],
+	}
+}
+
+pub fn spatial.Frustum.intersects_aabb(f: spatial.Frustum, box_: spatial.Aabb3D) -> bool {
+	for i in 0..6u64 {
+		let p = f.planes[i]
+		let px = if p.nx >= 0.0 { box_.max_x } else { box_.min_x }
+		let py = if p.ny >= 0.0 { box_.max_y } else { box_.min_y }
+		let pz = if p.nz >= 0.0 { box_.max_z } else { box_.min_z }
+		if p.nx * px + p.ny * py + p.nz * pz + p.d < 0.0 {
+			return false
+		}
+	}
+	true
+}
+
+/// 64-bit world-space ray for BVH picking and line-of-sight queries.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct spatial.Ray3D {
+	pub ox: f64 = 0.0
+	pub oy: f64 = 0.0
+	pub oz: f64 = 0.0
+	pub dx: f64 = 0.0
+	pub dy: f64 = 0.0
+	pub dz: f64 = -1.0
+}
+
+pub fn spatial.Ray3D.new(origin: spatial.WorldPos, dir: spatial.Vec3) -> spatial.Ray3D {
+	let n = dir.normalize()
+	spatial.Ray3D {
+		ox: origin.x,
+		oy: origin.y,
+		oz: origin.z,
+		dx: n.x.to_f64(),
+		dy: n.y.to_f64(),
+		dz: n.z.to_f64(),
+	}
+}
+
+/// Tests intersection of `ray` against `box_` within `[0, max_t]`, returning entry distance `t`.
+pub fn spatial.Ray3D.intersect_aabb(ray: spatial.Ray3D, box_: spatial.Aabb3D, max_t: f64) -> Option<f64> {
+	let tmin = 0.0
+	let tmax = max_t
+
+	// X slab
+	if std.f64.abs(ray.dx) <= 0.000000000001 {
+		if ray.ox < box_.min_x || ray.ox > box_.max_x {
+			return .None
+		}
+	} else {
+		let inv = 1.0 / ray.dx
+		let t1 = (box_.min_x - ray.ox) * inv
+		let t2 = (box_.max_x - ray.ox) * inv
+		let lo = if t1 < t2 { t1 } else { t2 }
+		let hi = if t1 > t2 { t1 } else { t2 }
+		if lo > tmin { tmin = lo }
+		if hi < tmax { tmax = hi }
+		if tmin > tmax {
+			return .None
+		}
+	}
+
+	// Y slab
+	if std.f64.abs(ray.dy) <= 0.000000000001 {
+		if ray.oy < box_.min_y || ray.oy > box_.max_y {
+			return .None
+		}
+	} else {
+		let inv = 1.0 / ray.dy
+		let t1 = (box_.min_y - ray.oy) * inv
+		let t2 = (box_.max_y - ray.oy) * inv
+		let lo = if t1 < t2 { t1 } else { t2 }
+		let hi = if t1 > t2 { t1 } else { t2 }
+		if lo > tmin { tmin = lo }
+		if hi < tmax { tmax = hi }
+		if tmin > tmax {
+			return .None
+		}
+	}
+
+	// Z slab
+	if std.f64.abs(ray.dz) <= 0.000000000001 {
+		if ray.oz < box_.min_z || ray.oz > box_.max_z {
+			return .None
+		}
+	} else {
+		let inv = 1.0 / ray.dz
+		let t1 = (box_.min_z - ray.oz) * inv
+		let t2 = (box_.max_z - ray.oz) * inv
+		let lo = if t1 < t2 { t1 } else { t2 }
+		let hi = if t1 > t2 { t1 } else { t2 }
+		if lo > tmin { tmin = lo }
+		if hi < tmax { tmax = hi }
+		if tmin > tmax {
+			return .None
+		}
+	}
+
+	.Some(tmin)
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct spatial.RayHit3D {
+	pub entity: ecs.Entity
+	pub distance: f64
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct spatial.BvhEntry3D {
+	pub entity: ecs.Entity
+	pub bounds: spatial.Aabb3D
+}
+
+/// Binary BVH tree node (`count > 0` indicates a leaf covering `entries[left_or_first .. left_or_first + count]`).
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct spatial.BvhNode3D {
+	pub bounds: spatial.Aabb3D
+	pub left_or_first: u32
+	pub right: u32
+	pub count: u32
+}
+
+/// Binned-SAH binary 3D bounding volume hierarchy for box, frustum, and ray queries.
+pub struct spatial.Bvh3D {
+	pub entries: Vec<spatial.BvhEntry3D> = []
+	pub nodes: Vec<spatial.BvhNode3D> = []
+	pub dirty: bool = false
+}
+
+pub fn spatial.Bvh3D.new() -> spatial.Bvh3D {
+	spatial.Bvh3D { entries: [], nodes: [], dirty: false }
+}
+
+pub fn spatial.Bvh3D.len(b: spatial.Bvh3D) -> u64 {
+	b.entries.len()
+}
+
+pub fn spatial.Bvh3D.is_empty(b: spatial.Bvh3D) -> bool {
+	b.entries.is_empty()
+}
+
+pub fn spatial.Bvh3D.node_count(b: spatial.Bvh3D) -> u64 {
+	b.nodes.len()
+}
+
+pub fn spatial.Bvh3D.clear(mut b: spatial.Bvh3D) {
+	b.entries.clear()
+	b.nodes.clear()
+	b.dirty = false
+}
+
+pub fn spatial.Bvh3D.insert(mut b: spatial.Bvh3D, e: ecs.Entity, bounds: spatial.Aabb3D) {
+	b.entries.push(spatial.BvhEntry3D { entity: e, bounds: bounds })
+	b.dirty = true
+}
+
+priv fn aabb_centroid_axis(b: spatial.Aabb3D, axis: u64) -> f64 {
+	if axis == 0u64 {
+		(b.min_x + b.max_x) * 0.5
+	} else if axis == 1u64 {
+		(b.min_y + b.max_y) * 0.5
+	} else {
+		(b.min_z + b.max_z) * 0.5
+	}
+}
+
+priv fn aabb_zero() -> spatial.Aabb3D {
+	spatial.Aabb3D { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+}
+
+@derive(Copy)
+priv struct spatial.BvhBuildTask {
+	pub node_idx: u64
+	pub start: u64
+	pub end: u64
+}
+
+@derive(Copy)
+priv struct spatial.BvhRayTask {
+	pub node_idx: u64
+	pub t_entry: f64
+}
+
+/// Rebuilds the internal binned-SAH binary BVH tree over all inserted entries.
+pub fn spatial.Bvh3D.rebuild(mut b: spatial.Bvh3D) {
+	b.nodes.clear()
+	let total = b.entries.len()
+	if total == 0u64 {
+		b.dirty = false
+		return ()
+	}
+
+	let leaf_max: u64 = 4u64
+	let num_bins: u64 = 12u64
+	let zero_box = aabb_zero()
+
+	b.nodes.push(spatial.BvhNode3D { bounds: zero_box, left_or_first: 0u32, right: 0u32, count: 0u32 })
+	let tasks: Vec<spatial.BvhBuildTask> = [
+		spatial.BvhBuildTask { node_idx: 0u64, start: 0u64, end: total },
+	]
+
+	while !tasks.is_empty() {
+		let task = tasks.pop() catch { std.NotFound { .. } => spatial.BvhBuildTask { node_idx: 0u64, start: 0u64, end: 0u64 } }
+		let start = task.start
+		let end = task.end
+		let count = end - start
+
+		// Compute node bounds and centroid bounds.
+		let bounds = b.entries[start].bounds
+		let c0 = bounds.center()
+		let cmin_x = c0.x
+		let cmin_y = c0.y
+		let cmin_z = c0.z
+		let cmax_x = c0.x
+		let cmax_y = c0.y
+		let cmax_z = c0.z
+		for i in (start + 1u64)..end {
+			let eb = b.entries[i].bounds
+			bounds = bounds.union(eb)
+			let c = eb.center()
+			if c.x < cmin_x { cmin_x = c.x }
+			if c.y < cmin_y { cmin_y = c.y }
+			if c.z < cmin_z { cmin_z = c.z }
+			if c.x > cmax_x { cmax_x = c.x }
+			if c.y > cmax_y { cmax_y = c.y }
+			if c.z > cmax_z { cmax_z = c.z }
+		}
+
+		if count <= leaf_max {
+			b.nodes[task.node_idx] = spatial.BvhNode3D {
+				bounds: bounds,
+				left_or_first: start.to_u32(),
+				right: 0u32,
+				count: count.to_u32(),
+			}
+			continue
+		}
+
+		// Evaluate binned SAH across X, Y, Z axes.
+		let best_cost = 1.0e300
+		let best_axis: u64 = 0u64
+		let best_split = 0.0
+		let found_split = false
+
+		for axis in 0..3u64 {
+			let ax_min = if axis == 0u64 { cmin_x } else if axis == 1u64 { cmin_y } else { cmin_z }
+			let ax_max = if axis == 0u64 { cmax_x } else if axis == 1u64 { cmax_y } else { cmax_z }
+			let extent = ax_max - ax_min
+			if extent <= 0.000000001 {
+				continue
+			}
+
+			let bin_cnt: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+			let bin_has: [bool; 12] = [false, false, false, false, false, false, false, false, false, false, false, false]
+			let bin_box: [spatial.Aabb3D; 12] = [
+				zero_box, zero_box, zero_box, zero_box,
+				zero_box, zero_box, zero_box, zero_box,
+				zero_box, zero_box, zero_box, zero_box,
+			]
+
+			let inv_ext = num_bins.to_f64() / extent
+			for i in start..end {
+				let eb = b.entries[i].bounds
+				let c = aabb_centroid_axis(eb, axis)
+				let raw = ((c - ax_min) * inv_ext).to_i64()
+				let bi = if raw < 0i64 {
+					0u64
+				} else if raw >= 12i64 {
+					11u64
+				} else {
+					raw.to_u64()
+				}
+				bin_cnt[bi] = bin_cnt[bi] + 1u64
+				if !bin_has[bi] {
+					bin_has[bi] = true
+					bin_box[bi] = eb
+				} else {
+					bin_box[bi] = bin_box[bi].union(eb)
+				}
+			}
+
+			let left_cnt: [u64; 11] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+			let left_area: [f64; 11] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+			let l_acc_cnt: u64 = 0u64
+			let l_acc_has = false
+			let l_acc_box = zero_box
+			for s in 0..11u64 {
+				if bin_has[s] {
+					l_acc_cnt = l_acc_cnt + bin_cnt[s]
+					l_acc_box = if l_acc_has { l_acc_box.union(bin_box[s]) } else { bin_box[s] }
+					l_acc_has = true
+				}
+				left_cnt[s] = l_acc_cnt
+				left_area[s] = if l_acc_has { l_acc_box.surface_area() } else { 0.0 }
+			}
+
+			let r_acc_cnt: u64 = 0u64
+			let r_acc_has = false
+			let r_acc_box = zero_box
+			for k in 0..11u64 {
+				let s = 10u64 - k
+				let bi = s + 1u64
+				if bin_has[bi] {
+					r_acc_cnt = r_acc_cnt + bin_cnt[bi]
+					r_acc_box = if r_acc_has { r_acc_box.union(bin_box[bi]) } else { bin_box[bi] }
+					r_acc_has = true
+				}
+				let lc = left_cnt[s]
+				if lc > 0u64 && r_acc_cnt > 0u64 {
+					let r_area = if r_acc_has { r_acc_box.surface_area() } else { 0.0 }
+					let cost = lc.to_f64() * left_area[s] + r_acc_cnt.to_f64() * r_area
+					if cost < best_cost {
+						best_cost = cost
+						best_axis = axis
+						best_split = ax_min + extent * ((s + 1u64).to_f64() / num_bins.to_f64())
+						found_split = true
+					}
+				}
+			}
+		}
+
+		// Partition entries[start..end) in place.
+		let mid = start
+		if found_split {
+			let lo = start
+			let hi = end
+			while lo < hi {
+				if aabb_centroid_axis(b.entries[lo].bounds, best_axis) < best_split {
+					lo += 1u64
+				} else {
+					hi -= 1u64
+					let tmp = b.entries[lo]
+					b.entries[lo] = b.entries[hi]
+					b.entries[hi] = tmp
+				}
+			}
+			mid = lo
+		}
+		if mid == start || mid == end {
+			mid = start + count / 2u64
+		}
+
+		let left_idx = b.nodes.len()
+		b.nodes.push(spatial.BvhNode3D { bounds: zero_box, left_or_first: 0u32, right: 0u32, count: 0u32 })
+		let right_idx = b.nodes.len()
+		b.nodes.push(spatial.BvhNode3D { bounds: zero_box, left_or_first: 0u32, right: 0u32, count: 0u32 })
+
+		b.nodes[task.node_idx] = spatial.BvhNode3D {
+			bounds: bounds,
+			left_or_first: left_idx.to_u32(),
+			right: right_idx.to_u32(),
+			count: 0u32,
+		}
+		tasks.push(spatial.BvhBuildTask { node_idx: right_idx, start: mid, end: end })
+		tasks.push(spatial.BvhBuildTask { node_idx: left_idx, start: start, end: mid })
+	}
+
+	b.dirty = false
+}
+
+/// Queries all entities whose bounds intersect `query`, traversing the SAH tree when built.
+pub fn spatial.Bvh3D.query_box(b: spatial.Bvh3D, query: spatial.Aabb3D) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	if b.entries.is_empty() {
+		return out
+	}
+	if b.dirty || b.nodes.is_empty() {
+		for i in 0..b.entries.len() {
+			if b.entries[i].bounds.intersects(query) {
+				out.push(b.entries[i].entity)
+			}
+		}
+		return out
+	}
+	let stack: Vec<u64> = [0u64]
+	while !stack.is_empty() {
+		let ni = stack.pop() catch { std.NotFound { .. } => 0u64 }
+		let node = b.nodes[ni]
+		if !node.bounds.intersects(query) {
+			continue
+		}
+		if node.count > 0u32 {
+			let first = node.left_or_first.to_u64()
+			let end = first + node.count.to_u64()
+			for i in first..end {
+				if b.entries[i].bounds.intersects(query) {
+					out.push(b.entries[i].entity)
+				}
+			}
+		} else {
+			stack.push(node.right.to_u64())
+			stack.push(node.left_or_first.to_u64())
+		}
+	}
+	out
+}
+
+/// Queries all entities whose bounds intersect `frustum`, pruning subtrees via the SAH BVH.
+pub fn spatial.Bvh3D.query_frustum(b: spatial.Bvh3D, frustum: spatial.Frustum) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	if b.entries.is_empty() {
+		return out
+	}
+	if b.dirty || b.nodes.is_empty() {
+		for i in 0..b.entries.len() {
+			if frustum.intersects_aabb(b.entries[i].bounds) {
+				out.push(b.entries[i].entity)
+			}
+		}
+		return out
+	}
+	let stack: Vec<u64> = [0u64]
+	while !stack.is_empty() {
+		let ni = stack.pop() catch { std.NotFound { .. } => 0u64 }
+		let node = b.nodes[ni]
+		if !frustum.intersects_aabb(node.bounds) {
+			continue
+		}
+		if node.count > 0u32 {
+			let first = node.left_or_first.to_u64()
+			let end = first + node.count.to_u64()
+			for i in first..end {
+				if frustum.intersects_aabb(b.entries[i].bounds) {
+					out.push(b.entries[i].entity)
+				}
+			}
+		} else {
+			stack.push(node.right.to_u64())
+			stack.push(node.left_or_first.to_u64())
+		}
+	}
+	out
+}
+
+/// Casts `ray` up to `max_t` and returns the closest hit entity and distance, pruning via the SAH BVH.
+pub fn spatial.Bvh3D.raycast(b: spatial.Bvh3D, ray: spatial.Ray3D, max_t: f64) -> Option<spatial.RayHit3D> {
+	if b.entries.is_empty() || max_t < 0.0 {
+		return .None
+	}
+	let best_t = max_t
+	let best_ent = ecs.ENTITY_INVALID
+	let found = false
+
+	if b.dirty || b.nodes.is_empty() {
+		for i in 0..b.entries.len() {
+			if ray.intersect_aabb(b.entries[i].bounds, best_t) is .Some(t) {
+				if !found || t < best_t {
+					best_t = t
+					best_ent = b.entries[i].entity
+					found = true
+				}
+			}
+		}
+		if found {
+			return .Some(spatial.RayHit3D { entity: best_ent, distance: best_t })
+		}
+		return .None
+	}
+
+	let .Some(root_t) = ray.intersect_aabb(b.nodes[0].bounds, best_t) else {
+		return .None
+	}
+	let stack: Vec<spatial.BvhRayTask> = [spatial.BvhRayTask { node_idx: 0u64, t_entry: root_t }]
+
+	while !stack.is_empty() {
+		let task = stack.pop() catch { std.NotFound { .. } => spatial.BvhRayTask { node_idx: 0u64, t_entry: 0.0 } }
+		if found && task.t_entry > best_t {
+			continue
+		}
+		let node = b.nodes[task.node_idx]
+		if node.count > 0u32 {
+			let first = node.left_or_first.to_u64()
+			let end = first + node.count.to_u64()
+			for i in first..end {
+				if ray.intersect_aabb(b.entries[i].bounds, best_t) is .Some(t) {
+					if !found || t < best_t {
+						best_t = t
+						best_ent = b.entries[i].entity
+						found = true
+					}
+				}
+			}
+		} else {
+			let li = node.left_or_first.to_u64()
+			let ri = node.right.to_u64()
+			let l_hit = ray.intersect_aabb(b.nodes[li].bounds, best_t)
+			let r_hit = ray.intersect_aabb(b.nodes[ri].bounds, best_t)
+			if l_hit is .Some(lt) {
+				if r_hit is .Some(rt) {
+					// Push farther child first so nearer child is popped first.
+					if lt <= rt {
+						stack.push(spatial.BvhRayTask { node_idx: ri, t_entry: rt })
+						stack.push(spatial.BvhRayTask { node_idx: li, t_entry: lt })
+					} else {
+						stack.push(spatial.BvhRayTask { node_idx: li, t_entry: lt })
+						stack.push(spatial.BvhRayTask { node_idx: ri, t_entry: rt })
+					}
+				} else {
+					stack.push(spatial.BvhRayTask { node_idx: li, t_entry: lt })
+				}
+			} else if r_hit is .Some(rt) {
+				stack.push(spatial.BvhRayTask { node_idx: ri, t_entry: rt })
+			}
+		}
+	}
+
+	if found {
+		.Some(spatial.RayHit3D { entity: best_ent, distance: best_t })
+	} else {
+		.None
+	}
+}

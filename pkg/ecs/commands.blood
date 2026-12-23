@@ -1,0 +1,194 @@
+namespace ecs;
+
+/// Deferred structural mutation queued during system iteration and applied at a sync point.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub enum ecs.Command {
+	Spawn { pub placeholder: u32 }
+	Despawn { pub entity: ecs.Entity }
+	DespawnRecursive { pub root: ecs.Entity, pub relation_table: str }
+	SetJson { pub table: str, pub entity: ecs.Entity, pub json: str }
+	RemoveRow { pub table: str, pub entity: ecs.Entity }
+}
+
+/// Cloneable buffer of deferred world commands supporting placeholder entities for same-batch setup.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ecs.CommandBuffer {
+	pub commands: Vec<ecs.Command> = []
+	pub next_placeholder: u32 = 0u32
+}
+
+pub fn ecs.CommandBuffer.new() -> ecs.CommandBuffer {
+	ecs.CommandBuffer { commands: [], next_placeholder: 0u32 }
+}
+
+pub fn ecs.CommandBuffer.len(b: ecs.CommandBuffer) -> u64 {
+	b.commands.len()
+}
+
+pub fn ecs.CommandBuffer.is_empty(b: ecs.CommandBuffer) -> bool {
+	b.commands.is_empty()
+}
+
+pub fn ecs.CommandBuffer.clear(mut b: ecs.CommandBuffer) {
+	b.commands.clear()
+	b.next_placeholder = 0u32
+}
+
+/// Queues an entity spawn and returns a placeholder handle usable in subsequent commands in this batch.
+pub fn ecs.CommandBuffer.spawn(mut b: ecs.CommandBuffer) -> ecs.Entity {
+	let slot = b.next_placeholder
+	b.next_placeholder = b.next_placeholder + 1u32
+	b.commands.push(ecs.Command.Spawn { placeholder: slot })
+	ecs.Entity { index: slot, gen: 0u32 }
+}
+
+pub fn ecs.CommandBuffer.despawn(mut b: ecs.CommandBuffer, e: ecs.Entity) {
+	b.commands.push(ecs.Command.Despawn { entity: e })
+}
+
+pub fn ecs.CommandBuffer.despawn_recursive(mut b: ecs.CommandBuffer, root: ecs.Entity, relation_table: str) {
+	b.commands.push(ecs.Command.DespawnRecursive { root: root, relation_table: relation_table.clone() })
+}
+
+pub fn ecs.CommandBuffer.set_json(mut b: ecs.CommandBuffer, table: str, e: ecs.Entity, json: str) {
+	b.commands.push(ecs.Command.SetJson { table: table.clone(), entity: e, json: json.clone() })
+}
+
+pub fn ecs.CommandBuffer.remove_row(mut b: ecs.CommandBuffer, table: str, e: ecs.Entity) {
+	b.commands.push(ecs.Command.RemoveRow { table: table.clone(), entity: e })
+}
+
+priv fn resolve_cmd_entity(e: ecs.Entity, spawned: Map<u32, ecs.Entity>) -> ecs.Entity {
+	if e.gen == 0u32 && e.index != ecs.NONE_SLOT {
+		spawned.lookup(e.index) ?? ecs.ENTITY_INVALID
+	} else {
+		e
+	}
+}
+
+priv fn despawn_recursive_via_reflect<W: ecs.Reflect>(
+	mut w: W,
+	relation_table: str,
+	root: ecs.Entity,
+	tick: u64,
+) -> u64 {
+	if !root.is_valid() {
+		return 0u64
+	}
+	let rel_name = if relation_table == "" { "child_of" } else { relation_table }
+	if ecs.find_table_by_name(w, rel_name) is .Some(tidx) {
+		let bytes = ecs.Reflect.pack_table(w, tidx)
+		if ecs.unpack_value<ecs.RelationSnapshot>(bytes.view_of()) is .Some(rs) {
+			let rel = ecs.Relation<ecs.ChildOf> { pairs: rs.pairs, epoch: rs.epoch }
+			rel.rebuild_index()
+			let subtree = rel.collect_descendants(root)
+			return ecs.despawn_list(mut w, subtree.view_of(), tick)
+		}
+	}
+	if ecs.Reflect.despawn_entity(mut w, root, tick) { 1u64 } else { 0u64 }
+}
+
+/// Applies all queued commands to `w` in order, drains `cmds`, and returns newly spawned entities.
+pub fn ecs.apply_commands<W: ecs.Reflect>(mut w: W, mut cmds: ecs.CommandBuffer, tick: u64) -> Vec<ecs.Entity> {
+	let spawned_list: Vec<ecs.Entity> = []
+	let spawned_map = Map.new<u32, ecs.Entity>()
+	for i in 0..cmds.commands.len() {
+		match cmds.commands[i] {
+			ecs.Command.Spawn { placeholder } => {
+				let e = ecs.Reflect.spawn_entity(mut w)
+				spawned_map.insert(placeholder, e)
+				spawned_list.push(e)
+			}
+			ecs.Command.Despawn { entity } => {
+				let target = resolve_cmd_entity(entity, spawned_map)
+				let _ = ecs.Reflect.despawn_entity(mut w, target, tick)
+			}
+			ecs.Command.DespawnRecursive { root, relation_table } => {
+				let target = resolve_cmd_entity(root, spawned_map)
+				let _ = despawn_recursive_via_reflect(mut w, relation_table, target, tick)
+			}
+			ecs.Command.SetJson { table, entity, json } => {
+				let target = resolve_cmd_entity(entity, spawned_map)
+				if ecs.find_table_by_name(w, table) is .Some(tidx) {
+					let _ = ecs.Reflect.set_json(mut w, tidx, target, json, tick)
+				}
+			}
+			ecs.Command.RemoveRow { table, entity } => {
+				let target = resolve_cmd_entity(entity, spawned_map)
+				if ecs.find_table_by_name(w, table) is .Some(tidx) {
+					let _ = ecs.Reflect.remove_row(mut w, tidx, target, tick)
+				}
+			}
+		}
+	}
+	cmds.clear()
+	spawned_list
+}
+
+/// Compile-time game state machine with queued transitions and single-tick enter/exit edge flags.
+@derive(Copy, std.Json, bind.Pack)
+pub struct ecs.StateMachine<T> {
+	pub current: T
+	pub previous: T
+	pub pending: Option<T>
+	pub transition_tick: u64
+	pub changed: bool
+}
+
+impl<T: std.Eq> std.Eq for ecs.StateMachine<T> {
+	fn eq(a: ecs.StateMachine<T>, b: ecs.StateMachine<T>) -> bool {
+		a.current == b.current
+			&& a.previous == b.previous
+			&& a.pending == b.pending
+			&& a.transition_tick == b.transition_tick
+			&& a.changed == b.changed
+	}
+}
+
+impl<T: std.Show> std.Show for ecs.StateMachine<T> {
+	fn show(x: ecs.StateMachine<T>, mut out: str) {
+		out.push("StateMachine(tick=${x.transition_tick}, changed=${x.changed})")
+	}
+}
+
+pub fn ecs.StateMachine.new<T: Copy>(initial: T) -> ecs.StateMachine<T> {
+	ecs.StateMachine {
+		current: initial,
+		previous: initial,
+		pending: .None,
+		transition_tick: 0u64,
+		changed: false,
+	}
+}
+
+pub fn ecs.StateMachine.queue<T: Copy>(mut sm: ecs.StateMachine<T>, next: T) {
+	sm.pending = .Some(next)
+}
+
+/// Applies any pending transition at `tick`, returning true when the state changed.
+pub fn ecs.StateMachine.apply<T: Copy + std.Eq>(mut sm: ecs.StateMachine<T>, tick: u64) -> bool {
+	if sm.pending is .Some(next) {
+		sm.pending = .None
+		if next != sm.current {
+			sm.previous = sm.current
+			sm.current = next
+			sm.transition_tick = tick
+			sm.changed = true
+			return true
+		}
+	}
+	sm.changed = false
+	false
+}
+
+pub fn ecs.StateMachine.in_state<T: Copy + std.Eq>(sm: ecs.StateMachine<T>, state: T) -> bool {
+	sm.current == state
+}
+
+pub fn ecs.StateMachine.just_entered<T: Copy + std.Eq>(sm: ecs.StateMachine<T>, state: T) -> bool {
+	sm.changed && sm.current == state
+}
+
+pub fn ecs.StateMachine.just_exited<T: Copy + std.Eq>(sm: ecs.StateMachine<T>, state: T) -> bool {
+	sm.changed && sm.previous == state
+}

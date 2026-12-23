@@ -1,32 +1,47 @@
 namespace ecs;
 
-/// Double-buffered deterministic event queue preserving backing buffer capacity across ticks.
+/// Per-reader cursor tracking the next unread monotonic event sequence number.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
+pub struct ecs.EventCursor {
+	pub next_seq: u64 = 0u64
+}
+
+pub fn ecs.EventCursor.new() -> ecs.EventCursor {
+	ecs.EventCursor { next_seq: 0u64 }
+}
+
+/// Rolling event queue with two-update retention (`prev` and `curr`) plus incoming `next` buffer.
+/// Preserves backing buffer capacity across ticks with zero steady-state allocations.
 @derive(std.Json, bind.Pack)
 pub struct ecs.EventQueue<T> {
+	pub prev: Vec<T> = []
 	pub curr: Vec<T> = []
 	pub next: Vec<T> = []
+	pub base_seq: u64 = 0u64
 }
 
 impl<T: std.Eq> std.Eq for ecs.EventQueue<T> {
 	fn eq(a: ecs.EventQueue<T>, b: ecs.EventQueue<T>) -> bool {
-		a.curr == b.curr && a.next == b.next
+		a.base_seq == b.base_seq && a.prev == b.prev && a.curr == b.curr && a.next == b.next
 	}
 }
 
 impl<T: std.Show> std.Show for ecs.EventQueue<T> {
 	fn show(x: ecs.EventQueue<T>, mut out: str) {
-		out.push("EventQueue(curr=${x.curr.len()}, next=${x.next.len()})")
+		out.push("EventQueue(prev=${x.prev.len()}, curr=${x.curr.len()}, next=${x.next.len()}, base_seq=${x.base_seq})")
 	}
 }
 
 pub fn ecs.EventQueue.new<T>() -> ecs.EventQueue<T> {
-	ecs.EventQueue { curr: [], next: [] }
+	ecs.EventQueue { prev: [], curr: [], next: [], base_seq: 0u64 }
 }
 
 pub fn ecs.EventQueue.with_capacity<T>(cap: u64) -> ecs.EventQueue<T> {
 	ecs.EventQueue {
+		prev: Vec.with_capacity<T>(cap),
 		curr: Vec.with_capacity<T>(cap),
 		next: Vec.with_capacity<T>(cap),
+		base_seq: 0u64,
 	}
 }
 
@@ -38,12 +53,24 @@ pub fn ecs.EventQueue.read<T>(q: ecs.EventQueue<T>) -> [T] {
 	q.curr.view_of()
 }
 
+pub fn ecs.EventQueue.read_prev<T>(q: ecs.EventQueue<T>) -> [T] {
+	q.prev.view_of()
+}
+
+pub fn ecs.EventQueue.prev_len<T>(q: ecs.EventQueue<T>) -> u64 {
+	q.prev.len()
+}
+
 pub fn ecs.EventQueue.curr_len<T>(q: ecs.EventQueue<T>) -> u64 {
 	q.curr.len()
 }
 
 pub fn ecs.EventQueue.next_len<T>(q: ecs.EventQueue<T>) -> u64 {
 	q.next.len()
+}
+
+pub fn ecs.EventQueue.latest_seq<T>(q: ecs.EventQueue<T>) -> u64 {
+	q.base_seq + q.prev.len() + q.curr.len()
 }
 
 pub fn ecs.EventQueue.is_empty<T>(q: ecs.EventQueue<T>) -> bool {
@@ -58,13 +85,57 @@ pub fn ecs.EventQueue.get_cloned<T: std.Clone>(q: ecs.EventQueue<T>, idx: u64) -
 	q.curr.get_cloned(idx)
 }
 
-/// Moves `next` into `curr` and clears the previous `curr` buffer into `next`, preserving capacity.
+/// Returns how many retained events (`prev` + `curr`) have not yet been read by `cursor`.
+pub fn ecs.EventQueue.unread_count<T>(q: ecs.EventQueue<T>, cursor: ecs.EventCursor) -> u64 {
+	let end_seq = q.base_seq + q.prev.len() + q.curr.len()
+	let start_seq = if cursor.next_seq < q.base_seq { q.base_seq } else { cursor.next_seq }
+	if start_seq >= end_seq {
+		0u64
+	} else {
+		end_seq - start_seq
+	}
+}
+
+/// Reads all unread retained events across `prev` and `curr` in FIFO order and advances `cursor`.
+pub fn ecs.EventQueue.read_cursor<T: std.Clone>(q: ecs.EventQueue<T>, mut cursor: ecs.EventCursor) -> Vec<T> {
+	let prev_n = q.prev.len()
+	let curr_n = q.curr.len()
+	let curr_base = q.base_seq + prev_n
+	let end_seq = curr_base + curr_n
+	let start_seq = if cursor.next_seq < q.base_seq { q.base_seq } else { cursor.next_seq }
+	if start_seq >= end_seq {
+		return []
+	}
+	let out: Vec<T> = Vec.with_capacity<T>(end_seq - start_seq)
+	if start_seq < curr_base {
+		let p_start = start_seq - q.base_seq
+		for i in p_start..prev_n {
+			out.push(q.prev[i].clone())
+		}
+		for j in 0..curr_n {
+			out.push(q.curr[j].clone())
+		}
+	} else {
+		let c_start = start_seq - curr_base
+		for j in c_start..curr_n {
+			out.push(q.curr[j].clone())
+		}
+	}
+	cursor.next_seq = end_seq
+	out
+}
+
+/// Rotates `prev <- curr <- next`, dropping the oldest generation and recycling its backing buffer.
 pub fn ecs.EventQueue.swap_buffers<T: std.Storable>(mut q: ecs.EventQueue<T>) {
-	q.curr.clear()
+	q.base_seq = q.base_seq + q.prev.len()
+	q.prev.clear()
+	std.mem.swap(mut q.prev, mut q.curr)
 	std.mem.swap(mut q.curr, mut q.next)
 }
 
 pub fn ecs.EventQueue.clear<T>(mut q: ecs.EventQueue<T>) {
+	q.base_seq = q.base_seq + q.prev.len() + q.curr.len()
+	q.prev.clear()
 	q.curr.clear()
 	q.next.clear()
 }

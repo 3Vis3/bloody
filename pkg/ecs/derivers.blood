@@ -123,51 +123,62 @@ pub fn ecs.derive_canonical_eq(s: std.meta.Schema) -> std.meta.DerivePlan {
 		"fn {T}.Columns.get",
 		"fn {T}.Columns.remove",
 		"fn {T}.Columns.mark_changed",
+		"fn {T}.Columns.mark_row_changed",
+		"fn {T}.Columns.added_since",
+		"fn {T}.Columns.changed_since",
+		"fn {T}.Columns.removed_since",
+		"fn {T}.Columns.clear_removed",
 		"fn {T}.Columns.clear",
 		"impl std.Eq for {T}.Columns",
 		"impl std.Show for {T}.Columns",
 		"impl ecs.Table for {T}.Columns",
 	],
 	uses: [
-		std.Vec,                    // 0
-		std.Option,                 // 1
-		std.Eq,                     // 2
-		std.Show,                   // 3
-		ecs.Entity,                 // 4
-		ecs.Table,                  // 5
-		ecs.JsonRow,                // 6
-		ecs.TableSnapshot,          // 7
-		ecs.PackedTable,            // 8
-		std.hash.Blake3,            // 9
-		ecs.vec_new_generic,        // 10
-		ecs.vec_with_cap_generic,   // 11
-		ecs.vec_len_generic,        // 12
-		ecs.vec_is_empty_generic,   // 13
-		ecs.vec_push_generic,       // 14
-		ecs.vec_set_generic,        // 15
-		ecs.vec_swap_remove_drop,   // 16
-		ecs.vec_clear_generic,      // 17
-		ecs.vec_get_cloned_generic, // 18
-		ecs.sparse_row_of,          // 19
-		ecs.columns_insert_meta,    // 20
-		ecs.columns_remove_meta,    // 21
-		ecs.f32_vec_canon_eq,       // 22
-		ecs.f64_vec_canon_eq,       // 23
-		ecs.vec_eq_generic,         // 24
-		ecs.columns_show,           // 25
-		ecs.json_encode_val,        // 26
-		ecs.json_decode_val,        // 27
-		ecs.pack_value,             // 28
-		ecs.unpack_value,           // 29
-		ecs.table_snap_encode,      // 30
-		ecs.table_snap_decode,      // 31
-		ecs.packed_table_encode,    // 32
-		ecs.packed_table_decode,    // 33
-		ecs.blake3_new,             // 34
-		ecs.blake3_update_vec,      // 35
-		ecs.blake3_finish,          // 36
-		ecs.min_u64,                // 37
-		ecs.entity_is_valid,        // 38
+		std.Vec,                         // 0
+		std.Option,                      // 1
+		std.Eq,                          // 2
+		std.Show,                        // 3
+		ecs.Entity,                      // 4
+		ecs.Table,                       // 5
+		ecs.JsonRow,                     // 6
+		ecs.TableSnapshot,               // 7
+		ecs.PackedTable,                 // 8
+		std.hash.Blake3,                 // 9
+		ecs.vec_new_generic,             // 10
+		ecs.vec_with_cap_generic,        // 11
+		ecs.vec_len_generic,             // 12
+		ecs.vec_is_empty_generic,        // 13
+		ecs.vec_push_generic,            // 14
+		ecs.vec_set_generic,             // 15
+		ecs.vec_swap_remove_drop,        // 16
+		ecs.vec_clear_generic,           // 17
+		ecs.vec_get_cloned_generic,      // 18
+		ecs.sparse_row_of,               // 19
+		ecs.columns_insert_meta,         // 20
+		ecs.columns_remove_meta,         // 21
+		ecs.f32_vec_canon_eq,            // 22
+		ecs.f64_vec_canon_eq,            // 23
+		ecs.vec_eq_generic,              // 24
+		ecs.columns_show,                // 25
+		ecs.json_encode_val,             // 26
+		ecs.json_decode_val,             // 27
+		ecs.pack_value,                  // 28
+		ecs.unpack_value,                // 29
+		ecs.table_snap_encode,           // 30
+		ecs.table_snap_decode,           // 31
+		ecs.packed_table_encode,         // 32
+		ecs.packed_table_decode,         // 33
+		ecs.blake3_new,                  // 34
+		ecs.blake3_update_vec,           // 35
+		ecs.blake3_finish,               // 36
+		ecs.min_u64,                     // 37
+		ecs.entity_is_valid,             // 38
+		ecs.RemovedEntry,                // 39
+		ecs.columns_insert_meta_tracked, // 40
+		ecs.columns_remove_meta_tracked, // 41
+		ecs.columns_mark_row_changed,    // 42
+		ecs.entities_since_tick,         // 43
+		ecs.removed_since_tick,          // 44
 	],
 )
 pub trait ecs.Columns {}
@@ -304,10 +315,19 @@ priv fn build_insert_row_stmts(
 	let is_val = std.meta.fn_call(mut b, u_entity_valid, [std.meta.read_arg(e_expr)])
 	let c_ents = std.meta.field_expr(mut b, c_expr, "entities")
 	let c_sparse = std.meta.field_expr(mut b, c_expr, "sparse")
+	let c_added = std.meta.field_expr(mut b, c_expr, "added_ticks")
+	let c_changed = std.meta.field_expr(mut b, c_expr, "changed_ticks")
 	let meta_call = std.meta.fn_call(
 		mut b,
 		u_insert_meta,
-		[std.meta.inout_arg(c_ents), std.meta.inout_arg(c_sparse), std.meta.read_arg(e_expr)],
+		[
+			std.meta.inout_arg(c_ents),
+			std.meta.inout_arg(c_sparse),
+			std.meta.inout_arg(c_added),
+			std.meta.inout_arg(c_changed),
+			std.meta.read_arg(e_expr),
+			std.meta.read_arg(tick_expr),
+		],
 	)
 
 	// Some(row) -> update existing row in place
@@ -375,10 +395,21 @@ priv fn build_remove_row_expr(
 ) -> std.meta.Expr {
 	let c_ents = std.meta.field_expr(mut b, c_expr, "entities")
 	let c_sparse = std.meta.field_expr(mut b, c_expr, "sparse")
+	let c_added = std.meta.field_expr(mut b, c_expr, "added_ticks")
+	let c_changed = std.meta.field_expr(mut b, c_expr, "changed_ticks")
+	let c_removed = std.meta.field_expr(mut b, c_expr, "removed")
 	let meta_call = std.meta.fn_call(
 		mut b,
 		u_remove_meta,
-		[std.meta.inout_arg(c_ents), std.meta.inout_arg(c_sparse), std.meta.read_arg(e_expr)],
+		[
+			std.meta.inout_arg(c_ents),
+			std.meta.inout_arg(c_sparse),
+			std.meta.inout_arg(c_added),
+			std.meta.inout_arg(c_changed),
+			std.meta.inout_arg(c_removed),
+			std.meta.read_arg(e_expr),
+			std.meta.read_arg(tick_expr),
+		],
 	)
 	let row_local = std.meta.local(mut b, "__row")
 	let stmts: Vec<std.meta.Expr> = []
@@ -412,13 +443,21 @@ priv fn build_clear_stmts(
 	tick_expr: std.meta.Expr,
 	ent_ty: std.meta.Ty,
 	u32_ty: std.meta.Ty,
+	u64_ty: std.meta.Ty,
+	rm_entry_ty: std.meta.Ty,
 	u_vec_clear: std.meta.Def,
 ) -> std.meta.Expr {
 	let stmts: Vec<std.meta.Expr> = []
 	let c_ents = std.meta.field_expr(mut b, c_expr, "entities")
 	let c_sparse = std.meta.field_expr(mut b, c_expr, "sparse")
+	let c_added = std.meta.field_expr(mut b, c_expr, "added_ticks")
+	let c_changed = std.meta.field_expr(mut b, c_expr, "changed_ticks")
+	let c_removed = std.meta.field_expr(mut b, c_expr, "removed")
 	stmts.push(fn_call_typed(mut b, u_vec_clear, [ent_ty], [std.meta.inout_arg(c_ents)]))
 	stmts.push(fn_call_typed(mut b, u_vec_clear, [u32_ty], [std.meta.inout_arg(c_sparse)]))
+	stmts.push(fn_call_typed(mut b, u_vec_clear, [u64_ty], [std.meta.inout_arg(c_added)]))
+	stmts.push(fn_call_typed(mut b, u_vec_clear, [u64_ty], [std.meta.inout_arg(c_changed)]))
+	stmts.push(fn_call_typed(mut b, u_vec_clear, [rm_entry_ty], [std.meta.inout_arg(c_removed)]))
 	for i in 0..fields.len() {
 		let f = fields[i]
 		let col_f = std.meta.field_expr(mut b, c_expr, f.name)
@@ -459,8 +498,8 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 	let u_vec_clear = s.uses[17]
 	let u_vec_get_cloned = s.uses[18]
 	let u_sparse_row = s.uses[19]
-	let u_insert_meta = s.uses[20]
-	let u_remove_meta = s.uses[21]
+	let _u_insert_meta_legacy = s.uses[20]
+	let _u_remove_meta_legacy = s.uses[21]
 	let u_f32_vec_eq = s.uses[22]
 	let u_f64_vec_eq = s.uses[23]
 	let u_vec_eq = s.uses[24]
@@ -478,6 +517,12 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 	let u_b3_fin = s.uses[36]
 	let u_min_u64 = s.uses[37]
 	let u_ent_valid = s.uses[38]
+	let u_rm_entry = s.uses[39]
+	let u_insert_meta = s.uses[40]
+	let u_remove_meta = s.uses[41]
+	let u_mark_row_changed = s.uses[42]
+	let u_ents_since = s.uses[43]
+	let u_rm_since = s.uses[44]
 
 	let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
 	let bool_ty = std.meta.push_ty(mut b, std.meta.TyNode.Bool)
@@ -486,9 +531,12 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 	let u32_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U32 })
 	let u64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 })
 	let ent_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_ent, args: [] })
+	let rm_entry_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_rm_entry, args: [] })
 	let self_row_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
 	let vec_ent_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_vec, args: [ent_ty] })
 	let vec_u32_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_vec, args: [u32_ty] })
+	let vec_u64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_vec, args: [u64_ty] })
+	let vec_rm_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_vec, args: [rm_entry_ty] })
 	let vec_u8_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_vec, args: [u8_ty] })
 	let vec_vec_u8_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_vec, args: [vec_u8_ty] })
 	let json_row_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_json_row, args: [] })
@@ -500,6 +548,8 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 	let b3_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_blake3, args: [] })
 	let col_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0u64 })
 	let col_def = std.meta.emitted_def(0u64)
+	let _ = _u_insert_meta_legacy
+	let _ = _u_remove_meta_legacy
 	let _ = u_table_snap
 	let _ = u_packed_tbl
 	let _ = opt_ent_ty
@@ -521,6 +571,21 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 			name: "epoch",
 			ty: u64_ty,
 			default: .Some(std.meta.u64_lit(mut b, 0u64)),
+		},
+		std.meta.StructField {
+			name: "added_ticks",
+			ty: vec_u64_ty,
+			default: .Some(fn_call_typed(mut b, u_vec_new, [u64_ty], [])),
+		},
+		std.meta.StructField {
+			name: "changed_ticks",
+			ty: vec_u64_ty,
+			default: .Some(fn_call_typed(mut b, u_vec_new, [u64_ty], [])),
+		},
+		std.meta.StructField {
+			name: "removed",
+			ty: vec_rm_ty,
+			default: .Some(fn_call_typed(mut b, u_vec_new, [rm_entry_ty], [])),
 		},
 	]
 	for i in 0..fields.len() {
@@ -544,6 +609,9 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 		std.meta.FieldInit { name: "entities", value: fn_call_typed(mut b, u_vec_new, [ent_ty], []) },
 		std.meta.FieldInit { name: "sparse", value: fn_call_typed(mut b, u_vec_new, [u32_ty], []) },
 		std.meta.FieldInit { name: "epoch", value: std.meta.u64_lit(mut b, 0u64) },
+		std.meta.FieldInit { name: "added_ticks", value: fn_call_typed(mut b, u_vec_new, [u64_ty], []) },
+		std.meta.FieldInit { name: "changed_ticks", value: fn_call_typed(mut b, u_vec_new, [u64_ty], []) },
+		std.meta.FieldInit { name: "removed", value: fn_call_typed(mut b, u_vec_new, [rm_entry_ty], []) },
 	]
 	for i in 0..fields.len() {
 		let f = fields[i]
@@ -571,6 +639,9 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 		std.meta.FieldInit { name: "entities", value: fn_call_typed(mut b, u_vec_cap, [ent_ty], [std.meta.read_arg(cap_p)]) },
 		std.meta.FieldInit { name: "sparse", value: fn_call_typed(mut b, u_vec_new, [u32_ty], []) },
 		std.meta.FieldInit { name: "epoch", value: std.meta.u64_lit(mut b, 0u64) },
+		std.meta.FieldInit { name: "added_ticks", value: fn_call_typed(mut b, u_vec_cap, [u64_ty], [std.meta.read_arg(cap_p)]) },
+		std.meta.FieldInit { name: "changed_ticks", value: fn_call_typed(mut b, u_vec_cap, [u64_ty], [std.meta.read_arg(cap_p)]) },
+		std.meta.FieldInit { name: "removed", value: fn_call_typed(mut b, u_vec_new, [rm_entry_ty], []) },
 	]
 	for i in 0..fields.len() {
 		let f = fields[i]
@@ -713,8 +784,107 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 		body: mc_body,
 	}
 
-	// Item 10: fn {T}.Columns.clear(mut c: {T}.Columns, tick: u64)
-	let clear_body = build_clear_stmts(mut b, fields, p0, p1, ent_ty, u32_ty, u_vec_clear)
+	// Item 10: fn {T}.Columns.mark_row_changed(mut c: {T}.Columns, e: ecs.Entity, tick: u64) -> bool
+	let p0_added = std.meta.field_expr(mut b, p0, "added_ticks")
+	let p0_changed = std.meta.field_expr(mut b, p0, "changed_ticks")
+	let p0_removed = std.meta.field_expr(mut b, p0, "removed")
+	let mrc_call = std.meta.fn_call(
+		mut b,
+		u_mark_row_changed,
+		[
+			std.meta.read_arg(p0_ents),
+			std.meta.read_arg(p0_sparse),
+			std.meta.inout_arg(p0_changed),
+			std.meta.read_arg(p1),
+			std.meta.read_arg(p2),
+		],
+	)
+	let mrc_ge = std.meta.bin(mut b, std.meta.BinOp.Ge, p2, p0_epoch)
+	let mrc_upd_ep = std.meta.if_expr(mut b, mrc_ge, assign_expr(mut b, p0_epoch, p2), std.meta.unit(mut b))
+	let mrc_body = std.meta.if_expr(
+		mut b,
+		mrc_call,
+		std.meta.block_tail(mut b, [mrc_upd_ep], std.meta.bool_lit(mut b, true)),
+		std.meta.bool_lit(mut b, false),
+	)
+	let fn_mark_row = std.meta.Item.Fn {
+		name: "${col_name}.mark_row_changed",
+		params: [
+			make_param("c", col_ty, std.meta.Convention.Inout),
+			make_param("e", ent_ty, std.meta.Convention.Read),
+			make_param("tick", u64_ty, std.meta.Convention.Read),
+		],
+		return_type: bool_ty,
+		needs: [],
+		overflow: std.meta.OverflowMode.Default,
+		body: mrc_body,
+	}
+
+	// Item 11: fn {T}.Columns.added_since(c: {T}.Columns, tick: u64) -> Vec<ecs.Entity>
+	let fn_added_since = std.meta.Item.Fn {
+		name: "${col_name}.added_since",
+		params: [
+			make_param("c", col_ty, std.meta.Convention.Read),
+			make_param("tick", u64_ty, std.meta.Convention.Read),
+		],
+		return_type: vec_ent_ty,
+		needs: [],
+		overflow: std.meta.OverflowMode.Default,
+		body: std.meta.fn_call(
+			mut b,
+			u_ents_since,
+			[std.meta.read_arg(p0_ents), std.meta.read_arg(p0_added), std.meta.read_arg(p1)],
+		),
+	}
+
+	// Item 12: fn {T}.Columns.changed_since(c: {T}.Columns, tick: u64) -> Vec<ecs.Entity>
+	let fn_changed_since = std.meta.Item.Fn {
+		name: "${col_name}.changed_since",
+		params: [
+			make_param("c", col_ty, std.meta.Convention.Read),
+			make_param("tick", u64_ty, std.meta.Convention.Read),
+		],
+		return_type: vec_ent_ty,
+		needs: [],
+		overflow: std.meta.OverflowMode.Default,
+		body: std.meta.fn_call(
+			mut b,
+			u_ents_since,
+			[std.meta.read_arg(p0_ents), std.meta.read_arg(p0_changed), std.meta.read_arg(p1)],
+		),
+	}
+
+	// Item 13: fn {T}.Columns.removed_since(c: {T}.Columns, tick: u64) -> Vec<ecs.Entity>
+	let fn_removed_since = std.meta.Item.Fn {
+		name: "${col_name}.removed_since",
+		params: [
+			make_param("c", col_ty, std.meta.Convention.Read),
+			make_param("tick", u64_ty, std.meta.Convention.Read),
+		],
+		return_type: vec_ent_ty,
+		needs: [],
+		overflow: std.meta.OverflowMode.Default,
+		body: std.meta.fn_call(
+			mut b,
+			u_rm_since,
+			[std.meta.read_arg(p0_removed), std.meta.read_arg(p1)],
+		),
+	}
+
+	// Item 14: fn {T}.Columns.clear_removed(mut c: {T}.Columns)
+	let fn_clear_removed = std.meta.Item.Fn {
+		name: "${col_name}.clear_removed",
+		params: [
+			make_param("c", col_ty, std.meta.Convention.Inout),
+		],
+		return_type: unit_ty,
+		needs: [],
+		overflow: std.meta.OverflowMode.Default,
+		body: fn_call_typed(mut b, u_vec_clear, [rm_entry_ty], [std.meta.inout_arg(p0_removed)]),
+	}
+
+	// Item 15: fn {T}.Columns.clear(mut c: {T}.Columns, tick: u64)
+	let clear_body = build_clear_stmts(mut b, fields, p0, p1, ent_ty, u32_ty, u64_ty, rm_entry_ty, u_vec_clear)
 	let fn_clear = std.meta.Item.Fn {
 		name: "${col_name}.clear",
 		params: [
@@ -872,7 +1042,7 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 	let up_pt_ents = std.meta.field_expr(mut b, up_pt, "entities")
 	let up_pt_blobs = std.meta.field_expr(mut b, up_pt, "blobs")
 	let up_pt_epoch = std.meta.field_expr(mut b, up_pt, "epoch")
-	let up_clear = build_clear_stmts(mut b, fields, p0, p2, ent_ty, u32_ty, u_vec_clear)
+	let up_clear = build_clear_stmts(mut b, fields, p0, p2, ent_ty, u32_ty, u64_ty, rm_entry_ty, u_vec_clear)
 	let up_i = std.meta.local(mut b, "__i")
 	let up_n = fn_call_typed(mut b, u_vec_len, [ent_ty], [std.meta.read_arg(up_pt_ents)])
 	let up_blob_i = index_expr(mut b, up_pt_blobs, up_i)
@@ -986,7 +1156,7 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 	let rj_snap = std.meta.local(mut b, "__snap")
 	let rj_rows = std.meta.field_expr(mut b, rj_snap, "rows")
 	let rj_epoch = std.meta.field_expr(mut b, rj_snap, "epoch")
-	let rj_clear = build_clear_stmts(mut b, fields, p0, p2, ent_ty, u32_ty, u_vec_clear)
+	let rj_clear = build_clear_stmts(mut b, fields, p0, p2, ent_ty, u32_ty, u64_ty, rm_entry_ty, u_vec_clear)
 	let rj_i = std.meta.local(mut b, "__i")
 	let rj_n = fn_call_typed(mut b, u_vec_len, [json_row_ty], [std.meta.read_arg(rj_rows)])
 	let rj_item = index_expr(mut b, rj_rows, rj_i)
@@ -1055,6 +1225,11 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 			fn_get,
 			fn_remove,
 			fn_mark,
+			fn_mark_row,
+			fn_added_since,
+			fn_changed_since,
+			fn_removed_since,
+			fn_clear_removed,
 			fn_clear,
 			impl_eq,
 			impl_show,
@@ -1114,6 +1289,10 @@ pub fn ecs.derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
 		ecs.pack_value,               // 32
 		ecs.unpack_value,             // 33
 		ecs.hash_vec_u8,              // 34
+		ecs.resource_epoch,           // 35
+		ecs.resource_set_json,        // 36
+		ecs.resource_unpack,          // 37
+		ecs.resource_restore_json,    // 38
 	],
 )
 pub trait ecs.World {}
@@ -1123,6 +1302,8 @@ priv struct ecs.TableFieldSpec {
 	pub policy: str
 	pub ty: std.meta.Ty
 	pub is_resource: bool
+	pub is_resource_wrapped: bool
+	pub resource_inner_ty: std.meta.Ty
 }
 
 @budget(max_steps: 500000)
@@ -1174,6 +1355,10 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	let u_pack_val = s.uses[32]
 	let u_unpack_val = s.uses[33]
 	let u_hash_vec = s.uses[34]
+	let u_res_epoch = s.uses[35]
+	let u_res_set_json = s.uses[36]
+	let u_res_unpack = s.uses[37]
+	let u_res_restore = s.uses[38]
 
 	let _ = u_ents
 	let _ = u_wsnap
@@ -1192,12 +1377,38 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 			}
 			_ => false,
 		}
+		let is_res_wrapper = false
+		let res_inner = f.ty
+		match std.meta.ty_node(s, f.ty) {
+			std.meta.TyNode.Named { def, args } => {
+				let di = std.meta.def_info(s, def)
+				if (di.path == "ecs.Resource" || di.name == "Resource") && args.len() == 1u64 {
+					is_res_wrapper = true
+					res_inner = args[0]
+				}
+			}
+			_ => (),
+		}
 		if kind == "entities" || (kind == "" && is_entities_ty && entities_field == "") {
 			entities_field = f.name.clone()
-		} else if kind == "resource" {
-			tables.push(ecs.TableFieldSpec { name: f.name.clone(), policy: policy.clone(), ty: f.ty, is_resource: true })
+		} else if kind == "resource" || (kind == "" && is_res_wrapper) {
+			tables.push(ecs.TableFieldSpec {
+				name: f.name.clone(),
+				policy: policy.clone(),
+				ty: f.ty,
+				is_resource: true,
+				is_resource_wrapped: is_res_wrapper,
+				resource_inner_ty: res_inner,
+			})
 		} else {
-			tables.push(ecs.TableFieldSpec { name: f.name.clone(), policy: policy.clone(), ty: f.ty, is_resource: false })
+			tables.push(ecs.TableFieldSpec {
+				name: f.name.clone(),
+				policy: policy.clone(),
+				ty: f.ty,
+				is_resource: false,
+				is_resource_wrapped: false,
+				resource_inner_ty: f.ty,
+			})
 		}
 	}
 	if entities_field == "" {
@@ -1339,6 +1550,12 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	for i in 0..tables.len() {
 		let t = tables[i]
 		let info = if t.is_resource {
+			let res_ep = if t.is_resource_wrapped {
+				let tf = std.meta.field_expr(mut b, p0, t.name)
+				fn_call_typed(mut b, u_res_epoch, [t.resource_inner_ty], [std.meta.read_arg(tf)])
+			} else {
+				std.meta.u64_lit(mut b, 0u64)
+			}
 			std.meta.fn_call(
 				mut b,
 				u_tinfo_make,
@@ -1347,7 +1564,7 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 					std.meta.read_arg(std.meta.str_lit(mut b, "resource")),
 					std.meta.read_arg(std.meta.str_lit(mut b, t.policy)),
 					std.meta.read_arg(std.meta.u64_lit(mut b, 1u64)),
-					std.meta.read_arg(std.meta.u64_lit(mut b, 0u64)),
+					std.meta.read_arg(res_ep),
 				],
 			)
 		} else {
@@ -1377,7 +1594,12 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	let ep_arms: Vec<std.meta.MatchArm> = []
 	for i in 0..tables.len() {
 		let ep = if tables[i].is_resource {
-			std.meta.u64_lit(mut b, 0u64)
+			if tables[i].is_resource_wrapped {
+				let tf = std.meta.field_expr(mut b, p0, tables[i].name)
+				fn_call_typed(mut b, u_res_epoch, [tables[i].resource_inner_ty], [std.meta.read_arg(tf)])
+			} else {
+				std.meta.u64_lit(mut b, 0u64)
+			}
 		} else {
 			let tf = std.meta.field_expr(mut b, p0, tables[i].name)
 			std.meta.trait_call(mut b, u_table, "epoch", [std.meta.read_arg(tf)])
@@ -1437,17 +1659,26 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 		let t = tables[i]
 		let tf = std.meta.field_expr(mut b, p0, t.name)
 		let call = if t.is_resource {
-			let dec = fn_call_typed(mut b, u_json_dec, [t.ty], [std.meta.read_arg(p3)])
-			let rv_loc = std.meta.local(mut b, "__rv")
-			let set_body = std.meta.block_tail(mut b, [assign_expr(mut b, tf, rv_loc)], std.meta.bool_lit(mut b, true))
-			std.meta.match_expr(
-				mut b,
-				dec,
-				[
-					std.meta.arm(mut b, some_pat(mut b, u_opt, "__rv"), set_body),
-					std.meta.arm(mut b, none_pat(mut b, u_opt), std.meta.bool_lit(mut b, false)),
-				],
-			)
+			if t.is_resource_wrapped {
+				fn_call_typed(
+					mut b,
+					u_res_set_json,
+					[t.resource_inner_ty],
+					[std.meta.inout_arg(tf), std.meta.read_arg(p3), std.meta.read_arg(p4)],
+				)
+			} else {
+				let dec = fn_call_typed(mut b, u_json_dec, [t.ty], [std.meta.read_arg(p3)])
+				let rv_loc = std.meta.local(mut b, "__rv")
+				let set_body = std.meta.block_tail(mut b, [assign_expr(mut b, tf, rv_loc)], std.meta.bool_lit(mut b, true))
+				std.meta.match_expr(
+					mut b,
+					dec,
+					[
+						std.meta.arm(mut b, some_pat(mut b, u_opt, "__rv"), set_body),
+						std.meta.arm(mut b, none_pat(mut b, u_opt), std.meta.bool_lit(mut b, false)),
+					],
+				)
+			}
 		} else {
 			std.meta.trait_call(
 				mut b,
@@ -1460,6 +1691,26 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	}
 	sj_arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), std.meta.bool_lit(mut b, false)))
 	let r_set_json = std.meta.match_expr(mut b, p1, sj_arms)
+
+	// remove_row(mut w, table_idx, e, tick) -> bool
+	let rr_arms: Vec<std.meta.MatchArm> = []
+	for i in 0..tables.len() {
+		let t = tables[i]
+		let call = if t.is_resource {
+			std.meta.bool_lit(mut b, false)
+		} else {
+			let tf = std.meta.field_expr(mut b, p0, t.name)
+			std.meta.trait_call(
+				mut b,
+				u_table,
+				"remove_row",
+				[std.meta.inout_arg(tf), std.meta.read_arg(p2), std.meta.read_arg(p3)],
+			)
+		}
+		rr_arms.push(std.meta.arm(mut b, std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: i }), call))
+	}
+	rr_arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), std.meta.bool_lit(mut b, false)))
+	let r_remove_row = std.meta.match_expr(mut b, p1, rr_arms)
 
 	// pack_table(w, table_idx) -> Vec<u8>
 	let pt_arms: Vec<std.meta.MatchArm> = []
@@ -1482,17 +1733,26 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 		let t = tables[i]
 		let tf = std.meta.field_expr(mut b, p0, t.name)
 		let call = if t.is_resource {
-			let dec = fn_call_typed(mut b, u_unpack_val, [t.ty], [std.meta.read_arg(p2)])
-			let rv_loc = std.meta.local(mut b, "__rv")
-			let set_body = std.meta.block_tail(mut b, [assign_expr(mut b, tf, rv_loc)], std.meta.bool_lit(mut b, true))
-			std.meta.match_expr(
-				mut b,
-				dec,
-				[
-					std.meta.arm(mut b, some_pat(mut b, u_opt, "__rv"), set_body),
-					std.meta.arm(mut b, none_pat(mut b, u_opt), std.meta.bool_lit(mut b, false)),
-				],
-			)
+			if t.is_resource_wrapped {
+				fn_call_typed(
+					mut b,
+					u_res_unpack,
+					[t.resource_inner_ty],
+					[std.meta.inout_arg(tf), std.meta.read_arg(p2), std.meta.read_arg(p3)],
+				)
+			} else {
+				let dec = fn_call_typed(mut b, u_unpack_val, [t.ty], [std.meta.read_arg(p2)])
+				let rv_loc = std.meta.local(mut b, "__rv")
+				let set_body = std.meta.block_tail(mut b, [assign_expr(mut b, tf, rv_loc)], std.meta.bool_lit(mut b, true))
+				std.meta.match_expr(
+					mut b,
+					dec,
+					[
+						std.meta.arm(mut b, some_pat(mut b, u_opt, "__rv"), set_body),
+						std.meta.arm(mut b, none_pat(mut b, u_opt), std.meta.bool_lit(mut b, false)),
+					],
+				)
+			}
 		} else {
 			std.meta.trait_call(
 				mut b,
@@ -1535,6 +1795,12 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 	for i in 0..tables.len() {
 		let t = tables[i]
 		let info = if t.is_resource {
+			let res_ep = if t.is_resource_wrapped {
+				let tf = std.meta.field_expr(mut b, p0, t.name)
+				fn_call_typed(mut b, u_res_epoch, [t.resource_inner_ty], [std.meta.read_arg(tf)])
+			} else {
+				std.meta.u64_lit(mut b, 0u64)
+			}
 			std.meta.fn_call(
 				mut b,
 				u_tinfo_make,
@@ -1543,7 +1809,7 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 					std.meta.read_arg(std.meta.str_lit(mut b, "resource")),
 					std.meta.read_arg(std.meta.str_lit(mut b, t.policy)),
 					std.meta.read_arg(std.meta.u64_lit(mut b, 1u64)),
-					std.meta.read_arg(std.meta.u64_lit(mut b, 0u64)),
+					std.meta.read_arg(res_ep),
 				],
 			)
 		} else {
@@ -1620,17 +1886,26 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 			[std.meta.read_arg(snap_tbls), std.meta.read_arg(std.meta.str_lit(mut b, t.name))],
 		)
 		let rest_call = if t.is_resource {
-			let dec_res = fn_call_typed(mut b, u_json_dec, [t.ty], [std.meta.read_arg(std.meta.local(mut b, "__tdata"))])
-			let rv_loc = std.meta.local(mut b, "__rv")
-			let set_body = std.meta.block_tail(mut b, [assign_expr(mut b, tf, rv_loc)], std.meta.bool_lit(mut b, true))
-			std.meta.match_expr(
-				mut b,
-				dec_res,
-				[
-					std.meta.arm(mut b, some_pat(mut b, u_opt, "__rv"), set_body),
-					std.meta.arm(mut b, none_pat(mut b, u_opt), std.meta.bool_lit(mut b, false)),
-				],
-			)
+			if t.is_resource_wrapped {
+				fn_call_typed(
+					mut b,
+					u_res_restore,
+					[t.resource_inner_ty],
+					[std.meta.inout_arg(tf), std.meta.read_arg(std.meta.local(mut b, "__tdata")), std.meta.read_arg(p2)],
+				)
+			} else {
+				let dec_res = fn_call_typed(mut b, u_json_dec, [t.ty], [std.meta.read_arg(std.meta.local(mut b, "__tdata"))])
+				let rv_loc = std.meta.local(mut b, "__rv")
+				let set_body = std.meta.block_tail(mut b, [assign_expr(mut b, tf, rv_loc)], std.meta.bool_lit(mut b, true))
+				std.meta.match_expr(
+					mut b,
+					dec_res,
+					[
+						std.meta.arm(mut b, some_pat(mut b, u_opt, "__rv"), set_body),
+						std.meta.arm(mut b, none_pat(mut b, u_opt), std.meta.bool_lit(mut b, false)),
+					],
+				)
+			}
 		} else {
 			std.meta.trait_call(
 				mut b,
@@ -1669,6 +1944,7 @@ priv fn build_world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 			std.meta.ImplFn { name: "has_entity", overflow: std.meta.OverflowMode.Default, body: r_has_entity },
 			std.meta.ImplFn { name: "get_json", overflow: std.meta.OverflowMode.Default, body: r_get_json },
 			std.meta.ImplFn { name: "set_json", overflow: std.meta.OverflowMode.Default, body: r_set_json },
+			std.meta.ImplFn { name: "remove_row", overflow: std.meta.OverflowMode.Default, body: r_remove_row },
 			std.meta.ImplFn { name: "pack_table", overflow: std.meta.OverflowMode.Default, body: r_pack_table },
 			std.meta.ImplFn { name: "unpack_table", overflow: std.meta.OverflowMode.Default, body: r_unpack_table },
 			std.meta.ImplFn { name: "table_chunk_hash", overflow: std.meta.OverflowMode.Default, body: r_chunk_hash },
