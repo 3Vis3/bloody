@@ -1,17 +1,16 @@
 namespace skybreak_native;
 
-// ---------------------------------------------------------------------------
-// Skybreak Native Runner (Live Vulkan 1280x720 3D Sky + Faceted + HUD Engine)
+// Skybreak native Vulkan runner with persistent SkyGpuCache, mouse look,
+// cursor grab, keyboard, and gamepad support.
 // Modes:
-//   play              - Live X11/Wayland/Metal swapchain play + ALSA audio
+//   play              - Live window swapchain play with SkyGpuCache and audio
 //   render-quickbuild - 1280x720 Duskfall Quick-Build Workshop PNG
 //   render-jadecoast  - 1280x720 Jade Coast PNG
-//   render-cindercrown- 1280x720 Cinder Crown Volcano & Sunbird PNG
-//   render-frostbell  - 1280x720 Frostbell Peaks Aurora & Lodges PNG
-//   render-fixtures   - 1280x720 6-Panel Isolated 1:1 Visual Parity Sheet PNG
-//   render-pbr-proof  - 800x450 GGX PBR + Directional Shadows + Multi-Light + ACES HDR PNG
-//   tui               - Framed ASCII/ANSI terminal preview
-// ---------------------------------------------------------------------------
+//   render-cindercrown- 1280x720 Cinder Crown Volcano PNG
+//   render-frostbell  - 1280x720 Frostbell Peaks Aurora PNG
+//   render-fixtures   - 1280x720 6-Panel visual fixture sheet PNG
+//   render-pbr-proof  - 800x450 GGX PBR proof PNG
+//   tui               - Terminal ASCII preview
 
 priv fn load_first_ttf(candidates: Vec<str>, pixel_size: u32, outline_px: u32) -> Option<render.FontAtlasData> needs { platform_native.FontShim } {
 	for i in 0..candidates.len() {
@@ -37,6 +36,12 @@ priv fn load_skybreak_fonts() -> skybreak_sim.HudFontPack needs { platform_nativ
 		ui_data: load_first_ttf(ui_fonts, 44u32, 0u32),
 		display_data: load_first_ttf(display_fonts, 46u32, 2u32),
 	}
+}
+
+priv fn spawn_live_island(island: u32) -> skybreak_sim.SkybreakWorld {
+	let w = skybreak_sim.new_world(island)
+	skybreak_sim.spawn_lobby_bots(mut w, 6u32, 0u64)
+	w
 }
 
 pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
@@ -179,42 +184,115 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							}
 							provide { audio_native.Audio.Native(adev) } {
 								provide { gpu_native.Gpu.Native(dev) } {
-									let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+									let sky_cache = render.SkyGpuCache.init()?
+									defer render.SkyGpuCache.destroy(move sky_cache)
+									let w = spawn_live_island(skybreak_sim.ISLAND_DUSKFALL)
 									if attached {
 										let pads = platform_native.gamepad_init()
 										defer platform_native.gamepad_shutdown(pads)
 										let prev_buttons: u32 = 0u32
+										let prev_m_down = false
+										let cursor_grabbed = false
 										let cur_island: u32 = skybreak_sim.ISLAND_DUSKFALL
+										let win_w: u32 = 1280u32
+										let win_h: u32 = 720u32
 										let tick: u64 = 1u64
 										while tick < 36000u64 {
 											let polled = platform_native.poll_input(win, tick)
 											platform_native.gamepad_poll(pads)
 											let pad = platform_native.gamepad_state(pads, 0u32)
-											if polled.should_close || polled.frame.is_key_down(input.KEY_ESC) || pad.has_button(input.PAD_START) { break }
+											if polled.should_close || pad.has_button(input.PAD_START) { break }
+											if polled.width > 0u32 && polled.height > 0u32 {
+												win_w = polled.width
+												win_h = polled.height
+											}
 											let f = polled.frame
-											if f.is_key_down(input.KEY_1) { cur_island = skybreak_sim.ISLAND_DUSKFALL; w = skybreak_sim.new_world(cur_island) }
-											if f.is_key_down(input.KEY_2) { cur_island = skybreak_sim.ISLAND_JADE_COAST; w = skybreak_sim.new_world(cur_island) }
-											if f.is_key_down(input.KEY_3) { cur_island = skybreak_sim.ISLAND_CINDER_CROWN; w = skybreak_sim.new_world(cur_island) }
+											if f.is_key_down(input.KEY_ESC) {
+												if cursor_grabbed {
+													cursor_grabbed = false
+													platform_native.set_cursor_grab(win, false)
+												} else {
+													break
+												}
+											}
+											let m_down = f.is_key_down(input.KEY_M)
+											if m_down && !prev_m_down {
+												cursor_grabbed = !cursor_grabbed
+												platform_native.set_cursor_grab(win, cursor_grabbed)
+											}
+											prev_m_down = m_down
+											if !cursor_grabbed && (f.pointer_buttons & 1u8) != 0u8 {
+												cursor_grabbed = true
+												platform_native.set_cursor_grab(win, true)
+											}
+
+											if f.is_key_down(input.KEY_1) && cur_island != skybreak_sim.ISLAND_DUSKFALL {
+												cur_island = skybreak_sim.ISLAND_DUSKFALL
+												w = spawn_live_island(cur_island)
+											}
+											if f.is_key_down(input.KEY_2) && cur_island != skybreak_sim.ISLAND_JADE_COAST {
+												cur_island = skybreak_sim.ISLAND_JADE_COAST
+												w = spawn_live_island(cur_island)
+											}
+											if f.is_key_down(input.KEY_3) && cur_island != skybreak_sim.ISLAND_CINDER_CROWN {
+												cur_island = skybreak_sim.ISLAND_CINDER_CROWN
+												w = spawn_live_island(cur_island)
+											}
+											if f.is_key_down(input.KEY_4) && cur_island != skybreak_sim.ISLAND_FROSTBELL {
+												cur_island = skybreak_sim.ISLAND_FROSTBELL
+												w = spawn_live_island(cur_island)
+											}
+
+											// Reset action_bits to logical skybreak_sim actions so raw X11 bits do not collide.
+											f.action_bits = 0u64
+											let in_build = w.runners.len() > 0u64 && w.runners.build_mode[0]
+											if f.is_key_down(input.KEY_SPACE) {
+												f.set_action(skybreak_sim.ACT_JUMP)
+												f.set_action(skybreak_sim.ACT_GLIDE)
+											}
+											if f.is_key_down(input.KEY_LSHIFT) { f.set_action(skybreak_sim.ACT_SPRINT) }
+											if f.is_key_down(input.KEY_C) || f.is_key_down(input.KEY_LCTRL) { f.set_action(skybreak_sim.ACT_CROUCH) }
+											if f.is_key_down(input.KEY_B) { f.set_action(skybreak_sim.ACT_BUILD_MODE) }
+											if f.is_key_down(input.KEY_E) { f.set_action(skybreak_sim.ACT_INTERACT) }
+											if f.is_key_down(input.KEY_F) { f.set_action(skybreak_sim.ACT_HARVEST) }
+											if f.is_key_down(input.KEY_G) { f.set_action(skybreak_sim.ACT_CYCLE_MAT) }
+											if f.is_key_down(input.KEY_5) { f.set_action(skybreak_sim.ACT_HEAL) }
+											if f.is_key_down(input.KEY_R) {
+												if in_build { f.set_action(skybreak_sim.ACT_ROTATE) } else { f.set_action(skybreak_sim.ACT_RELOAD) }
+											}
+											if f.is_key_down(input.KEY_Q) || f.is_key_down(input.KEY_TAB) || f.scroll_delta != 0.0f32 {
+												if in_build { f.set_action(skybreak_sim.ACT_CYCLE_PIECE) } else { f.set_action(skybreak_sim.ACT_WEAPON_NEXT) }
+											}
+											if (f.pointer_buttons & 2u8) != 0u8 { f.set_action(skybreak_sim.ACT_ADS) }
+
+											// Mouse look delta mapped to axis2 look channels.
+											f.axis2_x = f.mouse_dx * 0.0024f32
+											f.axis2_y = f.mouse_dy * 0.0024f32
+
 											if pad.connected {
 												let edge = pad.buttons & (prev_buttons ^ std.u32.MAX)
 												platform_native.merge_gamepad_axes(mut f, pad, 0.16f32, false)
-												let (rx, _) = input.GamepadState.right_stick(pad, 0.18f32)
-												if rx < -0.15f32 { f.press_key(input.KEY_LEFT) }
-												if rx > 0.15f32 { f.press_key(input.KEY_RIGHT) }
+												let (rx, ry) = input.GamepadState.right_stick(pad, 0.18f32)
+												f.axis2_x = f.axis2_x + rx * 0.055f32
+												f.axis2_y = f.axis2_y + ry * 0.045f32
 												if pad.has_button(input.PAD_SOUTH) { f.set_action(skybreak_sim.ACT_JUMP); f.set_action(skybreak_sim.ACT_GLIDE) }
 												if pad.has_button(input.PAD_LSTICK) { f.set_action(skybreak_sim.ACT_SPRINT) }
 												if (edge & (1u32 << input.PAD_EAST)) != 0u32 { f.set_action(skybreak_sim.ACT_BUILD_MODE) }
+												if (edge & (1u32 << input.PAD_NORTH)) != 0u32 { f.set_action(skybreak_sim.ACT_WEAPON_NEXT) }
+												if pad.lt > 0.45f32 { f.set_action(skybreak_sim.ACT_ADS) }
 												if pad.rt > 0.45f32 {
-													f.set_action(skybreak_sim.ACT_PLACE)
+													if in_build { f.set_action(skybreak_sim.ACT_PLACE) } else { f.set_action(skybreak_sim.ACT_FIRE) }
 													let _ = platform_native.gamepad_rumble(pads, 0u32, 0.35f32, 0.50f32, 70u32)
 												}
 												if (edge & (1u32 << input.PAD_RB)) != 0u32 { f.set_action(skybreak_sim.ACT_ROTATE) }
 												if (edge & (1u32 << input.PAD_LB)) != 0u32 { f.set_action(skybreak_sim.ACT_CYCLE_PIECE) }
 												if (edge & (1u32 << input.PAD_WEST)) != 0u32 { f.set_action(skybreak_sim.ACT_INTERACT) }
+												if (edge & (1u32 << input.PAD_DPAD_UP)) != 0u32 { f.set_action(skybreak_sim.ACT_HEAL) }
+												if pad.has_button(input.PAD_DPAD_DOWN) { f.set_action(skybreak_sim.ACT_CROUCH) }
 												if (edge & ((1u32 << input.PAD_DPAD_LEFT) | (1u32 << input.PAD_DPAD_RIGHT))) != 0u32 { f.set_action(skybreak_sim.ACT_CYCLE_MAT) }
 												if (edge & (1u32 << input.PAD_SELECT)) != 0u32 {
 													cur_island = (cur_island + 1u32) % 4u32
-													w = skybreak_sim.new_world(cur_island)
+													w = spawn_live_island(cur_island)
 												}
 												prev_buttons = pad.buttons
 											} else {
@@ -222,13 +300,14 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 											}
 											skybreak_sim.step_tick(mut w, f, skybreak_sim.STEP, tick)
 											let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
-											render.render_sky_scene_to_surface(sc, 1280u32, 720u32)?
+											render.render_sky_scene_to_surface_cached(mut sky_cache, sc, win_w, win_h)?
 											tick += 1u64
 										}
+										platform_native.set_cursor_grab(win, false)
 										return 0u8
 									}
 									let sc = skybreak_sim.extract_sky_scene_with_fonts(w, font_pack)
-									let rgba = render.render_sky_scene_offscreen(sc, 1280u32, 720u32)?
+									let rgba = render.render_sky_scene_offscreen_cached(mut sky_cache, sc, 1280u32, 720u32)?
 									let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
 									std.sys.Fs.write(out_path, png)?
 									let errs = gpu_native.device_error_count(dev)
@@ -241,9 +320,11 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 						provide { audio_native.Audio.Native(adev) } {
 							provide { gpu_native.Gpu.Native(dev) } {
 								let caps = gpu_api.Gpu.capabilities()
+								let sky_cache = render.SkyGpuCache.init()?
+								defer render.SkyGpuCache.destroy(move sky_cache)
 								if cmd == "render-fixtures" {
 									let panels = skybreak_sim.build_fixture_panels_with_fonts(font_pack)
-									let rgba = render.render_sky_grid_offscreen(panels, 3u32, 2u32, 1280u32, 720u32)?
+									let rgba = render.render_sky_grid_offscreen_cached(mut sky_cache, panels, 3u32, 2u32, 1280u32, 720u32)?
 									let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
 									std.sys.Fs.write(out_path, png)?
 									let errs = gpu_native.device_error_count(dev)
@@ -267,7 +348,7 @@ pub fn skybreak_native.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								let tr_tris = sc.translucent.tri_count()
 								let ad_tris = sc.additive.tri_count()
 								let hud_q = sc.hud.quads_2d.len()
-								let rgba = render.render_sky_scene_offscreen(sc, 1280u32, 720u32)?
+								let rgba = render.render_sky_scene_offscreen_cached(mut sky_cache, sc, 1280u32, 720u32)?
 								let png = render.encode_png_rgba8(1280u32, 720u32, rgba.view_of())
 								std.sys.Fs.write(out_path, png)?
 								let errs = gpu_native.device_error_count(dev)

@@ -103,3 +103,331 @@ test "render_sky_scene_offscreen runs cleanly on Gpu.Sim with zero errors" {
 	}
 	assert(ok)
 }
+
+test "mouse look, ADS sensitivity, pitch clamps, and sprint slide use live input" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_JADE_COAST)
+		let look = input.InputFrame.empty(1u64)
+		look.axis2_x = 0.5f32
+		look.axis2_y = 4.0f32
+		skybreak_sim.step_tick(mut w, look, skybreak_sim.STEP, 1u64)
+		assert(std.f32.abs(w.runners.yaw[0] + 0.5f32) < 0.0001f32)
+		assert(w.runners.pitch[0] == -1.42f32)
+
+		let ads = input.InputFrame.empty(2u64)
+		ads.axis2_x = 0.5f32
+		ads.axis2_y = -10.0f32
+		ads.set_action(skybreak_sim.ACT_ADS)
+		skybreak_sim.step_tick(mut w, ads, skybreak_sim.STEP, 2u64)
+		assert(std.f32.abs(w.runners.yaw[0] + 0.74f32) < 0.0001f32)
+		assert(w.runners.pitch[0] == 1.26f32)
+		assert(w.runners.aiming[0])
+
+		let slide_world = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+		let sprint = input.InputFrame.empty(3u64)
+		sprint.axis_y = -1.0f32
+		sprint.set_action(skybreak_sim.ACT_SPRINT)
+		skybreak_sim.step_tick(mut slide_world, sprint, skybreak_sim.STEP, 3u64)
+		assert(slide_world.runners.sprinting[0])
+		assert(slide_world.runners.energy[0] < 100.0f32)
+		let energy_before_slide = slide_world.runners.energy[0]
+		let slide = input.InputFrame.empty(4u64)
+		slide.axis_y = -1.0f32
+		slide.set_action(skybreak_sim.ACT_SPRINT)
+		slide.set_action(skybreak_sim.ACT_CROUCH)
+		skybreak_sim.step_tick(mut slide_world, slide, skybreak_sim.STEP, 4u64)
+		assert(slide_world.runners.sliding[0])
+		assert(slide_world.runners.slide_timer[0] > 0.60f32)
+		assert(std.f32.abs(slide_world.runners.energy[0] - (energy_before_slide - 12.0f32)) < 0.0001f32)
+	}
+}
+
+test "pulse scatter and prism fire deterministic tracers and reload magazines" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		for weapon in 0u32..3u32 {
+			let w = skybreak_sim.new_world(skybreak_sim.ISLAND_FROSTBELL)
+			w.runners.build_mode[0] = false
+			w.runners.active_weapon[0] = weapon
+			let fire = input.InputFrame.empty(1u64)
+			fire.set_action(skybreak_sim.ACT_FIRE)
+			skybreak_sim.step_tick(mut w, fire, skybreak_sim.STEP, 1u64)
+			let expected_ammo = match weapon {
+				0u32 => 23u32,
+				1u32 => 5u32,
+				_ => 4u32,
+			}
+			let ammo = match weapon {
+				0u32 => w.runners.ammo_pulse[0],
+				1u32 => w.runners.ammo_scatter[0],
+				_ => w.runners.ammo_prism[0],
+			}
+			assert(ammo == expected_ammo)
+			let expected_tracers: u64 = if weapon == skybreak_sim.WEAP_SCATTER { 8u64 } else { 1u64 }
+			assert(w.tracers.len() == expected_tracers)
+		}
+
+		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_FROSTBELL)
+		w.runners.build_mode[0] = false
+		let fire = input.InputFrame.empty(10u64)
+		fire.set_action(skybreak_sim.ACT_FIRE)
+		skybreak_sim.step_tick(mut w, fire, skybreak_sim.STEP, 10u64)
+		let reload = input.InputFrame.empty(11u64)
+		reload.set_action(skybreak_sim.ACT_RELOAD)
+		skybreak_sim.step_tick(mut w, reload, skybreak_sim.STEP, 11u64)
+		assert(w.runners.reload_timer[0] > 0.0f32)
+		for tick in 12u64..82u64 {
+			let idle = input.InputFrame.empty(tick)
+			skybreak_sim.step_tick(mut w, idle, skybreak_sim.STEP, tick)
+		}
+		assert(w.runners.reload_timer[0] == 0.0f32)
+		assert(w.runners.ammo_pulse[0] == 24u32)
+	}
+}
+
+test "hitscan damage eliminates a bot and awards one elimination" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+		w.runners.build_mode[0] = false
+		let _ = skybreak_sim.spawn_bot(mut w, 0.0f32, -8.0f32, 1u64)
+		w.runners.shield[1] = 0.0f32
+		w.runners.hp[1] = 18.0f32
+		let fire = input.InputFrame.empty(2u64)
+		fire.set_action(skybreak_sim.ACT_FIRE)
+		skybreak_sim.step_tick(mut w, fire, skybreak_sim.STEP, 2u64)
+		assert(!w.runners.alive[1])
+		assert(w.runners.elims[0] == 1u32)
+		assert(w.match_state.alive_count[0] == 1u32)
+		assert(w.runners.ammo_pulse[0] == 23u32)
+		assert(w.runners.hit_marker_timer[0] > 0.0f32)
+		assert(w.tracers.len() == 1u64)
+	}
+}
+
+test "dunefox mount, driving, terrain follow, and dismount" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+		w.runners.x[0] = w.vehicles.x[0] + 1.0f32
+		w.runners.z[0] = w.vehicles.z[0]
+		w.runners.y[0] = skybreak_sim.terrain_height(0u32, w.runners.x[0], w.runners.z[0])
+		let interact = input.InputFrame.empty(1u64)
+		interact.set_action(skybreak_sim.ACT_INTERACT)
+		skybreak_sim.step_tick(mut w, interact, skybreak_sim.STEP, 1u64)
+		assert(w.runners.in_vehicle[0] == 0i32)
+		let start_x = w.vehicles.x[0]
+		let start_z = w.vehicles.z[0]
+		let drive = input.InputFrame.empty(2u64)
+		drive.press_key(input.KEY_W)
+		skybreak_sim.step_tick(mut w, drive, skybreak_sim.STEP, 2u64)
+		assert(w.vehicles.speed[0] > 0.0f32)
+		assert(std.f32.abs(w.vehicles.x[0] - start_x) + std.f32.abs(w.vehicles.z[0] - start_z) > 0.0001f32)
+		assert(w.vehicles.y[0] == skybreak_sim.terrain_height(0u32, w.vehicles.x[0], w.vehicles.z[0]))
+		let dismount = input.InputFrame.empty(3u64)
+		dismount.set_action(skybreak_sim.ACT_INTERACT)
+		skybreak_sim.step_tick(mut w, dismount, skybreak_sim.STEP, 3u64)
+		assert(w.runners.in_vehicle[0] == -1i32)
+		assert(w.vehicles.speed[0] == 0.0f32)
+		let dx = w.runners.x[0] - w.vehicles.x[0]
+		let dz = w.runners.z[0] - w.vehicles.z[0]
+		assert(dx * dx + dz * dz > 2.25f32)
+	}
+}
+
+test "quick build snaps to grid, rejects overlap and harvesting grants material" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+		w.runners.yaw[0] = 1.2f32
+		let idle = input.InputFrame.empty(1u64)
+		skybreak_sim.step_tick(mut w, idle, skybreak_sim.STEP, 1u64)
+		assert(w.builds.x[0] == -4.0f32)
+		assert(w.builds.z[0] == 0.0f32)
+		assert(w.builds.yaw[0] == 1.5707963f32)
+		assert(w.runners.preview_valid[0])
+		let alloy_before = w.runners.alloy[0]
+		assert(skybreak_sim.place_quick_build(mut w, 0u64, 2u64))
+		assert(w.runners.alloy[0] == alloy_before - 10u32)
+		let build_count = w.builds.len()
+		assert(!skybreak_sim.place_quick_build(mut w, 0u64, 3u64))
+		assert(w.builds.len() == build_count)
+		assert(w.runners.alloy[0] == alloy_before - 10u32)
+
+		w.runners.alloy[0] = 0u32
+		w.runners.active_piece[0] = skybreak_sim.PIECE_LOOKOUT
+		let invalid = input.InputFrame.empty(4u64)
+		skybreak_sim.step_tick(mut w, invalid, skybreak_sim.STEP, 4u64)
+		assert(!w.runners.preview_valid[0])
+
+		w.runners.x[0] = 20.0f32
+		w.runners.z[0] = 20.0f32
+		w.runners.y[0] = skybreak_sim.terrain_height(0u32, 20.0f32, 20.0f32)
+		let stone_before = w.runners.stone[0]
+		let harvest = input.InputFrame.empty(5u64)
+		harvest.set_action(skybreak_sim.ACT_HARVEST)
+		skybreak_sim.step_tick(mut w, harvest, skybreak_sim.STEP, 5u64)
+		assert(w.runners.stone[0] == stone_before + 14u32)
+		assert(w.tracers.len() > 0u64)
+	}
+}
+
+test "spawn lobby bots adds six live opponents without changing new world defaults" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		for island in 0u32..4u32 {
+			let w = skybreak_sim.new_world(island)
+			assert(w.runners.len() == 1u64)
+			skybreak_sim.spawn_lobby_bots(mut w, 6u32, 1u64)
+			assert(w.runners.len() == 7u64)
+			assert(w.match_state.alive_count[0] == 7u32)
+			let frame = input.InputFrame.empty(2u64)
+			skybreak_sim.step_tick(mut w, frame, skybreak_sim.STEP, 2u64)
+			assert(w.match_state.clock[0] > 0.0f32)
+			assert(w.tracers.len() > 0u64)
+		}
+	}
+}
+
+test "live chase camera, HUD, water, storm, and entities render on all islands" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		for island in 0u32..4u32 {
+			let w = skybreak_sim.new_world(island)
+			let static_scene = skybreak_sim.extract_sky_scene(w)
+			if island == skybreak_sim.ISLAND_DUSKFALL {
+				assert(static_scene.hud.quads_2d.len() > 40u64)
+			}
+			skybreak_sim.spawn_lobby_bots(mut w, 6u32, 1u64)
+			let frame = input.InputFrame.empty(2u64)
+			skybreak_sim.step_tick(mut w, frame, skybreak_sim.STEP, 2u64)
+			let live = skybreak_sim.extract_sky_scene(w)
+			assert(live.hud.quads_2d.len() > 40u64)
+			assert(live.additive.tri_count() > 0u64)
+			assert(live.translucent.tri_count() > 0u64)
+			assert(live.camera.eye.x != static_scene.camera.eye.x || live.camera.eye.y != static_scene.camera.eye.y || live.camera.eye.z != static_scene.camera.eye.z)
+			let ground_eye = skybreak_sim.terrain_height(island, live.camera.eye.x, live.camera.eye.z) + 0.35f32
+			assert(live.camera.eye.y >= ground_eye - 0.0001f32)
+			assert(live.camera.fov_y_rad == w.runners.cam_fov[0] * 0.01745329f32)
+			let water = false
+			for vi in 0..live.opaque.verts.len() {
+				if live.opaque.verts[vi].grid_freq < 0.0f32 { water = true }
+			}
+			if island != skybreak_sim.ISLAND_FROSTBELL {
+				assert(water)
+			}
+			if island == skybreak_sim.ISLAND_CINDER_CROWN {
+				assert(live.opaque.tri_count() > static_scene.opaque.tri_count() + 1500u64)
+			}
+		}
+	}
+}
+
+priv fn live_triangle_total(island: u32) -> u64 {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = skybreak_sim.new_world(island)
+		skybreak_sim.spawn_lobby_bots(mut w, 6u32, 1u64)
+		let frame = input.InputFrame.empty(2u64)
+		skybreak_sim.step_tick(mut w, frame, skybreak_sim.STEP, 2u64)
+		let live = skybreak_sim.extract_sky_scene(w)
+		live.opaque.tri_count() + live.translucent.tri_count() + live.additive.tri_count()
+	}
+}
+
+test "live scenes stay within the 3D triangle budget" {
+	for island in 0u32..4u32 {
+		let total = live_triangle_total(island)
+		assert(total >= 5000u64)
+		assert(total <= 10000u64)
+	}
+}
+
+test "storm alternates wait and close phases through the final radius" {
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	provide { audio_api.Audio.Sim(abox) } {
+		let w = skybreak_sim.new_world(skybreak_sim.ISLAND_DUSKFALL)
+		w.match_state.storm_r[0] = 78.0f32
+		w.match_state.target_r[0] = 78.0f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(1u64), skybreak_sim.STEP, 1u64)
+		assert(w.match_state.storm_phase[0] == 1u32)
+		assert(w.match_state.phase_timer[0] < 0.0f32)
+		assert(w.match_state.storm_dps[0] == 4.0f32)
+
+		w.match_state.phase_timer[0] = -0.01f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(2u64), skybreak_sim.STEP, 2u64)
+		assert(w.match_state.storm_phase[0] == 2u32)
+		assert(w.match_state.target_r[0] == 47.0f32)
+		assert(w.match_state.storm_dps[0] == 5.0f32)
+
+		w.match_state.storm_r[0] = 47.0f32
+		w.match_state.target_r[0] = 47.0f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(3u64), skybreak_sim.STEP, 3u64)
+		assert(w.match_state.storm_phase[0] == 3u32)
+		assert(w.match_state.phase_timer[0] < 0.0f32)
+		assert(w.match_state.storm_dps[0] == 7.0f32)
+
+		w.match_state.phase_timer[0] = -0.01f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(4u64), skybreak_sim.STEP, 4u64)
+		assert(w.match_state.storm_phase[0] == 4u32)
+		assert(w.match_state.target_r[0] == 25.0f32)
+		assert(w.match_state.storm_dps[0] == 9.0f32)
+
+		w.match_state.storm_r[0] = 25.0f32
+		w.match_state.target_r[0] = 25.0f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(5u64), skybreak_sim.STEP, 5u64)
+		assert(w.match_state.storm_phase[0] == 5u32)
+		assert(w.match_state.phase_timer[0] < 0.0f32)
+		assert(w.match_state.storm_dps[0] == 12.0f32)
+
+		w.match_state.phase_timer[0] = -0.01f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(6u64), skybreak_sim.STEP, 6u64)
+		assert(w.match_state.target_r[0] == 10.0f32)
+		w.match_state.storm_r[0] = 10.0f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(7u64), skybreak_sim.STEP, 7u64)
+		assert(w.match_state.phase_timer[0] < 0.0f32)
+
+		w.match_state.phase_timer[0] = -0.01f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(8u64), skybreak_sim.STEP, 8u64)
+		assert(w.match_state.target_r[0] == 0.0f32)
+		w.match_state.storm_r[0] = 0.0f32
+		skybreak_sim.step_tick(mut w, input.InputFrame.empty(9u64), skybreak_sim.STEP, 9u64)
+		assert(w.match_state.storm_phase[0] == 5u32)
+		assert(w.match_state.storm_r[0] == 0.0f32)
+	}
+}
+
+test "all live island scenes render offscreen on Gpu.Sim" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	let ok = provide { gpu_api.Gpu.Sim(gbox) } {
+		try {
+			for island in 0u32..4u32 {
+				let w = skybreak_sim.new_world(island)
+				skybreak_sim.spawn_lobby_bots(mut w, 6u32, 1u64)
+				w.match_state.clock[0] = skybreak_sim.STEP
+				let sc = skybreak_sim.extract_sky_scene(w)
+				let rgba = render.render_sky_scene_offscreen(sc, 64u32, 36u32)?
+				assert(rgba.len() == 64u64 * 36u64 * 4u64)
+				assert(gpu_api.Gpu.poll_error().is_none())
+			}
+			true
+		} catch {
+			gpu_api.Error.InvalidHandle => false,
+			gpu_api.Error.BadState => false,
+			gpu_api.Error.SwapchainOutdated => false,
+			gpu_api.Error.DeviceError(_) => false,
+		}
+	}
+	assert(ok)
+}
