@@ -389,3 +389,148 @@ test "SH9 IBL projection, reflection probe selection, Clustered Forward+ 256-lig
 		assert(gpu_api.Gpu.poll_error().is_none())
 	}
 }
+
+test "full-content mesh/texture hashing, orthographic Camera3D, fitted CSM shadows, studio softbox probe, and SSAA=2 render" {
+	// 1. hash_mesh_data detects interior vertex pos, normal, UV, and index edits
+	let m_base = assets.gen_cube_mesh()
+	let h_base = render.hash_mesh_data(m_base)
+	assert(m_base.vertices.len() >= 12u64)
+	let mid = m_base.vertices.len() / 2u64
+
+	let m_pos = m_base.clone()
+	m_pos.vertices[mid].px = m_pos.vertices[mid].px + 0.125f32
+	assert(render.hash_mesh_data(m_pos) != h_base)
+
+	let m_norm = m_base.clone()
+	m_norm.vertices[mid].ny = m_norm.vertices[mid].ny + 0.5f32
+	assert(render.hash_mesh_data(m_norm) != h_base)
+
+	let m_uv = m_base.clone()
+	m_uv.vertices[mid].u = m_uv.vertices[mid].u + 0.25f32
+	assert(render.hash_mesh_data(m_uv) != h_base)
+
+	let m_idx = m_base.clone()
+	let idx_mid = m_idx.indices.len() / 2u64
+	m_idx.indices[idx_mid] = (m_idx.indices[idx_mid] + 1u32) % m_idx.vertices.len().to_u32()
+	assert(render.hash_mesh_data(m_idx) != h_base)
+
+	// hash_texture_data detects interior RGBA byte edits (not just first/mid/last)
+	let t_base = assets.gen_checker_texture(16u32, 16u32, 4u32)
+	let ht_base = render.hash_texture_data(t_base)
+	let t_mod = t_base.clone()
+	t_mod.rgba[37] = t_mod.rgba[37] ^ 0x55u8
+	assert(render.hash_texture_data(t_mod) != ht_base)
+
+	// 2. Orthographic Camera3D.view_proj projects points at different depths to identical NDC X/Y
+	let persp_cam = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 10.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 1.0f32,
+		z_near: 0.1f32,
+		z_far: 100.0f32,
+	}
+	assert(persp_cam.ortho_height == 0.0f32)
+	let ortho_cam = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 10.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 1.0f32,
+		z_near: 0.1f32,
+		z_far: 100.0f32,
+		ortho_height: 4.0f32,
+	}
+	let aspect = 2.0f32 // half_h = 2.0, half_w = 4.0
+	let vp_persp = persp_cam.view_proj(aspect)
+	let vp_ortho = ortho_cam.view_proj(aspect)
+	assert(vp_ortho != vp_persp)
+
+	let p_near = vp_ortho.mul_vec4(spatial.Vec4 { x: 2.0f32, y: 1.0f32, z: 2.0f32, w: 1.0f32 })
+	let p_far = vp_ortho.mul_vec4(spatial.Vec4 { x: 2.0f32, y: 1.0f32, z: -6.0f32, w: 1.0f32 })
+	assert(std.f32.abs(p_near.w - 1.0f32) < 0.001f32 && std.f32.abs(p_far.w - 1.0f32) < 0.001f32)
+	assert(std.f32.abs(p_near.x - 0.5f32) < 0.001f32 && std.f32.abs(p_far.x - 0.5f32) < 0.001f32)
+	assert(std.f32.abs(p_near.y - 0.5f32) < 0.001f32 && std.f32.abs(p_far.y - 0.5f32) < 0.001f32)
+	assert(p_near.z >= 0.0f32 && p_near.z < p_far.z && p_far.z <= 1.0f32)
+
+	// 3. Fitted object-inspection CSM cascades tightly frame shadow_center with half-extent r * 1.35
+	let base_scene = render.PbrScene.new()
+	let csm_default = render.compute_csm_cascades(base_scene)
+
+	let tight_scene = render.PbrScene.new()
+	tight_scene.shadow_bounds_radius = 1.0f32
+	tight_scene.shadow_center = spatial.Vec3.new(2.0f32, 1.0f32, -1.5f32)
+	let csm_tight = render.compute_csm_cascades(tight_scene)
+	assert(csm_tight.near_vp != csm_default.near_vp)
+	assert(csm_tight.near_vp != csm_tight.far_vp)
+	let c_proj = csm_tight.near_vp.mul_vec4(spatial.Vec4 { x: 2.0f32, y: 1.0f32, z: -1.5f32, w: 1.0f32 })
+	assert(std.f32.abs(c_proj.x) < 0.01f32 && std.f32.abs(c_proj.y) < 0.01f32)
+	assert(std.f32.abs(c_proj.z - 0.5f32) < 0.02f32)
+	let edge_proj = csm_tight.near_vp.mul_vec4(spatial.Vec4 { x: 3.0f32, y: 1.0f32, z: -1.5f32, w: 1.0f32 })
+	assert(std.f32.abs(edge_proj.x) <= 0.80f32 && std.f32.abs(edge_proj.y) <= 0.80f32)
+	assert(edge_proj.z > 0.0f32 && edge_proj.z < 1.0f32)
+
+	// 4. Procedural studio softbox reflection probe + 256x128 equirect environment texture
+	let probe = render.build_studio_softbox_probe()
+	assert(probe.prefilter_tex_id == render.TEX_STUDIO_SOFTBOX_ENV)
+	assert(probe.env_intensity > 0.5f32)
+	let irr_up = render.eval_sh_irradiance(probe.sh, spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+	let irr_down = render.eval_sh_irradiance(probe.sh, spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	assert(irr_up.x > 0.1f32 && irr_up.y > 0.1f32 && irr_up.z > 0.1f32)
+	assert(irr_up.y > irr_down.y)
+
+	let env_tex = render.build_studio_softbox_env_texture()
+	assert(env_tex.width == 256u32 && env_tex.height == 128u32)
+	assert(env_tex.rgba.len() == 256u64 * 128u64 * 4u64)
+	let max_luma: u8 = 0u8
+	let min_luma: u8 = 255u8
+	for i in 0..(256u64 * 128u64) {
+		let g = env_tex.rgba[i * 4u64 + 1u64]
+		if g > max_luma { max_luma = g }
+		if g < min_luma { min_luma = g }
+	}
+	assert(max_luma >= 200u8 && min_luma <= 100u8)
+
+	// 5. SSAA=2 offscreen render + clearcoat + linear_albedo + ortho + fitted shadows + studio probe on Gpu.Sim
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let scene = render.build_pbr_showcase_scene()
+		scene.camera = ortho_cam
+		scene.shadow_bounds_radius = 2.0f32
+		scene.shadow_center = spatial.Vec3.new(0.0f32, 0.8f32, 0.0f32)
+		scene.reflection_probe = .Some(probe)
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_SPHERE,
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(0.65f32, 0.08f32, 0.05f32),
+				metallic: 0.1f32,
+				roughness: 0.42f32,
+				clearcoat: 1.0f32,
+				clearcoat_roughness: 0.08f32,
+				linear_albedo: true,
+			},
+			model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		})
+
+		let px_ssaa2 = render.render_pbr_offscreen_ssaa(mut cache, scene, 48u32, 32u32, 2u32)?
+		assert(px_ssaa2.len() == 48u64 * 32u64 * 4u64)
+		assert(cache.pbr_target_w == 96u32 && cache.pbr_target_h == 64u32)
+
+		// ssaa > 2 clamps to 2x (no extra pool rebuild when target size stays 96x64)
+		let rebuilds_before = cache.pbr_pool_rebuilds
+		let px_ssaa4 = render.render_pbr_offscreen_ssaa(mut cache, scene, 48u32, 32u32, 4u32)?
+		assert(px_ssaa4.len() == 48u64 * 32u64 * 4u64)
+		assert(cache.pbr_pool_rebuilds == rebuilds_before)
+
+		// ssaa = 1 renders directly at 48x32
+		let px_ssaa1 = render.render_pbr_offscreen_ssaa(mut cache, scene, 48u32, 32u32, 1u32)?
+		assert(px_ssaa1.len() == 48u64 * 32u64 * 4u64)
+		assert(cache.pbr_target_w == 48u32 && cache.pbr_target_h == 32u32)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}

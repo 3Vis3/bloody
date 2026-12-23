@@ -16,6 +16,7 @@ pub const render.TEX_NEON_GRID: u32 = 3u32
 pub const render.TEX_PLANET_BANDS: u32 = 4u32
 pub const render.TEX_RADIAL_GLOW: u32 = 5u32
 pub const render.TEX_FONT: u32 = 6u32
+pub const render.TEX_STUDIO_SOFTBOX_ENV: u32 = 7u32
 
 // Built-in 2D shape modes for `Quad2D.shape`
 pub const render.SHAPE_RECT: u32 = 0u32
@@ -399,6 +400,7 @@ pub struct render.Camera3D {
 	pub fov_y_rad: f32
 	pub z_near: f32
 	pub z_far: f32
+	pub ortho_height: f32 = 0.0f32
 }
 
 pub fn render.Camera3D.default() -> render.Camera3D {
@@ -410,11 +412,17 @@ pub fn render.Camera3D.default() -> render.Camera3D {
 		fov_y_rad: 0.9f32,
 		z_near: 0.1f32,
 		z_far: 250.0f32,
+		ortho_height: 0.0f32,
 	}
 }
 
 pub fn render.Camera3D.view_proj(cam: render.Camera3D, aspect: f32) -> spatial.Mat4 {
 	let view = spatial.Mat4.look_at_rh(cam.eye, cam.target, cam.up)
+	if cam.ortho_height > 0.0f32 {
+		let half_h = cam.ortho_height * 0.5f32
+		let half_w = half_h * aspect
+		return spatial.Mat4.orthographic_rh_zo(-half_w, half_w, -half_h, half_h, cam.z_near, cam.z_far).mul(view)
+	}
 	let proj = spatial.Mat4.perspective_rh_zo(cam.fov_y_rad, aspect, cam.z_near, cam.z_far)
 	proj.mul(view)
 }
@@ -849,6 +857,7 @@ pub fn render.resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> asset
 		4u32 => assets.gen_planet_bands_texture(64u32, 64u32),
 		5u32 => assets.gen_radial_glow_texture(64u32, 64u32),
 		6u32 => assets.gen_font_atlas_texture(),
+		7u32 => render.build_studio_softbox_env_texture(),
 		_ => assets.gen_white_texture(),
 	}
 }

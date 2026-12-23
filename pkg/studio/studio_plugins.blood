@@ -872,29 +872,43 @@ priv fn render_single_widget(
 				}
 			}
 			agent.StudioWidget.PreviewImage { image_key, width, height, caption } => {
-				let max_w = inner_w
-				let aspect = if width > 0u32 && height > 0u32 { height.to_f32() / width.to_f32() } else { 0.5625f32 }
-				let max_h = if expanded { 260.0f32 } else { 130.0f32 }
-				let disp_w = max_w
-				let disp_h = std.f32.clamp(disp_w * aspect, 48.0f32, max_h)
+				let avail_w = inner_w
+				let img_aspect = if width > 0u32 && height > 0u32 {
+					width.to_f32() / height.to_f32()
+				} else {
+					16.0f32 / 9.0f32
+				}
+				let max_h = if expanded { 640.0f32 } else { 130.0f32 }
+				let disp_w = avail_w
+				let disp_h = disp_w / img_aspect
+				if disp_h > max_h {
+					disp_h = max_h
+					disp_w = disp_h * img_aspect
+				}
+				if disp_h < 1.0f32 {
+					disp_h = 1.0f32
+					disp_w = std.f32.min(avail_w, img_aspect)
+				}
 				let sz = ui.Size { w: disp_w, h: disp_h }
 				let cached = st.plugin_previews.lookup(image_key)
-				v.stack("pimg_box", ui.Box { w: .Fixed { pt: disp_w }, h: .Fixed { pt: disp_h } }, |mut v| {
-					match cached {
-						.Some(img_id) => {
-							if !img_id.is_none() {
-								v.image("pimg_tex", sz, img_id)
-							} else {
+				v.row("pimg_wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center }, |mut v| {
+					v.stack("pimg_box", ui.Box { w: .Fixed { pt: disp_w }, h: .Fixed { pt: disp_h } }, |mut v| {
+						match cached {
+							.Some(img_id) => {
+								if !img_id.is_none() {
+									v.image("pimg_tex", sz, img_id)
+								} else {
+									v.canvas_static("pimg_ph", sz, |mut c| { paint_preview_placeholder(disp_w, disp_h, mut c) })
+								}
+							}
+							.None => {
 								v.canvas_static("pimg_ph", sz, |mut c| { paint_preview_placeholder(disp_w, disp_h, mut c) })
+								v.col("pimg_lbl_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+									v.text("pimg_k", "${image_key} (${width}x${height})", ps.meta)
+								})
 							}
 						}
-						.None => {
-							v.canvas_static("pimg_ph", sz, |mut c| { paint_preview_placeholder(disp_w, disp_h, mut c) })
-							v.col("pimg_lbl_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
-								v.text("pimg_k", "${image_key} (${width}x${height})", ps.meta)
-							})
-						}
-					}
+					})
 				})
 				if !caption.is_empty() {
 					v.text("pimg_cap", caption, ps.lbl_dim)
@@ -1598,6 +1612,39 @@ test "plugin ExtHandle hit-testing and drag lifecycle emits StudioEvent.HandleDr
 	let rel_out = studio.apply_plugin_msg(mut st, studio.Msg.PluginHandleRelease)
 	assert(rel_out.is_none())
 	assert(st.dragging_handle_id.is_empty())
+}
+
+test "plugin Workspace PreviewImage scales past 260pt up to 640pt while preserving exact aspect ratio" {
+	let st = studio.State.new("127.0.0.1:7777", "PreviewStageTest")
+	st.attached_live = true
+	st.contributions = [
+		agent.StudioContribution {
+			id: "bloody.model_viewer",
+			name: "Model Viewer",
+			version: "0.1",
+			slot: agent.StudioSlot.Workspace { tab_label: "Model" },
+			widgets: [
+				agent.StudioWidget.PreviewImage {
+					image_key: "turntable_1024",
+					width: 1024u32,
+					height: 1024u32,
+					caption: "1:1 stage preview",
+				},
+			],
+		},
+	]
+	let _ = st.plugin_previews.insert("turntable_1024", ui.ImageId { raw: 14u32 })
+	let _ = studio.apply_plugin_msg(mut st, studio.Msg.SelectPluginWorkspace { id: "bloody.model_viewer" })
+
+	let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
+	let sh = ui.Window.headless(.Dark)
+	let _ = sc.step_with(st, mut sh, ui.OutlineText {}, studio.draw)
+	assert(sh.core.fb.images.len() == 1u64 && sh.core.fb.images[0].image == 14u32)
+	let r = std.simd.f32x4.to_array(sh.core.fb.images[0].rect)
+	let disp_w = r[2]
+	let disp_h = r[3]
+	assert(disp_h > 260.0f32 && disp_h <= 640.5f32)
+	assert(std.f32.abs(disp_w - disp_h) < 1.0f32)
 }
 
 test "round-trip studio.contributions and studio.plugin_event over live RpcServer and RpcClient" {
