@@ -13,7 +13,7 @@ blood pkg fetch
 blood check
 ```
 
-The setup script checks the release checksum and installs wgpu-native v29.0.1.1 under `pkg/gpu_native/.wgpu`. Blood links the static archive so temporary test binaries can run outside the build directory.
+The setup script checks the `wgpu-native` v29.0.1.1 archive checksum and installs it under `pkg/gpu_native/.wgpu`. Blood links the static archive so temporary test binaries can run outside the build directory.
 
 ## Build and run Pong or Bloody Studio
 

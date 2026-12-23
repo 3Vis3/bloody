@@ -17,15 +17,15 @@ The plugin architecture therefore uses static compile-time code generation (`@de
 
 ```blood
 pub trait plugin.Plugin {
-	fn meta(self) -> plugin.PluginMeta
-	fn init(mut self, mut ctx: plugin.PluginCtx)
-	fn fixed_update(mut self, mut ctx: plugin.PluginCtx)
-	fn update(mut self, mut ctx: plugin.PluginCtx)
-	fn post_update(mut self, mut ctx: plugin.PluginCtx)
-	fn extract(self, mut rw: render.RenderWorld)
-	fn studio_view(self, query: agent.StudioQuery) -> Option<agent.StudioContribution>
-	fn on_studio_event(mut self, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool
-	fn shutdown(mut self, mut ctx: plugin.PluginCtx)
+	fn meta(p: Self) -> plugin.PluginMeta;
+	fn init(mut p: Self, mut ctx: plugin.PluginCtx);
+	fn fixed_update(mut p: Self, mut ctx: plugin.PluginCtx);
+	fn update(mut p: Self, mut ctx: plugin.PluginCtx);
+	fn post_update(mut p: Self, mut ctx: plugin.PluginCtx);
+	fn extract(p: Self, mut rw: render.RenderWorld);
+	fn studio_view(p: Self, query: agent.StudioQuery) -> Option<agent.StudioContribution>;
+	fn on_studio_event(mut p: Self, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool;
+	fn shutdown(mut p: Self, mut ctx: plugin.PluginCtx);
 }
 ```
 

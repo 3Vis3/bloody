@@ -10,64 +10,67 @@ Bloody is a zero-unsafe, agent-first game engine written in [Blood](https://bloo
 
 - **Compile-time SoA ECS.** `@derive(ecs.Columns)` and `@derive(ecs.World)` generate typed contiguous columns, generational entity IDs, 256-bit component masks, O(1) indexed relations, singleton resources (`@ecs.World(kind: "resource")`), and `ecs.Reflect` JSON and binary codecs without `unsafe` or runtime `Any`.
 - **Whole-world value semantics and determinism.** Every `World` clones, compares with NaN-normalizing `ecs.CanonicalEq`, snapshots to JSON or `bind.Pack`, and runs the same code under `Serial`, `Tasks.Deterministic`, and `PoolTasks`.
-- **Linear GPU typestates and swappable layers.** `service Gpu` enforces leak-free resource lifetimes across 14 `linear` handle types, with `Gpu.Sim` for headless tests, `Gpu.Native` over `wgpu-native` v29 (Vulkan, Metal, and D3D12), and a zero-import `Gpu.Wasm` pull ABI supporting both 2D batching and unified 3D, PBR, shadow, and compute WebGPU commands for `wasm32-unknown-unknown`.
+- **Linear GPU typestates and swappable layers.** `service Gpu` enforces leak-free resource lifetimes across 15 `linear` handle types, with `Gpu.Sim` for headless tests, `Gpu.Native` over `wgpu-native` v29 (Vulkan, Metal, and D3D12), and a zero-import `Gpu.Wasm` pull ABI supporting 2D batching and unified 3D, PBR, shadow, and compute WebGPU commands for `wasm32-unknown-unknown`.
 - **64-bit large-world coordinates.** `spatial.WorldPos` stores `f64` coordinates and projects camera-relative `f32` matrices during render extraction.
-- **Unified agent, editor, and module extension protocol.** Coding agents over JSON-RPC 2.0 (`pkg/agent`), the in-process editor (`pkg/editor`), and Bloody Studio (`pkg/studio`) share one transaction log with row-level undo and redo. Any `caps: []` engine module can emit `agent.StudioExtension` descriptors (telemetry metrics, clickable commands, and normalized viewport debug overlays) discovered over `studio.extensions` and executed over `studio.ext_invoke` with zero UI or GPU dependencies in the module.
+- **Compile-time plugin architecture and unified Studio protocol.** `@derive(plugin.App)` composes `caps: []` domain plugins with validated execution order, a `WorldView` synced by monotonic `table_write_seq` and `entities_write_seq` counters, and a fixed-timestep `AppLoop`. Coding agents over JSON-RPC 2.0 (`pkg/agent`), the in-process editor (`pkg/editor`), and Bloody Studio (`pkg/studio`) share one transaction log with row-level undo and redo. Plugins emit declarative `agent.StudioContribution` descriptors and receive `agent.StudioEvent` interactions over live TCP (`RpcServer.poll_app_with`) with zero UI or GPU dependencies in the plugin.
 - **Formal checks in `blood test`.** Core invariants in `pkg/ecs`, `pkg/assets`, `pkg/net`, and `pkg/world_stream` run `verify.spec` finite model checks alongside unit tests and `@budget(max_heap_allocs: 0)` checks.
 
 ## Package layout
 
-All 34 packages live under `pkg/` and follow a strict split between the lean core, optional `caps: []` domain modules, and thin platform backends.
+All 37 packages live under `pkg/` and split across the lean core, optional `caps: []` domain modules, and thin platform backends. Regenerate the package list with `ls -1 pkg`.
 
 ### Lean core (`caps: []`)
 
 | Package | Role |
 | :--- | :--- |
-| `pkg/ecs` | Generational `Entities`, `@derive(ecs.Columns)`, `@derive(ecs.World)`, indexed `Relation<R>`, `EventQueue<T>`, `IntegrateKern` (`Serial`/`Pool`), `Reflect`. |
-| `pkg/spatial` | 64-bit `WorldPos`, `Vec2`/`Vec3`/`Mat4`/`Quat`, `Transform3D`, `SpatialGrid2D`, `Bvh3D`, `FixedClock`, hierarchy propagation. |
-| `pkg/input` | `InputFrame`, `ActionMap`, `InputLog`, 256-key `HidKeys`, `GamepadState`, `ActionScheme` with JSON rebinding. |
-| `pkg/assets` | Blake3 `AssetId`, `Handle<T>`, `AssetStore<T>`, `AssetGraph` DAG (`verify.spec` proved), pure-Blood glTF 2.0/GLB and WAV/PCM codecs, `DataAssetStore<T>`, procedural meshes and textures. |
-| `pkg/gpu_api` | Linear-handle `service Gpu` (`Rgba8Unorm`, `Bgra8Unorm`, `Rgba16Float`, sRGB, `Depth32Float`, `depth_write`, `depth_only`), `Gpu.Sim`, and `Gpu.Wasm` (legacy 2D and unified 3D/PBR/shadow/compute pull ABI). |
-| `pkg/audio_api` | `service Audio` (`play`, `set_bus_gain`, `set_track`, `upload_clip`, `play_clip`, `set_bus_effect`), `Audio.Sim`, `Audio.Wasm`, 3D spatial attenuation. |
-| `pkg/render` | Data-only `RenderGraph.plan`, persistent `linear struct GpuCache`, unified `Batch2DCache` (real textures, bind groups, and offscreen render targets across Native, Wasm, and Sim), `TransientPool`, 2D SDF/sprite/TrueType text (`text.blood`), 3D instanced Blinn-Phong, 3-pass GGX PBR + 3x3 PCF shadows + 8 point lights + ACES HDR bloom (`pbr_cache.blood`), DEFLATE PNG encoder, and 2D/3D TUI renderer. |
+| `pkg/ecs` | Generational `Entities`, `@derive(ecs.Columns)`, `@derive(ecs.World)`, indexed `Relation<R>`, `Resource<T>`, `EventQueue<T>`, `CommandBuffer`, `StateMachine<T>`, `IntegrateKern` (`Serial` and `Pool`), and `Reflect`. |
+| `pkg/spatial` | 64-bit `WorldPos`, `Vec2`, `Vec3`, `Mat4`, `Quat`, `Transform3D`, `LocalTransform3D`, `GlobalTransform3D`, `SpatialGrid2D`, binned-SAH `Bvh3D`, `FixedClock`, and hierarchy propagation. |
+| `pkg/input` | `InputFrame`, `ActionMap`, `InputLog`, 256-key `HidKeys`, `GamepadState`, `TouchState`, `ImeState`, and `ActionScheme` with JSON rebinding. |
+| `pkg/assets` | Blake3 `AssetId`, `Handle<T>`, `AssetStore<T>`, `AssetServerState`, `AssetGraph` DAG (`verify.spec` proved), pure-Blood glTF 2.0, GLB, WAV, FLAC, OGG, DDS, KTX2, and JPEG codecs, `DataAssetStore<T>`, `MediaCatalog`, and procedural meshes and textures. |
+| `pkg/gpu_api` | Linear-handle `service Gpu` across 15 handle types and 18 texture formats (including BC, ETC2, ASTC, sRGB, `Rgba16Float`, and `Depth32Float`), MSAA, MRT, indirect draw, timestamps, `Gpu.Sim`, and `Gpu.Wasm` (49 opcodes). |
+| `pkg/audio_api` | `service Audio` (`play`, `set_bus_gain`, `set_track`, `upload_clip`, `unload_clip`, `play_clip`, `set_bus_effect`), `Audio.Sim`, `Audio.Wasm`, 3D spatial attenuation, and `AudioPlugin`. |
+| `pkg/render` | `RenderGraph.plan`, persistent `linear struct GpuCache`, `Batch2DCache`, `TransientPool`, 2D SDF, sprite, 9-slice, and BiDi TrueType text (`text.blood`, `shaping.blood`), 3-pass GGX PBR with 3x3 PCF shadows, up to 32 dynamic point and spot lights, 256-light Clustered Forward+, SSAO, SSR, ACES and AgX HDR bloom (`pbr_cache.blood`, `pbr_advanced.blood`), DEFLATE PNG encoder, and 2D and 3D TUI renderer. |
+| `pkg/plugin` | Non-generic `plugin.Plugin` trait, `@derive(plugin.App)`, `WorldView`, execution-order validation, `AppLoop` (`step_frame_with`, `step_fixed_n_with`), and Studio contribution routing. |
 
 ### Pluggable domain modules (`caps: []`)
 
 | Package | Role |
 | :--- | :--- |
-| `pkg/physics2d` | Deterministic 2D AABB solver, broadphase, `Character2D` `move_and_slide_2d`, one-way platforms, triggers, `raycast_2d`. |
-| `pkg/physics3d` | Binned-SAH binary `BvhTree3D` (`raycast`, `sphere_cast`, `query_frustum`), `Body3D`, `Character3D` `move_and_slide_3d`, `Integrate3DKern` (`Serial`/`Pool`). |
-| `pkg/nav` | Convex polygon `NavMesh`, A* and funnel string-pulling (`find_path`), off-mesh links, `CrowdAvoidKern` ORCA/RVO avoidance. |
-| `pkg/anim` | `SkeletonAsset`, `AnimClip`, masked and crossfade blend graphs, `AnimStateMachine`, Two-Bone IK, `SkinningKern`, deterministic `TimelineAsset`. |
-| `pkg/camera` | `VirtualCamera`, `CameraImpulse`, and `CameraBrain` priority blending with 64-bit origin recentering. |
-| `pkg/vfx` | SoA `ParticleEmitter`/`Particle`, `VfxKern` (`Serial`/`Pool`), billboard extraction, `VFX_COMPUTE_WGSL`. |
-| `pkg/ui_layout` | Two-pass Flexbox layout solver over `ChildOf`, hit-testing, focus navigation. |
-| `pkg/tilemap` | `Camera2D`, 16x16 chunk `tilemap.Layer`, 4-bit autotiling, run-length AABB collider baking. |
-| `pkg/gas` | Hierarchical `GameplayTag` bitsets, `Attribute`, `ActiveEffect` stacks, `AbilitySlot`, `PredictionKey` rollback. |
-| `pkg/world_stream` | 64-bit `CellCoord` World Partition streaming (`verify.spec` proved) and nested `PrefabDef` instantiation with variant overrides. |
-| `pkg/net` | Policy-driven `WorldDelta` and `InterestDelta`, `NetEntityMap`, `PredictionBuffer` (`verify.spec` proved), RFC 6455 binary framing, `Transport.Sim`. |
-| `pkg/diagnostics` | Ring-buffered `Profiler` (avg, p95, `ecs.Reflect` memory) and 3D wireframe `DebugGizmos`. |
-| `pkg/render_sky` | Optional stylized procedural sky dome, flat-faceted/translucent/additive 3D composite, persistent `SkyGpuCache`, and `SKY3` Wasm pull-ABI encoder. |
-| `pkg/hot_reload` | `ReloadSession` (ABI hash check and automatic JSON schema migration) and `service FileWatcher`. |
+| `pkg/physics2d` | Deterministic 2D rigid bodies, convex hulls, GJK and EPA narrowphase, manifolds, joints, `Character2D` `move_and_slide_2d`, triggers, `raycast_2d`, and `Physics2DPlugin`. |
+| `pkg/physics3d` | Binned-SAH `BvhTree3D`, `RigidBody3D`, 3D convex hulls, GJK and EPA, warm-started manifolds, island sleeping, joints, `TriMesh3D`, `RaycastVehicle3D`, `Character3D`, `Integrate3DKern` (`Serial` and `Pool`), and `Physics3DPlugin`. |
+| `pkg/nav` | Convex polygon `NavMesh`, 3D triangle mesh builder, A* and funnel string-pulling (`find_path`), dynamic obstacles, `CrowdAvoidKern` ORCA avoidance, and `NavPlugin`. |
+| `pkg/anim` | `SkeletonAsset`, `AnimClip`, `AnimationGraph` DAG, 1D and 2D blend spaces, morph target tracks, Two-Bone, FABRIK, and Aim IK, `SkinningKern`, `TimelineAsset`, and `AnimPlugin`. |
+| `pkg/camera` | `VirtualCamera`, `CameraImpulse`, `CameraBrain` priority blending with 64-bit origin recentering, and `CameraPlugin`. |
+| `pkg/vfx` | SoA `ParticleEmitter` and `Particle`, `VfxKern` (`Serial` and `Pool`), billboard and ribbon extraction, `GpuVfxCache` compute particles, and `VfxPlugin`. |
+| `pkg/ui_layout` | Flexbox and 2D Grid layout solver over `ChildOf`, scissor clipping, hit-testing, focus navigation, `A11yTree`, and `UiLayoutPlugin`. |
+| `pkg/tilemap` | `Camera2D`, 16x16 chunk `tilemap.Layer`, `ChunkMeshCache`, 4-bit autotiling, run-length AABB collider baking, and `TilemapPlugin`. |
+| `pkg/gas` | Hierarchical `TagSet` bitsets, `Attribute`, `ActiveEffect` stacks, `AbilitySlot`, `PredictionKey` rollback, and `GasPlugin`. |
+| `pkg/world_stream` | 64-bit `CellCoord` World Partition streaming (`verify.spec` proved), nested `PrefabDef` instantiation with `EntityMapper` overrides, and `WorldStreamPlugin`. |
+| `pkg/net` | Policy-driven `WorldDelta` and `InterestDelta`, `NetEntityMap`, `PredictionBuffer` (`verify.spec` proved), `SnapshotInterpolator`, `LagCompensationHistory`, RFC 6455 binary framing, `Transport.Sim`, and `NetPlugin`. |
+| `pkg/diagnostics` | Ring-buffered `Profiler`, `DiagnosticsStore`, Chrome Trace JSON export, 2D and 3D `DebugGizmos`, and `DiagnosticsPlugin`. |
+| `pkg/render_sky` | Optional stylized procedural sky dome, flat-faceted, translucent, and additive 3D composite, persistent `SkyGpuCache`, `SKY3` Wasm pull-ABI encoder, and `RenderSkyPlugin`. |
+| `pkg/hot_reload` | `ReloadSession` (layout-sensitive ABI hash check and automatic JSON schema migration), `service FileWatcher`, and `HotReloadPlugin`. |
+| `pkg/scripting` | Blood-syntax lexer, parser, fuel-budgeted deterministic VM, hot-reload preserving globals, generic `W: ecs.Reflect` bridge, and `ScriptingPlugin`. |
 
 ### Platform backends and tooling
 
-- **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 with Wayland, X11, Metal, and Win32 surface attachment, swapchains, compute, readback), `pkg/platform_native` (Linux Wayland and X11, macOS Cocoa and `CAMetalLayer`, Windows Win32, cross-platform gamepads and Linux `evdev` `FF_RUMBLE` haptics, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice synth, PCM clip mixer, per-bus DSP, and `set_track` music playback over PipeWire/PulseAudio, ALSA, CoreAudio, and Windows audio), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer`, and MTU-fragmented `Transport.UdpPeer` plus `UdpReliableChannel` over `std.sys.Net`), `pkg/hot_reload_native` (native `FileWatcher.Native` over Linux `inotify`, macOS `kqueue`, and polling fallback).
-- **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge, unified 2D/3D/PBR/compute WebGPU executor in `bloody_webgpu.js`, browser `navigator.getGamepads()` and dual-rumble bridge), `pkg/wasm_smoke`.
-- **Agent and editor tooling**: `pkg/agent` (JSON-RPC 2.0 protocol, row-level undo/redo, and declarative `StudioExtension` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server and client with extension routing), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D/3D viewport transform gizmos), `pkg/studio` (standalone game-agnostic desktop Studio built on Blood's native `ui` and `ui.kit` packages, with scrollable docks, editable inspector fields, GPU `v.image` viewport, vector `ui.canvas` gizmos and overlays, and live TCP module extension discovery), `pkg/test_runner`.
+- **Native backends.** `pkg/gpu_native` (`wgpu-native` v29 with Wayland, X11, Metal, and Win32 surface attachment, swapchains, compute, readback), `pkg/platform_native` (Linux Wayland and X11, macOS Cocoa and `CAMetalLayer`, Windows Win32, mobile bridges, cross-platform gamepads with rumble, PNG and WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice synth, PCM clip mixer, per-bus DSP, and `set_track` music playback over PipeWire, PulseAudio, ALSA, CoreAudio, and WASAPI), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer`, `Transport.UdpPeer`, and `Transport.UdpReliablePeer` over `std.sys.Net`), `pkg/hot_reload_native` (`FileWatcher.Native` over Linux `inotify`, macOS `kqueue`, and polling fallback), and `pkg/plugin_native` (optional C-ABI dynamic plugin loader over `dlopen` and `LoadLibraryA`).
+- **WebAssembly.** `pkg/platform_wasm` (zero-import pull-ABI bridge, unified 2D, 3D, PBR, and compute WebGPU executor in `bloody_webgpu.js`, browser gamepads, touch, IME, and `fetch` plus IndexedDB storage), `pkg/wasm_smoke`.
+- **Agent and editor tooling.** `pkg/agent` (JSON-RPC 2.0 protocol, row-level undo and redo, `StudioContribution` and `StudioEvent` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server with `poll_app_with` and client), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D and 3D viewport transform gizmos), `pkg/studio` (standalone desktop Studio built on Blood's native `ui` and `ui.kit` packages with five workspaces, live plugin contributions, GPU viewport, and TCP attach), `pkg/test_runner`.
 
 ## Example games
 
-Seven game packages under `games/` exercise every engine layer without encoding game logic into `pkg/*`:
+Seven game packages under `games/` exercise every engine layer without placing game logic in `pkg/*`:
 
-- **Pong** (`games/pong_sim`, `games/pong_native`, `games/pong_wasm`): shared simulation rendered in 2D, 3D, TUI, and WebAssembly.
-- **Additional stress tests**: `games/arena3d`, `games/dungeon_crawl`, `games/solar_colony`, and `games/swarm2d`.
+- **Plugin-based apps.** `games/arena3d` (3D physics, navigation, scripting, diagnostics, and live TCP attach) and `games/dungeon_crawl` (combat and loot plugins) compose plugins with `@derive(plugin.App)` and `plugin.AppLoop`.
+- **Pong.** `games/pong_sim`, `games/pong_native`, and `games/pong_wasm` share one simulation rendered in 2D, 3D, TUI, and WebAssembly.
+- **Additional stress tests.** `games/solar_colony` and `games/swarm2d`.
 
 ## Quick start
 
-For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The native demos use AppKit, Metal and Audio Queue Services.
+For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The native demos use AppKit, Metal, and Audio Queue Services.
 
-Prerequisites: Blood `v0.0.19` on `PATH`, Clang 16+, `lld` (`ld.lld` and `wasm-ld`), and `wgpu-native` v29 in `/usr/local` for native GPU builds.
+Prerequisites: Blood `v0.0.19` on `PATH`, Clang 16+, `lld` (`ld.lld` and `wasm-ld`), and `wgpu-native` v29 (installed in `/usr/local` on Linux, or under `pkg/gpu_native/.wgpu` via `scripts/setup-macos.sh` on macOS).
 
 1. Check all packages and run the full test suite:
 
@@ -106,6 +109,7 @@ blood build studio.main -o /tmp/bloody_studio
 ## Documentation
 
 - [Architecture RFC](docs/rfc-0001-architecture.md)
+- [Plugin architecture RFC](docs/rfc-0002-plugins.md)
 - [Apple Silicon macOS setup](docs/macos.md)
 - [Bevy parity audit](docs/bevy-parity-gaps.md)
 - [Godot 4 parity audit](docs/godot-parity-gaps.md)

@@ -41,13 +41,13 @@ The engine splits into three tiers.
 | Core | `pkg/net` | `[]` | Replication policy parser, `NetId` to `Entity` map, delta snapshots, spatial interest queries, client prediction, rollback buffers, `service Transport` |
 | Core | `pkg/agent` | `[]` | Typed `Transaction` log, structured world queries over `ecs.Reflect`, deterministic trace replay, invariant runner, JSON-RPC protocol |
 | Backends | `pkg/test_runner` | `[]` | Test bundle wiring `Gpu.Sim`, `Audio.Sim`, `MemFs`, and `std.tasks.Tasks.Deterministic` |
-| Backends | `pkg/server_native` | `[.Net, .Scheduler, .Fs, .Clock]` | Headless multi-zone server runtime wiring `std.tasks.PoolTasks`, `Pool` kernel layers, tick loop, and native transport |
+| Backends | `pkg/server_native` | `[]` (`test_caps: [.Scheduler, .Net]`) | Headless multi-zone server runtime wiring `std.tasks.PoolTasks`, `Pool` kernel layers, tick loop, and native transport |
 | Backends | `pkg/gpu_native` | `ffi` | Local C FFI layer implementing `service Gpu` over `wgpu-native` v29 on Linux and macOS |
 | Backends | `pkg/platform_native` | `ffi` | Native windowing, `RawWindowHandle` handoff to `pkg/gpu_native`, input, audio output, filesystem `AssetSource`, and native `Transport` on Linux and macOS |
-| Backends | `pkg/agent_native` | `[.Stdio, .Net]` | In-game stdio and socket JSON-RPC listener serving `pkg/agent` transactions |
+| Backends | `pkg/agent_native` | `[]` (`test_caps: [.Net]`) | In-game stdio and socket JSON-RPC listener serving `pkg/agent` transactions |
 | Backends | `pkg/platform_wasm` | `ffi` | `wasm32-unknown-unknown` `cdylib` command-buffer pull ABI bridging browser WebGPU, WebAudio, `fetch`, and WebSocket |
-| Optional | `pkg/physics3d` | `[]` or `ffi` | Optional 3D physics module kept off the core critical path |
-| Tools | `pkg/inspect_cli` | `[.Stdio, .Net, .Fs]` | Standalone `bloody inspect` JSON-RPC client binary connecting to game or test processes |
+| Optional | `pkg/physics3d` | `[]` | Optional 3D physics module kept off the core critical path |
+| Tools | `pkg/inspect_cli` | `[.Stdio, .Fs, .Env]` | Standalone `bloody inspect` JSON-RPC client binary connecting to game or test processes |
 | Tools | `pkg/editor` | `[]` | Per-game visual editor library built on Blood's `pkg/ui`, `pkg/render`, and `pkg/agent` |
 
 Every Core package declares `caps: []`, contains zero FFI, and calls `std.tasks` only inside opt-in `Pool` layer bodies. Because dead `Pool` layers are unreachable when a binary wires `Serial` layers, every Core package builds cleanly on Linux, macOS, WebAssembly, and headless servers. Any package whose tests provide `Pool` layers or `pkg/test_runner` declares `test_caps: [.Scheduler]` in its own `package.blood` because `test_caps` do not propagate across packages.
@@ -354,11 +354,11 @@ Milestone 4 therefore targets a non-production development stack over `service T
 
 ## Stage 0 spikes and milestone roadmap
 
-The current workspace contains `workspace.blood`, `pkg/ecs` with prototype `@deriver` and `std.SoA` smoke tests, and `pkg/wasm_smoke` with a `wasm32-unknown-unknown` `cdylib` smoke test. Regenerate the workspace file list with `find pkg workspace.blood -maxdepth 3 | sort`.
+The Stage 0 baseline started with `workspace.blood`, `pkg/ecs`, and `pkg/wasm_smoke`. The workspace now holds 37 packages under `pkg/` and 7 games under `games/` (`ls -1 pkg games`).
 
 ### Stage 0: Pre-milestone de-risking spikes
 
-All five Stage 0 spikes have been executed and passed on Blood `v0.0.19`, commit `#5e13f0cd`.
+All five Stage 0 spikes passed on Blood `v0.0.19`.
 
 1. **Cross-package deriver spike. Passed.** Verified `@derive(ecs.Columns)` and `@derive(ecs.World)` in `pkg/ecs` generating `impl ecs.Reflect`, `std.Eq`, `std.Show`, `schema`, `despawn`, and `mask` for a `World` struct in a separate game package using `@ecs.World(...)` attributes and `ecs.Table` trait calls.
 2. **Per-system kernel service WebAssembly spike. Passed.** Verified a `caps: []` package holding both `IntegrateKern.Serial` and `IntegrateKern.Pool` builds a 7.7 KB `wasm32-unknown-unknown` `cdylib` with zero `pthread` symbols when wiring `Serial`, and passes native tests under `PoolTasks` and `Tasks.Deterministic` when wiring `Pool` with `test_caps: [.Scheduler]`.
