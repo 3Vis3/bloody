@@ -5,6 +5,9 @@ Package {
 		Dep { name: "ecs" }
 		Dep { name: "spatial" }
 		Dep { name: "input" }
+		Dep { name: "render" }
+		Dep { name: "agent" }
+		Dep { name: "plugin" }
 	]
 	test_deps: [
 		Dep { name: "verify", source: .Blood }

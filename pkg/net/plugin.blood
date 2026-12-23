@@ -1,0 +1,176 @@
+namespace net;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` Implementation for `pkg/net` (`caps: []`)
+// Owns NetId mapping, owner enforcement map, snapshot interpolator, and lag
+// compensation history with a Studio DockPanel for live networking telemetry.
+// ---------------------------------------------------------------------------
+
+priv fn net_parse_bool_json(s: str) -> Option<bool> {
+	try {
+		.Some(std.json.decode<bool>(s)?)
+	} catch {
+		std.json.Bad { .. } => {
+			let t = s.trim()
+			if t == "true" { .Some(true) } else if t == "false" { .Some(false) } else { .None }
+		}
+	}
+}
+
+priv fn net_parse_f32_json(s: str) -> Option<f32> {
+	try {
+		.Some(std.json.decode<f32>(s)?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+/// First-party multiplayer replication, interpolation, and lag-compensation plugin.
+pub struct net.NetPlugin {
+	pub entity_map: net.NetEntityMap
+	pub owners: net.OwnerMap
+	pub interpolator: net.SnapshotInterpolator
+	pub lag_history: net.LagCompensationHistory
+	pub tick_rate_hz: u32 = 20u32
+	pub enabled: bool = true
+}
+
+pub fn net.NetPlugin.new() -> net.NetPlugin {
+	net.NetPlugin {
+		entity_map: net.NetEntityMap.new(),
+		owners: net.OwnerMap.new(),
+		interpolator: net.SnapshotInterpolator.new(32u64, 0.1),
+		lag_history: net.LagCompensationHistory.new(64u64),
+		tick_rate_hz: 20u32,
+		enabled: true,
+	}
+}
+
+impl plugin.Plugin for net.NetPlugin {
+	fn meta(_p: net.NetPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.net",
+			name: "Networking",
+			version: "0.1",
+			stage_mask: plugin.STAGE_FIXED | plugin.STAGE_UPDATE,
+		}
+	}
+
+	fn init(mut p: net.NetPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("net:init:${p.tick_rate_hz}hz")
+	}
+
+	fn fixed_update(mut _p: net.NetPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn update(mut _p: net.NetPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut _p: net.NetPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(_p: net.NetPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: net.NetPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let mapped_n = p.entity_map.net_to_local.len()
+		let owner_n = p.owners.owners.len()
+		let snap_n = p.interpolator.buffer.len()
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader {
+				title: "Networking",
+				meta: "${p.tick_rate_hz} Hz",
+			},
+			agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+			agent.StudioWidget.Metric {
+				label: "mapped_entities",
+				value: "${mapped_n}",
+				status: if mapped_n > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Metric {
+				label: "owners",
+				value: "${owner_n}",
+				status: "info",
+			},
+			agent.StudioWidget.Metric {
+				label: "snapshots",
+				value: "${snap_n}",
+				status: if snap_n > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Slider {
+				id: "tick_rate_hz",
+				label: "Tick Rate (Hz)",
+				value: p.tick_rate_hz.to_f32(),
+				min: 5.0f32,
+				max: 120.0f32,
+				step: 5.0f32,
+			},
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.net",
+			name: "Networking",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: widgets,
+			overlays: [],
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: net.NetPlugin, ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					if net_parse_bool_json(value_json) is .Some(v) {
+						p.enabled = v
+						return true
+					}
+					false
+				} else if widget_id == "tick_rate_hz" {
+					if net_parse_f32_json(value_json) is .Some(hz) {
+						let clamped = std.f32.clamp(hz, 5.0f32, 120.0f32)
+						p.tick_rate_hz = (clamped + 0.5f32).to_u32()
+						return true
+					}
+					false
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut _p: net.NetPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("net:shutdown")
+	}
+}
+
+test "net NetPlugin reports replication metrics and handles enabled and tick_rate_hz events" {
+	let p = net.NetPlugin.new()
+	let e1 = ecs.Entity { index: 1u32, gen: 1u32 }
+	let _ = p.entity_map.register(e1)
+	p.owners.set_owner(e1, 42u64)
+	let poses = Map.new<u64, net.EntityPose>()
+	poses.insert(1u64, net.EntityPose { pos: spatial.Vec3.new(1.0f32, 2.0f32, 3.0f32), rot: spatial.Quat.identity() })
+	p.interpolator.push_snapshot(1u64, 0.05, move poses)
+
+	assert(plugin.Plugin.meta(p).id == "bloody.net")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else {
+		assert(false)
+		return ()
+	}
+	assert(contrib.id == "bloody.net" && contrib.slot == agent.StudioSlot.DockPanel { dock: "right" })
+	assert(contrib.widgets.len() == 6u64)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "tick_rate_hz", value_json: "60" }, mut ctx))
+	assert(p.tick_rate_hz == 60u32)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "enabled", value_json: "false" }, mut ctx))
+	assert(!p.enabled)
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}

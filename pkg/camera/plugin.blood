@@ -1,0 +1,199 @@
+namespace camera;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` Implementation for `pkg/camera` (`caps: []`)
+// Steps `CameraBrain`, copies `active_cam` into `RenderWorld.camera_3d`,
+// and contributes an InspectorSection with FOV slider and shake impulse.
+// ---------------------------------------------------------------------------
+
+priv fn cam_parse_f32_json(s: str) -> Option<f32> {
+	try {
+		.Some(std.json.decode<f32>(s)?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+priv fn cam_deg_to_rad(deg: f32) -> f32 {
+	deg * (std.f32.PI / 180.0f32)
+}
+
+/// First-party camera rig plugin owning virtual cameras, brain transitions, and render camera extraction.
+pub struct camera.CameraPlugin {
+	pub cameras: camera.VirtualCamera.Columns
+	pub brain: camera.CameraBrain
+	pub active_cam: render.Camera3D
+	pub fov_deg: f32 = 52.0f32
+}
+
+pub fn camera.CameraPlugin.new() -> camera.CameraPlugin {
+	let cam = render.Camera3D.default()
+	cam.fov_y_rad = cam_deg_to_rad(52.0f32)
+	camera.CameraPlugin {
+		cameras: camera.VirtualCamera.Columns.new(),
+		brain: camera.CameraBrain.new(0.5f32),
+		active_cam: cam,
+		fov_deg: 52.0f32,
+	}
+}
+
+impl plugin.Plugin for camera.CameraPlugin {
+	fn meta(_p: camera.CameraPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.camera",
+			name: "Camera",
+			version: "0.1",
+			stage_mask: plugin.STAGE_POST_UPDATE | plugin.STAGE_EXTRACT,
+		}
+	}
+
+	fn init(mut p: camera.CameraPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("camera:init:${p.cameras.len()}_vcams")
+	}
+
+	fn fixed_update(mut _p: camera.CameraPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn update(mut _p: camera.CameraPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut p: camera.CameraPlugin, mut ctx: plugin.PluginCtx) {
+		if p.cameras.len() > 0u64 {
+			let stepped = camera.step_brain(mut p.brain, p.cameras, ctx.dt, ctx.elapsed_s.to_f32())
+			p.active_cam = stepped
+		}
+		p.active_cam.fov_y_rad = cam_deg_to_rad(std.f32.clamp(p.fov_deg, 20.0f32, 120.0f32))
+	}
+
+	fn extract(p: camera.CameraPlugin, mut rw: render.RenderWorld) {
+		rw.camera_3d = p.active_cam
+	}
+
+	fn studio_view(p: camera.CameraPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let active_n: u64 = 0u64
+		for i in 0u64..p.cameras.len() {
+			if p.cameras.active[i] {
+				active_n += 1u64
+			}
+		}
+		let blend_pct = (std.f32.clamp(p.brain.blend_progress, 0.0f32, 1.0f32) * 100.0f32 + 0.5f32).to_u64()
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader { title: "Camera Rig", meta: "${p.cameras.len()} rigs" },
+			agent.StudioWidget.Slider {
+				id: "fov_deg",
+				label: "FOV (deg)",
+				value: p.fov_deg,
+				min: 20.0f32,
+				max: 120.0f32,
+				step: 1.0f32,
+			},
+			agent.StudioWidget.Metric {
+				label: "active_cameras",
+				value: "${active_n}",
+				status: if active_n > 0u64 { "ok" } else { "warn" },
+			},
+			agent.StudioWidget.Metric {
+				label: "blend",
+				value: "${blend_pct}%",
+				status: if blend_pct == 100u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Button { id: "shake_impulse", label: "Shake Impulse", accent: "amber" },
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.camera",
+			name: "Camera",
+			version: "0.1",
+			slot: agent.StudioSlot.InspectorSection { component_table: "cameras" },
+			widgets: widgets,
+			overlays: [],
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: camera.CameraPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "fov_deg" {
+					if cam_parse_f32_json(value_json) is .Some(deg) {
+						let clamped = std.f32.clamp(deg, 20.0f32, 120.0f32)
+						p.fov_deg = clamped
+						let rad = cam_deg_to_rad(clamped)
+						p.active_cam.fov_y_rad = rad
+						for i in 0u64..p.cameras.len() {
+							p.cameras.fov_y[i] = rad
+						}
+						return true
+					}
+					false
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "shake_impulse" {
+					p.brain.add_impulse(camera.CameraImpulse {
+						strength: 0.45f32,
+						decay: 4.5f32,
+						phase: 0.0f32,
+						dir_x: 1.0f32,
+						dir_y: 0.6f32,
+						dir_z: 0.25f32,
+					})
+					ctx.log("camera:shake_impulse")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut _p: camera.CameraPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("camera:shutdown")
+	}
+}
+
+test "camera CameraPlugin steps brain, extracts Camera3D, and handles FOV and shake events" {
+	let p = camera.CameraPlugin.new()
+	let ents = ecs.Entities.new()
+	let c1 = ents.spawn()
+	p.cameras.insert(c1, camera.VirtualCamera {
+		priority: 10i32,
+		px: 0.0, py: 4.0, pz: 10.0,
+		target_x: 0.0, target_y: 1.0, target_z: 0.0,
+		fov_y: 0.9f32,
+	}, 1u64)
+
+	assert(plugin.Plugin.meta(p).id == "bloody.camera")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	ctx.dt = 0.016f32
+	ctx.elapsed_s = 0.5
+	plugin.Plugin.init(mut p, mut ctx)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "fov_deg", value_json: "75.0" }, mut ctx))
+	assert(std.f32.abs(p.fov_deg - 75.0f32) < 0.01f32)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "shake_impulse", params_json: "{}" }, mut ctx))
+	assert(p.brain.impulses.len() == 1u64)
+
+	plugin.Plugin.post_update(mut p, mut ctx)
+	assert(p.brain.initialized)
+
+	let rw = render.RenderWorld.new()
+	plugin.Plugin.extract(p, mut rw)
+	let expected_rad = 75.0f32 * (std.f32.PI / 180.0f32)
+	assert(std.f32.abs(rw.camera_3d.fov_y_rad - expected_rad) < 0.001f32)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else {
+		assert(false)
+		return ()
+	}
+	assert(contrib.id == "bloody.camera")
+	assert(contrib.slot == agent.StudioSlot.InspectorSection { component_table: "cameras" })
+	assert(contrib.widgets.len() == 5u64)
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}

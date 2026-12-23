@@ -1,0 +1,210 @@
+namespace tilemap;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` Implementation for `pkg/tilemap` (`caps: []`)
+// Manages chunk cache warming, visible tile extraction into `RenderWorld`,
+// and Studio DockPanel controls for visibility, zoom, and cache invalidation.
+// ---------------------------------------------------------------------------
+
+priv fn tm_parse_bool_json(s: str) -> Option<bool> {
+	try {
+		.Some(std.json.decode<bool>(s)?)
+	} catch {
+		std.json.Bad { .. } => {
+			let t = s.trim()
+			if t == "true" { .Some(true) } else if t == "false" { .Some(false) } else { .None }
+		}
+	}
+}
+
+priv fn tm_parse_f32_json(s: str) -> Option<f32> {
+	try {
+		.Some(std.json.decode<f32>(s)?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+priv fn tm_floor_f32_i32(v: f32) -> i32 {
+	let i = v.to_i32()
+	if v < i.to_f32() { i - 1i32 } else { i }
+}
+
+/// First-party 2D tilemap plugin owning tileset, sparse chunk layer, mesh cache, and 2D camera.
+pub struct tilemap.TilemapPlugin {
+	pub tileset: tilemap.TileSet
+	pub layer: tilemap.Layer
+	pub cache: tilemap.ChunkMeshCache
+	pub cam2d: tilemap.Camera2D
+	pub visible: bool = true
+}
+
+pub fn tilemap.TilemapPlugin.new() -> tilemap.TilemapPlugin {
+	tilemap.TilemapPlugin {
+		tileset: tilemap.TileSet.new(32.0f32, 16u32, 16u32, render.TEX_WHITE),
+		layer: tilemap.Layer.new(),
+		cache: tilemap.ChunkMeshCache.new(),
+		cam2d: tilemap.Camera2D.new(0.0f32, 0.0f32, 1.0f32, 0.0f32, 1280.0f32, 720.0f32),
+		visible: true,
+	}
+}
+
+impl plugin.Plugin for tilemap.TilemapPlugin {
+	fn meta(_p: tilemap.TilemapPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.tilemap",
+			name: "Tilemap",
+			version: "0.1",
+			stage_mask: plugin.STAGE_UPDATE | plugin.STAGE_EXTRACT,
+		}
+	}
+
+	fn init(mut p: tilemap.TilemapPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("tilemap:init:${p.layer.chunks.len()}_chunks")
+	}
+
+	fn fixed_update(mut _p: tilemap.TilemapPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn update(mut p: tilemap.TilemapPlugin, mut _ctx: plugin.PluginCtx) {
+		if !p.visible || p.layer.chunks.is_empty() {
+			return ()
+		}
+		let ts = if p.tileset.tile_size > 0.001f32 { p.tileset.tile_size } else { 1.0f32 }
+		let bounds = p.cam2d.visible_bounds()
+		let chunk_world = ts * 16.0f32
+		let min_cx = tm_floor_f32_i32(bounds.min_x / chunk_world)
+		let max_cx = tm_floor_f32_i32(bounds.max_x / chunk_world)
+		let min_cy = tm_floor_f32_i32(bounds.min_y / chunk_world)
+		let max_cy = tm_floor_f32_i32(bounds.max_y / chunk_world)
+		let cy = min_cy
+		while cy <= max_cy {
+			let cx = min_cx
+			while cx <= max_cx {
+				let _ = p.cache.ensure_chunk(p.layer, p.tileset, tilemap.ChunkKey { cx: cx, cy: cy })
+				cx += 1i32
+			}
+			cy += 1i32
+		}
+	}
+
+	fn post_update(mut _p: tilemap.TilemapPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(p: tilemap.TilemapPlugin, mut rw: render.RenderWorld) {
+		if p.visible {
+			tilemap.extract_visible_tiles(p.layer, p.tileset, p.cam2d, mut rw)
+		}
+	}
+
+	fn studio_view(p: tilemap.TilemapPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let chunk_n = p.layer.chunks.len()
+		let cached_n = p.cache.chunks.len()
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader { title: "Tilemap", meta: "16x16 Chunks" },
+			agent.StudioWidget.Toggle { id: "visible", label: "Visible", value: p.visible },
+			agent.StudioWidget.Slider {
+				id: "zoom",
+				label: "Zoom",
+				value: p.cam2d.zoom,
+				min: 0.25f32,
+				max: 4.0f32,
+				step: 0.05f32,
+			},
+			agent.StudioWidget.Metric {
+				label: "chunks",
+				value: "${chunk_n}",
+				status: if chunk_n > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Metric {
+				label: "cached_chunks",
+				value: "${cached_n}",
+				status: "info",
+			},
+			agent.StudioWidget.Button { id: "invalidate_cache", label: "Invalidate Cache", accent: "amber" },
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.tilemap",
+			name: "Tilemap",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: widgets,
+			overlays: [],
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: tilemap.TilemapPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "visible" {
+					if tm_parse_bool_json(value_json) is .Some(v) {
+						p.visible = v
+						return true
+					}
+					false
+				} else if widget_id == "zoom" {
+					if tm_parse_f32_json(value_json) is .Some(z) {
+						p.cam2d.zoom = std.f32.clamp(z, 0.25f32, 4.0f32)
+						return true
+					}
+					false
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "invalidate_cache" {
+					p.cache.clear()
+					ctx.log("tilemap:invalidate_cache")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut _p: tilemap.TilemapPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("tilemap:shutdown")
+	}
+}
+
+test "tilemap TilemapPlugin warms cache, extracts visible tiles, and handles Studio events" {
+	let p = tilemap.TilemapPlugin.new()
+	p.layer.set_tile(0i32, 0i32, 1u32, 1u64)
+	p.layer.set_tile(1i32, 0i32, 2u32, 1u64)
+
+	assert(plugin.Plugin.meta(p).id == "bloody.tilemap")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+	plugin.Plugin.update(mut p, mut ctx)
+	assert(p.cache.chunks.len() == 1u64)
+
+	let rw = render.RenderWorld.new()
+	plugin.Plugin.extract(p, mut rw)
+	assert(rw.quads_2d.len() == 2u64)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else {
+		assert(false)
+		return ()
+	}
+	assert(contrib.id == "bloody.tilemap" && contrib.slot == agent.StudioSlot.DockPanel { dock: "right" })
+	assert(contrib.widgets.len() == 6u64)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "zoom", value_json: "2.5" }, mut ctx))
+	assert(std.f32.abs(p.cam2d.zoom - 2.5f32) < 0.001f32)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "invalidate_cache", params_json: "{}" }, mut ctx))
+	assert(p.cache.chunks.is_empty())
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "visible", value_json: "false" }, mut ctx))
+	let rw2 = render.RenderWorld.new()
+	plugin.Plugin.extract(p, mut rw2)
+	assert(rw2.quads_2d.is_empty())
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}

@@ -1,0 +1,345 @@
+namespace scripting;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` Implementation for `pkg/scripting` (`caps: []`)
+// Runs loaded script modules' `on_tick` hooks when enabled and contributes a
+// full `StudioSlot.Workspace { tab_label: "Scripts" }` with module `TreeList`,
+// editable `CodeEditor`, live hot-reload (`apply_reload`), and log clearing.
+// ---------------------------------------------------------------------------
+
+priv fn script_parse_bool_json(s: str) -> Option<bool> {
+	try {
+		.Some(std.json.decode<bool>(s)?)
+	} catch {
+		std.json.Bad { .. } => {
+			let t = s.trim()
+			if t == "true" { .Some(true) } else if t == "false" { .Some(false) } else { .None }
+		}
+	}
+}
+
+priv fn script_decode_str_json(s: str) -> str {
+	try {
+		std.json.decode<str>(s)?
+	} catch {
+		std.json.Bad { .. } => s.clone(),
+	}
+}
+
+priv fn script_sorted_module_names(rt: scripting.ScriptRuntime) -> Vec<str> {
+	let raw = rt.modules.keys_view()
+	let names: Vec<str> = Vec.with_capacity<str>(raw.len())
+	for i in 0u64..raw.len() {
+		names.push(raw[i].clone())
+	}
+	names.sort()
+	names
+}
+
+priv fn script_run_hook_all(
+	mut rt: scripting.ScriptRuntime,
+	hook_name: str,
+	dt: f64,
+	tick: u64,
+	mut ctx: plugin.PluginCtx,
+) {
+	let names = script_sorted_module_names(rt)
+	for i in 0u64..names.len() {
+		let mname = names[i]
+		let .Some(m) = rt.modules.lookup(mname) else { continue }
+		let .Some(fidx) = m.find_func(hook_name) else { continue }
+		let arity = m.funcs[fidx].params.len()
+		let args: Vec<scripting.ScriptValue> = []
+		if arity >= 1u64 {
+			args.push(scripting.ScriptValue.Float(dt))
+		}
+		if arity >= 2u64 {
+			args.push(scripting.ScriptValue.Int(tick.to_i64()))
+		}
+		let _ = try {
+			let _ = rt.call_fn(mname, hook_name, args)?
+			true
+		} catch {
+			scripting.ScriptError.LexError { message, .. } => { ctx.log("scripting:err:${mname}:${message}"); false }
+			scripting.ScriptError.ParseError { message, .. } => { ctx.log("scripting:err:${mname}:${message}"); false }
+			scripting.ScriptError.RuntimeError { message, .. } => { ctx.log("scripting:err:${mname}:${message}"); false }
+			scripting.ScriptError.FuelExhausted { .. } => { ctx.log("scripting:fuel:${mname}"); false }
+			scripting.ScriptError.DepthExceeded { .. } => { ctx.log("scripting:depth:${mname}"); false }
+			scripting.ScriptError.ModuleNotFound { .. } => false,
+			scripting.ScriptError.FunctionNotFound { .. } => false,
+		}
+	}
+	let cmds = rt.drain_commands()
+	for ci in 0u64..cmds.len() {
+		let inv = cmds[ci]
+		ctx.emit_message("script.command.${inv.ext_id}.${inv.command_id}", "bloody.scripting", inv.params_json)
+	}
+}
+
+/// First-party sandboxed scripting runtime plugin with dedicated Bloody Studio Scripts workspace.
+pub struct scripting.ScriptingPlugin {
+	pub runtime: scripting.ScriptRuntime
+	pub active_module: str = ""
+	pub draft_source: str = ""
+	pub enabled: bool = true
+	pub show_overlay: bool = true
+	pub sources: Map<str, str>
+}
+
+pub fn scripting.ScriptingPlugin.new() -> scripting.ScriptingPlugin {
+	scripting.ScriptingPlugin {
+		runtime: scripting.ScriptRuntime.default(),
+		active_module: "",
+		draft_source: "",
+		enabled: true,
+		show_overlay: true,
+		sources: Map.new<str, str>(),
+	}
+}
+
+/// Loads a script module into the plugin runtime and selects it if no module is active.
+pub fn scripting.ScriptingPlugin.load_module(
+	mut p: scripting.ScriptingPlugin,
+	name: str,
+	src: str,
+) -> bool {
+	let ok = try {
+		p.runtime.load_source(name, src)?
+		true
+	} catch {
+		scripting.ScriptError.LexError { .. } => false,
+		scripting.ScriptError.ParseError { .. } => false,
+		scripting.ScriptError.RuntimeError { .. } => false,
+		scripting.ScriptError.FuelExhausted { .. } => false,
+		scripting.ScriptError.DepthExceeded { .. } => false,
+		scripting.ScriptError.ModuleNotFound { .. } => false,
+		scripting.ScriptError.FunctionNotFound { .. } => false,
+	}
+	if ok {
+		p.sources.insert(name.clone(), src.clone())
+		if p.active_module.is_empty() || p.active_module == name {
+			p.active_module = name.clone()
+			p.draft_source = src.clone()
+		}
+	}
+	ok
+}
+
+impl plugin.Plugin for scripting.ScriptingPlugin {
+	fn meta(_p: scripting.ScriptingPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.scripting",
+			name: "Scripting",
+			version: "0.1",
+			stage_mask: plugin.STAGE_FIXED | plugin.STAGE_UPDATE,
+		}
+	}
+
+	fn init(mut p: scripting.ScriptingPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("scripting:init:${p.runtime.modules.len()}_modules")
+	}
+
+	fn fixed_update(mut p: scripting.ScriptingPlugin, mut ctx: plugin.PluginCtx) {
+		if p.enabled {
+			script_run_hook_all(mut p.runtime, "on_tick", ctx.fixed_dt.to_f64(), ctx.tick, mut ctx)
+		}
+	}
+
+	fn update(mut p: scripting.ScriptingPlugin, mut ctx: plugin.PluginCtx) {
+		if p.enabled {
+			script_run_hook_all(mut p.runtime, "on_update", ctx.dt.to_f64(), ctx.tick, mut ctx)
+		}
+	}
+
+	fn post_update(mut _p: scripting.ScriptingPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(_p: scripting.ScriptingPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: scripting.ScriptingPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let names = script_sorted_module_names(p.runtime)
+		let mod_count = names.len()
+		let tree_items: Vec<agent.TreeItem> = Vec.with_capacity<agent.TreeItem>(mod_count)
+		for i in 0u64..mod_count {
+			let mname = names[i]
+			let gen: u32 = match p.runtime.modules.lookup(mname) {
+				.Some(m) => m.generation,
+				.None => 0u32,
+			}
+			tree_items.push(agent.TreeItem {
+				id: mname.clone(),
+				label: mname.clone(),
+				depth: 0u32,
+				badge: "v${gen}",
+				selected: mname == p.active_module,
+			})
+		}
+
+		let editor_title = if p.active_module.is_empty() { "untitled.bs" } else { p.active_module.clone() }
+		let legacy = scripting.studio_extension(p.runtime, p.show_overlay)
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader { title: "Scripts", meta: "${mod_count} loaded" },
+			agent.StudioWidget.TreeList { id: "script_modules", items: tree_items },
+			agent.StudioWidget.CodeEditor {
+				id: "script_src",
+				title: editor_title,
+				source: p.draft_source.clone(),
+				read_only: false,
+			},
+			agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+			agent.StudioWidget.Button { id: "apply_reload", label: "Apply & Reload", accent: "green" },
+			agent.StudioWidget.Button { id: "clear_logs", label: "Clear Logs", accent: "amber" },
+			agent.StudioWidget.Metric {
+				label: "modules",
+				value: "${mod_count}",
+				status: if mod_count > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Metric {
+				label: "fuel_used",
+				value: "${p.runtime.vm.total_steps}",
+				status: "info",
+			},
+			agent.StudioWidget.Metric {
+				label: "logs",
+				value: "${p.runtime.vm.logs.len()}",
+				status: "info",
+			},
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.scripting",
+			name: "Scripting",
+			version: "0.1",
+			slot: agent.StudioSlot.Workspace { tab_label: "Scripts" },
+			widgets: widgets,
+			overlays: legacy.overlays,
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: scripting.ScriptingPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "script_src" {
+					p.draft_source = script_decode_str_json(value_json)
+					true
+				} else if widget_id == "enabled" {
+					if script_parse_bool_json(value_json) is .Some(v) {
+						p.enabled = v
+						return true
+					}
+					false
+				} else if widget_id == "script_modules" {
+					let selected = script_decode_str_json(value_json)
+					if p.runtime.modules.contains(selected) {
+						p.active_module = selected.clone()
+						if p.sources.lookup(selected) is .Some(src) {
+							p.draft_source = src
+						}
+						return true
+					}
+					false
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "apply_reload" {
+					let target = if p.active_module.is_empty() { "main.bs" } else { p.active_module.clone() }
+					let ok = try {
+						p.runtime.reload_source(target, p.draft_source)?
+						true
+					} catch {
+						scripting.ScriptError.LexError { message, .. } => { ctx.log("scripting:reload_err:${message}"); false }
+						scripting.ScriptError.ParseError { message, .. } => { ctx.log("scripting:reload_err:${message}"); false }
+						scripting.ScriptError.RuntimeError { message, .. } => { ctx.log("scripting:reload_err:${message}"); false }
+						scripting.ScriptError.FuelExhausted { .. } => { ctx.log("scripting:reload_fuel"); false }
+						scripting.ScriptError.DepthExceeded { .. } => { ctx.log("scripting:reload_depth"); false }
+						scripting.ScriptError.ModuleNotFound { .. } => false,
+						scripting.ScriptError.FunctionNotFound { .. } => false,
+					}
+					if ok {
+						p.active_module = target.clone()
+						p.sources.insert(target.clone(), p.draft_source.clone())
+						ctx.log("scripting:reloaded:${target}")
+					}
+					true
+				} else if command_id == "clear_logs" {
+					p.runtime.clear_logs()
+					ctx.log("scripting:clear_logs")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut _p: scripting.ScriptingPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("scripting:shutdown")
+	}
+}
+
+test "scripting ScriptingPlugin runs on_tick, emits Scripts Workspace with CodeEditor, and hot-reloads" {
+	let p = scripting.ScriptingPlugin.new()
+	let src_v1 = "let counter = 0;\nfn on_tick(dt, tick) {\n  counter = counter + 1;\n  log_info(\"tick\");\n}"
+	assert(p.load_module("game.bs", src_v1))
+	assert(p.active_module == "game.bs")
+	assert(plugin.Plugin.meta(p).id == "bloody.scripting")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	ctx.tick = 1u64
+	plugin.Plugin.init(mut p, mut ctx)
+	plugin.Plugin.fixed_update(mut p, mut ctx)
+	assert(p.runtime.get_global("game.bs", "counter") == .Some(scripting.ScriptValue.Int(1i64)))
+	assert(p.runtime.vm.logs.len() == 1u64)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else {
+		assert(false)
+		return ()
+	}
+	assert(contrib.id == "bloody.scripting")
+	assert(contrib.slot == agent.StudioSlot.Workspace { tab_label: "Scripts" })
+
+	let has_tree = false
+	let has_editor = false
+	for i in 0u64..contrib.widgets.len() {
+		match contrib.widgets[i] {
+			agent.StudioWidget.TreeList { id, items } => {
+				if id == "script_modules" && items.len() == 1u64 && items[0].label == "game.bs" {
+					has_tree = true
+				}
+			}
+			agent.StudioWidget.CodeEditor { id, title, read_only, .. } => {
+				if id == "script_src" && title == "game.bs" && !read_only {
+					has_editor = true
+				}
+			}
+			_ => (),
+		}
+	}
+	assert(has_tree && has_editor)
+
+	// Edit source in CodeEditor and apply hot reload (preserving `counter` global!)
+	let src_v2 = "let counter = 0;\nfn on_tick(dt, tick) {\n  counter = counter + 10;\n}"
+	let encoded_src = std.json.encode(src_v2)
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "script_src", value_json: encoded_src }, mut ctx))
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "apply_reload", params_json: "{}" }, mut ctx))
+	assert(p.runtime.reload_count == 1u64)
+
+	ctx.tick = 2u64
+	plugin.Plugin.fixed_update(mut p, mut ctx)
+	assert(p.runtime.get_global("game.bs", "counter") == .Some(scripting.ScriptValue.Int(11i64)))
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "clear_logs", params_json: "{}" }, mut ctx))
+	assert(p.runtime.vm.logs.is_empty())
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "enabled", value_json: "false" }, mut ctx))
+	ctx.tick = 3u64
+	plugin.Plugin.fixed_update(mut p, mut ctx)
+	assert(p.runtime.get_global("game.bs", "counter") == .Some(scripting.ScriptValue.Int(11i64)))
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}

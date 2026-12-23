@@ -1,0 +1,187 @@
+namespace ui_layout;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` Implementation for `pkg/ui_layout` (`caps: []`)
+// Computes two-pass Flexbox/Grid layout in `post_update`, emits UI quads in
+// `extract`, and provides a Studio DockPanel for visibility and relayout.
+// ---------------------------------------------------------------------------
+
+priv fn ui_parse_bool_json(s: str) -> Option<bool> {
+	try {
+		.Some(std.json.decode<bool>(s)?)
+	} catch {
+		std.json.Bad { .. } => {
+			let t = s.trim()
+			if t == "true" { .Some(true) } else if t == "false" { .Some(false) } else { .None }
+		}
+	}
+}
+
+/// First-party retained UI layout plugin owning node hierarchy, resolved rects, and quad extraction.
+pub struct ui_layout.UiLayoutPlugin {
+	pub nodes: ui_layout.UiNode.Columns
+	pub rel: ecs.Relation<ecs.ChildOf>
+	pub root: Option<ecs.Entity> = .None
+	pub rects: ui_layout.UiRect.Columns
+	pub view_w: f32 = 1280.0f32
+	pub view_h: f32 = 720.0f32
+	pub visible: bool = true
+}
+
+pub fn ui_layout.UiLayoutPlugin.new(view_w: f32, view_h: f32) -> ui_layout.UiLayoutPlugin {
+	ui_layout.UiLayoutPlugin {
+		nodes: ui_layout.UiNode.Columns.new(),
+		rel: ecs.Relation.new<ecs.ChildOf>(),
+		root: .None,
+		rects: ui_layout.UiRect.Columns.new(),
+		view_w: if view_w > 1.0f32 { view_w } else { 1280.0f32 },
+		view_h: if view_h > 1.0f32 { view_h } else { 720.0f32 },
+		visible: true,
+	}
+}
+
+impl plugin.Plugin for ui_layout.UiLayoutPlugin {
+	fn meta(_p: ui_layout.UiLayoutPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.ui_layout",
+			name: "UI Layout",
+			version: "0.1",
+			stage_mask: plugin.STAGE_POST_UPDATE | plugin.STAGE_EXTRACT,
+		}
+	}
+
+	fn init(mut p: ui_layout.UiLayoutPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("ui_layout:init:${p.nodes.len()}_nodes")
+	}
+
+	fn fixed_update(mut _p: ui_layout.UiLayoutPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn update(mut _p: ui_layout.UiLayoutPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut p: ui_layout.UiLayoutPlugin, mut _ctx: plugin.PluginCtx) {
+		if p.root is .Some(r) {
+			p.rects = ui_layout.compute_layout(p.nodes, p.rel, r, p.view_w, p.view_h)
+		}
+	}
+
+	fn extract(p: ui_layout.UiLayoutPlugin, mut rw: render.RenderWorld) {
+		if p.visible {
+			ui_layout.emit_ui_quads(p.nodes, p.rects, mut rw, p.view_w, p.view_h)
+		}
+	}
+
+	fn studio_view(p: ui_layout.UiLayoutPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let node_n = p.nodes.len()
+		let rect_n = p.rects.len()
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader {
+				title: "UI Layout",
+				meta: "${p.view_w.to_u32()}x${p.view_h.to_u32()}",
+			},
+			agent.StudioWidget.Toggle { id: "visible", label: "Visible", value: p.visible },
+			agent.StudioWidget.Metric {
+				label: "nodes",
+				value: "${node_n}",
+				status: if node_n > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Metric {
+				label: "rects",
+				value: "${rect_n}",
+				status: if rect_n > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Button { id: "relayout", label: "Relayout", accent: "blue" },
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.ui_layout",
+			name: "UI Layout",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: widgets,
+			overlays: [],
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: ui_layout.UiLayoutPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "visible" {
+					if ui_parse_bool_json(value_json) is .Some(v) {
+						p.visible = v
+						return true
+					}
+					false
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "relayout" {
+					if p.root is .Some(r) {
+						p.rects = ui_layout.compute_layout(p.nodes, p.rel, r, p.view_w, p.view_h)
+					}
+					ctx.log("ui_layout:relayout")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut _p: ui_layout.UiLayoutPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("ui_layout:shutdown")
+	}
+}
+
+test "ui_layout UiLayoutPlugin solves layout, extracts quads, and handles Studio events" {
+	let p = ui_layout.UiLayoutPlugin.new(800.0f32, 600.0f32)
+	let ents = ecs.Entities.new()
+	let root = ents.spawn()
+	let child = ents.spawn()
+	p.nodes.insert(root, ui_layout.UiNode {
+		dir: ui_layout.FLEX_COL,
+		width: 400.0f32,
+		height: 200.0f32,
+		bg_r: 0.1f32, bg_g: 0.2f32, bg_b: 0.3f32, bg_a: 0.9f32,
+	}, 1u64)
+	p.nodes.insert(child, ui_layout.UiNode {
+		width: 120.0f32,
+		height: 40.0f32,
+		bg_r: 0.8f32, bg_g: 0.4f32, bg_b: 0.2f32, bg_a: 1.0f32,
+	}, 1u64)
+	p.rel.add(child, root, 1u64)
+	p.root = .Some(root)
+
+	assert(plugin.Plugin.meta(p).id == "bloody.ui_layout")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+	plugin.Plugin.post_update(mut p, mut ctx)
+	assert(p.rects.len() == 2u64)
+
+	let rw = render.RenderWorld.new()
+	plugin.Plugin.extract(p, mut rw)
+	assert(!rw.quads_2d.is_empty())
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else {
+		assert(false)
+		return ()
+	}
+	assert(contrib.id == "bloody.ui_layout" && contrib.slot == agent.StudioSlot.DockPanel { dock: "right" })
+	assert(contrib.widgets.len() == 5u64)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "relayout", params_json: "{}" }, mut ctx))
+	assert(p.rects.len() == 2u64)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "visible", value_json: "false" }, mut ctx))
+	let rw2 = render.RenderWorld.new()
+	plugin.Plugin.extract(p, mut rw2)
+	assert(rw2.quads_2d.is_empty())
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}

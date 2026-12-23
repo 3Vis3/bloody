@@ -1,0 +1,197 @@
+namespace vfx;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` Implementation for `pkg/vfx` (`caps: []`)
+// Steps emitters, serial CPU particle integration, dead compaction, 2D
+// billboard extraction, and Studio DockPanel controls/overlays.
+// ---------------------------------------------------------------------------
+
+priv fn vfx_parse_bool_json(s: str) -> Option<bool> {
+	try {
+		.Some(std.json.decode<bool>(s)?)
+	} catch {
+		std.json.Bad { .. } => {
+			let t = s.trim()
+			if t == "true" { .Some(true) } else if t == "false" { .Some(false) } else { .None }
+		}
+	}
+}
+
+/// First-party particle VFX plugin running deterministic `VfxKern.Serial` simulation.
+pub struct vfx.VfxPlugin {
+	pub entities: ecs.Entities
+	pub emitters: vfx.ParticleEmitter.Columns
+	pub particles: vfx.Particle.Columns
+	pub enabled: bool = true
+	pub show_cones: bool = true
+	pub view_w: f32 = 20.0f32
+	pub view_h: f32 = 20.0f32
+}
+
+pub fn vfx.VfxPlugin.new() -> vfx.VfxPlugin {
+	vfx.VfxPlugin {
+		entities: ecs.Entities.new(),
+		emitters: vfx.ParticleEmitter.Columns.new(),
+		particles: vfx.Particle.Columns.new(),
+	}
+}
+
+impl plugin.Plugin for vfx.VfxPlugin {
+	fn meta(_p: vfx.VfxPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.vfx",
+			name: "Particle VFX",
+			version: "0.1",
+			stage_mask: plugin.STAGE_UPDATE | plugin.STAGE_EXTRACT,
+		}
+	}
+
+	fn init(mut p: vfx.VfxPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("vfx:init:${p.emitters.len()}_emitters")
+	}
+
+	fn fixed_update(mut _p: vfx.VfxPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn update(mut p: vfx.VfxPlugin, mut ctx: plugin.PluginCtx) {
+		if !p.enabled || ctx.dt <= 0.0f32 {
+			return ()
+		}
+		let origin = spatial.WorldPos.new(0.0, 0.0, 0.0)
+		let _ = vfx.spawn_from_emitters(mut p.entities, mut p.emitters, mut p.particles, origin, ctx.dt, ctx.tick)
+		provide { vfx.VfxKern.Serial } {
+			vfx.step_particles(mut p.particles, ctx.dt, ctx.tick)
+		}
+		let _ = vfx.compact_dead_particles(mut p.entities, mut p.particles, ctx.tick)
+	}
+
+	fn post_update(mut _p: vfx.VfxPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(p: vfx.VfxPlugin, mut rw: render.RenderWorld) {
+		if p.enabled {
+			let _ = vfx.extract_particles_2d(p.particles, mut rw, p.view_w, p.view_h)
+		}
+	}
+
+	fn studio_view(p: vfx.VfxPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let emitter_n = p.emitters.len()
+		let particle_n = p.particles.len()
+		let legacy = vfx.studio_extension(emitter_n, particle_n, .CpuSoa, p.show_cones)
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader { title: "Particle VFX", meta: "CPU SoA" },
+			agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+			agent.StudioWidget.Toggle { id: "show_cones", label: "Show Cones", value: p.show_cones },
+			agent.StudioWidget.Metric {
+				label: "emitters",
+				value: "${emitter_n}",
+				status: if emitter_n > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Metric {
+				label: "particles",
+				value: "${particle_n}",
+				status: if particle_n > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Button { id: "burst_all", label: "Burst All", accent: "green" },
+			agent.StudioWidget.Button { id: "clear_particles", label: "Clear Particles", accent: "red" },
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.vfx",
+			name: "Particle VFX",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: widgets,
+			overlays: legacy.overlays,
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: vfx.VfxPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					if vfx_parse_bool_json(value_json) is .Some(v) {
+						p.enabled = v
+						return true
+					}
+					false
+				} else if widget_id == "show_cones" {
+					if vfx_parse_bool_json(value_json) is .Some(v) {
+						p.show_cones = v
+						return true
+					}
+					false
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "clear_particles" {
+					for i in 0u64..p.particles.len() {
+						let _ = p.entities.despawn(p.particles.entities[i])
+					}
+					p.particles = vfx.Particle.Columns.new()
+					ctx.log("vfx:clear_particles")
+					true
+				} else if command_id == "burst_all" || command_id == "trigger_burst" {
+					for i in 0u64..p.emitters.len() {
+						p.emitters.burst[i] = p.emitters.burst[i] + 16u32
+					}
+					if p.emitters.len() > 0u64 {
+						p.emitters.mark_changed(ctx.tick)
+					}
+					ctx.log("vfx:burst_all")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut _p: vfx.VfxPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("vfx:shutdown")
+	}
+}
+
+test "vfx VfxPlugin updates particles, extracts 2D billboards, and handles Studio events" {
+	let p = vfx.VfxPlugin.new()
+	let em_e = p.entities.spawn()
+	p.emitters.insert(em_e, vfx.ParticleEmitter { burst: 8u32, rate: 0.0f32, life_min: 1.0f32, life_max: 1.0f32 }, 1u64)
+
+	assert(plugin.Plugin.meta(p).id == "bloody.vfx")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	ctx.tick = 1u64
+	ctx.dt = 0.05f32
+	plugin.Plugin.init(mut p, mut ctx)
+	plugin.Plugin.update(mut p, mut ctx)
+	assert(p.particles.len() == 8u64)
+
+	let rw = render.RenderWorld.new()
+	plugin.Plugin.extract(p, mut rw)
+	assert(rw.quads_2d.len() == 8u64)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else {
+		assert(false)
+		return ()
+	}
+	assert(contrib.id == "bloody.vfx" && contrib.slot == agent.StudioSlot.DockPanel { dock: "right" })
+	assert(contrib.widgets.len() == 7u64)
+	assert(!contrib.overlays.is_empty())
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "burst_all", params_json: "{}" }, mut ctx))
+	assert(p.emitters.burst[0] == 16u32)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "clear_particles", params_json: "{}" }, mut ctx))
+	assert(p.particles.len() == 0u64)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "show_cones", value_json: "false" }, mut ctx))
+	assert(!p.show_cones)
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "enabled", value_json: "false" }, mut ctx))
+	assert(!p.enabled)
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}

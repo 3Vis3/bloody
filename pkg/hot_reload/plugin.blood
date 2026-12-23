@@ -1,0 +1,171 @@
+namespace hot_reload;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` Implementation for `pkg/hot_reload` (`caps: []`)
+// Tracks `ReloadSession` generation, direct/migrated counts, watched paths,
+// and exposes a Studio DockPanel with auto-reload toggle and scan trigger.
+// ---------------------------------------------------------------------------
+
+priv fn hr_parse_bool_json(s: str) -> Option<bool> {
+	try {
+		.Some(std.json.decode<bool>(s)?)
+	} catch {
+		std.json.Bad { .. } => {
+			let t = s.trim()
+			if t == "true" { .Some(true) } else if t == "false" { .Some(false) } else { .None }
+		}
+	}
+}
+
+/// First-party live reload and schema migration tracking plugin.
+pub struct hot_reload.HotReloadPlugin {
+	pub session: hot_reload.ReloadSession
+	pub auto_reload: bool = true
+	pub watched_paths: Vec<str>
+	pub reloads_triggered: u64 = 0u64
+}
+
+pub fn hot_reload.HotReloadPlugin.new(initial_abi_hash: u64) -> hot_reload.HotReloadPlugin {
+	hot_reload.HotReloadPlugin {
+		session: hot_reload.ReloadSession.new(initial_abi_hash),
+		auto_reload: true,
+		watched_paths: [],
+		reloads_triggered: 0u64,
+	}
+}
+
+pub fn hot_reload.HotReloadPlugin.default() -> hot_reload.HotReloadPlugin {
+	hot_reload.HotReloadPlugin.new(0u64)
+}
+
+impl plugin.Plugin for hot_reload.HotReloadPlugin {
+	fn meta(_p: hot_reload.HotReloadPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.hot_reload",
+			name: "Hot Reload",
+			version: "0.1",
+			stage_mask: plugin.STAGE_UPDATE,
+		}
+	}
+
+	fn init(mut p: hot_reload.HotReloadPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("hot_reload:init:${p.watched_paths.len()}_paths")
+	}
+
+	fn fixed_update(mut _p: hot_reload.HotReloadPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn update(mut _p: hot_reload.HotReloadPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut _p: hot_reload.HotReloadPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(_p: hot_reload.HotReloadPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: hot_reload.HotReloadPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let watched_n = p.watched_paths.len()
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader {
+				title: "Hot Reload",
+				meta: "Gen ${p.session.generation}",
+			},
+			agent.StudioWidget.Toggle { id: "auto_reload", label: "Auto Reload", value: p.auto_reload },
+			agent.StudioWidget.Metric {
+				label: "generation",
+				value: "${p.session.generation}",
+				status: "info",
+			},
+			agent.StudioWidget.Metric {
+				label: "direct_reloads",
+				value: "${p.session.reloads_direct}",
+				status: "ok",
+			},
+			agent.StudioWidget.Metric {
+				label: "migrated_reloads",
+				value: "${p.session.reloads_migrated}",
+				status: "info",
+			},
+			agent.StudioWidget.Metric {
+				label: "watched_paths",
+				value: "${watched_n}",
+				status: if watched_n > 0u64 { "ok" } else { "info" },
+			},
+			agent.StudioWidget.Button { id: "trigger_scan", label: "Trigger Scan", accent: "blue" },
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.hot_reload",
+			name: "Hot Reload",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: widgets,
+			overlays: [],
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: hot_reload.HotReloadPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "auto_reload" {
+					if hr_parse_bool_json(value_json) is .Some(v) {
+						p.auto_reload = v
+						return true
+					}
+					false
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "trigger_scan" {
+					p.reloads_triggered += 1u64
+					ctx.emit_message(
+						"hot_reload.scan",
+						"bloody.hot_reload",
+						"{\"watched\":${p.watched_paths.len()},\"triggered\":${p.reloads_triggered}}",
+					)
+					ctx.log("hot_reload:trigger_scan")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut _p: hot_reload.HotReloadPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("hot_reload:shutdown")
+	}
+}
+
+test "hot_reload HotReloadPlugin exposes reload metrics and handles auto_reload and trigger_scan" {
+	let p = hot_reload.HotReloadPlugin.new(42u64)
+	p.watched_paths.push("assets/levels/main.scene.json")
+	p.watched_paths.push("scripts/game.bs")
+	p.session.generation = 2u32
+	p.session.reloads_direct = 1u32
+	p.session.reloads_migrated = 1u32
+
+	assert(plugin.Plugin.meta(p).id == "bloody.hot_reload")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 1u64 }) else {
+		assert(false)
+		return ()
+	}
+	assert(contrib.id == "bloody.hot_reload" && contrib.slot == agent.StudioSlot.DockPanel { dock: "right" })
+	assert(contrib.widgets.len() == 7u64)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "auto_reload", value_json: "false" }, mut ctx))
+	assert(!p.auto_reload)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "trigger_scan", params_json: "{}" }, mut ctx))
+	assert(p.reloads_triggered == 1u64)
+	assert(ctx.next_messages.len() == 1u64 && ctx.next_messages[0].topic == "hot_reload.scan")
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}

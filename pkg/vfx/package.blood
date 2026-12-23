@@ -9,5 +9,6 @@ Package {
 		Dep { name: "render" }
 		Dep { name: "gpu_api" }
 		Dep { name: "agent" }
+		Dep { name: "plugin" }
 	]
 }

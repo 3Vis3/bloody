@@ -1,0 +1,228 @@
+namespace diagnostics;
+
+// ---------------------------------------------------------------------------
+// First-Party `plugin.Plugin` Implementation for `pkg/diagnostics` (`caps: []`)
+// Records per-frame timings into `Profiler`, `DiagnosticsStore`, and a 32-sample
+// rolling history emitted as a Studio bottom DockPanel `Sparkline`.
+// ---------------------------------------------------------------------------
+
+pub const diagnostics.FRAME_HISTORY_CAP: u64 = 32u64
+
+priv fn diag_parse_bool_json(s: str) -> Option<bool> {
+	try {
+		.Some(std.json.decode<bool>(s)?)
+	} catch {
+		std.json.Bad { .. } => {
+			let t = s.trim()
+			if t == "true" { .Some(true) } else if t == "false" { .Some(false) } else { .None }
+		}
+	}
+}
+
+priv fn diag_plugin_fmt_ms(ms: f64) -> str {
+	let mag = if ms < 0.0 { 0.0 } else { ms }
+	let scaled = (mag * 100.0 + 0.5).to_u64()
+	let whole = scaled / 100u64
+	let frac = scaled % 100u64
+	if frac < 10u64 {
+		"${whole}.0${frac} ms"
+	} else {
+		"${whole}.${frac} ms"
+	}
+}
+
+/// First-party frame profiler, diagnostics store, and structured logger plugin.
+pub struct diagnostics.DiagnosticsPlugin {
+	pub profiler: diagnostics.Profiler
+	pub store: diagnostics.DiagnosticsStore
+	pub logger: diagnostics.Logger
+	pub frame_history_ms: Vec<f32>
+	pub show_hud: bool = true
+	pub last_trace_json: str = ""
+}
+
+pub fn diagnostics.DiagnosticsPlugin.new() -> diagnostics.DiagnosticsPlugin {
+	diagnostics.DiagnosticsPlugin {
+		profiler: diagnostics.Profiler.new(120u64),
+		store: diagnostics.DiagnosticsStore.new(120u64),
+		logger: diagnostics.Logger.new(256u64),
+		frame_history_ms: Vec.with_capacity<f32>(diagnostics.FRAME_HISTORY_CAP),
+		show_hud: true,
+		last_trace_json: "",
+	}
+}
+
+impl plugin.Plugin for diagnostics.DiagnosticsPlugin {
+	fn meta(_p: diagnostics.DiagnosticsPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.diagnostics",
+			name: "Diagnostics",
+			version: "0.1",
+			stage_mask: plugin.STAGE_POST_UPDATE,
+		}
+	}
+
+	fn init(mut p: diagnostics.DiagnosticsPlugin, mut ctx: plugin.PluginCtx) {
+		let _ = p.logger.info(ctx.tick, "diagnostics", "initialized")
+		ctx.log("diagnostics:init")
+	}
+
+	fn fixed_update(mut _p: diagnostics.DiagnosticsPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn update(mut _p: diagnostics.DiagnosticsPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut p: diagnostics.DiagnosticsPlugin, mut ctx: plugin.PluginCtx) {
+		let ms = if ctx.dt > 0.0f32 { ctx.dt * 1000.0f32 } else { 0.0f32 }
+		let us = (ms * 1000.0f32 + 0.5f32).to_u64()
+		p.profiler.record_frame(diagnostics.FrameMetrics { tick: ctx.tick, frame_us: us })
+		p.store.record("frame_time_ms", ms.to_f64())
+
+		if p.frame_history_ms.len() >= diagnostics.FRAME_HISTORY_CAP {
+			let shifted: Vec<f32> = Vec.with_capacity<f32>(diagnostics.FRAME_HISTORY_CAP)
+			for i in 1u64..p.frame_history_ms.len() {
+				shifted.push(p.frame_history_ms[i])
+			}
+			shifted.push(ms)
+			p.frame_history_ms = shifted
+		} else {
+			p.frame_history_ms.push(ms)
+		}
+	}
+
+	fn extract(_p: diagnostics.DiagnosticsPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: diagnostics.DiagnosticsPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let avg_ms = p.store.avg("frame_time_ms")
+		let p95_ms = p.store.p95("frame_time_ms")
+		let avg_ok = avg_ms <= 16.67
+		let p95_ok = p95_ms <= 16.67
+
+		let legacy = diagnostics.studio_extension(p.profiler, 0u64, 0u64, p.show_hud)
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader {
+				title: "Diagnostics",
+				meta: "${p.profiler.total_frames} frames",
+			},
+			agent.StudioWidget.Sparkline {
+				label: "Frame Time",
+				values: p.frame_history_ms.clone(),
+				budget_line: 16.67f32,
+				unit: "ms",
+			},
+			agent.StudioWidget.Metric {
+				label: "avg_ms",
+				value: diag_plugin_fmt_ms(avg_ms),
+				status: if avg_ok { "ok" } else { "warn" },
+			},
+			agent.StudioWidget.Metric {
+				label: "p95_ms",
+				value: diag_plugin_fmt_ms(p95_ms),
+				status: if p95_ok { "ok" } else { "warn" },
+			},
+			agent.StudioWidget.Toggle { id: "show_hud", label: "Show HUD", value: p.show_hud },
+			agent.StudioWidget.Button { id: "reset_profiler", label: "Reset Profiler", accent: "amber" },
+			agent.StudioWidget.Button { id: "export_trace", label: "Export Trace", accent: "blue" },
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.diagnostics",
+			name: "Diagnostics",
+			version: "0.1",
+			slot: agent.StudioSlot.DockPanel { dock: "bottom" },
+			widgets: widgets,
+			overlays: legacy.overlays,
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: diagnostics.DiagnosticsPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "show_hud" {
+					if diag_parse_bool_json(value_json) is .Some(v) {
+						p.show_hud = v
+						return true
+					}
+					false
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "reset_profiler" {
+					p.profiler = diagnostics.Profiler.new(p.profiler.window_size)
+					p.store = diagnostics.DiagnosticsStore.new(p.store.default_capacity)
+					p.frame_history_ms.clear()
+					ctx.log("diagnostics:reset_profiler")
+					true
+				} else if command_id == "export_trace" || command_id == "export_chrome_trace" {
+					let trace = p.profiler.export_chrome_trace_json()
+					p.last_trace_json = trace.clone()
+					let _ = p.logger.info(ctx.tick, "diagnostics", "exported chrome trace")
+					ctx.emit_message("diagnostics.trace", "bloody.diagnostics", trace)
+					ctx.log("diagnostics:export_trace")
+					true
+				} else if command_id == "toggle_hud" {
+					p.show_hud = !p.show_hud
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut _p: diagnostics.DiagnosticsPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("diagnostics:shutdown")
+	}
+}
+
+test "diagnostics DiagnosticsPlugin records 32-sample ring, emits Sparkline, and handles commands" {
+	let p = diagnostics.DiagnosticsPlugin.new()
+	assert(plugin.Plugin.meta(p).id == "bloody.diagnostics")
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.Plugin.init(mut p, mut ctx)
+
+	for i in 1u64..=40u64 {
+		ctx.tick = i
+		ctx.dt = 0.012f32 + (i % 5u64).to_f32() * 0.001f32
+		plugin.Plugin.post_update(mut p, mut ctx)
+	}
+	assert(p.frame_history_ms.len() == 32u64)
+	assert(p.profiler.total_frames == 40u64)
+	assert(p.store.avg("frame_time_ms") > 12.0)
+
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery { tick: 40u64 }) else {
+		assert(false)
+		return ()
+	}
+	assert(contrib.id == "bloody.diagnostics" && contrib.slot == agent.StudioSlot.DockPanel { dock: "bottom" })
+
+	let has_spark = false
+	for i in 0u64..contrib.widgets.len() {
+		match contrib.widgets[i] {
+			agent.StudioWidget.Sparkline { values, budget_line, unit, .. } => {
+				if values.len() == 32u64 && std.f32.abs(budget_line - 16.67f32) < 0.01f32 && unit == "ms" {
+					has_spark = true
+				}
+			}
+			_ => (),
+		}
+	}
+	assert(has_spark)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "export_trace", params_json: "{}" }, mut ctx))
+	assert(p.last_trace_json.contains("traceEvents"))
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.WidgetChanged { widget_id: "show_hud", value_json: "false" }, mut ctx))
+	assert(!p.show_hud)
+
+	assert(plugin.Plugin.on_studio_event(mut p, agent.StudioEvent.Command { command_id: "reset_profiler", params_json: "{}" }, mut ctx))
+	assert(p.frame_history_ms.is_empty() && p.profiler.total_frames == 0u64)
+
+	plugin.Plugin.shutdown(mut p, mut ctx)
+}
