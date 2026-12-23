@@ -200,7 +200,7 @@ async function boot() {
   exp.apply_font_desc(2, 202);
 
   const web2d = await createBloodyWeb2D(canvas, textures);
-  const maxDpr = web2d.isSoftware ? 1.5 : 2.0;
+  const maxDpr = web2d.isSoftware ? 1.0 : 2.0;
   const initDpr = fitCanvasDpr(canvas, maxDpr);
   exp.set_canvas(canvas.width, canvas.height, initDpr);
   window.addEventListener("resize", () => {
