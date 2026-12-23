@@ -7,6 +7,9 @@ Package {
 		Dep { name: "spatial" }
 		Dep { name: "input" }
 		Dep { name: "assets" }
+		Dep { name: "anim" }
+		Dep { name: "audio_api" }
+		Dep { name: "audio_native", allow_ffi: true }
 		Dep { name: "gpu_api" }
 		Dep { name: "gpu_native", allow_ffi: true }
 		Dep { name: "platform_native", allow_ffi: true }

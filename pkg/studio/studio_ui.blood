@@ -68,9 +68,63 @@ pub enum studio.Msg {
 	GizmoRelease
 	SelectBottomTab { pub tab: u32 }
 	SyncTick
+	SelectWorkspace { pub ws: u32 }
+	// Animation workspace
+	AnimSelectBone { pub idx: u64 }
+	AnimSelectClip { pub idx: u64 }
+	AnimSetBlendMode { pub mode: u32 }
+	AnimTogglePlay
+	AnimToggleLoop
+	AnimSetSpeed { pub speed: f32 }
+	AnimStepFrame { pub delta: i32 }
+	AnimJumpKey { pub dir: i32 }
+	AnimResetTime
+	AnimScrubStart { pub frac: f32 }
+	AnimScrub { pub frac: f32 }
+	AnimScrubEnd
+	AnimAdjustBlend { pub delta: f32 }
+	AnimToggleIk
+	AnimNudgeIk { pub axis: u32, pub delta: f32 }
+	// Models workspace
+	ModelSelect { pub idx: u64 }
+	ModelSetShading { pub mode: u32 }
+	ModelToggleTurntable
+	ModelResetCamera
+	ModelZoom { pub delta: f32 }
+	ModelOrbitStart { pub x: f32, pub y: f32 }
+	ModelOrbitDrag { pub x: f32, pub y: f32 }
+	ModelOrbitEnd
+	ModelAdjustMetallic { pub delta: f32 }
+	ModelAdjustRoughness { pub delta: f32 }
+	ModelAdjustEmissive { pub delta: f32 }
+	ModelSetAlbedoSwatch { pub idx: u32 }
+	ModelSetAlphaMode { pub mode: u32 }
+	ModelToggleDoubleSided
+	ModelSetTexture { pub tex_id: u32 }
+	// Textures workspace
+	TexSelect { pub idx: u64 }
+	TexSetChannel { pub mode: u32 }
+	TexSetZoom { pub mode: u32 }
+	TexToggleTile
+	TexToggleColorSpace
+	// Assets workspace
+	AssetsSetCategory { pub cat: u32 }
+	AssetsSetSearch { pub query: str }
+	AssetsSelectItem { pub idx: u64 }
+	AssetsRescan
+	AssetsAudioTogglePlay
+	AssetsAudioStop
+	AssetsAudioToggleLoop
+	AssetsAudioSeek { pub frac: f32 }
+	AssetsVideoTogglePlay
+	AssetsVideoStep { pub delta: i32 }
+	AssetsVideoScrub { pub frac: f32 }
+	AssetsJumpToWorkspace { pub ws: u32, pub target_idx: u64 }
 }
 
 pub struct studio.State {
+	pub active_workspace: u32
+	pub assets_dir: str
 	pub attached_live: bool
 	pub endpoint: str
 	pub app_title: str
@@ -102,10 +156,16 @@ pub struct studio.State {
 	pub registered_assets: Vec<str>
 	pub timeline_tracks: Vec<str>
 	pub pending_msgs: Vec<studio.Msg>
+	pub anim_ws: studio.AnimWorkspaceState
+	pub model_ws: studio.ModelWorkspaceState
+	pub tex_ws: studio.TextureWorkspaceState
+	pub assets_ws: studio.AssetsWorkspaceState
 }
 
 pub fn studio.State.new(endpoint: str, app_title: str) -> studio.State {
 	studio.State {
+		active_workspace: studio.WS_SCENE,
+		assets_dir: "",
 		attached_live: false,
 		endpoint: endpoint.clone(),
 		app_title: app_title.clone(),
@@ -145,6 +205,10 @@ pub fn studio.State.new(endpoint: str, app_title: str) -> studio.State {
 		registered_assets: ["scene:active_world.json", "material:pbr_standard", "shader:pbr_ggx.wgsl"],
 		timeline_tracks: ["World tick", "Transform track", "Material emissive"],
 		pending_msgs: [],
+		anim_ws: studio.AnimWorkspaceState.new(),
+		model_ws: studio.ModelWorkspaceState.new(),
+		tex_ws: studio.TextureWorkspaceState.new(),
+		assets_ws: studio.AssetsWorkspaceState.new(),
 	}
 }
 
@@ -668,35 +732,8 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 	let f_con_in = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(rgb(0x74a985u32)) })
 
 	// Controls
-	let btn_ghost = v.style(ui.Style {
-		font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center)
-		color: .Some(text_mid)
-		hover_color: .Some(text_hi)
-		bg: .Some(ui.Color.clear())
-		hover_bg: .Some(rgb(C_CTRL))
-		pressed_bg: .Some(rgb(C_CTRL_HOVER))
-		radius: 4.0
-		pad: ui.Insets.xy(10.0, 0.0)
-	})
-	let btn_off = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(text_faint) })
+	let btn_off = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(text_faint) })
 	let seg_track = v.style(ui.Style { bg: .Some(rgb(C_CANVAS)), border: .Some(rgb(C_LINE)), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(2.0) })
-	let seg_on = v.style(ui.Style {
-		font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center)
-		color: .Some(text_hi)
-		bg: .Some(rgb(C_CTRL_ACTIVE))
-		hover_bg: .Some(rgb(0x38383eu32))
-		radius: 3.0
-		pad: ui.Insets.xy(11.0, 0.0)
-	})
-	let seg_off = v.style(ui.Style {
-		font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center)
-		color: .Some(text_dim)
-		hover_color: .Some(text_hi)
-		bg: .Some(ui.Color.clear())
-		hover_bg: .Some(rgb(C_CTRL))
-		radius: 3.0
-		pad: ui.Insets.xy(11.0, 0.0)
-	})
 	let btn_solid_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(text_hi) })
 	let btn_solid = v.style(ui.Style {
 		bg: .Some(rgb(C_CTRL))
@@ -736,52 +773,131 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 		v.key(.Char { ch: 121u32 }, no_mods, studio.Msg.Redo)
 
 		// ==== Top bar ====
-		v.row("top_bar", ui.Box { w: .Fill, h: .Fixed { pt: TOP_BAR_H }, style: pane_st, pad: ui.Insets.xy(14.0, 0.0), align: .Center }, |mut v| {
-			v.row("bar_left", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+		let ws_seg_on = v.style(ui.Style {
+			font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+			color: .Some(text_hi)
+			bg: .Some(rgb(0x28354eu32))
+			hover_bg: .Some(rgb(0x324262u32))
+			border: .Some(rgb(C_ACCENT))
+			border_w: 1.0
+			radius: 3.0
+			pad: ui.Insets.xy(8.0, 0.0)
+		})
+		let ws_seg_off = v.style(ui.Style {
+			font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+			color: .Some(text_dim)
+			hover_color: .Some(text_hi)
+			bg: .Some(ui.Color.clear())
+			hover_bg: .Some(rgb(C_CTRL))
+			radius: 3.0
+			pad: ui.Insets.xy(8.0, 0.0)
+		})
+		let sm_ghost = v.style(ui.Style {
+			font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+			color: .Some(text_mid)
+			hover_color: .Some(text_hi)
+			bg: .Some(ui.Color.clear())
+			hover_bg: .Some(rgb(C_CTRL))
+			pressed_bg: .Some(rgb(C_CTRL_HOVER))
+			radius: 4.0
+			pad: ui.Insets.xy(6.0, 0.0)
+		})
+		let sm_seg_on = v.style(ui.Style {
+			font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+			color: .Some(text_hi)
+			bg: .Some(rgb(C_CTRL_ACTIVE))
+			hover_bg: .Some(rgb(0x38383eu32))
+			radius: 3.0
+			pad: ui.Insets.xy(7.0, 0.0)
+		})
+		let sm_seg_off = v.style(ui.Style {
+			font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+			color: .Some(text_dim)
+			hover_color: .Some(text_hi)
+			bg: .Some(ui.Color.clear())
+			hover_bg: .Some(rgb(C_CTRL))
+			radius: 3.0
+			pad: ui.Insets.xy(7.0, 0.0)
+		})
+		v.row("top_bar", ui.Box { w: .Fill, h: .Fixed { pt: TOP_BAR_H }, style: pane_st, pad: ui.Insets.xy(12.0, 0.0), gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+			v.row("bar_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
 				v.text("brand", "Bloody Studio", f_brand)
 				v.text("sep", "/", f_crumb)
-				v.text("app_title", st.app_title, f_crumb)
+				let short_title = if st.app_title.len() > 16u64 { st.app_title[0u64..16u64].clone() } else { st.app_title.clone() }
+				v.text("app_title", short_title, f_crumb)
 			})
 
-			v.row("bar_tools", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
-				let play_lbl = if st.paused { "Play" } else { "Pause" }
-				tool_button(mut v, "btn_play", play_lbl, btn_ghost, btn_off, false, studio.Msg.TogglePause)
-				tool_button(mut v, "btn_step", "Step", btn_ghost, btn_off, false, studio.Msg.StepOne)
-				v.spacer("gap_a", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
-				v.row("tool_seg", ui.Box { w: .Hug, h: .Hug, style: seg_track, gap: 2.0, align: .Center }, |mut v| {
-					let m = st.gizmo.mode
-					v.button_box("btn_sel", "Select", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Select { seg_on } else { seg_off }, studio.Msg.SetGizmoSelect)
-					v.button_box("btn_mov", "Move", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Translate { seg_on } else { seg_off }, studio.Msg.SetGizmoTranslate)
-					v.button_box("btn_rot", "Rotate", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Rotate { seg_on } else { seg_off }, studio.Msg.SetGizmoRotate)
-					v.button_box("btn_scl", "Scale", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Scale { seg_on } else { seg_off }, studio.Msg.SetGizmoScale)
-				})
-				v.spacer("gap_b", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
-				tool_button(mut v, "btn_spw", "Spawn", btn_ghost, btn_off, false, studio.Msg.SpawnEntity)
-				tool_button(mut v, "btn_undo", "Undo", btn_ghost, btn_off, st.undo_depth == 0u64, studio.Msg.Undo)
-				tool_button(mut v, "btn_redo", "Redo", btn_ghost, btn_off, st.redo_depth == 0u64, studio.Msg.Redo)
+			v.row("ws_seg", ui.Box { w: .Hug, h: .Hug, style: seg_track, gap: 2.0, align: .Center }, |mut v| {
+				v.button_box("ws_0", "Scene", .Hug, .Fixed { pt: 21.0 }, if st.active_workspace == studio.WS_SCENE { ws_seg_on } else { ws_seg_off }, studio.Msg.SelectWorkspace { ws: studio.WS_SCENE })
+				v.button_box("ws_1", "Animation", .Hug, .Fixed { pt: 21.0 }, if st.active_workspace == studio.WS_ANIMATION { ws_seg_on } else { ws_seg_off }, studio.Msg.SelectWorkspace { ws: studio.WS_ANIMATION })
+				v.button_box("ws_2", "Models", .Hug, .Fixed { pt: 21.0 }, if st.active_workspace == studio.WS_MODELS { ws_seg_on } else { ws_seg_off }, studio.Msg.SelectWorkspace { ws: studio.WS_MODELS })
+				v.button_box("ws_3", "Textures", .Hug, .Fixed { pt: 21.0 }, if st.active_workspace == studio.WS_TEXTURES { ws_seg_on } else { ws_seg_off }, studio.Msg.SelectWorkspace { ws: studio.WS_TEXTURES })
+				v.button_box("ws_4", "Assets", .Hug, .Fixed { pt: 21.0 }, if st.active_workspace == studio.WS_ASSETS { ws_seg_on } else { ws_seg_off }, studio.Msg.SelectWorkspace { ws: studio.WS_ASSETS })
 			})
 
-			v.row("bar_right", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 14.0, align: .Center, justify: .End }, |mut v| {
-				v.row("t_tick", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
-					v.text("k", "Tick", f_lbl_dim)
-					v.text("v", "${st.tick}", f_num)
+			if st.active_workspace == studio.WS_SCENE {
+				v.row("bar_tools", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }, |mut v| {
+					let play_lbl = if st.paused { "Play" } else { "Pause" }
+					tool_button(mut v, "btn_play", play_lbl, sm_ghost, btn_off, false, studio.Msg.TogglePause)
+					tool_button(mut v, "btn_step", "Step", sm_ghost, btn_off, false, studio.Msg.StepOne)
+					v.row("tool_seg", ui.Box { w: .Hug, h: .Hug, style: seg_track, gap: 2.0, align: .Center }, |mut v| {
+						let m = st.gizmo.mode
+						v.button_box("btn_sel", "Select", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Select { sm_seg_on } else { sm_seg_off }, studio.Msg.SetGizmoSelect)
+						v.button_box("btn_mov", "Move", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Translate { sm_seg_on } else { sm_seg_off }, studio.Msg.SetGizmoTranslate)
+						v.button_box("btn_rot", "Rotate", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Rotate { sm_seg_on } else { sm_seg_off }, studio.Msg.SetGizmoRotate)
+						v.button_box("btn_scl", "Scale", .Hug, .Fixed { pt: 20.0 }, if m == editor.GizmoMode.Scale { sm_seg_on } else { sm_seg_off }, studio.Msg.SetGizmoScale)
+					})
+					tool_button(mut v, "btn_spw", "Spawn", sm_ghost, btn_off, false, studio.Msg.SpawnEntity)
+					tool_button(mut v, "btn_undo", "Undo", sm_ghost, btn_off, st.undo_depth == 0u64, studio.Msg.Undo)
+					tool_button(mut v, "btn_redo", "Redo", sm_ghost, btn_off, st.redo_depth == 0u64, studio.Msg.Redo)
 				})
-				v.row("t_fps", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
-					v.text("k", "FPS", f_lbl_dim)
-					v.text("v", "${fps}", f_num)
+				v.row("bar_right", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, justify: .End }, |mut v| {
+					v.row("t_tick", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+						v.text("k", "Tick", f_lbl_dim)
+						v.text("v", "${st.tick}", f_num)
+					})
+					v.row("t_fps", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+						v.text("k", "FPS", f_lbl_dim)
+						v.text("v", "${fps}", f_num)
+					})
+					v.row("t_ent", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+						v.text("k", "Ent", f_lbl_dim)
+						v.text("v", "${st.entities.len()}", f_num)
+					})
+					v.row("t_tx", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+						v.text("k", "Tx", f_lbl_dim)
+						v.text("v", "${st.tx_count}", f_num)
+					})
 				})
-				v.row("t_ent", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
-					v.text("k", "Entities", f_lbl_dim)
-					v.text("v", "${st.entities.len()}", f_num)
+			} else {
+				v.row("bar_right_ws", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center, justify: .End }, |mut v| {
+					if st.active_workspace == studio.WS_ANIMATION {
+						v.text("w1", "${st.anim_ws.skeleton.bone_count()} bones", f_num)
+						v.text("w2", "${st.anim_ws.clips.len()} clips", f_lbl_dim)
+					} else if st.active_workspace == studio.WS_MODELS {
+						v.text("w1", "${st.model_ws.models.len()} models", f_num)
+						v.text("w2", "GGX PBR", f_lbl_dim)
+					} else if st.active_workspace == studio.WS_TEXTURES {
+						v.text("w1", "${st.tex_ws.textures.len()} textures", f_num)
+						v.text("w2", "RGBA8", f_lbl_dim)
+					} else {
+						v.text("w1", "${st.assets_ws.items.len()} assets", f_num)
+						v.text("w2", "Media catalog", f_lbl_dim)
+					}
 				})
-				v.row("t_tx", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
-					v.text("k", "Tx", f_lbl_dim)
-					v.text("v", "${st.tx_count}", f_num)
-				})
-			})
+			}
 		})
 		hline(mut v, "top_rule", line_st)
 
+		if st.active_workspace == studio.WS_ANIMATION {
+			studio.draw_animation_workspace(st, mut v)
+		} else if st.active_workspace == studio.WS_MODELS {
+			studio.draw_models_workspace(st, mut v)
+		} else if st.active_workspace == studio.WS_TEXTURES {
+			studio.draw_textures_workspace(st, mut v)
+		} else if st.active_workspace == studio.WS_ASSETS {
+			studio.draw_assets_workspace(st, mut v)
+		} else {
 		// ==== Workspace: outliner | viewport | inspector + extensions ====
 		v.row("workspace", ui.Box { w: .Fill, h: .Fill }, |mut v| {
 			// ---- Outliner ----
@@ -1173,6 +1289,7 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 				})
 			})
 		})
+		}
 		hline(mut v, "status_rule", line_st)
 
 		// ==== Status bar ====
@@ -1183,6 +1300,7 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 					v.text("conn_lbl", if st.attached_live { "Connected" } else { "Local sandbox" }, f_lbl_dim)
 					if st.attached_live { v.text("conn_ep", st.endpoint, f_num_faint) }
 				})
+				v.text("ws_lbl", "Workspace ${studio.workspace_name(st.active_workspace)}", f_lbl_dim)
 				v.row("sim", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
 					dot(mut v, "sim_dot", if st.paused { rgb(C_WARN) } else { text_faint }, 6.0f32)
 					v.text("sim_lbl", if st.paused { "Paused" } else { "Running" }, f_lbl_dim)
@@ -1190,7 +1308,17 @@ pub fn studio.draw(st: studio.State, mut v: ui.View<studio.Msg>) {
 				v.text("hist", "Undo ${st.undo_depth}  Redo ${st.redo_depth}", f_num_faint)
 			})
 			v.row("st_keys", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
-				let hints: Vec<(str, str)> = [("LMB", "Gizmo"), ("Q", "Select"), ("W", "Move"), ("E", "Rotate"), ("R", "Scale"), ("Space", "Pause"), ("Z", "Undo")]
+				let hints: Vec<(str, str)> = if st.active_workspace == studio.WS_ANIMATION {
+					[("Click", "Scrub timeline"), ("IK", "Two-bone arm"), ("30fps", "Dope sheet")]
+				} else if st.active_workspace == studio.WS_MODELS {
+					[("Drag", "Orbit"), ("PBR", "GGX live GPU"), ("-/+", "Zoom")]
+				} else if st.active_workspace == studio.WS_TEXTURES {
+					[("RGBA", "Channel isolate"), ("2x2", "Tile seam check"), ("16-bin", "Luminance")]
+				} else if st.active_workspace == studio.WS_ASSETS {
+					[("Click", "Seek media"), ("Filter", "Search catalog"), ("Jump", "Open workspace")]
+				} else {
+					[("LMB", "Gizmo"), ("Q", "Select"), ("W", "Move"), ("E", "Rotate"), ("R", "Scale"), ("Space", "Pause"), ("Z", "Undo")]
+				}
 				for hi in 0..hints.len() {
 					let (k, d) = hints[hi]
 					v.row_ix(hi, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {

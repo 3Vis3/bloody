@@ -4,9 +4,8 @@ namespace studio;
 // Bloody Studio Standalone Desktop Application (`studio.main`)
 // Built on Blood's native `pkg/ui` (`ui.Window`, `ui.Scene`, `ui.WindowHost`).
 // Modes:
-//   demo <out.png>                           - Live loopback TCP attach + GGX PBR 3D viewport proof
-//   attach <port> [--viewport <png>] [--out <png>]
-//                                            - Attaches over OS TCP JSON-RPC to any running game
+//   demo <out.png> [--workspace scene|animation|models|textures|assets] [--assets-dir <dir>]
+//   attach <port> [--viewport <png>] [--out <png>] [--2d] [--workspace ...] [--assets-dir <dir>]
 // ---------------------------------------------------------------------------
 
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
@@ -31,6 +30,264 @@ priv struct StudioSandboxWorld {
 	pub transforms: DemoTransform.Columns
 	@ecs.World(policy: "replicate=all")
 	pub materials: DemoMaterial.Columns
+}
+
+priv fn hdr_to_rgba8(hdr: assets.HdrImageData) -> assets.TextureData {
+	let px = hdr.width.to_u64() * hdr.height.to_u64()
+	let rgba: Vec<u8> = Vec.with_capacity<u8>(px * 4u64)
+	for i in 0u64..px {
+		let o = i * 3u64
+		let r = if o < hdr.rgb.len() { hdr.rgb[o] } else { 0.0f32 }
+		let g = if o + 1u64 < hdr.rgb.len() { hdr.rgb[o + 1u64] } else { 0.0f32 }
+		let b = if o + 2u64 < hdr.rgb.len() { hdr.rgb[o + 2u64] } else { 0.0f32 }
+		// Simple Reinhard tonemap + gamma 2.2 preview
+		let tr = r / (1.0f32 + std.f32.max(0.0f32, r))
+		let tg = g / (1.0f32 + std.f32.max(0.0f32, g))
+		let tb = b / (1.0f32 + std.f32.max(0.0f32, b))
+		rgba.push(std.f32.clamp(std.f32.pow(tr, 0.4545f32) * 255.0f32, 0.0f32, 255.0f32).to_u8())
+		rgba.push(std.f32.clamp(std.f32.pow(tg, 0.4545f32) * 255.0f32, 0.0f32, 255.0f32).to_u8())
+		rgba.push(std.f32.clamp(std.f32.pow(tb, 0.4545f32) * 255.0f32, 0.0f32, 255.0f32).to_u8())
+		rgba.push(255u8)
+	}
+	assets.TextureData { width: hdr.width, height: hdr.height, rgba: rgba }
+}
+
+priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std.sys.Fs, platform_native.WindowShim } {
+	if dir.is_empty() || depth > 2u32 { return () }
+	let entries = try {
+		std.sys.Fs.list(dir)?
+	} catch {
+		std.sys.IoError { .. } => return (),
+	}
+	for i in 0u64..entries.len() {
+		let ent = entries[i]
+		if ent.hidden || ent.name.starts_with(".") { continue }
+		let full = if dir.ends_with("/") { "${dir}${ent.name}" } else { "${dir}/${ent.name}" }
+		if ent.kind == std.sys.FileKind.Dir {
+			scan_dir_entries(mut st, full, depth + 1u32)
+			continue
+		}
+		if ent.kind != std.sys.FileKind.File { continue }
+		let low = ent.name.lower()
+
+		if low.ends_with(".glb") || low.ends_with(".gltf") {
+			let raw = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => [] }
+			if !raw.is_empty() {
+				if assets.decode_gltf_scene(raw.view_of()) is .Some(sc) {
+					let prim_count: u32 = 0u32
+					let first_mesh: Option<assets.MeshData> = .None
+					let morph_n: u32 = 0u32
+					for mi in 0u64..sc.meshes.len() {
+						let gm = sc.meshes[mi]
+						prim_count += gm.primitives.len().to_u32()
+						for pi in 0u64..gm.primitives.len() {
+							let pr = gm.primitives[pi]
+							if pr.targets.len().to_u32() > morph_n { morph_n = pr.targets.len().to_u32() }
+							if first_mesh.is_none() { first_mesh = .Some(pr.mesh.clone()) }
+						}
+					}
+					let bones_n: u32 = if !sc.skins.is_empty() { sc.skins[0].joints.len().to_u32() } else { 0u32 }
+					if first_mesh is .Some(md) {
+						let m_idx = st.model_ws.models.len()
+						let me = studio.make_model_entry(ent.name, if low.ends_with(".glb") { "GLB" } else { "GLTF" }, .None, move md, if prim_count > 0u32 { prim_count } else { 1u32 }, bones_n, morph_n)
+						let met = "${me.vertex_count}v ${me.tri_count} tris"
+						st.model_ws.models.push(move me)
+						st.assets_ws.items.push(studio.AssetItem {
+							name: ent.name.clone(),
+							path: full.clone(),
+							category: studio.ASSET_CAT_MODELS,
+							format: if low.ends_with(".glb") { "GLB" } else { "GLTF" },
+							metrics: met,
+							status: "disk",
+							ref_idx: m_idx,
+						})
+					}
+					// Register any glTF animation clips into Animation workspace
+					for ai in 0u64..sc.animations.len() {
+						let ga = sc.animations[ai]
+						let cname = if ga.name.is_empty() { "${ent.name}#anim${ai}" } else { ga.name.clone() }
+						let max_t = 1.0f32
+						for si in 0u64..ga.samplers.len() {
+							let sm = ga.samplers[si]
+							if !sm.input_times.is_empty() {
+								let last_t = sm.input_times[sm.input_times.len() - 1u64]
+								if last_t > max_t { max_t = last_t }
+							}
+						}
+						let clip_idx = st.anim_ws.clips.len()
+						st.anim_ws.clips.push(anim.AnimClip { name: cname.clone(), duration: max_t, looping: true, tracks: [], events: [] })
+						st.assets_ws.items.push(studio.AssetItem {
+							name: cname,
+							path: full.clone(),
+							category: studio.ASSET_CAT_ANIMATIONS,
+							format: "GLTF",
+							metrics: "${ga.channels.len()} ch",
+							status: "disk",
+							ref_idx: clip_idx,
+						})
+					}
+				}
+			}
+		} else if low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".tga") || low.ends_with(".bmp") || low.ends_with(".hdr") {
+			let raw = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => [] }
+			if !raw.is_empty() {
+				let decoded: Option<assets.TextureData> = if low.ends_with(".tga") {
+					assets.decode_tga_rgba8(raw.view_of())
+				} else if low.ends_with(".bmp") {
+					assets.decode_bmp_rgba8(raw.view_of())
+				} else if low.ends_with(".hdr") {
+					if assets.decode_hdr_rgbe(raw.view_of()) is .Some(h) { .Some(hdr_to_rgba8(h)) } else { .None }
+				} else {
+					platform_native.decode_image_rgba8(raw.view_of())
+				}
+				if decoded is .Some(td) {
+					let fmt = if low.ends_with(".hdr") { "HDR" } else if low.ends_with(".tga") { "TGA" } else if low.ends_with(".bmp") { "BMP" } else if low.ends_with(".webp") { "WEBP" } else { "PNG" }
+					let t_idx = st.tex_ws.textures.len()
+					let dims = "${td.width}x${td.height}"
+					st.tex_ws.textures.push(studio.TextureEntry { name: ent.name.clone(), format: fmt.clone(), is_srgb: !low.ends_with(".hdr"), data: move td })
+					st.assets_ws.items.push(studio.AssetItem {
+						name: ent.name.clone(),
+						path: full.clone(),
+						category: if low.ends_with(".png") || low.ends_with(".webp") { studio.ASSET_CAT_IMAGES } else { studio.ASSET_CAT_TEXTURES },
+						format: fmt,
+						metrics: dims,
+						status: "disk",
+						ref_idx: t_idx,
+					})
+				}
+			}
+		} else if low.ends_with(".wav") {
+			let raw = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => [] }
+			if !raw.is_empty() {
+				if assets.decode_wav_pcm(raw.view_of()) is .Some(clip) {
+					let ch = if clip.channels > 0u16 { clip.channels.to_u64() } else { 1u64 }
+					let sr = if clip.sample_rate > 0u32 { clip.sample_rate } else { 44100u32 }
+					let frames = clip.samples.len() / ch
+					let dur = frames.to_f32() / sr.to_f32()
+					let (peaks, peak_amp) = studio.compute_waveform_peaks(clip.samples.view_of(), 64u64)
+					let a_idx = st.assets_ws.audio_clips.len()
+					st.assets_ws.audio_clips.push(studio.AudioAssetData {
+						name: ent.name.clone(),
+						clip: move clip,
+						peaks: peaks,
+						duration_sec: dur,
+						peak_amp: peak_amp,
+					})
+					st.assets_ws.items.push(studio.AssetItem {
+						name: ent.name.clone(),
+						path: full.clone(),
+						category: studio.ASSET_CAT_AUDIO,
+						format: "WAV",
+						metrics: "${sr}Hz ${ch}ch",
+						status: "disk",
+						ref_idx: a_idx,
+					})
+				}
+			}
+		} else if low.ends_with(".bvid") || low.ends_with(".mp4") || low.ends_with(".webm") {
+			let v_idx = st.assets_ws.video_seqs.len()
+			st.assets_ws.video_seqs.push(studio.VideoSequenceMeta {
+				name: ent.name.clone(),
+				width: 240u32,
+				height: 135u32,
+				fps: 24u32,
+				frame_count: 60u32,
+				pattern_kind: (v_idx % 2u64).to_u32(),
+			})
+			st.assets_ws.items.push(studio.AssetItem {
+				name: ent.name.clone(),
+				path: full.clone(),
+				category: studio.ASSET_CAT_VIDEO,
+				format: if low.ends_with(".bvid") { "BVID" } else if low.ends_with(".mp4") { "MP4" } else { "WEBM" },
+				metrics: "240x135 24fps",
+				status: "disk",
+				ref_idx: v_idx,
+			})
+		} else if low.ends_with(".ttf") || low.ends_with(".otf") {
+			st.assets_ws.items.push(studio.AssetItem {
+				name: ent.name.clone(),
+				path: full.clone(),
+				category: studio.ASSET_CAT_FONTS,
+				format: if low.ends_with(".ttf") { "TTF" } else { "OTF" },
+				metrics: "vector font",
+				status: "disk",
+				ref_idx: 5u64,
+			})
+		} else if low.ends_with(".wgsl") {
+			st.assets_ws.items.push(studio.AssetItem {
+				name: ent.name.clone(),
+				path: full.clone(),
+				category: studio.ASSET_CAT_SHADERS,
+				format: "WGSL",
+				metrics: "shader source",
+				status: "disk",
+				ref_idx: 0u64,
+			})
+		} else if low.ends_with(".scene.json") {
+			st.assets_ws.items.push(studio.AssetItem {
+				name: ent.name.clone(),
+				path: full.clone(),
+				category: studio.ASSET_CAT_SCENES,
+				format: "JSON",
+				metrics: "scene file",
+				status: "disk",
+				ref_idx: 0u64,
+			})
+		}
+	}
+}
+
+priv fn scan_assets_dir(mut st: studio.State) needs { std.sys.Fs, platform_native.WindowShim } {
+	if !st.assets_dir.is_empty() {
+		scan_dir_entries(mut st, st.assets_dir.clone(), 0u32)
+	}
+	st.assets_ws.rescan_requested = false
+}
+
+priv fn sync_workspace_gpu_previews(
+	mut st: studio.State,
+	mut win: ui.Window,
+	mut cache: render.GpuCache,
+) needs { ui.WindowHost, gpu_api.Gpu } fails { gpu_api.Error } {
+	if st.active_workspace == studio.WS_ANIMATION && st.anim_ws.dirty {
+		let scene = studio.build_anim_preview_scene(st.anim_ws)
+		let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 736u32, 414u32)?
+		st.anim_ws.preview_image = win.replace_image(st.anim_ws.preview_image, rgba.view_of(), 736u64, 414u64)
+		st.anim_ws.dirty = false
+	} else if st.active_workspace == studio.WS_MODELS && st.model_ws.dirty {
+		let scene = studio.build_model_preview_scene(st.model_ws)
+		let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 736u32, 520u32)?
+		st.model_ws.preview_image = win.replace_image(st.model_ws.preview_image, rgba.view_of(), 736u64, 520u64)
+		st.model_ws.dirty = false
+	} else if st.active_workspace == studio.WS_TEXTURES && st.tex_ws.dirty {
+		if st.tex_ws.selected_idx < st.tex_ws.textures.len() {
+			let tex = st.tex_ws.textures[st.tex_ws.selected_idx].data
+			let (rgba, w, h) = studio.build_filtered_texture_rgba(tex, st.tex_ws.channel_mode, st.tex_ws.tile_2x2)
+			if w > 0u64 && h > 0u64 {
+				st.tex_ws.preview_image = win.replace_image(st.tex_ws.preview_image, rgba.view_of(), w, h)
+			}
+		}
+		st.tex_ws.dirty = false
+	} else if st.active_workspace == studio.WS_ASSETS && st.assets_ws.preview_dirty {
+		if st.assets_ws.selected_item < st.assets_ws.items.len() {
+			let sel = st.assets_ws.items[st.assets_ws.selected_item]
+			if sel.category == studio.ASSET_CAT_VIDEO && sel.ref_idx < st.assets_ws.video_seqs.len() {
+				let (rgba, w, h) = studio.gen_video_sequence_frame(st.assets_ws.video_seqs[sel.ref_idx], st.assets_ws.video_frame)
+				st.assets_ws.preview_image = win.replace_image(st.assets_ws.preview_image, rgba.view_of(), w, h)
+			} else if (sel.category == studio.ASSET_CAT_TEXTURES || sel.category == studio.ASSET_CAT_IMAGES || sel.category == studio.ASSET_CAT_FONTS) && sel.ref_idx < st.tex_ws.textures.len() {
+				let td = st.tex_ws.textures[sel.ref_idx].data
+				st.assets_ws.preview_image = win.replace_image(st.assets_ws.preview_image, td.rgba.view_of(), td.width.to_u64(), td.height.to_u64())
+			} else if sel.category == studio.ASSET_CAT_MODELS && sel.ref_idx < st.model_ws.models.len() {
+				let prev_idx = st.model_ws.selected_idx
+				st.model_ws.selected_idx = sel.ref_idx
+				let scene = studio.build_model_preview_scene(st.model_ws)
+				st.model_ws.selected_idx = prev_idx
+				let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 320u32, 180u32)?
+				st.assets_ws.preview_image = win.replace_image(st.assets_ws.preview_image, rgba.view_of(), 320u64, 180u64)
+			}
+		}
+		st.assets_ws.preview_dirty = false
+	}
 }
 
 priv fn sync_from_remote(mut cli: agent_native.RpcClient, mut st: studio.State) needs { std.sys.Net } {
@@ -115,6 +372,9 @@ priv fn fetch_live_viewport_rgba(
 }
 
 priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State, move msg: studio.Msg) needs { std.sys.Net } {
+	if studio.handle_workspace_msg(mut st, msg.clone()) {
+		return ()
+	}
 	match move msg {
 		studio.Msg.TogglePause => {
 			let m = if st.paused { "studio.resume" } else { "studio.pause" }
@@ -268,19 +528,27 @@ priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State,
 		studio.Msg.SyncTick => {
 			sync_from_remote(mut cli, mut st)
 		}
-		studio.Msg.None => {}
+		_ => {}
 	}
 }
 
 /// Renders one headless frame of Blood's native `ui.Window` (via real native Vulkan/Metal host)
-/// and writes it to `out_path` as a PNG.
-priv fn render_native_ui_png(mut st: studio.State, vp_rgba: [u8], vp_w: u64, vp_h: u64, out_path: str) -> bool needs { ui.WindowHost } {
+/// including GPU workspace previews, and writes it to `out_path` as a PNG.
+priv fn render_native_ui_png(
+	mut st: studio.State,
+	mut cache: render.GpuCache,
+	vp_rgba: [u8],
+	vp_w: u64,
+	vp_h: u64,
+	out_path: str,
+) -> bool needs { ui.WindowHost, gpu_api.Gpu } fails { gpu_api.Error } {
 	let sh = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
 	defer sh.close()
 	if !sh.is_open() { return false }
 	if vp_w > 0u64 && vp_h > 0u64 && vp_rgba.len >= vp_w * vp_h * 4u64 {
 		st.viewport_image = sh.upload_image(vp_rgba, vp_w, vp_h)
 	}
+	sync_workspace_gpu_previews(mut st, mut sh, mut cache)?
 	let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
 	let kind = sc.step_host_text_with(st, mut sh, sh.host_text(), studio.draw)
 	let _ = sh.flush_offscreen(sc.slab.v.decl.bytes.view_of(), kind, false)
@@ -293,179 +561,265 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 			provide { ui.WindowHost } {
 				provide { gpu_native.NativeShim } {
 					provide { platform_native.WindowShim } {
-						let args = std.os.args()
-						let cmd = if args.len() > 0u64 { args[0] } else { "demo" }
+						provide { audio_native.AudioShim } {
+							let args = std.os.args()
+							let cmd = if args.len() > 0u64 { args[0] } else { "demo" }
 
-						if cmd == "attach" {
-							let port_u64 = if args.len() > 1u64 {
-								try { std.num.parse_u64(args[1])? } catch { std.Malformed => 7777u64, std.Overflow => 7777u64 }
-							} else { 7777u64 }
-							let port = port_u64.to_u16()
-							let vp_path = ""
-							let out_path = ""
-							let is_3d = true
-							let i: u64 = 2u64
-							while i < args.len() {
-								if args[i] == "--viewport" && i + 1u64 < args.len() { vp_path = args[i + 1u64]; i += 2u64 }
-								else if args[i] == "--out" && i + 1u64 < args.len() { out_path = args[i + 1u64]; i += 2u64 }
-								else if args[i] == "--2d" { is_3d = false; i += 1u64 }
-								else { i += 1u64 }
-							}
-
-							let cli = agent_native.RpcClient.connect_loopback(port)?
-							defer agent_native.RpcClient.close(move cli)
-
-							let st = studio.State.new("127.0.0.1:${port}", "Attached Game")
-							st.gizmo.is_3d = is_3d
-							st.console_lines.push("-> connect 127.0.0.1:${port}")
-							st.console_lines.push("<- attached via TCP JSON-RPC 2.0 (Blood Native UI)")
-							sync_from_remote(mut cli, mut st)
-							st.console_lines.push("-> world.schema & studio.inspect_entity")
-							st.console_lines.push("<- ${st.entities.len()} entities, ${st.schema.tables.len()} tables (${st.app_title})")
-							if !st.extensions.is_empty() {
-								st.console_lines.push("<- discovered ${st.extensions.len()} module extensions")
-							}
-
-							let vp_bytes: Vec<u8> = []
-							let vp_w: u64 = 0u64
-							let vp_h: u64 = 0u64
-							if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
-								vp_bytes = move live_rgba
-								vp_w = lw
-								vp_h = lh
-							} else if !vp_path.is_empty() {
-								if platform_native.load_image_file(vp_path) is .Some(td) {
-									vp_w = td.width.to_u64()
-									vp_h = td.height.to_u64()
-									vp_bytes = move td.rgba
-									st.viewport_label = "Static frame ${vp_w}x${vp_h}"
+							if cmd == "attach" {
+								let port_u64 = if args.len() > 1u64 {
+									try { std.num.parse_u64(args[1])? } catch { std.Malformed => 7777u64, std.Overflow => 7777u64 }
+								} else { 7777u64 }
+								let port = port_u64.to_u16()
+								let vp_path = ""
+								let out_path = ""
+								let is_3d = true
+								let ws_id: u32 = studio.WS_SCENE
+								let assets_dir = ""
+								let i: u64 = 2u64
+								while i < args.len() {
+									if args[i] == "--viewport" && i + 1u64 < args.len() { vp_path = args[i + 1u64]; i += 2u64 }
+									else if args[i] == "--out" && i + 1u64 < args.len() { out_path = args[i + 1u64]; i += 2u64 }
+									else if args[i] == "--workspace" && i + 1u64 < args.len() { ws_id = studio.parse_workspace_name(args[i + 1u64]); i += 2u64 }
+									else if args[i] == "--assets-dir" && i + 1u64 < args.len() { assets_dir = args[i + 1u64].clone(); i += 2u64 }
+									else if args[i] == "--2d" { is_3d = false; i += 1u64 }
+									else { i += 1u64 }
 								}
-							}
 
-							if out_path.is_empty() {
-								// Interactive Blood native desktop window (`ui.Window.open` + `run_with`)
-								let win = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio - ${st.app_title}", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
-								defer win.close()
-								if win.is_open() {
-									if vp_w > 0u64 && vp_h > 0u64 {
-										st.viewport_image = win.upload_image(vp_bytes.view_of(), vp_w, vp_h)
+								let cli = agent_native.RpcClient.connect_loopback(port)?
+								defer agent_native.RpcClient.close(move cli)
+
+								let st = studio.State.new("127.0.0.1:${port}", "Attached Game")
+								st.active_workspace = ws_id
+								st.assets_dir = assets_dir
+								st.gizmo.is_3d = is_3d
+								scan_assets_dir(mut st)
+								st.console_lines.push("-> connect 127.0.0.1:${port}")
+								st.console_lines.push("<- attached via TCP JSON-RPC 2.0 (Blood Native UI)")
+								sync_from_remote(mut cli, mut st)
+								st.console_lines.push("-> world.schema & studio.inspect_entity")
+								st.console_lines.push("<- ${st.entities.len()} entities, ${st.schema.tables.len()} tables (${st.app_title})")
+								if !st.extensions.is_empty() {
+									st.console_lines.push("<- discovered ${st.extensions.len()} module extensions")
+								}
+
+								let vp_bytes: Vec<u8> = []
+								let vp_w: u64 = 0u64
+								let vp_h: u64 = 0u64
+								if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
+									vp_bytes = move live_rgba
+									vp_w = lw
+									vp_h = lh
+								} else if !vp_path.is_empty() {
+									if platform_native.load_image_file(vp_path) is .Some(td) {
+										vp_w = td.width.to_u64()
+										vp_h = td.height.to_u64()
+										vp_bytes = move td.rgba
+										st.viewport_label = "Static frame ${vp_w}x${vp_h}"
 									}
-									let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
-									let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
-									let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
-									let frame_i: u64 = 0u64
-									while !sc.quit {
-										let kind = sc.step_host_text_with(st, mut win, win.host_text(), studio.draw)
-										let _ = win.present(mut sc, kind, sc.wants_frame())
-										let alive = {
-											let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
-											win.poll_inputs_with(16u64, mut ev_slice, mut sc, mut st, ui.OutlineText {}, studio.draw, |mut s, move m, move cmds| {
-												s.pending_msgs.push(move m)
-												cmds
-											})
-										}
-										if !alive { break }
-										let queued = std.mem.take(mut st.pending_msgs)
-										for qi in 0..queued.len() {
-											handle_remote_msg(mut cli, mut st, queued[qi].clone())
-										}
-										frame_i += 1u64
-										if (frame_i % 6u64) == 0u64 {
-											if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
-												st.viewport_image = win.replace_image(st.viewport_image, live_rgba.view_of(), lw, lh)
+								}
+
+								let dev = gpu_native.device_init(false)?
+								defer gpu_native.device_shutdown(dev)
+
+								if out_path.is_empty() {
+									// Interactive Blood native desktop window
+									let win = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio - ${st.app_title}", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+									defer win.close()
+									if win.is_open() {
+										let adev = audio_native.device_init(true)
+										defer audio_native.device_shutdown(adev)
+										let active_voice: u32 = 0u32
+										let uploaded_clip: u32 = 0u32
+										provide { gpu_native.Gpu.Native(dev), audio_native.Audio.Native(adev) } {
+											let cache = render.GpuCache.init()?
+											defer render.GpuCache.destroy(move cache)
+											if vp_w > 0u64 && vp_h > 0u64 {
+												st.viewport_image = win.upload_image(vp_bytes.view_of(), vp_w, vp_h)
+											}
+											sync_workspace_gpu_previews(mut st, mut win, mut cache)?
+											let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
+											let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+											let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+											let frame_i: u64 = 0u64
+											while !sc.quit {
+												sync_workspace_gpu_previews(mut st, mut win, mut cache)?
+												let kind = sc.step_host_text_with(st, mut win, win.host_text(), studio.draw)
+												let _ = win.present(mut sc, kind, sc.wants_frame())
+												let alive = {
+													let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+													win.poll_inputs_with(16u64, mut ev_slice, mut sc, mut st, ui.OutlineText {}, studio.draw, |mut s, move m, move cmds| {
+														s.pending_msgs.push(move m)
+														cmds
+													})
+												}
+												if !alive { break }
+												let queued = std.mem.take(mut st.pending_msgs)
+												for qi in 0..queued.len() {
+													handle_remote_msg(mut cli, mut st, queued[qi].clone())
+												}
+												if st.assets_ws.rescan_requested {
+													scan_assets_dir(mut st)
+												}
+												if st.assets_ws.audio_needs_stop {
+													if active_voice != 0u32 {
+														audio_api.Audio.stop(audio_api.VoiceId { id: active_voice })
+														active_voice = 0u32
+													}
+													st.assets_ws.audio_needs_stop = false
+												}
+												if st.assets_ws.audio_needs_trigger {
+													if active_voice != 0u32 {
+														audio_api.Audio.stop(audio_api.VoiceId { id: active_voice })
+														active_voice = 0u32
+													}
+													if uploaded_clip != 0u32 {
+														audio_api.Audio.unload_clip(uploaded_clip)
+														uploaded_clip = 0u32
+													}
+													if st.assets_ws.selected_item < st.assets_ws.items.len() {
+														let it = st.assets_ws.items[st.assets_ws.selected_item]
+														if it.category == studio.ASSET_CAT_AUDIO && it.ref_idx < st.assets_ws.audio_clips.len() {
+															let ac = st.assets_ws.audio_clips[it.ref_idx]
+															uploaded_clip = audio_api.Audio.upload_clip(ac.clip.samples.view_of(), ac.clip.sample_rate, ac.clip.channels)
+															active_voice = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+																clip_id: uploaded_clip,
+																gain: 0.7f32,
+																looping: st.assets_ws.audio_looping,
+															})
+														}
+													}
+													st.assets_ws.audio_needs_trigger = false
+												}
+												studio.step_workspaces_tick(mut st, 0.016f32)
+												frame_i += 1u64
+												if st.active_workspace == studio.WS_SCENE && (frame_i % 6u64) == 0u64 {
+													if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
+														st.viewport_image = win.replace_image(st.viewport_image, live_rgba.view_of(), lw, lh)
+													}
+												}
+												if (frame_i % 30u64) == 0u64 {
+													sync_from_remote(mut cli, mut st)
+												}
 											}
 										}
-										if (frame_i % 30u64) == 0u64 {
-											sync_from_remote(mut cli, mut st)
-										}
+										return 0u8
 									}
-									return 0u8
+									out_path = "/tmp/bloody-proofs/studio_native_ui_attached.png"
 								}
-								out_path = "/tmp/bloody-proofs/studio_native_ui_attached.png"
+
+								let ok = provide { gpu_native.Gpu.Native(dev) } {
+									let cache = render.GpuCache.init()?
+									defer render.GpuCache.destroy(move cache)
+									render_native_ui_png(mut st, mut cache, vp_bytes.view_of(), vp_w, vp_h, out_path)?
+								}
+								let errs = gpu_native.device_error_count(dev)
+								std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach workspace=${studio.workspace_name(ws_id)} port=${port} title=${st.app_title} entities=${st.entities.len()} tables=${st.schema.tables.len()} extensions=${st.extensions.len()} tick=${st.tick} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
+								if errs == 0u32 && ok { return 0u8 } else { return 1u8 }
 							}
 
-							let ok = render_native_ui_png(mut st, vp_bytes.view_of(), vp_w, vp_h, out_path)
-							std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach port=${port} title=${st.app_title} entities=${st.entities.len()} tables=${st.schema.tables.len()} extensions=${st.extensions.len()} tick=${st.tick} screenshot_ok=${ok} png=${out_path}\n")?
-							if ok { return 0u8 } else { return 1u8 }
-						}
+							// Default "demo" mode: live loopback TCP RpcServer + live GPU workspace preview
+							let out_path = "/tmp/bloody-proofs/studio_native_ui_pbr.png"
+							let ws_id: u32 = studio.WS_SCENE
+							let assets_dir = ""
+							let ai: u64 = 1u64
+							while ai < args.len() {
+								if args[ai] == "--workspace" && ai + 1u64 < args.len() {
+									ws_id = studio.parse_workspace_name(args[ai + 1u64])
+									ai += 2u64
+								} else if args[ai] == "--assets-dir" && ai + 1u64 < args.len() {
+									assets_dir = args[ai + 1u64].clone()
+									ai += 2u64
+								} else if !args[ai].starts_with("--") {
+									out_path = args[ai]
+									ai += 1u64
+								} else {
+									ai += 1u64
+								}
+							}
 
-						// Default "demo" mode: live loopback TCP RpcServer + live 3D GGX PBR viewport in Blood Native UI
-						let out_path = if args.len() > 1u64 { args[1] } else { "/tmp/bloody-proofs/studio_native_ui_pbr.png" }
-						let w = StudioSandboxWorld {
-							entities: ecs.Entities.new(),
-							transforms: DemoTransform.Columns.new(),
-							materials: DemoMaterial.Columns.new(),
-						}
-						let e0 = w.entities.spawn()
-						w.transforms.insert(e0, DemoTransform { px: 0.0f32, py: 0.65f32, pz: 0.0f32, scale: 1.0f32 }, 1u64)
-						w.materials.insert(e0, DemoMaterial { metallic: 0.95f32, roughness: 0.14f32, emissive: 0.0f32 }, 1u64)
-						let e1 = w.entities.spawn()
-						w.transforms.insert(e1, DemoTransform { px: -1.6f32, py: 0.55f32, pz: -0.4f32, scale: 0.9f32 }, 1u64)
-						w.materials.insert(e1, DemoMaterial { metallic: 0.98f32, roughness: 0.08f32, emissive: 0.0f32 }, 1u64)
-						let e2 = w.entities.spawn()
-						w.transforms.insert(e2, DemoTransform { px: 1.7f32, py: 0.95f32, pz: 0.2f32, scale: 1.2f32 }, 1u64)
-						w.materials.insert(e2, DemoMaterial { metallic: 0.05f32, roughness: 0.25f32, emissive: 4.5f32 }, 1u64)
+							let w = StudioSandboxWorld {
+								entities: ecs.Entities.new(),
+								transforms: DemoTransform.Columns.new(),
+								materials: DemoMaterial.Columns.new(),
+							}
+							let e0 = w.entities.spawn()
+							w.transforms.insert(e0, DemoTransform { px: 0.0f32, py: 0.65f32, pz: 0.0f32, scale: 1.0f32 }, 1u64)
+							w.materials.insert(e0, DemoMaterial { metallic: 0.95f32, roughness: 0.14f32, emissive: 0.0f32 }, 1u64)
+							let e1 = w.entities.spawn()
+							w.transforms.insert(e1, DemoTransform { px: -1.6f32, py: 0.55f32, pz: -0.4f32, scale: 0.9f32 }, 1u64)
+							w.materials.insert(e1, DemoMaterial { metallic: 0.98f32, roughness: 0.08f32, emissive: 0.0f32 }, 1u64)
+							let e2 = w.entities.spawn()
+							w.transforms.insert(e2, DemoTransform { px: 1.7f32, py: 0.95f32, pz: 0.2f32, scale: 1.2f32 }, 1u64)
+							w.materials.insert(e2, DemoMaterial { metallic: 0.05f32, roughness: 0.25f32, emissive: 4.5f32 }, 1u64)
 
-						let srv = agent_native.RpcServer.bind_loopback(0u16, "PBR Sandbox 3D")?
-						defer agent_native.RpcServer.close(move srv)
-						let port = srv.port
-						let cli = agent_native.RpcClient.connect_loopback(port)?
-						defer agent_native.RpcClient.close(move cli)
-						let session = agent.AgentSession.new()
-						let tick: u64 = 42u64
+							let srv = agent_native.RpcServer.bind_loopback(0u16, "PBR Sandbox 3D")?
+							defer agent_native.RpcServer.close(move srv)
+							let port = srv.port
+							let cli = agent_native.RpcClient.connect_loopback(port)?
+							defer agent_native.RpcClient.close(move cli)
+							let session = agent.AgentSession.new()
+							let tick: u64 = 42u64
 
-						let _ = srv.poll_once(mut session, mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} }
-						let q_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "world.set_by_name", params_json: std.json.encode(agent.SetByNameParams { table_name: "transforms", entity: e0, json: "{\"px\":0.25,\"py\":0.65,\"pz\":0.0,\"scale\":1.1}" }) })}\n"
-						std.sys.Net.send(cli.fd, q_req)?
-						// The demo drives both ends of the connection on this thread.
-						// Only block on the client after the server has sent a response.
-						for _ in 0u32..4096u32 {
 							let _ = srv.poll_once(mut session, mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} }
-							if srv.requests_served > 0u64 { break }
-						}
-						if srv.requests_served == 0u64 {
-							std.sys.Stdio.write_out("Studio demo timed out waiting for loopback delivery.\n")?
-							return 1u8
-						}
-						let sink = std.bytes.Bytes.new()
-						let _ = std.sys.Net.recv(cli.fd, mut sink)?
+							let q_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "world.set_by_name", params_json: std.json.encode(agent.SetByNameParams { table_name: "transforms", entity: e0, json: "{\"px\":0.25,\"py\":0.65,\"pz\":0.0,\"scale\":1.1}" }) })}\n"
+							std.sys.Net.send(cli.fd, q_req)?
+							for _ in 0u32..4096u32 {
+								let _ = srv.poll_once(mut session, mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} }
+								if srv.requests_served > 0u64 { break }
+							}
+							if srv.requests_served == 0u64 {
+								std.sys.Stdio.write_out("Studio demo timed out waiting for loopback delivery.\n")?
+								return 1u8
+							}
+							let sink = std.bytes.Bytes.new()
+							let _ = std.sys.Net.recv(cli.fd, mut sink)?
 
-						let st = studio.State.new("127.0.0.1:${port}", "PBR Sandbox 3D")
-						st.attached_live = true
-						st.tick = tick
-						st.tx_count = session.tx_count
-						st.undo_depth = session.undo_stack.len()
-						st.redo_depth = session.redo_stack.len()
-						st.frame_us = 14850u64
-						st.schema = ecs.Reflect.world_schema(w)
-						st.entities = ecs.Reflect.live_entities(w)
-						let row0 = ecs.Reflect.get_json(w, 0u64, e0) ?? "{}"
-						st.inspector_rows = [
-							agent_native.EntityRowJson { table_idx: 0u64, table_name: "transforms", json_value: row0.clone() },
-							agent_native.EntityRowJson { table_idx: 1u64, table_name: "materials", json_value: ecs.Reflect.get_json(w, 1u64, e0) ?? "{}" },
-						]
-						st.edit_json_draft = row0
-						st.console_lines = [
-							"-> tcp.attach 127.0.0.1:${port}",
-							"<- attached: PBR Sandbox 3D (Blood Native UI)",
-							"-> world.set_by_name transforms #0 {\"px\":0.25,\"scale\":1.1}",
-							"<- ok: updated (RowDelta pushed, undo_depth=1)",
-							"-> gizmo.translate axis=X delta=+0.25",
-						]
-						st.viewport_label = "GGX PBR, PCF shadows, ACES HDR"
+							let st = studio.State.new("127.0.0.1:${port}", "PBR Sandbox 3D")
+							st.active_workspace = ws_id
+							st.assets_dir = assets_dir
+							scan_assets_dir(mut st)
+							st.attached_live = true
+							st.tick = tick
+							st.tx_count = session.tx_count
+							st.undo_depth = session.undo_stack.len()
+							st.redo_depth = session.redo_stack.len()
+							st.frame_us = 14850u64
+							st.schema = ecs.Reflect.world_schema(w)
+							st.entities = ecs.Reflect.live_entities(w)
+							let row0 = ecs.Reflect.get_json(w, 0u64, e0) ?? "{}"
+							st.inspector_rows = [
+								agent_native.EntityRowJson { table_idx: 0u64, table_name: "transforms", json_value: row0.clone() },
+								agent_native.EntityRowJson { table_idx: 1u64, table_name: "materials", json_value: ecs.Reflect.get_json(w, 1u64, e0) ?? "{}" },
+							]
+							st.edit_json_draft = row0
+							st.console_lines = [
+								"-> tcp.attach 127.0.0.1:${port}",
+								"<- attached: PBR Sandbox 3D (Blood Native UI)",
+								"-> world.set_by_name transforms #0 {\"px\":0.25,\"scale\":1.1}",
+								"<- ok: updated (RowDelta pushed, undo_depth=1)",
+								"-> gizmo.translate axis=X delta=+0.25",
+							]
+							st.viewport_label = "GGX PBR, PCF shadows, ACES HDR"
 
-						let dev = gpu_native.device_init(false)?
-						defer gpu_native.device_shutdown(dev)
-						let vp_rgba = provide { gpu_native.Gpu.Native(dev) } {
-							let cache = render.GpuCache.init()?
-							defer render.GpuCache.destroy(move cache)
-							let pbr_scene = render.build_pbr_showcase_scene()
-							render.render_pbr_offscreen(cache, pbr_scene, 800u32, 450u32)?
+							let dev = gpu_native.device_init(false)?
+							defer gpu_native.device_shutdown(dev)
+							let ok = provide { gpu_native.Gpu.Native(dev) } {
+								let cache = render.GpuCache.init()?
+								defer render.GpuCache.destroy(move cache)
+								let vp_rgba: Vec<u8> = if ws_id == studio.WS_SCENE {
+									let pbr_scene = render.build_pbr_showcase_scene()
+									render.render_pbr_offscreen_cached(mut cache, pbr_scene, 800u32, 450u32)?
+								} else {
+									[]
+								}
+								let vp_w = if vp_rgba.is_empty() { 0u64 } else { 800u64 }
+								let vp_h = if vp_rgba.is_empty() { 0u64 } else { 450u64 }
+								render_native_ui_png(mut st, mut cache, vp_rgba.view_of(), vp_w, vp_h, out_path)?
+							}
+							let errs = gpu_native.device_error_count(dev)
+							std.sys.Stdio.write_out("bloody_studio_native_ui: mode=demo workspace=${studio.workspace_name(ws_id)} port=${port} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
+							if errs == 0u32 && ok { 0u8 } else { 1u8 }
 						}
-						let errs = gpu_native.device_error_count(dev)
-						let ok = render_native_ui_png(mut st, vp_rgba.view_of(), 800u64, 450u64, out_path)
-						std.sys.Stdio.write_out("bloody_studio_native_ui: mode=demo port=${port} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
-						if errs == 0u32 && ok { 0u8 } else { 1u8 }
 					}
 				}
 			}
