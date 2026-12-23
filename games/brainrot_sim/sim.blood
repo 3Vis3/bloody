@@ -938,12 +938,35 @@ priv fn offer_gift_excluding(mut w: brainrot_sim.InfernoWorld, excluded: Vec<u32
 	}
 	if step != brainrot_sim.STEP_SCONTRO && step != brainrot_sim.STEP_ORDINE && step != brainrot_sim.STEP_GUARDIANO { return () }
 	w.run.gift_is_talent[0] = false
+
+	// Stage 1 pact guarantee: the hero's Pact god always appears as an option
+	// on the first gift of a run (if not already maxed and not excluded).
+	let pact_guaranteed: i32 = -1i32
+	if w.run.stage[0] == 1u32 {
+		let h = match w.heroes.get(w.heroes.entities[0]) { .Some(v) => v, .None => brainrot_sim.Hero {} }
+		let pact_boon = h.pact % 3u32
+		if brainrot_sim.hero_boon_rank(h, pact_boon) < 3u32 && !excluded.contains(pact_boon) {
+			pact_guaranteed = pact_boon.to_i32()
+		}
+	}
+
 	let used = excluded.clone()
-	let o0 = brainrot_sim.roll_gift_option(mut w, used)
-	used.push(o0)
-	let o1 = brainrot_sim.roll_gift_option(mut w, used)
-	used.push(o1)
-	let o2 = brainrot_sim.roll_gift_option(mut w, used)
+	let o0: u32 = 0u32
+	let o1: u32 = 0u32
+	let o2: u32 = 0u32
+	if pact_guaranteed >= 0i32 {
+		o0 = pact_guaranteed.to_u32()
+		used.push(o0)
+		o1 = brainrot_sim.roll_gift_option(mut w, used)
+		used.push(o1)
+		o2 = brainrot_sim.roll_gift_option(mut w, used)
+	} else {
+		o0 = brainrot_sim.roll_gift_option(mut w, used)
+		used.push(o0)
+		o1 = brainrot_sim.roll_gift_option(mut w, used)
+		used.push(o1)
+		o2 = brainrot_sim.roll_gift_option(mut w, used)
+	}
 	w.run.gift_opt0[0] = o0
 	w.run.gift_opt1[0] = o1
 	w.run.gift_opt2[0] = o2
@@ -996,6 +1019,29 @@ pub fn brainrot_sim.toggle_pause(mut w: brainrot_sim.InfernoWorld) {
 	if w.run.len() == 0u64 { return () }
 	if w.run.phase[0] == brainrot_sim.PHASE_VICTORY || w.run.phase[0] == brainrot_sim.PHASE_DEFEAT { return () }
 	w.run.paused[0] = !w.run.paused[0]
+}
+
+/// Directly triggers a route crossing from the PHASE_ROUTE arch selection.
+/// `branch` 0 = left arch (normal), 1 = right arch (elite). Advances the stage
+/// immediately, matching the walk-to-arch / 1-2 hotkey voting path in step_tick.
+pub fn brainrot_sim.choose_route(mut w: brainrot_sim.InfernoWorld, branch: u32, tick: u64) -> bool needs { audio_api.Audio } {
+	if w.run.len() == 0u64 || w.run.phase[0] != brainrot_sim.PHASE_ROUTE { return false }
+	if branch > 1u32 { return false }
+	if branch == 1u32 && !w.run.two_arches[0] { return false }
+	if w.run.stage[0] >= brainrot_sim.STAGES { return false }
+
+	// Record every living hero's vote for consistency with the walking path
+	for hi in 0..w.heroes.len() {
+		if !w.heroes.dead[hi] {
+			w.heroes.route_vote[hi] = branch.to_i32()
+		}
+	}
+
+	let elite_next = branch == 1u32
+	let next_stage = w.run.stage[0] + 1u32
+	play_sfx(brainrot_sim.SFX_SHRINE, 520.0f32, 0.40f32, 0.18f32)
+	brainrot_sim.setup_stage(mut w, next_stage, elite_next, tick)
+	true
 }
 
 /// Updates a hero's starting loadout and resets boons to the selected pact at rank 1.
