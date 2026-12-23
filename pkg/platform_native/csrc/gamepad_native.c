@@ -1,0 +1,400 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <linux/input.h>
+#endif
+
+/*
+ * Native Linux evdev Gamepad driver for Bloody platform_native.
+ * Supports up to 4 simultaneous controllers, periodic hot-plug scanning of
+ * /dev/input/event0..event63, per-axis EVIOCGABS normalization, standard
+ * Xbox / DualSense / Switch Pro button mapping, and FF_RUMBLE force feedback.
+ * On non-Linux hosts, compiles cleanly as a safe stub with synthetic injection
+ * support for deterministic unit tests.
+ */
+
+#define BPN_MAX_PADS 4
+
+/* Button bit indices matching pkg/input/hid.blood PAD_* constants */
+#define BPN_PAD_SOUTH      (1u << 0)
+#define BPN_PAD_EAST       (1u << 1)
+#define BPN_PAD_WEST       (1u << 2)
+#define BPN_PAD_NORTH      (1u << 3)
+#define BPN_PAD_LB         (1u << 4)
+#define BPN_PAD_RB         (1u << 5)
+#define BPN_PAD_SELECT     (1u << 6)
+#define BPN_PAD_START      (1u << 7)
+#define BPN_PAD_LSTICK     (1u << 8)
+#define BPN_PAD_RSTICK     (1u << 9)
+#define BPN_PAD_DPAD_UP    (1u << 10)
+#define BPN_PAD_DPAD_DOWN  (1u << 11)
+#define BPN_PAD_DPAD_LEFT  (1u << 12)
+#define BPN_PAD_DPAD_RIGHT (1u << 13)
+
+typedef struct BpnAxisCal {
+    int32_t min_v;
+    int32_t max_v;
+    int32_t flat;
+    int32_t valid;
+} BpnAxisCal;
+
+typedef struct BpnPadSlot {
+    int fd;
+    int event_num;
+    int connected;
+    int has_rumble;
+    int ff_id;
+    uint32_t buttons;
+    float lx;
+    float ly;
+    float rx;
+    float ry;
+    float lt;
+    float rt;
+    BpnAxisCal ax_lx;
+    BpnAxisCal ax_ly;
+    BpnAxisCal ax_rx;
+    BpnAxisCal ax_ry;
+    BpnAxisCal ax_lt;
+    BpnAxisCal ax_rt;
+} BpnPadSlot;
+
+typedef struct BpnGamepadMgr {
+    BpnPadSlot slots[BPN_MAX_PADS];
+    uint32_t scan_countdown;
+} BpnGamepadMgr;
+
+static float norm_stick(int32_t raw, const BpnAxisCal *cal) {
+    int32_t mn = cal->valid ? cal->min_v : -32768;
+    int32_t mx = cal->valid ? cal->max_v : 32767;
+    if (mx <= mn) return 0.0f;
+    float mid = 0.5f * ((float)mn + (float)mx);
+    float half = 0.5f * ((float)mx - (float)mn);
+    if (half < 1.0f) return 0.0f;
+    float v = ((float)raw - mid) / half;
+    if (v < -1.0f) v = -1.0f;
+    if (v > 1.0f) v = 1.0f;
+    return v;
+}
+
+static float norm_trigger(int32_t raw, const BpnAxisCal *cal) {
+    int32_t mn = cal->valid ? cal->min_v : 0;
+    int32_t mx = cal->valid ? cal->max_v : 255;
+    if (mx <= mn) return 0.0f;
+    float v = ((float)raw - (float)mn) / ((float)mx - (float)mn);
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    return v;
+}
+
+static void apply_evdev_event(BpnPadSlot *s, uint16_t type, uint16_t code, int32_t value) {
+    /* Linux EV_KEY = 1, EV_ABS = 3 */
+    if (type == 1u) {
+        uint32_t bit = 0u;
+        switch (code) {
+            case 304: /* BTN_SOUTH / BTN_A */     bit = BPN_PAD_SOUTH; break;
+            case 305: /* BTN_EAST  / BTN_B */     bit = BPN_PAD_EAST; break;
+            case 307: /* BTN_NORTH / BTN_X* */    bit = BPN_PAD_NORTH; break;
+            case 308: /* BTN_WEST  / BTN_Y* */    bit = BPN_PAD_WEST; break;
+            case 310: /* BTN_TL    / LB */        bit = BPN_PAD_LB; break;
+            case 311: /* BTN_TR    / RB */        bit = BPN_PAD_RB; break;
+            case 312: /* BTN_TL2   / digital LT */ s->lt = value ? 1.0f : 0.0f; return;
+            case 313: /* BTN_TR2   / digital RT */ s->rt = value ? 1.0f : 0.0f; return;
+            case 314: /* BTN_SELECT */            bit = BPN_PAD_SELECT; break;
+            case 315: /* BTN_START */             bit = BPN_PAD_START; break;
+            case 317: /* BTN_THUMBL */            bit = BPN_PAD_LSTICK; break;
+            case 318: /* BTN_THUMBR */            bit = BPN_PAD_RSTICK; break;
+            case 544: /* BTN_DPAD_UP */           bit = BPN_PAD_DPAD_UP; break;
+            case 545: /* BTN_DPAD_DOWN */         bit = BPN_PAD_DPAD_DOWN; break;
+            case 546: /* BTN_DPAD_LEFT */         bit = BPN_PAD_DPAD_LEFT; break;
+            case 547: /* BTN_DPAD_RIGHT */        bit = BPN_PAD_DPAD_RIGHT; break;
+            default: break;
+        }
+        if (bit != 0u) {
+            if (value != 0) s->buttons |= bit;
+            else s->buttons &= ~bit;
+        }
+    } else if (type == 3u) {
+        switch (code) {
+            case 0:  /* ABS_X */     s->lx = norm_stick(value, &s->ax_lx); break;
+            case 1:  /* ABS_Y */     s->ly = norm_stick(value, &s->ax_ly); break;
+            case 2:  /* ABS_Z (LT)*/ s->lt = norm_trigger(value, &s->ax_lt); break;
+            case 3:  /* ABS_RX */    s->rx = norm_stick(value, &s->ax_rx); break;
+            case 4:  /* ABS_RY */    s->ry = norm_stick(value, &s->ax_ry); break;
+            case 5:  /* ABS_RZ (RT)*/s->rt = norm_trigger(value, &s->ax_rt); break;
+            case 16: /* ABS_HAT0X */
+                s->buttons &= ~(BPN_PAD_DPAD_LEFT | BPN_PAD_DPAD_RIGHT);
+                if (value < 0) s->buttons |= BPN_PAD_DPAD_LEFT;
+                else if (value > 0) s->buttons |= BPN_PAD_DPAD_RIGHT;
+                break;
+            case 17: /* ABS_HAT0Y */
+                s->buttons &= ~(BPN_PAD_DPAD_UP | BPN_PAD_DPAD_DOWN);
+                if (value < 0) s->buttons |= BPN_PAD_DPAD_UP;
+                else if (value > 0) s->buttons |= BPN_PAD_DPAD_DOWN;
+                break;
+            default: break;
+        }
+    }
+}
+
+#ifdef __linux__
+static int test_bit_u8(const uint8_t *arr, int bit) {
+    return (arr[bit / 8] >> (bit % 8)) & 1;
+}
+
+static void query_axis(int fd, int abs_code, BpnAxisCal *out) {
+    struct input_absinfo info;
+    if (ioctl(fd, EVIOCGABS(abs_code), &info) == 0) {
+        out->min_v = info.minimum;
+        out->max_v = info.maximum;
+        out->flat = info.flat;
+        out->valid = 1;
+    } else {
+        out->valid = 0;
+    }
+}
+
+static int is_evdev_gamepad(int fd) {
+    uint8_t ev_bits[(EV_MAX / 8) + 1];
+    uint8_t key_bits[(KEY_MAX / 8) + 1];
+    uint8_t abs_bits[(ABS_MAX / 8) + 1];
+    memset(ev_bits, 0, sizeof(ev_bits));
+    memset(key_bits, 0, sizeof(key_bits));
+    memset(abs_bits, 0, sizeof(abs_bits));
+
+    if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0) return 0;
+    if (!test_bit_u8(ev_bits, EV_KEY)) return 0;
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) < 0) return 0;
+
+    int has_gamepad_btn = test_bit_u8(key_bits, BTN_SOUTH) || test_bit_u8(key_bits, BTN_GAMEPAD) || test_bit_u8(key_bits, BTN_TRIGGER);
+    if (!has_gamepad_btn) return 0;
+
+    if (test_bit_u8(ev_bits, EV_ABS)) {
+        if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
+            if (test_bit_u8(abs_bits, ABS_X) && test_bit_u8(abs_bits, ABS_Y)) return 1;
+        }
+    }
+    return has_gamepad_btn;
+}
+
+static void close_slot(BpnPadSlot *s) {
+    if (s->fd >= 0) {
+        if (s->has_rumble && s->ff_id >= 0) {
+            (void)ioctl(s->fd, EVIOCRMFF, s->ff_id);
+        }
+        close(s->fd);
+    }
+    memset(s, 0, sizeof(*s));
+    s->fd = -1;
+    s->event_num = -1;
+    s->ff_id = -1;
+}
+
+static void scan_evdev_devices(BpnGamepadMgr *m) {
+    for (int ev = 0; ev < 64; ev++) {
+        int already = 0;
+        int free_slot = -1;
+        for (int i = 0; i < BPN_MAX_PADS; i++) {
+            if (m->slots[i].fd >= 0 && m->slots[i].event_num == ev) {
+                already = 1;
+                break;
+            }
+            if (free_slot < 0 && !m->slots[i].connected && m->slots[i].fd < 0) {
+                free_slot = i;
+            }
+        }
+        if (already || free_slot < 0) continue;
+
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", ev);
+        int can_write = 1;
+        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            can_write = 0;
+            fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        }
+        if (fd < 0) continue;
+
+        if (!is_evdev_gamepad(fd)) {
+            close(fd);
+            continue;
+        }
+
+        BpnPadSlot *s = &m->slots[free_slot];
+        memset(s, 0, sizeof(*s));
+        s->fd = fd;
+        s->event_num = ev;
+        s->connected = 1;
+        s->ff_id = -1;
+
+        query_axis(fd, ABS_X, &s->ax_lx);
+        query_axis(fd, ABS_Y, &s->ax_ly);
+        query_axis(fd, ABS_RX, &s->ax_rx);
+        query_axis(fd, ABS_RY, &s->ax_ry);
+        query_axis(fd, ABS_Z, &s->ax_lt);
+        query_axis(fd, ABS_RZ, &s->ax_rt);
+
+        if (can_write) {
+            uint8_t ff_bits[(FF_MAX / 8) + 1];
+            memset(ff_bits, 0, sizeof(ff_bits));
+            if (ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0) {
+                if (test_bit_u8(ff_bits, FF_RUMBLE)) {
+                    s->has_rumble = 1;
+                }
+            }
+        }
+    }
+}
+#endif
+
+uint64_t bpn_pad_init(void) {
+    BpnGamepadMgr *m = (BpnGamepadMgr *)calloc(1, sizeof(BpnGamepadMgr));
+    if (!m) return 0;
+    for (int i = 0; i < BPN_MAX_PADS; i++) {
+        m->slots[i].fd = -1;
+        m->slots[i].event_num = -1;
+        m->slots[i].ff_id = -1;
+    }
+#ifdef __linux__
+    scan_evdev_devices(m);
+    m->scan_countdown = 60u;
+#endif
+    return (uint64_t)(uintptr_t)m;
+}
+
+void bpn_pad_shutdown(uint64_t mgr_h) {
+    BpnGamepadMgr *m = (BpnGamepadMgr *)(uintptr_t)mgr_h;
+    if (!m) return;
+#ifdef __linux__
+    for (int i = 0; i < BPN_MAX_PADS; i++) {
+        close_slot(&m->slots[i]);
+    }
+#endif
+    free(m);
+}
+
+void bpn_pad_poll(uint64_t mgr_h) {
+    BpnGamepadMgr *m = (BpnGamepadMgr *)(uintptr_t)mgr_h;
+    if (!m) return;
+#ifdef __linux__
+    if (m->scan_countdown == 0u) {
+        scan_evdev_devices(m);
+        m->scan_countdown = 60u;
+    } else {
+        m->scan_countdown--;
+    }
+
+    for (int i = 0; i < BPN_MAX_PADS; i++) {
+        BpnPadSlot *s = &m->slots[i];
+        if (s->fd < 0) continue;
+        struct input_event evs[32];
+        for (;;) {
+            ssize_t n = read(s->fd, evs, sizeof(evs));
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == ENODEV || errno == EIO) {
+                    close_slot(s);
+                }
+                break;
+            }
+            if (n == 0) break;
+            size_t count = (size_t)n / sizeof(struct input_event);
+            for (size_t k = 0; k < count; k++) {
+                apply_evdev_event(s, evs[k].type, evs[k].code, evs[k].value);
+            }
+        }
+    }
+#endif
+}
+
+uint32_t bpn_pad_connected(uint64_t mgr_h, uint32_t slot) {
+    BpnGamepadMgr *m = (BpnGamepadMgr *)(uintptr_t)mgr_h;
+    if (!m || slot >= BPN_MAX_PADS) return 0u;
+    return m->slots[slot].connected ? 1u : 0u;
+}
+
+uint32_t bpn_pad_buttons(uint64_t mgr_h, uint32_t slot) {
+    BpnGamepadMgr *m = (BpnGamepadMgr *)(uintptr_t)mgr_h;
+    if (!m || slot >= BPN_MAX_PADS || !m->slots[slot].connected) return 0u;
+    return m->slots[slot].buttons;
+}
+
+float bpn_pad_axis(uint64_t mgr_h, uint32_t slot, uint32_t axis_idx) {
+    BpnGamepadMgr *m = (BpnGamepadMgr *)(uintptr_t)mgr_h;
+    if (!m || slot >= BPN_MAX_PADS || !m->slots[slot].connected) return 0.0f;
+    BpnPadSlot *s = &m->slots[slot];
+    switch (axis_idx) {
+        case 0u: return s->lx;
+        case 1u: return s->ly;
+        case 2u: return s->rx;
+        case 3u: return s->ry;
+        case 4u: return s->lt;
+        case 5u: return s->rt;
+        default: return 0.0f;
+    }
+}
+
+uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float high_freq, uint32_t duration_ms) {
+    BpnGamepadMgr *m = (BpnGamepadMgr *)(uintptr_t)mgr_h;
+    if (!m || slot >= BPN_MAX_PADS) return 0u;
+#ifdef __linux__
+    BpnPadSlot *s = &m->slots[slot];
+    if (s->fd < 0 || !s->connected || !s->has_rumble) return 0u;
+    if (low_freq < 0.0f) low_freq = 0.0f;
+    if (low_freq > 1.0f) low_freq = 1.0f;
+    if (high_freq < 0.0f) high_freq = 0.0f;
+    if (high_freq > 1.0f) high_freq = 1.0f;
+
+    struct ff_effect eff;
+    memset(&eff, 0, sizeof(eff));
+    eff.type = FF_RUMBLE;
+    eff.id = (int16_t)s->ff_id;
+    eff.u.rumble.strong_magnitude = (uint16_t)(low_freq * 65535.0f);
+    eff.u.rumble.weak_magnitude = (uint16_t)(high_freq * 65535.0f);
+    eff.replay.length = (uint16_t)(duration_ms > 60000u ? 60000u : duration_ms);
+    eff.replay.delay = 0;
+
+    if (ioctl(s->fd, EVIOCSFF, &eff) < 0) return 0u;
+    s->ff_id = eff.id;
+
+    struct input_event play;
+    memset(&play, 0, sizeof(play));
+    play.type = EV_FF;
+    play.code = (uint16_t)eff.id;
+    play.value = 1;
+    if (write(s->fd, &play, sizeof(play)) < 0) return 0u;
+    return 1u;
+#else
+    (void)low_freq; (void)high_freq; (void)duration_ms;
+    return 0u;
+#endif
+}
+
+/* Synthetic test hook: connects a virtual slot and injects raw Linux evdev events. */
+void bpn_pad_inject_evdev(uint64_t mgr_h, uint32_t slot, uint32_t connected, uint32_t ev_type, uint32_t ev_code, int32_t ev_value) {
+    BpnGamepadMgr *m = (BpnGamepadMgr *)(uintptr_t)mgr_h;
+    if (!m || slot >= BPN_MAX_PADS) return;
+    BpnPadSlot *s = &m->slots[slot];
+    if (!connected) {
+        s->connected = 0;
+        s->buttons = 0u;
+        s->lx = s->ly = s->rx = s->ry = s->lt = s->rt = 0.0f;
+        return;
+    }
+    s->connected = 1;
+    if (ev_type != 0u) {
+        apply_evdev_event(s, (uint16_t)ev_type, (uint16_t)ev_code, ev_value);
+    }
+}

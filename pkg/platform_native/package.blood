@@ -6,14 +6,14 @@ Package {
 		Dep { name: "render" }
 	]
 	ffi: Ffi {
-		symbols: ["bpn_*", "bpn_font_*"]
+		symbols: ["bpn_*", "bpn_font_*", "bpn_pad_*"]
 		linux: Link {
-			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c"]
+			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c", "csrc/gamepad_native.c"]
 			c_flags: ["-std=c11", "-Wall", "-Wextra", "-I/usr/include/freetype2"]
 			libs: ["X11", "png16", "dl"]
 		}
 		macos: Link {
-			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c"]
+			c_sources: ["csrc/window_native.c", "csrc/image_decode.c", "csrc/font_raster.c", "csrc/gamepad_native.c"]
 			c_flags: ["-std=c11", "-Wall", "-Wextra"]
 			libs: ["png"]
 		}

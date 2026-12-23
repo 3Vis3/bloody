@@ -53,8 +53,8 @@ All 31 packages live under `pkg/` and follow a strict split between the lean cor
 
 ### Platform backends and tooling
 
-- **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 Vulkan/Metal, swapchains, compute, readback), `pkg/platform_native` (X11 windows, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice ALSA synth and sampled PCM/DSP mixer), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer` over OS sockets).
-- **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge and WebGPU host script), `pkg/wasm_smoke`.
+- **Native backends**: `pkg/gpu_native` (`wgpu-native` v29 Vulkan/Metal, swapchains, compute, readback), `pkg/platform_native` (X11 windows, Linux `evdev` 4-controller hot-plug and `FF_RUMBLE` haptics, PNG/WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice ALSA synth and sampled PCM/DSP mixer), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer` over OS sockets).
+- **WebAssembly**: `pkg/platform_wasm` (zero-import pull-ABI bridge, WebGPU host executor, browser `navigator.getGamepads()` and dual-rumble bridge), `pkg/wasm_smoke`.
 - **Agent and editor tooling**: `pkg/agent`, `pkg/agent_native`, `pkg/inspect_cli`, `pkg/editor`, `pkg/test_runner`.
 
 ## Example games

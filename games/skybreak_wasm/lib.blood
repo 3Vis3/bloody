@@ -41,6 +41,19 @@ pub fn skybreak_wasm.step_frame(axis_x: f32, axis_y: f32, buttons: u32) -> u32 {
 			if (buttons & 1u32) != 0u32 { f.set_action(skybreak_sim.ACT_JUMP) }
 			if (buttons & 2u32) != 0u32 { f.set_action(skybreak_sim.ACT_PLACE) }
 			if (buttons & 4u32) != 0u32 { f.set_action(skybreak_sim.ACT_ROTATE) }
+			let pad0 = platform_wasm.read_gamepad(0u32)
+			if pad0.connected {
+				let (sx, sy) = input.GamepadState.left_stick(pad0, 0.16f32)
+				if sx * sx + sy * sy > 0.01f32 { f.axis_x = sx; f.axis_y = sy }
+				if pad0.has_button(input.PAD_SOUTH) { f.set_action(skybreak_sim.ACT_JUMP); f.set_action(skybreak_sim.ACT_GLIDE) }
+				if pad0.has_button(input.PAD_LSTICK) { f.set_action(skybreak_sim.ACT_SPRINT) }
+				if pad0.rt > 0.45f32 {
+					f.set_action(skybreak_sim.ACT_PLACE)
+					platform_wasm.request_rumble(0u32, 0.35f32, 0.50f32, 70u32)
+				}
+				if pad0.has_button(input.PAD_RB) { f.set_action(skybreak_sim.ACT_ROTATE) }
+				if pad0.has_button(input.PAD_WEST) { f.set_action(skybreak_sim.ACT_INTERACT) }
+			}
 
 			let abox = app.audio_box
 			let gbox = app.gpu_box
@@ -83,6 +96,32 @@ pub fn skybreak_wasm.cmd_len() -> u32 {
 		let gbox = std.hot.with_box<skybreak_wasm.WasmApp, u64>(h) { app => app.gpu_box }
 		platform_wasm.gpu_cmd_len(gbox)
 	}
+}
+
+@export("set_gamepad")
+pub fn skybreak_wasm.set_gamepad(slot: u32, connected: u32, buttons: u32, lx: f32, ly: f32, rx: f32, ry: f32, lt: f32, rt: f32) {
+	provide { platform_wasm.WasmBridgeC } {
+		platform_wasm.write_gamepad(slot, input.GamepadState {
+			connected: connected != 0u32,
+			buttons: buttons,
+			lx: lx, ly: ly, rx: rx, ry: ry, lt: lt, rt: rt,
+		})
+	}
+}
+
+@export("pop_rumble_ms")
+pub fn skybreak_wasm.pop_rumble_ms(slot: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.pop_rumble_ms(slot) }
+}
+
+@export("rumble_low")
+pub fn skybreak_wasm.rumble_low(slot: u32) -> f32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_low(slot) }
+}
+
+@export("rumble_high")
+pub fn skybreak_wasm.rumble_high(slot: u32) -> f32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.rumble_high(slot) }
 }
 
 @export("island_num")

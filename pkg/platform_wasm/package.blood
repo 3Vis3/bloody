@@ -2,6 +2,7 @@ Package {
 	name: "platform_wasm"
 	deps: [
 		Dep { name: "gpu_api" }
+		Dep { name: "input" }
 	]
 	ffi: .Some {
 		value: Ffi {
@@ -9,6 +10,14 @@ Package {
 				"bloody_wasm_slot_get",
 				"bloody_wasm_slot_set",
 				"bloody_wasm_slice_ptr",
+				"bloody_wasm_pad_set",
+				"bloody_wasm_pad_connected",
+				"bloody_wasm_pad_buttons",
+				"bloody_wasm_pad_axis",
+				"bloody_wasm_rumble_set",
+				"bloody_wasm_rumble_pop_ms",
+				"bloody_wasm_rumble_low",
+				"bloody_wasm_rumble_high",
 			]
 			common: Link {
 				c_sources: ["c/bridge.c"]

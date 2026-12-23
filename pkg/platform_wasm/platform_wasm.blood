@@ -4,6 +4,14 @@ pub extern service WasmBridgeC {
 	fn slot_get() -> u64 = "bloody_wasm_slot_get"
 	fn slot_set(v: u64) = "bloody_wasm_slot_set"
 	fn slice_ptr(bytes: [u8]) -> u32 = "bloody_wasm_slice_ptr"
+	fn pad_set(slot: u32, connected: u32, buttons: u32, lx: f32, ly: f32, rx: f32, ry: f32, lt: f32, rt: f32) = "bloody_wasm_pad_set"
+	fn pad_connected(slot: u32) -> u32 = "bloody_wasm_pad_connected"
+	fn pad_buttons(slot: u32) -> u32 = "bloody_wasm_pad_buttons"
+	fn pad_axis(slot: u32, axis_idx: u32) -> f32 = "bloody_wasm_pad_axis"
+	fn rumble_set(slot: u32, low_freq: f32, high_freq: f32, duration_ms: u32) = "bloody_wasm_rumble_set"
+	fn rumble_pop_ms(slot: u32) -> u32 = "bloody_wasm_rumble_pop_ms"
+	fn rumble_low(slot: u32) -> f32 = "bloody_wasm_rumble_low"
+	fn rumble_high(slot: u32) -> f32 = "bloody_wasm_rumble_high"
 }
 
 pub fn platform_wasm.slot_get() -> u64 needs { platform_wasm.WasmBridgeC } {
@@ -18,6 +26,45 @@ pub fn platform_wasm.slice_ptr(bytes: [u8]) -> u32 needs { platform_wasm.WasmBri
 	platform_wasm.WasmBridgeC.slice_ptr(bytes)
 }
 
+pub fn platform_wasm.write_gamepad(slot: u32, pad: input.GamepadState) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.pad_set(
+		slot, if pad.connected { 1u32 } else { 0u32 }, pad.buttons,
+		pad.lx, pad.ly, pad.rx, pad.ry, pad.lt, pad.rt,
+	)
+}
+
+pub fn platform_wasm.read_gamepad(slot: u32) -> input.GamepadState needs { platform_wasm.WasmBridgeC } {
+	if slot >= 4u32 || platform_wasm.WasmBridgeC.pad_connected(slot) == 0u32 {
+		return input.GamepadState.disconnected()
+	}
+	input.GamepadState {
+		connected: true,
+		buttons: platform_wasm.WasmBridgeC.pad_buttons(slot),
+		lx: platform_wasm.WasmBridgeC.pad_axis(slot, 0u32),
+		ly: platform_wasm.WasmBridgeC.pad_axis(slot, 1u32),
+		rx: platform_wasm.WasmBridgeC.pad_axis(slot, 2u32),
+		ry: platform_wasm.WasmBridgeC.pad_axis(slot, 3u32),
+		lt: platform_wasm.WasmBridgeC.pad_axis(slot, 4u32),
+		rt: platform_wasm.WasmBridgeC.pad_axis(slot, 5u32),
+	}
+}
+
+pub fn platform_wasm.request_rumble(slot: u32, low_freq: f32, high_freq: f32, duration_ms: u32) needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.rumble_set(slot, low_freq, high_freq, duration_ms)
+}
+
+pub fn platform_wasm.pop_rumble_ms(slot: u32) -> u32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.rumble_pop_ms(slot)
+}
+
+pub fn platform_wasm.rumble_low(slot: u32) -> f32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.rumble_low(slot)
+}
+
+pub fn platform_wasm.rumble_high(slot: u32) -> f32 needs { platform_wasm.WasmBridgeC } {
+	platform_wasm.WasmBridgeC.rumble_high(slot)
+}
+
 pub fn platform_wasm.gpu_cmd_ptr(gpu_box: u64) -> u32 needs { platform_wasm.WasmBridgeC } {
 	let view_copy = std.hot.with_box<gpu_api.WasmGpuState, u32>(gpu_box) { st =>
 		platform_wasm.WasmBridgeC.slice_ptr(st.cmd_buf.view_of())
@@ -29,8 +76,21 @@ pub fn platform_wasm.gpu_cmd_len(gpu_box: u64) -> u32 {
 	gpu_api.wasm_state_cmd_len(gpu_box)
 }
 
-test "platform_wasm slot and command buffer bridge" {
+test "platform_wasm slot, gamepad bridge, rumble, and command buffer" {
 	provide { platform_wasm.WasmBridgeC } {
+		let pad = input.GamepadState {
+			connected: true,
+			buttons: (1u32 << input.PAD_SOUTH) | (1u32 << input.PAD_WEST),
+			lx: 0.75f32, ly: -0.5f32, rx: 0.25f32, ry: 0.0f32, lt: 0.0f32, rt: 0.9f32,
+		}
+		platform_wasm.write_gamepad(0u32, pad)
+		let got = platform_wasm.read_gamepad(0u32)
+		assert(got.connected && got.has_button(input.PAD_SOUTH) && got.has_button(input.PAD_WEST))
+		assert(got.lx == 0.75f32 && got.rt == 0.9f32)
+		platform_wasm.request_rumble(0u32, 0.4f32, 0.8f32, 120u32)
+		assert(platform_wasm.pop_rumble_ms(0u32) == 120u32)
+		assert(platform_wasm.pop_rumble_ms(0u32) == 0u32)
+
 		let gbox = gpu_api.wasm_state_new()
 		platform_wasm.slot_set(gbox)
 		assert(platform_wasm.slot_get() == gbox)
