@@ -1,0 +1,1482 @@
+namespace scripting;
+
+// ---------------------------------------------------------------------------
+// Deterministic sandboxed VM and hot-reloadable ScriptRuntime (`caps: []`)
+// ---------------------------------------------------------------------------
+
+pub enum scripting.ScriptValue {
+	Null
+	Bool(bool)
+	Int(i64)
+	Float(f64)
+	Str(str)
+	List(Vec<scripting.ScriptValue>)
+	Map(Map<str, scripting.ScriptValue>)
+	Entity(ecs.Entity)
+}
+
+impl std.Eq for scripting.ScriptValue {
+	fn eq(a: scripting.ScriptValue, b: scripting.ScriptValue) -> bool {
+		match a {
+			scripting.ScriptValue.Null => match b {
+				scripting.ScriptValue.Null => true,
+				_ => false,
+			},
+			scripting.ScriptValue.Bool(ba) => match b {
+				scripting.ScriptValue.Bool(bb) => ba == bb,
+				_ => false,
+			},
+			scripting.ScriptValue.Int(ia) => match b {
+				scripting.ScriptValue.Int(ib) => ia == ib,
+				_ => false,
+			},
+			scripting.ScriptValue.Float(fa) => match b {
+				scripting.ScriptValue.Float(fb) => ecs.f64_canon_eq(fa, fb),
+				_ => false,
+			},
+			scripting.ScriptValue.Str(sa) => match b {
+				scripting.ScriptValue.Str(sb) => sa == sb,
+				_ => false,
+			},
+			scripting.ScriptValue.List(la) => match b {
+				scripting.ScriptValue.List(lb) => {
+					if la.len() != lb.len() {
+						return false
+					}
+					for i in 0..la.len() {
+						if la[i] != lb[i] {
+							return false
+						}
+					}
+					true
+				}
+				_ => false,
+			},
+			scripting.ScriptValue.Map(ma) => match b {
+				scripting.ScriptValue.Map(mb) => {
+					if ma.len() != mb.len() {
+						return false
+					}
+					let keys = ma.keys_view()
+					for i in 0..keys.len() {
+						let k = keys[i]
+						let va = ma.lookup(k)
+						let vb = mb.lookup(k)
+						if va != vb {
+							return false
+						}
+					}
+					true
+				}
+				_ => false,
+			},
+			scripting.ScriptValue.Entity(ea) => match b {
+				scripting.ScriptValue.Entity(eb) => ea == eb,
+				_ => false,
+			},
+		}
+	}
+}
+
+impl std.Show for scripting.ScriptValue {
+	fn show(v: scripting.ScriptValue, mut out: str) {
+		out.push(v.to_display_str())
+	}
+}
+
+pub fn scripting.ScriptValue.type_name(v: scripting.ScriptValue) -> str {
+	match v {
+		scripting.ScriptValue.Null => "null",
+		scripting.ScriptValue.Bool(_) => "bool",
+		scripting.ScriptValue.Int(_) => "int",
+		scripting.ScriptValue.Float(_) => "float",
+		scripting.ScriptValue.Str(_) => "str",
+		scripting.ScriptValue.List(_) => "list",
+		scripting.ScriptValue.Map(_) => "map",
+		scripting.ScriptValue.Entity(_) => "entity",
+	}
+}
+
+pub fn scripting.ScriptValue.is_truthy(v: scripting.ScriptValue) -> bool {
+	match v {
+		scripting.ScriptValue.Null => false,
+		scripting.ScriptValue.Bool(b) => b,
+		scripting.ScriptValue.Int(n) => n != 0i64,
+		scripting.ScriptValue.Float(f) => f != 0.0,
+		scripting.ScriptValue.Str(s) => !s.is_empty(),
+		scripting.ScriptValue.List(xs) => !xs.is_empty(),
+		scripting.ScriptValue.Map(m) => m.len() > 0u64,
+		scripting.ScriptValue.Entity(e) => e.is_valid(),
+	}
+}
+
+pub fn scripting.ScriptValue.to_display_str(v: scripting.ScriptValue) -> str {
+	match v {
+		scripting.ScriptValue.Null => "null",
+		scripting.ScriptValue.Bool(b) => if b { "true" } else { "false" },
+		scripting.ScriptValue.Int(n) => "${n}",
+		scripting.ScriptValue.Float(f) => {
+			if f != f {
+				"NaN"
+			} else if f == std.f64.INFINITY {
+				"Infinity"
+			} else if f == std.f64.NEG_INFINITY {
+				"-Infinity"
+			} else {
+				std.json.encode(f)
+			}
+		}
+		scripting.ScriptValue.Str(s) => s.clone(),
+		scripting.ScriptValue.List(_) => scripting.value_to_json(v),
+		scripting.ScriptValue.Map(_) => scripting.value_to_json(v),
+		scripting.ScriptValue.Entity(e) => "Entity(${e.index}:${e.gen})",
+	}
+}
+
+pub fn scripting.ScriptValue.as_int(v: scripting.ScriptValue) -> Option<i64> {
+	match v {
+		scripting.ScriptValue.Int(n) => .Some(n),
+		_ => .None,
+	}
+}
+
+pub fn scripting.ScriptValue.as_float(v: scripting.ScriptValue) -> Option<f64> {
+	match v {
+		scripting.ScriptValue.Float(f) => .Some(f),
+		scripting.ScriptValue.Int(n) => .Some(n.to_f64()),
+		_ => .None,
+	}
+}
+
+pub fn scripting.ScriptValue.as_bool(v: scripting.ScriptValue) -> Option<bool> {
+	match v {
+		scripting.ScriptValue.Bool(b) => .Some(b),
+		_ => .None,
+	}
+}
+
+pub fn scripting.ScriptValue.as_str(v: scripting.ScriptValue) -> Option<str> {
+	match v {
+		scripting.ScriptValue.Str(s) => .Some(s.clone()),
+		_ => .None,
+	}
+}
+
+pub fn scripting.ScriptValue.as_entity(v: scripting.ScriptValue) -> Option<ecs.Entity> {
+	match v {
+		scripting.ScriptValue.Entity(e) => .Some(e),
+		scripting.ScriptValue.Map(m) => {
+			if m.len() != 2u64 {
+				return .None
+			}
+			let .Some(idx_v) = m.lookup("index") else { return .None }
+			let .Some(gen_v) = m.lookup("gen") else { return .None }
+			let .Some(idx_i) = idx_v.as_int() else { return .None }
+			let .Some(gen_i) = gen_v.as_int() else { return .None }
+			if idx_i < 0i64 || gen_i < 0i64 {
+				return .None
+			}
+			.Some(ecs.Entity { index: idx_i.to_u32(), gen: gen_i.to_u32() })
+		}
+		_ => .None,
+	}
+}
+
+/// Converts a `spatial.Vec3` into a script map `{"x": f64, "y": f64, "z": f64}`.
+pub fn scripting.vec3_to_value(v: spatial.Vec3) -> scripting.ScriptValue {
+	let m = Map.new<str, scripting.ScriptValue>()
+	m.insert("x", scripting.ScriptValue.Float(v.x.to_f64()))
+	m.insert("y", scripting.ScriptValue.Float(v.y.to_f64()))
+	m.insert("z", scripting.ScriptValue.Float(v.z.to_f64()))
+	scripting.ScriptValue.Map(m)
+}
+
+/// Extracts a `spatial.Vec3` from a script map with numeric `"x"`, `"y"`, `"z"` fields.
+pub fn scripting.value_to_vec3(v: scripting.ScriptValue) -> Option<spatial.Vec3> {
+	match v {
+		scripting.ScriptValue.Map(m) => {
+			let .Some(xv) = m.lookup("x") else { return .None }
+			let .Some(yv) = m.lookup("y") else { return .None }
+			let .Some(zv) = m.lookup("z") else { return .None }
+			let .Some(x) = xv.as_float() else { return .None }
+			let .Some(y) = yv.as_float() else { return .None }
+			let .Some(z) = zv.as_float() else { return .None }
+			.Some(spatial.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()))
+		}
+		_ => .None,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Sandboxed VM state
+// ---------------------------------------------------------------------------
+
+pub struct scripting.ScriptVm {
+	pub max_steps: u64 = 100000u64
+	pub max_depth: u64 = 64u64
+	pub steps_used: u64 = 0u64
+	pub total_steps: u64 = 0u64
+	pub current_depth: u64 = 0u64
+	pub logs: Vec<str> = []
+	pub pending_commands: Vec<agent.ExtInvocation> = []
+}
+
+pub fn scripting.ScriptVm.new(max_steps: u64, max_depth: u64) -> scripting.ScriptVm {
+	scripting.ScriptVm {
+		max_steps: max_steps,
+		max_depth: max_depth,
+		steps_used: 0u64,
+		total_steps: 0u64,
+		current_depth: 0u64,
+		logs: [],
+		pending_commands: [],
+	}
+}
+
+pub fn scripting.ScriptVm.default() -> scripting.ScriptVm {
+	scripting.ScriptVm.new(100000u64, 64u64)
+}
+
+pub fn scripting.ScriptVm.clear_logs(mut vm: scripting.ScriptVm) {
+	vm.logs.clear()
+}
+
+pub fn scripting.ScriptVm.drain_commands(mut vm: scripting.ScriptVm) -> Vec<agent.ExtInvocation> {
+	std.mem.take(mut vm.pending_commands)
+}
+
+priv fn vm_consume_fuel(mut vm: scripting.ScriptVm) fails { scripting.ScriptError } {
+	vm.steps_used += 1u64
+	vm.total_steps += 1u64
+	if vm.steps_used > vm.max_steps {
+		fail scripting.ScriptError.FuelExhausted { max_steps: vm.max_steps }
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Runtime container for hot-reloadable modules and persistent globals
+// ---------------------------------------------------------------------------
+
+pub struct scripting.ScriptRuntime {
+	pub vm: scripting.ScriptVm
+	pub modules: Map<str, scripting.ScriptModule>
+	pub globals: Map<str, Map<str, scripting.ScriptValue>>
+	pub error_count: u64 = 0u64
+	pub reload_count: u64 = 0u64
+}
+
+pub fn scripting.ScriptRuntime.new(max_steps: u64, max_depth: u64) -> scripting.ScriptRuntime {
+	scripting.ScriptRuntime {
+		vm: scripting.ScriptVm.new(max_steps, max_depth),
+		modules: Map.new<str, scripting.ScriptModule>(),
+		globals: Map.new<str, Map<str, scripting.ScriptValue>>(),
+		error_count: 0u64,
+		reload_count: 0u64,
+	}
+}
+
+pub fn scripting.ScriptRuntime.default() -> scripting.ScriptRuntime {
+	scripting.ScriptRuntime.new(100000u64, 64u64)
+}
+
+pub fn scripting.ScriptRuntime.module_count(rt: scripting.ScriptRuntime) -> u64 {
+	rt.modules.len()
+}
+
+pub fn scripting.ScriptRuntime.has_fn(rt: scripting.ScriptRuntime, module_name: str, fn_name: str) -> bool {
+	if rt.modules.lookup(module_name) is .Some(m) {
+		m.find_func(fn_name).is_some()
+	} else {
+		false
+	}
+}
+
+pub fn scripting.ScriptRuntime.clear_logs(mut rt: scripting.ScriptRuntime) {
+	rt.vm.clear_logs()
+}
+
+pub fn scripting.ScriptRuntime.drain_commands(mut rt: scripting.ScriptRuntime) -> Vec<agent.ExtInvocation> {
+	rt.vm.drain_commands()
+}
+
+pub fn scripting.ScriptRuntime.get_global(rt: scripting.ScriptRuntime, module_name: str, var_name: str) -> Option<scripting.ScriptValue> {
+	let .Some(gmap) = rt.globals.lookup(module_name) else {
+		return .None
+	}
+	gmap.lookup(var_name)
+}
+
+/// Loads a script module from source and executes its top-level statements to initialize globals.
+pub fn scripting.ScriptRuntime.load_source(
+	mut rt: scripting.ScriptRuntime,
+	name: str,
+	src: str,
+) fails { scripting.ScriptError } {
+	errdefer { rt.error_count += 1u64 }
+	let m = scripting.parse_module(name, src)?
+	let gmap = Map.new<str, scripting.ScriptValue>()
+	let no_world = scripting.NoWorld {}
+	rt.vm.steps_used = 0u64
+	rt.vm.current_depth = 0u64
+	let locals: Vec<Map<str, scripting.ScriptValue>> = []
+	for i in 0..m.top_stmts.len() {
+		let sid = m.top_stmts[i]
+		let _ = vm_exec_stmt(
+			mut rt.vm,
+			m,
+			mut gmap,
+			mut locals,
+			sid,
+			mut no_world,
+			scripting.WorldMode.Unbound,
+			0u64,
+		)?
+	}
+	rt.modules.insert(name.clone(), move m)
+	rt.globals.insert(name.clone(), move gmap)
+}
+
+/// Hot-reloads a script module from source while preserving all existing global variables.
+/// Newly introduced top-level `let` declarations are initialized; parse failures leave the prior module intact.
+pub fn scripting.ScriptRuntime.reload_source(
+	mut rt: scripting.ScriptRuntime,
+	name: str,
+	src: str,
+) fails { scripting.ScriptError } {
+	errdefer { rt.error_count += 1u64 }
+	let new_mod = scripting.parse_module(name, src)?
+	if rt.modules.lookup(name) is .Some(old_mod) {
+		new_mod.generation = old_mod.generation + 1u32
+	}
+	let gmap = rt.globals.lookup(name) ?? Map.new<str, scripting.ScriptValue>()
+	let no_world = scripting.NoWorld {}
+	rt.vm.steps_used = 0u64
+	rt.vm.current_depth = 0u64
+	let locals: Vec<Map<str, scripting.ScriptValue>> = []
+	for i in 0..new_mod.top_stmts.len() {
+		let sid = new_mod.top_stmts[i]
+		match new_mod.stmts[sid.to_u64()].clone() {
+			scripting.ScriptStmt.Let { name: vname, value: expr_id } => {
+				if !gmap.contains(vname) {
+					let v = vm_eval_expr(
+						mut rt.vm,
+						new_mod,
+						mut gmap,
+						mut locals,
+						expr_id,
+						mut no_world,
+						scripting.WorldMode.Unbound,
+						0u64,
+					)?
+					gmap.insert(vname, move v)
+				}
+			}
+			_ => (),
+		}
+	}
+	rt.modules.insert(name.clone(), move new_mod)
+	rt.globals.insert(name.clone(), move gmap)
+	rt.reload_count += 1u64
+}
+
+/// Hot-reloads every loaded module matching a path in `batch` using `loader`.
+pub fn scripting.ScriptRuntime.reload_from_batch(
+	mut rt: scripting.ScriptRuntime,
+	batch: hot_reload.ChangeBatch,
+	loader: (str) -> Option<str>,
+) -> u64 {
+	let reloaded: u64 = 0u64
+	for i in 0..batch.paths.len() {
+		let path = batch.paths[i]
+		if rt.modules.contains(path) {
+			if loader(path) is .Some(src) {
+				let ok = try {
+					rt.reload_source(path, src)?
+					true
+				} catch {
+					scripting.ScriptError.LexError { .. } => false,
+					scripting.ScriptError.ParseError { .. } => false,
+					scripting.ScriptError.RuntimeError { .. } => false,
+					scripting.ScriptError.FuelExhausted { .. } => false,
+					scripting.ScriptError.DepthExceeded { .. } => false,
+					scripting.ScriptError.ModuleNotFound { .. } => false,
+					scripting.ScriptError.FunctionNotFound { .. } => false,
+				}
+				if ok {
+					reloaded += 1u64
+				}
+			}
+		}
+	}
+	reloaded
+}
+
+/// Calls a named function inside a loaded script module without a bound ECS world.
+pub fn scripting.ScriptRuntime.call_fn(
+	mut rt: scripting.ScriptRuntime,
+	module_name: str,
+	fn_name: str,
+	args: Vec<scripting.ScriptValue>,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	let no_world = scripting.NoWorld {}
+	scripting.eval_runtime_fn(
+		mut rt,
+		mut no_world,
+		scripting.WorldMode.Unbound,
+		module_name,
+		fn_name,
+		args,
+		0u64,
+	)?
+}
+
+// ---------------------------------------------------------------------------
+// Internal evaluator (shared across unbound and ECS-bound execution)
+// ---------------------------------------------------------------------------
+
+priv enum StmtFlow {
+	Next
+	Return(scripting.ScriptValue)
+	Break
+	Continue
+}
+
+priv enum LValueStep {
+	Field(str)
+	Index(scripting.ScriptValue)
+}
+
+pub fn scripting.eval_runtime_fn<W: ecs.Reflect>(
+	mut rt: scripting.ScriptRuntime,
+	mut w: W,
+	mode: scripting.WorldMode,
+	module_name: str,
+	fn_name: str,
+	args: Vec<scripting.ScriptValue>,
+	tick: u64,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	errdefer { rt.error_count += 1u64 }
+	let .Some(m) = rt.modules.lookup(module_name) else {
+		fail scripting.ScriptError.ModuleNotFound { name: module_name.clone() }
+	}
+	let gmap = rt.globals.lookup(module_name) ?? Map.new<str, scripting.ScriptValue>()
+	rt.vm.steps_used = 0u64
+	rt.vm.current_depth = 0u64
+	let res = vm_call_user_fn(mut rt.vm, m, mut gmap, fn_name, args, mut w, mode, tick)?
+	rt.globals.insert(module_name.clone(), move gmap)
+	res
+}
+
+priv fn env_lookup(
+	globals: Map<str, scripting.ScriptValue>,
+	locals: Vec<Map<str, scripting.ScriptValue>>,
+	name: str,
+) -> Option<scripting.ScriptValue> {
+	let idx = locals.len()
+	while idx > 0u64 {
+		idx -= 1u64
+		if locals[idx].lookup(name) is .Some(v) {
+			return .Some(v)
+		}
+	}
+	globals.lookup(name)
+}
+
+priv fn env_assign(
+	mut globals: Map<str, scripting.ScriptValue>,
+	mut locals: Vec<Map<str, scripting.ScriptValue>>,
+	name: str,
+	move val: scripting.ScriptValue,
+) -> bool {
+	let idx = locals.len()
+	while idx > 0u64 {
+		idx -= 1u64
+		if locals[idx].contains(name) {
+			locals[idx].insert(name.clone(), move val)
+			return true
+		}
+	}
+	if globals.contains(name) {
+		globals.insert(name.clone(), move val)
+		return true
+	}
+	false
+}
+
+priv fn env_define(
+	mut globals: Map<str, scripting.ScriptValue>,
+	mut locals: Vec<Map<str, scripting.ScriptValue>>,
+	name: str,
+	move val: scripting.ScriptValue,
+) {
+	if locals.is_empty() {
+		globals.insert(name.clone(), move val)
+	} else {
+		let top = locals.len() - 1u64
+		locals[top].insert(name.clone(), move val)
+	}
+}
+
+priv fn vm_call_user_fn<W: ecs.Reflect>(
+	mut vm: scripting.ScriptVm,
+	m: scripting.ScriptModule,
+	mut globals: Map<str, scripting.ScriptValue>,
+	fn_name: str,
+	args: Vec<scripting.ScriptValue>,
+	mut w: W,
+	mode: scripting.WorldMode,
+	tick: u64,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	let .Some(fidx) = m.find_func(fn_name) else {
+		fail scripting.ScriptError.FunctionNotFound { module: m.name.clone(), name: fn_name.clone() }
+	}
+	if vm.current_depth >= vm.max_depth {
+		fail scripting.ScriptError.DepthExceeded { max_depth: vm.max_depth }
+	}
+	let func = m.funcs[fidx].clone()
+	if args.len() != func.params.len() {
+		fail scripting.ScriptError.RuntimeError {
+			message: "function '${fn_name}' expects ${func.params.len()} args, got ${args.len()}",
+			line: func.line,
+			col: func.col,
+		}
+	}
+
+	vm.current_depth += 1u64
+	errdefer { vm.current_depth -= 1u64 }
+
+	let frame = Map.new<str, scripting.ScriptValue>()
+	for i in 0..func.params.len() {
+		frame.insert(func.params[i].clone(), args[i].clone())
+	}
+	let locals: Vec<Map<str, scripting.ScriptValue>> = [frame]
+	let flow = vm_exec_block(mut vm, m, mut globals, mut locals, func.body, mut w, mode, tick)?
+	vm.current_depth -= 1u64
+	match flow {
+		StmtFlow.Return(v) => v,
+		StmtFlow.Next => scripting.ScriptValue.Null,
+		StmtFlow.Break => fail scripting.ScriptError.RuntimeError {
+			message: "'break' outside of loop",
+			line: func.line,
+			col: func.col,
+		},
+		StmtFlow.Continue => fail scripting.ScriptError.RuntimeError {
+			message: "'continue' outside of loop",
+			line: func.line,
+			col: func.col,
+		},
+	}
+}
+
+priv fn vm_exec_block<W: ecs.Reflect>(
+	mut vm: scripting.ScriptVm,
+	m: scripting.ScriptModule,
+	mut globals: Map<str, scripting.ScriptValue>,
+	mut locals: Vec<Map<str, scripting.ScriptValue>>,
+	stmts: Vec<u32>,
+	mut w: W,
+	mode: scripting.WorldMode,
+	tick: u64,
+) -> StmtFlow fails { scripting.ScriptError } {
+	for i in 0..stmts.len() {
+		let flow = vm_exec_stmt(mut vm, m, mut globals, mut locals, stmts[i], mut w, mode, tick)?
+		match flow {
+			StmtFlow.Next => (),
+			_ => return flow,
+		}
+	}
+	StmtFlow.Next
+}
+
+priv fn apply_nested_mutation(
+	move container: scripting.ScriptValue,
+	steps: Vec<LValueStep>,
+	step_idx: u64,
+	move val: scripting.ScriptValue,
+	line: u32,
+	col: u32,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	if step_idx >= steps.len() {
+		return val
+	}
+	let step = steps[step_idx].clone()
+	let is_last = step_idx + 1u64 == steps.len()
+	match step {
+		LValueStep.Field(fname) => match container {
+			scripting.ScriptValue.Map(mm) => {
+				if is_last {
+					mm.insert(fname, move val)
+				} else {
+					let cur = mm.lookup(fname) ?? scripting.ScriptValue.Null
+					let updated = apply_nested_mutation(move cur, steps, step_idx + 1u64, move val, line, col)?
+					mm.insert(fname, move updated)
+				}
+				scripting.ScriptValue.Map(mm)
+			}
+			_ => fail scripting.ScriptError.RuntimeError {
+				message: "field assignment requires a map",
+				line: line,
+				col: col,
+			},
+		},
+		LValueStep.Index(idx_val) => match container {
+			scripting.ScriptValue.List(xs) => {
+				let .Some(ii) = idx_val.as_int() else {
+					fail scripting.ScriptError.RuntimeError {
+						message: "list index must be an int",
+						line: line,
+						col: col,
+					}
+				}
+				if ii < 0i64 || ii.to_u64() >= xs.len() {
+					fail scripting.ScriptError.RuntimeError {
+						message: "list index ${ii} out of bounds (len ${xs.len()})",
+						line: line,
+						col: col,
+					}
+				}
+				let ui = ii.to_u64()
+				if is_last {
+					xs[ui] = move val
+				} else {
+					let cur = xs[ui].clone()
+					let updated = apply_nested_mutation(move cur, steps, step_idx + 1u64, move val, line, col)?
+					xs[ui] = move updated
+				}
+				scripting.ScriptValue.List(xs)
+			}
+			scripting.ScriptValue.Map(mm) => {
+				let .Some(key) = idx_val.as_str() else {
+					fail scripting.ScriptError.RuntimeError {
+						message: "map key must be a string",
+						line: line,
+						col: col,
+					}
+				}
+				if is_last {
+					mm.insert(key, move val)
+				} else {
+					let cur = mm.lookup(key) ?? scripting.ScriptValue.Null
+					let updated = apply_nested_mutation(move cur, steps, step_idx + 1u64, move val, line, col)?
+					mm.insert(key, move updated)
+				}
+				scripting.ScriptValue.Map(mm)
+			}
+			_ => fail scripting.ScriptError.RuntimeError {
+				message: "index assignment requires a list or map",
+				line: line,
+				col: col,
+			},
+		},
+	}
+}
+
+priv fn collect_lvalue_path<W: ecs.Reflect>(
+	mut vm: scripting.ScriptVm,
+	m: scripting.ScriptModule,
+	mut globals: Map<str, scripting.ScriptValue>,
+	mut locals: Vec<Map<str, scripting.ScriptValue>>,
+	expr_id: u32,
+	mut rev_steps: Vec<LValueStep>,
+	mut w: W,
+	mode: scripting.WorldMode,
+	tick: u64,
+	line: u32,
+	col: u32,
+) -> str fails { scripting.ScriptError } {
+	match m.exprs[expr_id.to_u64()].clone() {
+		scripting.ScriptExpr.Ident(name) => name,
+		scripting.ScriptExpr.Field { target, name } => {
+			rev_steps.push(LValueStep.Field(name))
+			collect_lvalue_path(mut vm, m, mut globals, mut locals, target, mut rev_steps, mut w, mode, tick, line, col)?
+		}
+		scripting.ScriptExpr.Index { target, index } => {
+			let idx_v = vm_eval_expr(mut vm, m, mut globals, mut locals, index, mut w, mode, tick)?
+			rev_steps.push(LValueStep.Index(idx_v))
+			collect_lvalue_path(mut vm, m, mut globals, mut locals, target, mut rev_steps, mut w, mode, tick, line, col)?
+		}
+		_ => fail scripting.ScriptError.RuntimeError {
+			message: "assignment target must root at a variable",
+			line: line,
+			col: col,
+		},
+	}
+}
+
+priv fn reverse_lvalue_steps(rev: Vec<LValueStep>) -> Vec<LValueStep> {
+	let out: Vec<LValueStep> = Vec.with_capacity<LValueStep>(rev.len())
+	let i = rev.len()
+	while i > 0u64 {
+		i -= 1u64
+		out.push(rev[i].clone())
+	}
+	out
+}
+
+priv fn vm_exec_stmt<W: ecs.Reflect>(
+	mut vm: scripting.ScriptVm,
+	m: scripting.ScriptModule,
+	mut globals: Map<str, scripting.ScriptValue>,
+	mut locals: Vec<Map<str, scripting.ScriptValue>>,
+	stmt_id: u32,
+	mut w: W,
+	mode: scripting.WorldMode,
+	tick: u64,
+) -> StmtFlow fails { scripting.ScriptError } {
+	vm_consume_fuel(mut vm)?
+	let span = m.stmt_spans[stmt_id.to_u64()]
+	match m.stmts[stmt_id.to_u64()].clone() {
+		scripting.ScriptStmt.Let { name, value } => {
+			let v = vm_eval_expr(mut vm, m, mut globals, mut locals, value, mut w, mode, tick)?
+			env_define(mut globals, mut locals, name, move v)
+			StmtFlow.Next
+		}
+		scripting.ScriptStmt.Assign { target, value } => {
+			let v = vm_eval_expr(mut vm, m, mut globals, mut locals, value, mut w, mode, tick)?
+			match target {
+				scripting.AssignTarget.Var(name) => {
+					if !env_assign(mut globals, mut locals, name, move v) {
+						fail scripting.ScriptError.RuntimeError {
+							message: "undefined variable '${name}'",
+							line: span.line,
+							col: span.col,
+						}
+					}
+				}
+				scripting.AssignTarget.Field { target: t_expr, name: fname } => {
+					let rev_steps: Vec<LValueStep> = [LValueStep.Field(fname)]
+					let root_name = collect_lvalue_path(
+						mut vm, m, mut globals, mut locals, t_expr, mut rev_steps, mut w, mode, tick, span.line, span.col,
+					)?
+					let .Some(root_val) = env_lookup(globals, locals, root_name) else {
+						fail scripting.ScriptError.RuntimeError {
+							message: "undefined variable '${root_name}'",
+							line: span.line,
+							col: span.col,
+						}
+					}
+					let steps = reverse_lvalue_steps(rev_steps)
+					let updated = apply_nested_mutation(move root_val, steps, 0u64, move v, span.line, span.col)?
+					let _ = env_assign(mut globals, mut locals, root_name, move updated)
+				}
+				scripting.AssignTarget.Index { target: t_expr, index: idx_expr } => {
+					let idx_v = vm_eval_expr(mut vm, m, mut globals, mut locals, idx_expr, mut w, mode, tick)?
+					let rev_steps: Vec<LValueStep> = [LValueStep.Index(idx_v)]
+					let root_name = collect_lvalue_path(
+						mut vm, m, mut globals, mut locals, t_expr, mut rev_steps, mut w, mode, tick, span.line, span.col,
+					)?
+					let .Some(root_val) = env_lookup(globals, locals, root_name) else {
+						fail scripting.ScriptError.RuntimeError {
+							message: "undefined variable '${root_name}'",
+							line: span.line,
+							col: span.col,
+						}
+					}
+					let steps = reverse_lvalue_steps(rev_steps)
+					let updated = apply_nested_mutation(move root_val, steps, 0u64, move v, span.line, span.col)?
+					let _ = env_assign(mut globals, mut locals, root_name, move updated)
+				}
+			}
+			StmtFlow.Next
+		}
+		scripting.ScriptStmt.Expr(eid) => {
+			let _ = vm_eval_expr(mut vm, m, mut globals, mut locals, eid, mut w, mode, tick)?
+			StmtFlow.Next
+		}
+		scripting.ScriptStmt.If { cond, then_body, else_body } => {
+			let cv = vm_eval_expr(mut vm, m, mut globals, mut locals, cond, mut w, mode, tick)?
+			let branch = if cv.is_truthy() { then_body } else { else_body }
+			if branch.is_empty() {
+				return StmtFlow.Next
+			}
+			locals.push(Map.new<str, scripting.ScriptValue>())
+			let flow = vm_exec_block(mut vm, m, mut globals, mut locals, branch, mut w, mode, tick)?
+			let _ = try { locals.pop()? } catch { std.NotFound { .. } => Map.new<str, scripting.ScriptValue>() }
+			flow
+		}
+		scripting.ScriptStmt.While { cond, body } => {
+			while true {
+				vm_consume_fuel(mut vm)?
+				let cv = vm_eval_expr(mut vm, m, mut globals, mut locals, cond, mut w, mode, tick)?
+				if !cv.is_truthy() {
+					break
+				}
+				locals.push(Map.new<str, scripting.ScriptValue>())
+				let flow = vm_exec_block(mut vm, m, mut globals, mut locals, body, mut w, mode, tick)?
+				let _ = try { locals.pop()? } catch { std.NotFound { .. } => Map.new<str, scripting.ScriptValue>() }
+				match flow {
+					StmtFlow.Next => (),
+					StmtFlow.Continue => (),
+					StmtFlow.Break => break,
+					StmtFlow.Return(rv) => return StmtFlow.Return(rv),
+				}
+			}
+			StmtFlow.Next
+		}
+		scripting.ScriptStmt.ForRange { var, start, end, body } => {
+			let sv = vm_eval_expr(mut vm, m, mut globals, mut locals, start, mut w, mode, tick)?
+			let ev = vm_eval_expr(mut vm, m, mut globals, mut locals, end, mut w, mode, tick)?
+			let .Some(s_i) = sv.as_int() else {
+				fail scripting.ScriptError.RuntimeError {
+					message: "for range start must be an int",
+					line: span.line,
+					col: span.col,
+				}
+			}
+			let .Some(e_i) = ev.as_int() else {
+				fail scripting.ScriptError.RuntimeError {
+					message: "for range end must be an int",
+					line: span.line,
+					col: span.col,
+				}
+			}
+			let cur = s_i
+			while cur < e_i {
+				vm_consume_fuel(mut vm)?
+				let loop_scope = Map.new<str, scripting.ScriptValue>()
+				loop_scope.insert(var.clone(), scripting.ScriptValue.Int(cur))
+				locals.push(move loop_scope)
+				let flow = vm_exec_block(mut vm, m, mut globals, mut locals, body, mut w, mode, tick)?
+				let _ = try { locals.pop()? } catch { std.NotFound { .. } => Map.new<str, scripting.ScriptValue>() }
+				cur += 1i64
+				match flow {
+					StmtFlow.Next => (),
+					StmtFlow.Continue => (),
+					StmtFlow.Break => break,
+					StmtFlow.Return(rv) => return StmtFlow.Return(rv),
+				}
+			}
+			StmtFlow.Next
+		}
+		scripting.ScriptStmt.ForEach { var, iter, body } => {
+			let iv = vm_eval_expr(mut vm, m, mut globals, mut locals, iter, mut w, mode, tick)?
+			let items = match iv {
+				scripting.ScriptValue.List(xs) => xs,
+				_ => fail scripting.ScriptError.RuntimeError {
+					message: "for-in target must be a list",
+					line: span.line,
+					col: span.col,
+				},
+			}
+			for idx in 0..items.len() {
+				vm_consume_fuel(mut vm)?
+				let loop_scope = Map.new<str, scripting.ScriptValue>()
+				loop_scope.insert(var.clone(), items[idx].clone())
+				locals.push(move loop_scope)
+				let flow = vm_exec_block(mut vm, m, mut globals, mut locals, body, mut w, mode, tick)?
+				let _ = try { locals.pop()? } catch { std.NotFound { .. } => Map.new<str, scripting.ScriptValue>() }
+				match flow {
+					StmtFlow.Next => (),
+					StmtFlow.Continue => (),
+					StmtFlow.Break => break,
+					StmtFlow.Return(rv) => return StmtFlow.Return(rv),
+				}
+			}
+			StmtFlow.Next
+		}
+		scripting.ScriptStmt.Return { value } => {
+			let rv = match value {
+				.Some(eid) => vm_eval_expr(mut vm, m, mut globals, mut locals, eid, mut w, mode, tick)?,
+				.None => scripting.ScriptValue.Null,
+			}
+			StmtFlow.Return(rv)
+		}
+		scripting.ScriptStmt.Break => StmtFlow.Break,
+		scripting.ScriptStmt.Continue => StmtFlow.Continue,
+	}
+}
+
+priv fn script_values_equal(a: scripting.ScriptValue, b: scripting.ScriptValue) -> bool {
+	match a {
+		scripting.ScriptValue.Int(ia) => match b {
+			scripting.ScriptValue.Float(fb) => ia.to_f64() == fb,
+			_ => a == b,
+		},
+		scripting.ScriptValue.Float(fa) => match b {
+			scripting.ScriptValue.Int(ib) => fa == ib.to_f64(),
+			_ => a == b,
+		},
+		_ => a == b,
+	}
+}
+
+priv fn eval_binary_op(
+	op: scripting.BinOp,
+	lv: scripting.ScriptValue,
+	rv: scripting.ScriptValue,
+	line: u32,
+	col: u32,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	match op {
+		scripting.BinOp.Eq => return scripting.ScriptValue.Bool(script_values_equal(lv, rv)),
+		scripting.BinOp.Ne => return scripting.ScriptValue.Bool(!script_values_equal(lv, rv)),
+		_ => (),
+	}
+
+	// String concatenation on +
+	if op == scripting.BinOp.Add {
+		match lv {
+			scripting.ScriptValue.Str(ls) => {
+				return scripting.ScriptValue.Str("${ls}${rv.to_display_str()}")
+			}
+			_ => (),
+		}
+		match rv {
+			scripting.ScriptValue.Str(rs) => {
+				return scripting.ScriptValue.Str("${lv.to_display_str()}${rs}")
+			}
+			_ => (),
+		}
+	}
+
+	// Int + Int exact arithmetic
+	match lv {
+		scripting.ScriptValue.Int(a) => match rv {
+			scripting.ScriptValue.Int(b) => {
+				return match op {
+					scripting.BinOp.Add => scripting.ScriptValue.Int(a + b),
+					scripting.BinOp.Sub => scripting.ScriptValue.Int(a - b),
+					scripting.BinOp.Mul => scripting.ScriptValue.Int(a * b),
+					scripting.BinOp.Div => {
+						if b == 0i64 {
+							fail scripting.ScriptError.RuntimeError {
+								message: "division by zero",
+								line: line,
+								col: col,
+							}
+						}
+						scripting.ScriptValue.Int(a / b)
+					}
+					scripting.BinOp.Mod => {
+						if b == 0i64 {
+							fail scripting.ScriptError.RuntimeError {
+								message: "modulo by zero",
+								line: line,
+								col: col,
+							}
+						}
+						scripting.ScriptValue.Int(a % b)
+					}
+					scripting.BinOp.Lt => scripting.ScriptValue.Bool(a < b),
+					scripting.BinOp.Le => scripting.ScriptValue.Bool(a <= b),
+					scripting.BinOp.Gt => scripting.ScriptValue.Bool(a > b),
+					scripting.BinOp.Ge => scripting.ScriptValue.Bool(a >= b),
+					_ => scripting.ScriptValue.Null,
+				}
+			}
+			_ => (),
+		},
+		_ => (),
+	}
+
+	// Float or mixed Int/Float numeric arithmetic
+	if lv.as_float() is .Some(fa) {
+		if rv.as_float() is .Some(fb) {
+			return match op {
+				scripting.BinOp.Add => scripting.ScriptValue.Float(fa + fb),
+				scripting.BinOp.Sub => scripting.ScriptValue.Float(fa - fb),
+				scripting.BinOp.Mul => scripting.ScriptValue.Float(fa * fb),
+				scripting.BinOp.Div => {
+					if fb == 0.0 {
+						fail scripting.ScriptError.RuntimeError {
+							message: "division by zero",
+							line: line,
+							col: col,
+						}
+					}
+					scripting.ScriptValue.Float(fa / fb)
+				}
+				scripting.BinOp.Mod => {
+					if fb == 0.0 {
+						fail scripting.ScriptError.RuntimeError {
+							message: "modulo by zero",
+							line: line,
+							col: col,
+						}
+					}
+					scripting.ScriptValue.Float(fa - std.f64.floor(fa / fb) * fb)
+				}
+				scripting.BinOp.Lt => scripting.ScriptValue.Bool(fa < fb),
+				scripting.BinOp.Le => scripting.ScriptValue.Bool(fa <= fb),
+				scripting.BinOp.Gt => scripting.ScriptValue.Bool(fa > fb),
+				scripting.BinOp.Ge => scripting.ScriptValue.Bool(fa >= fb),
+				_ => scripting.ScriptValue.Null,
+			}
+		}
+	}
+
+	// String comparisons
+	match lv {
+		scripting.ScriptValue.Str(sa) => match rv {
+			scripting.ScriptValue.Str(sb) => {
+				return match op {
+					scripting.BinOp.Lt => scripting.ScriptValue.Bool(sa < sb),
+					scripting.BinOp.Le => scripting.ScriptValue.Bool(sa <= sb),
+					scripting.BinOp.Gt => scripting.ScriptValue.Bool(sa > sb),
+					scripting.BinOp.Ge => scripting.ScriptValue.Bool(sa >= sb),
+					_ => fail scripting.ScriptError.RuntimeError {
+						message: "unsupported operator on strings",
+						line: line,
+						col: col,
+					},
+				}
+			}
+			_ => (),
+		},
+		_ => (),
+	}
+
+	fail scripting.ScriptError.RuntimeError {
+		message: "type mismatch in binary operation (${lv.type_name()} vs ${rv.type_name()})",
+		line: line,
+		col: col,
+	}
+}
+
+priv fn expect_arity(name: str, args: Vec<scripting.ScriptValue>, expected: u64, line: u32, col: u32) fails { scripting.ScriptError } {
+	if args.len() != expected {
+		fail scripting.ScriptError.RuntimeError {
+			message: "builtin '${name}' expects ${expected} arg(s), got ${args.len()}",
+			line: line,
+			col: col,
+		}
+	}
+}
+
+priv fn eval_std_builtin(
+	mut vm: scripting.ScriptVm,
+	name: str,
+	args: Vec<scripting.ScriptValue>,
+	tick: u64,
+	line: u32,
+	col: u32,
+) -> Option<scripting.ScriptValue> fails { scripting.ScriptError } {
+	if name == "abs" {
+		expect_arity(name, args, 1u64, line, col)?
+		return match args[0].clone() {
+			scripting.ScriptValue.Int(n) => .Some(scripting.ScriptValue.Int(if n < 0i64 { -n } else { n })),
+			scripting.ScriptValue.Float(f) => .Some(scripting.ScriptValue.Float(std.f64.abs(f))),
+			_ => fail scripting.ScriptError.RuntimeError {
+				message: "abs() expects int or float",
+				line: line,
+				col: col,
+			},
+		}
+	}
+	if name == "min" {
+		expect_arity(name, args, 2u64, line, col)?
+		match args[0].clone() {
+			scripting.ScriptValue.Int(a) => match args[1].clone() {
+				scripting.ScriptValue.Int(b) => return .Some(scripting.ScriptValue.Int(if a < b { a } else { b })),
+				_ => (),
+			},
+			_ => (),
+		}
+		let .Some(fa) = args[0].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "min() expects numbers", line: line, col: col }
+		}
+		let .Some(fb) = args[1].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "min() expects numbers", line: line, col: col }
+		}
+		return .Some(scripting.ScriptValue.Float(std.f64.min(fa, fb)))
+	}
+	if name == "max" {
+		expect_arity(name, args, 2u64, line, col)?
+		match args[0].clone() {
+			scripting.ScriptValue.Int(a) => match args[1].clone() {
+				scripting.ScriptValue.Int(b) => return .Some(scripting.ScriptValue.Int(if a > b { a } else { b })),
+				_ => (),
+			},
+			_ => (),
+		}
+		let .Some(fa) = args[0].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "max() expects numbers", line: line, col: col }
+		}
+		let .Some(fb) = args[1].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "max() expects numbers", line: line, col: col }
+		}
+		return .Some(scripting.ScriptValue.Float(std.f64.max(fa, fb)))
+	}
+	if name == "clamp" {
+		expect_arity(name, args, 3u64, line, col)?
+		match args[0].clone() {
+			scripting.ScriptValue.Int(x) => match args[1].clone() {
+				scripting.ScriptValue.Int(lo) => match args[2].clone() {
+					scripting.ScriptValue.Int(hi) => {
+						let clamped = if x < lo { lo } else if x > hi { hi } else { x }
+						return .Some(scripting.ScriptValue.Int(clamped))
+					}
+					_ => (),
+				},
+				_ => (),
+			},
+			_ => (),
+		}
+		let .Some(fx) = args[0].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "clamp() expects numbers", line: line, col: col }
+		}
+		let .Some(flo) = args[1].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "clamp() expects numbers", line: line, col: col }
+		}
+		let .Some(fhi) = args[2].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "clamp() expects numbers", line: line, col: col }
+		}
+		return .Some(scripting.ScriptValue.Float(std.f64.clamp(fx, flo, fhi)))
+	}
+	if name == "sin" {
+		expect_arity(name, args, 1u64, line, col)?
+		let .Some(f) = args[0].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "sin() expects a number", line: line, col: col }
+		}
+		return .Some(scripting.ScriptValue.Float(std.f64.sin(f)))
+	}
+	if name == "cos" {
+		expect_arity(name, args, 1u64, line, col)?
+		let .Some(f) = args[0].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "cos() expects a number", line: line, col: col }
+		}
+		return .Some(scripting.ScriptValue.Float(std.f64.cos(f)))
+	}
+	if name == "sqrt" {
+		expect_arity(name, args, 1u64, line, col)?
+		let .Some(f) = args[0].as_float() else {
+			fail scripting.ScriptError.RuntimeError { message: "sqrt() expects a number", line: line, col: col }
+		}
+		if f < 0.0 {
+			fail scripting.ScriptError.RuntimeError { message: "sqrt() argument must be non-negative", line: line, col: col }
+		}
+		return .Some(scripting.ScriptValue.Float(std.f64.sqrt(f)))
+	}
+	if name == "floor" {
+		expect_arity(name, args, 1u64, line, col)?
+		return match args[0].clone() {
+			scripting.ScriptValue.Int(n) => .Some(scripting.ScriptValue.Int(n)),
+			scripting.ScriptValue.Float(f) => .Some(scripting.ScriptValue.Float(std.f64.floor(f))),
+			_ => fail scripting.ScriptError.RuntimeError { message: "floor() expects a number", line: line, col: col },
+		}
+	}
+	if name == "len" {
+		expect_arity(name, args, 1u64, line, col)?
+		return match args[0].clone() {
+			scripting.ScriptValue.Str(s) => .Some(scripting.ScriptValue.Int(s.len().to_i64())),
+			scripting.ScriptValue.List(xs) => .Some(scripting.ScriptValue.Int(xs.len().to_i64())),
+			scripting.ScriptValue.Map(mm) => .Some(scripting.ScriptValue.Int(mm.len().to_i64())),
+			_ => fail scripting.ScriptError.RuntimeError { message: "len() expects str, list, or map", line: line, col: col },
+		}
+	}
+	if name == "str" {
+		expect_arity(name, args, 1u64, line, col)?
+		return .Some(scripting.ScriptValue.Str(args[0].to_display_str()))
+	}
+	if name == "int" {
+		expect_arity(name, args, 1u64, line, col)?
+		return match args[0].clone() {
+			scripting.ScriptValue.Int(n) => .Some(scripting.ScriptValue.Int(n)),
+			scripting.ScriptValue.Float(f) => .Some(scripting.ScriptValue.Int(f.to_i64())),
+			scripting.ScriptValue.Bool(b) => .Some(scripting.ScriptValue.Int(if b { 1i64 } else { 0i64 })),
+			scripting.ScriptValue.Str(s) => {
+				let parsed = try {
+					std.num.parse_i64(s.trim())?
+				} catch {
+					std.Malformed { .. } => fail scripting.ScriptError.RuntimeError {
+						message: "int() cannot parse string '${s}'",
+						line: line,
+						col: col,
+					},
+					std.Overflow { .. } => fail scripting.ScriptError.RuntimeError {
+						message: "int() overflow parsing '${s}'",
+						line: line,
+						col: col,
+					},
+				}
+				.Some(scripting.ScriptValue.Int(parsed))
+			}
+			_ => fail scripting.ScriptError.RuntimeError { message: "int() unsupported conversion", line: line, col: col },
+		}
+	}
+	if name == "float" {
+		expect_arity(name, args, 1u64, line, col)?
+		return match args[0].clone() {
+			scripting.ScriptValue.Float(f) => .Some(scripting.ScriptValue.Float(f)),
+			scripting.ScriptValue.Int(n) => .Some(scripting.ScriptValue.Float(n.to_f64())),
+			scripting.ScriptValue.Bool(b) => .Some(scripting.ScriptValue.Float(if b { 1.0 } else { 0.0 })),
+			scripting.ScriptValue.Str(s) => {
+				let parsed = try {
+					std.num.parse_f64(s.trim())?
+				} catch {
+					std.Malformed { .. } => fail scripting.ScriptError.RuntimeError {
+						message: "float() cannot parse string '${s}'",
+						line: line,
+						col: col,
+					},
+				}
+				.Some(scripting.ScriptValue.Float(parsed))
+			}
+			_ => fail scripting.ScriptError.RuntimeError { message: "float() unsupported conversion", line: line, col: col },
+		}
+	}
+	if name == "json_encode" {
+		expect_arity(name, args, 1u64, line, col)?
+		return .Some(scripting.ScriptValue.Str(scripting.value_to_json(args[0].clone())))
+	}
+	if name == "json_decode" {
+		expect_arity(name, args, 1u64, line, col)?
+		let .Some(s) = args[0].as_str() else {
+			fail scripting.ScriptError.RuntimeError { message: "json_decode() expects a string", line: line, col: col }
+		}
+		return .Some(scripting.json_to_value(s)?)
+	}
+	if name == "log_info" {
+		expect_arity(name, args, 1u64, line, col)?
+		vm.logs.push(args[0].to_display_str())
+		return .Some(scripting.ScriptValue.Null)
+	}
+	if name == "emit_command" {
+		expect_arity(name, args, 3u64, line, col)?
+		let .Some(ext_id) = args[0].as_str() else {
+			fail scripting.ScriptError.RuntimeError { message: "emit_command() ext_id must be a string", line: line, col: col }
+		}
+		let .Some(cmd_id) = args[1].as_str() else {
+			fail scripting.ScriptError.RuntimeError { message: "emit_command() cmd_id must be a string", line: line, col: col }
+		}
+		let params_json = match args[2].clone() {
+			scripting.ScriptValue.Str(s) => s,
+			other => scripting.value_to_json(other),
+		}
+		vm.pending_commands.push(agent.ExtInvocation {
+			ext_id: ext_id,
+			command_id: cmd_id,
+			params_json: params_json,
+			tick: tick,
+		})
+		return .Some(scripting.ScriptValue.Bool(true))
+	}
+	.None
+}
+
+priv fn vm_eval_expr<W: ecs.Reflect>(
+	mut vm: scripting.ScriptVm,
+	m: scripting.ScriptModule,
+	mut globals: Map<str, scripting.ScriptValue>,
+	mut locals: Vec<Map<str, scripting.ScriptValue>>,
+	expr_id: u32,
+	mut w: W,
+	mode: scripting.WorldMode,
+	tick: u64,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	vm_consume_fuel(mut vm)?
+	let span = m.expr_spans[expr_id.to_u64()]
+	match m.exprs[expr_id.to_u64()].clone() {
+		scripting.ScriptExpr.Null => scripting.ScriptValue.Null,
+		scripting.ScriptExpr.Bool(b) => scripting.ScriptValue.Bool(b),
+		scripting.ScriptExpr.Int(v) => scripting.ScriptValue.Int(v),
+		scripting.ScriptExpr.Float(v) => scripting.ScriptValue.Float(v),
+		scripting.ScriptExpr.Str(s) => scripting.ScriptValue.Str(s),
+		scripting.ScriptExpr.Ident(name) => {
+			let .Some(v) = env_lookup(globals, locals, name) else {
+				fail scripting.ScriptError.RuntimeError {
+					message: "undefined variable '${name}'",
+					line: span.line,
+					col: span.col,
+				}
+			}
+			v
+		}
+		scripting.ScriptExpr.List(items) => {
+			let out: Vec<scripting.ScriptValue> = Vec.with_capacity<scripting.ScriptValue>(items.len())
+			for i in 0..items.len() {
+				out.push(vm_eval_expr(mut vm, m, mut globals, mut locals, items[i], mut w, mode, tick)?)
+			}
+			scripting.ScriptValue.List(out)
+		}
+		scripting.ScriptExpr.Map(entries) => {
+			let out = Map.new<str, scripting.ScriptValue>()
+			for i in 0..entries.len() {
+				let (k_id, v_id) = entries[i]
+				let kv = vm_eval_expr(mut vm, m, mut globals, mut locals, k_id, mut w, mode, tick)?
+				let .Some(kstr) = kv.as_str() else {
+					fail scripting.ScriptError.RuntimeError {
+						message: "map literal keys must be strings",
+						line: span.line,
+						col: span.col,
+					}
+				}
+				let vv = vm_eval_expr(mut vm, m, mut globals, mut locals, v_id, mut w, mode, tick)?
+				out.insert(kstr, move vv)
+			}
+			scripting.ScriptValue.Map(out)
+		}
+		scripting.ScriptExpr.Unary { op, expr } => {
+			let v = vm_eval_expr(mut vm, m, mut globals, mut locals, expr, mut w, mode, tick)?
+			match op {
+				scripting.UnaryOp.Not => scripting.ScriptValue.Bool(!v.is_truthy()),
+				scripting.UnaryOp.Neg => match v {
+					scripting.ScriptValue.Int(n) => scripting.ScriptValue.Int(-n),
+					scripting.ScriptValue.Float(f) => scripting.ScriptValue.Float(-f),
+					_ => fail scripting.ScriptError.RuntimeError {
+						message: "unary '-' expects int or float",
+						line: span.line,
+						col: span.col,
+					},
+				},
+			}
+		}
+		scripting.ScriptExpr.Binary { op, lhs, rhs } => {
+			if op == scripting.BinOp.And {
+				let lv = vm_eval_expr(mut vm, m, mut globals, mut locals, lhs, mut w, mode, tick)?
+				if !lv.is_truthy() {
+					return scripting.ScriptValue.Bool(false)
+				}
+				let rv = vm_eval_expr(mut vm, m, mut globals, mut locals, rhs, mut w, mode, tick)?
+				return scripting.ScriptValue.Bool(rv.is_truthy())
+			}
+			if op == scripting.BinOp.Or {
+				let lv = vm_eval_expr(mut vm, m, mut globals, mut locals, lhs, mut w, mode, tick)?
+				if lv.is_truthy() {
+					return scripting.ScriptValue.Bool(true)
+				}
+				let rv = vm_eval_expr(mut vm, m, mut globals, mut locals, rhs, mut w, mode, tick)?
+				return scripting.ScriptValue.Bool(rv.is_truthy())
+			}
+			let lv = vm_eval_expr(mut vm, m, mut globals, mut locals, lhs, mut w, mode, tick)?
+			let rv = vm_eval_expr(mut vm, m, mut globals, mut locals, rhs, mut w, mode, tick)?
+			eval_binary_op(op, lv, rv, span.line, span.col)?
+		}
+		scripting.ScriptExpr.Index { target, index } => {
+			let tv = vm_eval_expr(mut vm, m, mut globals, mut locals, target, mut w, mode, tick)?
+			let iv = vm_eval_expr(mut vm, m, mut globals, mut locals, index, mut w, mode, tick)?
+			match tv {
+				scripting.ScriptValue.List(xs) => {
+					let .Some(ii) = iv.as_int() else {
+						fail scripting.ScriptError.RuntimeError {
+							message: "list index must be an int",
+							line: span.line,
+							col: span.col,
+						}
+					}
+					if ii < 0i64 || ii.to_u64() >= xs.len() {
+						fail scripting.ScriptError.RuntimeError {
+							message: "list index ${ii} out of bounds (len ${xs.len()})",
+							line: span.line,
+							col: span.col,
+						}
+					}
+					xs[ii.to_u64()].clone()
+				}
+				scripting.ScriptValue.Map(mm) => {
+					let .Some(key) = iv.as_str() else {
+						fail scripting.ScriptError.RuntimeError {
+							message: "map index must be a string",
+							line: span.line,
+							col: span.col,
+						}
+					}
+					mm.lookup(key) ?? scripting.ScriptValue.Null
+				}
+				scripting.ScriptValue.Str(s) => {
+					let .Some(ii) = iv.as_int() else {
+						fail scripting.ScriptError.RuntimeError {
+							message: "string index must be an int",
+							line: span.line,
+							col: span.col,
+						}
+					}
+					if ii < 0i64 || ii.to_u64() >= s.len() {
+						fail scripting.ScriptError.RuntimeError {
+							message: "string index ${ii} out of bounds",
+							line: span.line,
+							col: span.col,
+						}
+					}
+					let u = ii.to_u64()
+					let b = std.bytes.Bytes.with_capacity(1u64)
+					b.push_byte(s.byte(u))
+					let ch = try {
+						b.to_str()?
+					} catch {
+						std.Malformed { .. } => fail scripting.ScriptError.RuntimeError {
+							message: "string byte at index ${ii} is not valid UTF-8",
+							line: span.line,
+							col: span.col,
+						},
+					}
+					scripting.ScriptValue.Str(ch)
+				}
+				_ => fail scripting.ScriptError.RuntimeError {
+					message: "cannot index value of type ${tv.type_name()}",
+					line: span.line,
+					col: span.col,
+				},
+			}
+		}
+		scripting.ScriptExpr.Field { target, name } => {
+			let tv = vm_eval_expr(mut vm, m, mut globals, mut locals, target, mut w, mode, tick)?
+			match tv {
+				scripting.ScriptValue.Map(mm) => mm.lookup(name) ?? scripting.ScriptValue.Null,
+				scripting.ScriptValue.Entity(e) => {
+					if name == "index" {
+						scripting.ScriptValue.Int(e.index.to_i64())
+					} else if name == "gen" {
+						scripting.ScriptValue.Int(e.gen.to_i64())
+					} else {
+						fail scripting.ScriptError.RuntimeError {
+							message: "entity has no field '${name}'",
+							line: span.line,
+							col: span.col,
+						}
+					}
+				}
+				_ => fail scripting.ScriptError.RuntimeError {
+					message: "cannot access field '${name}' on ${tv.type_name()}",
+					line: span.line,
+					col: span.col,
+				},
+			}
+		}
+		scripting.ScriptExpr.Call { callee, args } => {
+			// Special handling for `push(list, val)` so in-place variable mutation and return value both work.
+			if callee == "push" {
+				if args.len() != 2u64 {
+					fail scripting.ScriptError.RuntimeError {
+						message: "builtin 'push' expects 2 arg(s), got ${args.len()}",
+						line: span.line,
+						col: span.col,
+					}
+				}
+				let list_val = vm_eval_expr(mut vm, m, mut globals, mut locals, args[0], mut w, mode, tick)?
+				let elem_val = vm_eval_expr(mut vm, m, mut globals, mut locals, args[1], mut w, mode, tick)?
+				let updated = match list_val {
+					scripting.ScriptValue.List(xs) => {
+						xs.push(move elem_val)
+						scripting.ScriptValue.List(xs)
+					}
+					_ => fail scripting.ScriptError.RuntimeError {
+						message: "push() first argument must be a list",
+						line: span.line,
+						col: span.col,
+					},
+				}
+				match m.exprs[args[0].to_u64()].clone() {
+					scripting.ScriptExpr.Ident(vname) => {
+						let _ = env_assign(mut globals, mut locals, vname, updated.clone())
+					}
+					_ => (),
+				}
+				return updated
+			}
+
+			let arg_vals: Vec<scripting.ScriptValue> = Vec.with_capacity<scripting.ScriptValue>(args.len())
+			for i in 0..args.len() {
+				arg_vals.push(vm_eval_expr(mut vm, m, mut globals, mut locals, args[i], mut w, mode, tick)?)
+			}
+
+			if eval_std_builtin(mut vm, callee, arg_vals, tick, span.line, span.col)? is .Some(bv) {
+				return bv
+			}
+			if scripting.dispatch_world_builtin(mut vm, mut w, mode, callee, arg_vals, tick, span.line, span.col)? is .Some(wv) {
+				return wv
+			}
+			vm_call_user_fn(mut vm, m, mut globals, callee, arg_vals, mut w, mode, tick)?
+		}
+	}
+}

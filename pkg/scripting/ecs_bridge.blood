@@ -1,0 +1,426 @@
+namespace scripting;
+
+// ---------------------------------------------------------------------------
+// Generic ECS Reflect Bridge & Deterministic JSON <-> ScriptValue Codec
+// Operates over any `W: ecs.Reflect` world with zero unsafe and `caps: []`.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum scripting.WorldMode {
+	Unbound
+	Bound
+}
+
+/// Zero-sized placeholder world used when executing scripts without an ECS world.
+@derive(Copy)
+pub struct scripting.NoWorld {}
+
+impl ecs.Reflect for scripting.NoWorld {
+	fn table_count(_w: scripting.NoWorld) -> u64 { 0u64 }
+	fn table_info(_w: scripting.NoWorld, _idx: u64) -> Option<ecs.TableInfo> { .None }
+	fn table_epoch(_w: scripting.NoWorld, _idx: u64) -> u64 { 0u64 }
+	fn entity_at(_w: scripting.NoWorld, _table_idx: u64, _row: u64) -> Option<ecs.Entity> { .None }
+	fn has_entity(_w: scripting.NoWorld, _table_idx: u64, _e: ecs.Entity) -> bool { false }
+	fn get_json(_w: scripting.NoWorld, _table_idx: u64, _e: ecs.Entity) -> Option<str> { .None }
+	fn set_json(mut _w: scripting.NoWorld, _table_idx: u64, _e: ecs.Entity, _json: str, _tick: u64) -> bool { false }
+	fn remove_row(mut _w: scripting.NoWorld, _table_idx: u64, _e: ecs.Entity, _tick: u64) -> bool { false }
+	fn pack_table(_w: scripting.NoWorld, _table_idx: u64) -> Vec<u8> { [] }
+	fn unpack_table(mut _w: scripting.NoWorld, _table_idx: u64, _bytes: [u8], _tick: u64) -> bool { false }
+	fn table_chunk_hash(_w: scripting.NoWorld, _table_idx: u64, _chunk_idx: u64) -> [u8; 32] { ecs.zero_hash32() }
+	fn spawn_entity(mut _w: scripting.NoWorld) -> ecs.Entity { ecs.ENTITY_INVALID }
+	fn is_entity_alive(_w: scripting.NoWorld, _e: ecs.Entity) -> bool { false }
+	fn live_entities(_w: scripting.NoWorld) -> Vec<ecs.Entity> { [] }
+	fn despawn_entity(mut _w: scripting.NoWorld, _e: ecs.Entity, _tick: u64) -> bool { false }
+	fn entity_mask(_w: scripting.NoWorld, _e: ecs.Entity) -> ecs.Mask { ecs.Mask.empty() }
+	fn world_schema(_w: scripting.NoWorld) -> ecs.WorldSchema { ecs.WorldSchema { name: "NoWorld", tables: [] } }
+	fn snapshot_json(_w: scripting.NoWorld) -> str { "{}" }
+	fn restore_json(mut _w: scripting.NoWorld, _json: str, _tick: u64) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic ScriptValue <-> JSON conversion
+// ---------------------------------------------------------------------------
+
+priv fn encode_value_into(val: scripting.ScriptValue, mut out: std.bytes.Bytes) {
+	match val {
+		scripting.ScriptValue.Null => out.push_str("null"),
+		scripting.ScriptValue.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+		scripting.ScriptValue.Int(n) => out.push_i64(n),
+		scripting.ScriptValue.Float(f) => {
+			if f != f || f == std.f64.INFINITY || f == std.f64.NEG_INFINITY {
+				out.push_str("null")
+			} else {
+				out.push_str(std.json.encode(f))
+			}
+		}
+		scripting.ScriptValue.Str(s) => std.json.push_str(mut out, s),
+		scripting.ScriptValue.List(xs) => {
+			out.push_byte(91u8) // '['
+			for i in 0..xs.len() {
+				if i > 0u64 {
+					out.push_byte(44u8) // ','
+				}
+				encode_value_into(xs[i], mut out)
+			}
+			out.push_byte(93u8) // ']'
+		}
+		scripting.ScriptValue.Map(mm) => {
+			out.push_byte(123u8) // '{'
+			let raw_keys = mm.keys_view()
+			let sorted_keys: Vec<str> = Vec.with_capacity<str>(raw_keys.len())
+			for i in 0..raw_keys.len() {
+				sorted_keys.push(raw_keys[i].clone())
+			}
+			sorted_keys.sort()
+			for i in 0..sorted_keys.len() {
+				if i > 0u64 {
+					out.push_byte(44u8) // ','
+				}
+				let k = sorted_keys[i]
+				std.json.push_str(mut out, k)
+				out.push_byte(58u8) // ':'
+				let vv = mm.lookup(k) ?? scripting.ScriptValue.Null
+				encode_value_into(vv, mut out)
+			}
+			out.push_byte(125u8) // '}'
+		}
+		scripting.ScriptValue.Entity(e) => {
+			out.push_str("{\"index\":")
+			out.push_u64(e.index.to_u64())
+			out.push_str(",\"gen\":")
+			out.push_u64(e.gen.to_u64())
+			out.push_byte(125u8) // '}'
+		}
+	}
+}
+
+/// Encodes a `ScriptValue` into a deterministic canonical JSON string.
+pub fn scripting.value_to_json(val: scripting.ScriptValue) -> str {
+	let buf = std.bytes.Bytes.new()
+	encode_value_into(val, mut buf)
+	try {
+		buf.to_str()?
+	} catch {
+		std.Malformed { .. } => "null",
+	}
+}
+
+priv fn raw_number_is_float(raw: [u8]) -> bool {
+	for i in 0..raw.len() {
+		let b = raw[i]
+		if b == 46u8 || b == 101u8 || b == 69u8 {
+			return true
+		}
+	}
+	false
+}
+
+priv fn decode_cursor_value(cur: std.json.Cursor, depth: u32) -> scripting.ScriptValue fails { std.json.Bad } {
+	if depth > 64u32 {
+		return scripting.ScriptValue.Null
+	}
+	match cur.kind()? {
+		std.json.Kind.Null => scripting.ScriptValue.Null,
+		std.json.Kind.Bool => scripting.ScriptValue.Bool(cur.as_bool()?),
+		std.json.Kind.Number => {
+			let raw = cur.raw()?
+			if raw_number_is_float(raw) {
+				scripting.ScriptValue.Float(cur.as_f64()?)
+			} else {
+				try {
+					scripting.ScriptValue.Int(cur.as_i64()?)
+				} catch {
+					std.json.Bad { .. } => scripting.ScriptValue.Float(cur.as_f64()?),
+				}
+			}
+		}
+		std.json.Kind.Str => scripting.ScriptValue.Str(cur.as_str()?),
+		std.json.Kind.Array => {
+			let ac = cur
+			let items: Vec<scripting.ScriptValue> = []
+			while ac.next_elem()? is .Some(el) {
+				items.push(decode_cursor_value(el, depth + 1u32)?)
+			}
+			scripting.ScriptValue.List(items)
+		}
+		std.json.Kind.Object => {
+			let oc = cur
+			let mm = Map.new<str, scripting.ScriptValue>()
+			while oc.next_field()? is .Some(f) {
+				let k = f.key_str()?
+				let v = decode_cursor_value(f.value, depth + 1u32)?
+				mm.insert(k, move v)
+			}
+			scripting.ScriptValue.Map(mm)
+		}
+	}
+}
+
+/// Decodes a JSON string into a `ScriptValue`.
+pub fn scripting.json_to_value(json: str) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	let bytes = std.bytes.of_str(json)
+	let cur = std.json.Cursor.new(bytes.view_of())
+	try {
+		decode_cursor_value(cur, 0u32)?
+	} catch {
+		std.json.Bad { .. } => fail scripting.ScriptError.RuntimeError {
+			message: "invalid JSON string",
+			line: 0u32,
+			col: 0u32,
+		},
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Host-call dispatcher for `world_*` builtins over any `W: ecs.Reflect`
+// ---------------------------------------------------------------------------
+
+priv fn require_bound_world(mode: scripting.WorldMode, name: str, line: u32, col: u32) fails { scripting.ScriptError } {
+	if mode != scripting.WorldMode.Bound {
+		fail scripting.ScriptError.RuntimeError {
+			message: "builtin '${name}' requires a bound ECS world",
+			line: line,
+			col: col,
+		}
+	}
+}
+
+/// Dispatches `world_spawn`, `world_despawn`, `world_entity_count`, `world_get`,
+/// `world_set`, and `world_entities` generically against any `W: ecs.Reflect`.
+pub fn scripting.dispatch_world_builtin<W: ecs.Reflect>(
+	mut _vm: scripting.ScriptVm,
+	mut w: W,
+	mode: scripting.WorldMode,
+	name: str,
+	args: Vec<scripting.ScriptValue>,
+	tick: u64,
+	line: u32,
+	col: u32,
+) -> Option<scripting.ScriptValue> fails { scripting.ScriptError } {
+	if name == "world_spawn" {
+		require_bound_world(mode, name, line, col)?
+		if !args.is_empty() {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_spawn() expects 0 args, got ${args.len()}",
+				line: line,
+				col: col,
+			}
+		}
+		let e = ecs.Reflect.spawn_entity(mut w)
+		return .Some(scripting.ScriptValue.Entity(e))
+	}
+
+	if name == "world_despawn" {
+		require_bound_world(mode, name, line, col)?
+		if args.len() != 1u64 {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_despawn() expects 1 arg, got ${args.len()}",
+				line: line,
+				col: col,
+			}
+		}
+		let .Some(e) = args[0].as_entity() else {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_despawn() expects an entity",
+				line: line,
+				col: col,
+			}
+		}
+		return .Some(scripting.ScriptValue.Bool(ecs.Reflect.despawn_entity(mut w, e, tick)))
+	}
+
+	if name == "world_entity_count" {
+		require_bound_world(mode, name, line, col)?
+		if !args.is_empty() {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_entity_count() expects 0 args, got ${args.len()}",
+				line: line,
+				col: col,
+			}
+		}
+		let ents = ecs.Reflect.live_entities(w)
+		return .Some(scripting.ScriptValue.Int(ents.len().to_i64()))
+	}
+
+	if name == "world_entities" {
+		require_bound_world(mode, name, line, col)?
+		if !args.is_empty() {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_entities() expects 0 args, got ${args.len()}",
+				line: line,
+				col: col,
+			}
+		}
+		let ents = ecs.Reflect.live_entities(w)
+		let out: Vec<scripting.ScriptValue> = Vec.with_capacity<scripting.ScriptValue>(ents.len())
+		for i in 0..ents.len() {
+			out.push(scripting.ScriptValue.Entity(ents[i]))
+		}
+		return .Some(scripting.ScriptValue.List(out))
+	}
+
+	if name == "world_get" {
+		require_bound_world(mode, name, line, col)?
+		if args.len() != 2u64 {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_get() expects 2 args, got ${args.len()}",
+				line: line,
+				col: col,
+			}
+		}
+		let .Some(table_name) = args[0].as_str() else {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_get() table_name must be a string",
+				line: line,
+				col: col,
+			}
+		}
+		let .Some(e) = args[1].as_entity() else {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_get() second argument must be an entity",
+				line: line,
+				col: col,
+			}
+		}
+		let .Some(tidx) = ecs.find_table_by_name(w, table_name) else {
+			return .Some(scripting.ScriptValue.Null)
+		}
+		let .Some(raw_json) = ecs.Reflect.get_json(w, tidx, e) else {
+			return .Some(scripting.ScriptValue.Null)
+		}
+		return .Some(scripting.json_to_value(raw_json)?)
+	}
+
+	if name == "world_set" {
+		require_bound_world(mode, name, line, col)?
+		if args.len() != 3u64 {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_set() expects 3 args, got ${args.len()}",
+				line: line,
+				col: col,
+			}
+		}
+		let .Some(table_name) = args[0].as_str() else {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_set() table_name must be a string",
+				line: line,
+				col: col,
+			}
+		}
+		let .Some(e) = args[1].as_entity() else {
+			fail scripting.ScriptError.RuntimeError {
+				message: "world_set() second argument must be an entity",
+				line: line,
+				col: col,
+			}
+		}
+		let .Some(tidx) = ecs.find_table_by_name(w, table_name) else {
+			return .Some(scripting.ScriptValue.Bool(false))
+		}
+		let encoded = scripting.value_to_json(args[2].clone())
+		return .Some(scripting.ScriptValue.Bool(ecs.Reflect.set_json(mut w, tidx, e, encoded, tick)))
+	}
+
+	.None
+}
+
+// ---------------------------------------------------------------------------
+// World-bound ScriptRuntime execution hooks
+// ---------------------------------------------------------------------------
+
+/// Calls a named script function with live access to any `W: ecs.Reflect` world.
+pub fn scripting.ScriptRuntime.call_fn_with_world<W: ecs.Reflect>(
+	mut rt: scripting.ScriptRuntime,
+	mut w: W,
+	module_name: str,
+	fn_name: str,
+	args: Vec<scripting.ScriptValue>,
+	tick: u64,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	scripting.eval_runtime_fn(
+		mut rt,
+		mut w,
+		scripting.WorldMode.Bound,
+		module_name,
+		fn_name,
+		args,
+		tick,
+	)?
+}
+
+/// Runs a lifecycle hook (`on_init`, `on_tick(dt, tick)`, or custom hook) on `module_name` against `w`.
+/// Returns `ScriptValue.Null` if the module does not define the requested hook.
+pub fn scripting.ScriptRuntime.run_hook<W: ecs.Reflect>(
+	mut rt: scripting.ScriptRuntime,
+	mut w: W,
+	module_name: str,
+	hook_name: str,
+	tick: u64,
+	dt: f64,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	let .Some(m) = rt.modules.lookup(module_name) else {
+		rt.error_count += 1u64
+		fail scripting.ScriptError.ModuleNotFound { name: module_name.clone() }
+	}
+	let .Some(fidx) = m.find_func(hook_name) else {
+		return scripting.ScriptValue.Null
+	}
+	let arity = m.funcs[fidx].params.len()
+	let args: Vec<scripting.ScriptValue> = []
+	if hook_name == "on_init" {
+		if arity == 1u64 {
+			args.push(scripting.ScriptValue.Int(tick.to_i64()))
+		} else if arity == 2u64 {
+			args.push(scripting.ScriptValue.Float(dt))
+			args.push(scripting.ScriptValue.Int(tick.to_i64()))
+		}
+	} else {
+		if arity >= 1u64 {
+			args.push(scripting.ScriptValue.Float(dt))
+		}
+		if arity >= 2u64 {
+			args.push(scripting.ScriptValue.Int(tick.to_i64()))
+		}
+	}
+	scripting.eval_runtime_fn(
+		mut rt,
+		mut w,
+		scripting.WorldMode.Bound,
+		module_name,
+		hook_name,
+		args,
+		tick,
+	)?
+}
+
+/// Runs the `on_event(name, payload)` hook on `module_name` against `w`.
+/// Returns `ScriptValue.Null` if the module does not define `on_event`.
+pub fn scripting.ScriptRuntime.run_event_hook<W: ecs.Reflect>(
+	mut rt: scripting.ScriptRuntime,
+	mut w: W,
+	module_name: str,
+	event_name: str,
+	payload: scripting.ScriptValue,
+	tick: u64,
+) -> scripting.ScriptValue fails { scripting.ScriptError } {
+	let .Some(m) = rt.modules.lookup(module_name) else {
+		rt.error_count += 1u64
+		fail scripting.ScriptError.ModuleNotFound { name: module_name.clone() }
+	}
+	if m.find_func("on_event").is_none() {
+		return scripting.ScriptValue.Null
+	}
+	let args: Vec<scripting.ScriptValue> = [
+		scripting.ScriptValue.Str(event_name.clone()),
+		payload.clone(),
+	]
+	scripting.eval_runtime_fn(
+		mut rt,
+		mut w,
+		scripting.WorldMode.Bound,
+		module_name,
+		"on_event",
+		args,
+		tick,
+	)?
+}

@@ -1,0 +1,10 @@
+Package {
+	name: "scripting"
+	caps: []
+	deps: [
+		Dep { name: "ecs" }
+		Dep { name: "spatial" }
+		Dep { name: "agent" }
+		Dep { name: "hot_reload" }
+	]
+}

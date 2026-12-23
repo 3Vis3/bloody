@@ -1,0 +1,570 @@
+namespace scripting;
+
+// ---------------------------------------------------------------------------
+// Comprehensive tests for `pkg/scripting`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct scripting.TestPos {
+	pub x: f64
+	pub y: f64
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct scripting.TestVel {
+	pub vx: f64
+	pub vy: f64
+}
+
+@derive(ecs.World)
+pub struct scripting.TestScriptWorld {
+	pub entities: ecs.Entities = ecs.Entities.new()
+	pub pos: scripting.TestPos.Columns = scripting.TestPos.Columns.new()
+	pub vel: scripting.TestVel.Columns = scripting.TestVel.Columns.new()
+}
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+	std.f64.abs(a - b) <= eps
+}
+
+test "lexer handles tokens, comments, string escapes, ranges, and error positions" {
+	let src = "// header comment\nlet s = \"hi\\n\\\"mod\\\"\"\nfor i in 0..10 { x += 1.5 }\n"
+	let toks = scripting.lex(src)?
+	assert(toks.len() >= 15u64)
+	assert(toks[0].kind == scripting.TokenKind.Let && toks[0].line == 2u32 && toks[0].col == 1u32)
+	assert(toks[1].kind == scripting.TokenKind.Ident("s"))
+	assert(toks[2].kind == scripting.TokenKind.Eq)
+	assert(toks[3].kind == scripting.TokenKind.Str("hi\n\"mod\""))
+	assert(toks[4].kind == scripting.TokenKind.For && toks[4].line == 3u32)
+	assert(toks[7].kind == scripting.TokenKind.Int(0i64))
+	assert(toks[8].kind == scripting.TokenKind.DotDot)
+	assert(toks[9].kind == scripting.TokenKind.Int(10i64))
+
+	// Unterminated string reports line and column
+	let bad_lex = try scripting.lex("let a = 1\nlet b = \"unterminated")
+	match bad_lex {
+		.Err(scripting.ScriptError.LexError { line, col, .. }) => {
+			assert(line == 2u32 && col == 9u32)
+		}
+		_ => assert(false),
+	}
+
+	// Unexpected character reports position
+	let bad_ch = try scripting.lex("let x = @")
+	match bad_ch {
+		.Err(scripting.ScriptError.LexError { line, col, .. }) => {
+			assert(line == 1u32 && col == 9u32)
+		}
+		_ => assert(false),
+	}
+}
+
+test "parser operator precedence, short-circuit logic, and syntax error reporting" {
+	let src = "
+fn calc() {
+	let a = 1 + 2 * 3
+	let b = (1 + 2) * 3
+	let c = -4 + 10 / 2
+	let d = 17 % 5
+	return a * 1000 + b * 100 + c * 10 + d
+}
+
+fn short_circuit() {
+	let ok1 = false && (1 / 0 == 0)
+	let ok2 = true || (1 / 0 == 0)
+	return !ok1 && ok2
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("math", src)?
+
+	let r1 = rt.call_fn("math", "calc", [])?
+	// a = 7, b = 9, c = 1, d = 2 => 7912
+	assert(r1 == scripting.ScriptValue.Int(7912i64))
+
+	let r2 = rt.call_fn("math", "short_circuit", [])?
+	assert(r2 == scripting.ScriptValue.Bool(true))
+
+	// Syntax error reports line and column
+	let bad_parse = try scripting.parse_module("broken", "fn f(a, b) {\n  let x = \n}")
+	match bad_parse {
+		.Err(scripting.ScriptError.ParseError { line, .. }) => {
+			assert(line == 3u32)
+		}
+		_ => assert(false),
+	}
+}
+
+test "vm recursion factorial and fibonacci plus call depth sandbox" {
+	let src = "
+fn fact(n) {
+	if n <= 1 {
+		return 1
+	}
+	return n * fact(n - 1)
+}
+
+fn fib(n) {
+	if n <= 1 {
+		return n
+	}
+	return fib(n - 1) + fib(n - 2)
+}
+
+fn recurse_forever(n) {
+	return recurse_forever(n + 1)
+}
+"
+	let rt = scripting.ScriptRuntime.new(100000u64, 24u64)
+	rt.load_source("rec", src)?
+
+	let f6 = rt.call_fn("rec", "fact", [scripting.ScriptValue.Int(6i64)])?
+	assert(f6 == scripting.ScriptValue.Int(720i64))
+
+	let fb10 = rt.call_fn("rec", "fib", [scripting.ScriptValue.Int(10i64)])?
+	assert(fb10 == scripting.ScriptValue.Int(55i64))
+
+	let deep = try rt.call_fn("rec", "recurse_forever", [scripting.ScriptValue.Int(0i64)])
+	match deep {
+		.Err(scripting.ScriptError.DepthExceeded { max_depth }) => {
+			assert(max_depth == 24u64)
+		}
+		_ => assert(false),
+	}
+	assert(rt.error_count == 1u64)
+}
+
+test "vm loops while, for range, for each, break, and continue" {
+	let src = "
+fn sum_odd_below(limit) {
+	let total = 0
+	for i in 0..limit {
+		if i % 2 == 0 {
+			continue
+		}
+		if i > 15 {
+			break
+		}
+		total += i
+	}
+	return total
+}
+
+fn while_countdown(n) {
+	let acc = 0
+	while n > 0 {
+		acc = acc + n
+		n -= 1
+	}
+	return acc
+}
+
+fn sum_list(xs) {
+	let acc = 0
+	for v in xs {
+		acc += v
+	}
+	return acc
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("loops", src)?
+
+	// 1 + 3 + 5 + 7 + 9 + 11 + 13 + 15 = 64
+	let r1 = rt.call_fn("loops", "sum_odd_below", [scripting.ScriptValue.Int(30i64)])?
+	assert(r1 == scripting.ScriptValue.Int(64i64))
+
+	let r2 = rt.call_fn("loops", "while_countdown", [scripting.ScriptValue.Int(10i64)])?
+	assert(r2 == scripting.ScriptValue.Int(55i64))
+
+	let xs = scripting.ScriptValue.List([
+		scripting.ScriptValue.Int(4i64),
+		scripting.ScriptValue.Int(8i64),
+		scripting.ScriptValue.Int(15i64),
+	])
+	let r3 = rt.call_fn("loops", "sum_list", [xs])?
+	assert(r3 == scripting.ScriptValue.Int(27i64))
+}
+
+test "vm lists, maps, nested mutation, and spatial Vec3 interop" {
+	let src = "
+fn manipulate() {
+	let xs = [10, 20]
+	push(xs, 30)
+	xs[1] = 25
+	let m = {\"hp\": 100, \"pos\": {\"x\": 1.0, \"y\": 2.0}}
+	m.hp -= 15
+	m[\"tag\"] = \"hero\"
+	m.pos.x = m.pos.x + 4.5
+	return {
+		\"list_len\": len(xs),
+		\"mid\": xs[1],
+		\"last\": xs[2],
+		\"hp\": m.hp,
+		\"tag\": m[\"tag\"],
+		\"px\": m.pos.x,
+		\"map_len\": len(m),
+	}
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("colls", src)?
+
+	let res = rt.call_fn("colls", "manipulate", [])?
+	match res {
+		scripting.ScriptValue.Map(mm) => {
+			assert(mm.lookup("list_len") == .Some(scripting.ScriptValue.Int(3i64)))
+			assert(mm.lookup("mid") == .Some(scripting.ScriptValue.Int(25i64)))
+			assert(mm.lookup("last") == .Some(scripting.ScriptValue.Int(30i64)))
+			assert(mm.lookup("hp") == .Some(scripting.ScriptValue.Int(85i64)))
+			assert(mm.lookup("tag") == .Some(scripting.ScriptValue.Str("hero")))
+			assert(mm.lookup("px") == .Some(scripting.ScriptValue.Float(5.5)))
+			assert(mm.lookup("map_len") == .Some(scripting.ScriptValue.Int(3i64)))
+		}
+		_ => assert(false),
+	}
+
+	// spatial.Vec3 round-trip
+	let v = spatial.Vec3.new(3.0f32, -4.5f32, 9.25f32)
+	let sv = scripting.vec3_to_value(v)
+	let .Some(v2) = scripting.value_to_vec3(sv) else { assert(false); return () }
+	assert(v2 == v)
+}
+
+test "vm math, string, conversion, and json builtins" {
+	let src = "
+fn check_builtins() {
+	let a = abs(-12)
+	let b = min(9, 4)
+	let c = max(9, 4)
+	let d = clamp(15, 0, 10)
+	let s0 = sin(0.0)
+	let c0 = cos(0.0)
+	let sq = sqrt(16.0)
+	let fl = floor(3.9)
+	let txt = \"score=\" + str(a + b + c + d)
+	let parsed_i = int(\"42\")
+	let parsed_f = float(\"2.5\")
+	let encoded = json_encode({\"z\": 1, \"a\": [true, null, \"ok\"]})
+	let decoded = json_decode(encoded)
+	return {
+		\"sum_int\": a + b + c + d,
+		\"s0\": s0,
+		\"c0\": c0,
+		\"sq\": sq,
+		\"fl\": fl,
+		\"txt\": txt,
+		\"txt_len\": len(txt),
+		\"parsed_i\": parsed_i,
+		\"parsed_f\": parsed_f,
+		\"encoded\": encoded,
+		\"dec_z\": decoded.z,
+		\"dec_a2\": decoded.a[2],
+	}
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("builtins", src)?
+
+	let out = rt.call_fn("builtins", "check_builtins", [])?
+	match out {
+		scripting.ScriptValue.Map(mm) => {
+			assert(mm.lookup("sum_int") == .Some(scripting.ScriptValue.Int(35i64)))
+			let .Some(scripting.ScriptValue.Float(s0)) = mm.lookup("s0") else { assert(false); return () }
+			let .Some(scripting.ScriptValue.Float(c0)) = mm.lookup("c0") else { assert(false); return () }
+			let .Some(scripting.ScriptValue.Float(sq)) = mm.lookup("sq") else { assert(false); return () }
+			let .Some(scripting.ScriptValue.Float(fl)) = mm.lookup("fl") else { assert(false); return () }
+			assert(approx_eq(s0, 0.0, 1e-9))
+			assert(approx_eq(c0, 1.0, 1e-9))
+			assert(approx_eq(sq, 4.0, 1e-9))
+			assert(approx_eq(fl, 3.0, 1e-9))
+			assert(mm.lookup("txt") == .Some(scripting.ScriptValue.Str("score=35")))
+			assert(mm.lookup("txt_len") == .Some(scripting.ScriptValue.Int(8i64)))
+			assert(mm.lookup("parsed_i") == .Some(scripting.ScriptValue.Int(42i64)))
+			assert(mm.lookup("parsed_f") == .Some(scripting.ScriptValue.Float(2.5)))
+			assert(mm.lookup("encoded") == .Some(scripting.ScriptValue.Str("{\"a\":[true,null,\"ok\"],\"z\":1}")))
+			assert(mm.lookup("dec_z") == .Some(scripting.ScriptValue.Int(1i64)))
+			assert(mm.lookup("dec_a2") == .Some(scripting.ScriptValue.Str("ok")))
+		}
+		_ => assert(false),
+	}
+}
+
+test "vm fuel exhaustion halts infinite loops safely" {
+	let src = "
+fn spin() {
+	let i = 0
+	while true {
+		i += 1
+	}
+	return i
+}
+
+fn ok_fn() {
+	return 99
+}
+"
+	let rt = scripting.ScriptRuntime.new(250u64, 32u64)
+	rt.load_source("untrusted", src)?
+
+	let res = try rt.call_fn("untrusted", "spin", [])
+	match res {
+		.Err(scripting.ScriptError.FuelExhausted { max_steps }) => {
+			assert(max_steps == 250u64)
+		}
+		_ => assert(false),
+	}
+	assert(rt.error_count == 1u64)
+	assert(rt.vm.total_steps >= 250u64)
+
+	// Runtime remains usable after a sandboxed fuel abort
+	let ok = rt.call_fn("untrusted", "ok_fn", [])?
+	assert(ok == scripting.ScriptValue.Int(99i64))
+}
+
+test "runtime hot reload preserves global state and rolls back parse errors" {
+	let v1 = "
+let counter = 10
+
+fn bump() {
+	counter += 1
+	return counter
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("ai_mod", v1)?
+	assert(rt.call_fn("ai_mod", "bump", [])? == scripting.ScriptValue.Int(11i64))
+	assert(rt.call_fn("ai_mod", "bump", [])? == scripting.ScriptValue.Int(12i64))
+
+	// Hot-reload v2: changes step size and adds new global `bonus`, while keeping `counter == 12`
+	let v2 = "
+let counter = 999
+let bonus = 5
+
+fn bump() {
+	counter += bonus
+	return counter
+}
+"
+	rt.reload_source("ai_mod", v2)?
+	assert(rt.reload_count == 1u64)
+	assert(rt.get_global("ai_mod", "counter") == .Some(scripting.ScriptValue.Int(12i64)))
+	assert(rt.get_global("ai_mod", "bonus") == .Some(scripting.ScriptValue.Int(5i64)))
+	assert(rt.call_fn("ai_mod", "bump", [])? == scripting.ScriptValue.Int(17i64))
+
+	// Broken reload leaves v2 module and state intact
+	let broken = try rt.reload_source("ai_mod", "fn bump( {")
+	assert(broken.is_err())
+	assert(rt.error_count == 1u64)
+	assert(rt.call_fn("ai_mod", "bump", [])? == scripting.ScriptValue.Int(22i64))
+}
+
+test "runtime hot reload integrates with hot_reload ChangeBatch" {
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("mods/patrol.blood", "let speed = 2\nfn get_speed() { return speed }")?
+	assert(rt.call_fn("mods/patrol.blood", "get_speed", [])? == scripting.ScriptValue.Int(2i64))
+
+	let batch = hot_reload.ChangeBatch.new(["mods/patrol.blood", "assets/unused.png"])
+	let reloaded = rt.reload_from_batch(batch) { path =>
+		if path == "mods/patrol.blood" {
+			.Some("let speed = 99\nfn get_speed() { return speed * 10 }")
+		} else {
+			.None
+		}
+	}
+	assert(reloaded == 1u64)
+	// Preserved `speed == 2`, updated function body multiplies by 10 => 20
+	assert(rt.call_fn("mods/patrol.blood", "get_speed", [])? == scripting.ScriptValue.Int(20i64))
+}
+
+test "ecs bridge mutates live reflected world with spawn, set, get, despawn, and hooks" {
+	let mod_src = "
+let spawned_hero = null
+
+fn on_init() {
+	let e = world_spawn()
+	spawned_hero = e
+	world_set(\"pos\", e, {\"x\": 1.0, \"y\": 2.0})
+	world_set(\"vel\", e, {\"vx\": 3.0, \"vy\": -1.5})
+	log_info(\"spawned hero idx=\" + str(e.index))
+	emit_command(\"bloody.vfx\", \"trigger_burst\", \"{\\\"count\\\":16}\")
+}
+
+fn on_tick(dt, tick) {
+	let ents = world_entities()
+	for e in ents {
+		let p = world_get(\"pos\", e)
+		let v = world_get(\"vel\", e)
+		if p != null && v != null {
+			p.x = p.x + v.vx * dt
+			p.y = p.y + v.vy * dt
+			world_set(\"pos\", e, p)
+		}
+	}
+	log_info(\"tick=\" + str(tick) + \" count=\" + str(world_entity_count()))
+	return world_entity_count()
+}
+
+fn on_event(name, payload) {
+	if name == \"despawn_hero\" && spawned_hero != null {
+		return world_despawn(spawned_hero)
+	}
+	if name == \"teleport\" && spawned_hero != null {
+		world_set(\"pos\", spawned_hero, payload)
+		return true
+	}
+	return false
+}
+"
+	let w = scripting.TestScriptWorld {}
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("mover", mod_src)?
+
+	// Run on_init
+	let _ = rt.run_hook(mut w, "mover", "on_init", 1u64, 0.0)?
+	assert(w.entities.live_count == 1u64)
+	let live = w.entities.live_entities()
+	assert(live.len() == 1u64)
+	let hero = live[0]
+	assert(w.pos.get(hero) == .Some(scripting.TestPos { x: 1.0, y: 2.0 }))
+	assert(w.vel.get(hero) == .Some(scripting.TestVel { vx: 3.0, vy: -1.5 }))
+
+	// Check emitted studio extension command and deterministic log
+	let cmds = rt.drain_commands()
+	assert(cmds.len() == 1u64)
+	assert(cmds[0].ext_id == "bloody.vfx" && cmds[0].command_id == "trigger_burst" && cmds[0].tick == 1u64)
+	assert(rt.vm.logs.len() == 1u64)
+	assert(rt.vm.logs[0] == "spawned hero idx=0")
+
+	// Run 2 deterministic simulation ticks with dt = 0.5
+	let c1 = rt.run_hook(mut w, "mover", "on_tick", 2u64, 0.5)?
+	assert(c1 == scripting.ScriptValue.Int(1i64))
+	let c2 = rt.run_hook(mut w, "mover", "on_tick", 3u64, 0.5)?
+	assert(c2 == scripting.ScriptValue.Int(1i64))
+
+	// After 2 ticks of dt=0.5 (total dt=1.0): x = 1.0 + 3.0 = 4.0, y = 2.0 - 1.5 = 0.5
+	let .Some(p_after) = w.pos.get(hero) else { assert(false); return () }
+	assert(approx_eq(p_after.x, 4.0, 1e-9))
+	assert(approx_eq(p_after.y, 0.5, 1e-9))
+	assert(rt.vm.logs.len() == 3u64)
+	assert(rt.vm.logs[2] == "tick=3 count=1")
+
+	// Test on_event teleport + despawn
+	let tp_payload = Map.new<str, scripting.ScriptValue>()
+	tp_payload.insert("x", scripting.ScriptValue.Float(100.0))
+	tp_payload.insert("y", scripting.ScriptValue.Float(200.0))
+	let tp_ok = rt.run_event_hook(mut w, "mover", "teleport", scripting.ScriptValue.Map(tp_payload), 4u64)?
+	assert(tp_ok == scripting.ScriptValue.Bool(true))
+	assert(w.pos.get(hero) == .Some(scripting.TestPos { x: 100.0, y: 200.0 }))
+
+	let despawn_ok = rt.run_event_hook(mut w, "mover", "despawn_hero", scripting.ScriptValue.Null, 5u64)?
+	assert(despawn_ok == scripting.ScriptValue.Bool(true))
+	assert(w.entities.live_count == 0u64)
+}
+
+test "studio extension telemetry, commands, overlay badge, and JSON-RPC round-trip" {
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("hud_mod", "fn ping() { log_info(\"pong\"); return 1 }")?
+	let _ = rt.call_fn("hud_mod", "ping", [])?
+
+	let ext = scripting.studio_extension(rt, true)
+	assert(ext.id == "bloody.scripting")
+	assert(ext.name == "Scripting")
+	assert(ext.dock == "bottom")
+	assert(ext.commands.len() == 3u64)
+	assert(ext.commands[0].id == "reload_all")
+	assert(ext.commands[1].id == "run_tick_hook")
+	assert(ext.commands[2].id == "clear_logs")
+	assert(ext.metrics.len() == 4u64)
+	assert(ext.metrics[0].label == "modules" && ext.metrics[0].value == "1")
+	assert(ext.metrics[1].label == "fuel" && rt.vm.total_steps > 0u64)
+	assert(ext.metrics[2].label == "errors" && ext.metrics[2].value == "0" && ext.metrics[2].status == "ok")
+	assert(ext.metrics[3].label == "logs" && ext.metrics[3].value == "1")
+	assert(ext.overlays.len() == 1u64 && ext.overlays[0].kind == "badge")
+
+	let ext_hidden = scripting.studio_extension(rt, false)
+	assert(ext_hidden.overlays.is_empty())
+
+	// ExtensionRegistry JSON-RPC discovery and invocation
+	let reg = agent.ExtensionRegistry.new()
+	reg.upsert(move ext)
+	let list_req = agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.extensions", params_json: "{}" }
+	let .Some(list_resp) = reg.handle_rpc(list_req, 10u64) else { assert(false); return () }
+	assert(list_resp.ok)
+	let decoded = std.json.decode<Vec<agent.StudioExtension>>(list_resp.result_json)?
+	assert(decoded.len() == 1u64 && decoded[0].id == "bloody.scripting" && decoded[0].overlays.len() == 1u64)
+
+	let inv_p = std.json.encode(agent.ExtInvokeParams {
+		ext_id: "bloody.scripting",
+		command_id: "reload_all",
+		params_json: "{}",
+	})
+	let inv_req = agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.ext_invoke", params_json: inv_p }
+	let .Some(inv_resp) = reg.handle_rpc(inv_req, 11u64) else { assert(false); return () }
+	assert(inv_resp.ok)
+	let drained = reg.drain_invocations()
+	assert(drained.len() == 1u64 && drained[0].ext_id == "bloody.scripting" && drained[0].command_id == "reload_all")
+}
+
+test "vm guards unbound world calls, division by zero, else-if chains, and deterministic execution" {
+	let src = "
+fn classify(n) {
+	if n < 0 {
+		return \"neg\"
+	} else if n == 0 {
+		return \"zero\"
+	} else {
+		return \"pos\"
+	}
+}
+
+fn bad_div(a, b) {
+	return a / b
+}
+
+fn try_spawn() {
+	return world_spawn()
+}
+
+fn nested_breaks() {
+	let count = 0
+	for i in 0..4 {
+		for j in 0..10 {
+			if j == 3 {
+				break
+			}
+			count += 1
+		}
+	}
+	return count
+}
+"
+	let rt1 = scripting.ScriptRuntime.default()
+	let rt2 = scripting.ScriptRuntime.default()
+	rt1.load_source("edge", src)?
+	rt2.load_source("edge", src)?
+
+	assert(rt1.call_fn("edge", "classify", [scripting.ScriptValue.Int(-5i64)])? == scripting.ScriptValue.Str("neg"))
+	assert(rt1.call_fn("edge", "classify", [scripting.ScriptValue.Int(0i64)])? == scripting.ScriptValue.Str("zero"))
+	assert(rt1.call_fn("edge", "classify", [scripting.ScriptValue.Int(7i64)])? == scripting.ScriptValue.Str("pos"))
+
+	// Determinism: identical fuel consumption and return value across independent runtimes
+	let n1 = rt1.call_fn("edge", "nested_breaks", [])?
+	let n2 = rt2.call_fn("edge", "nested_breaks", [])?
+	assert(n1 == scripting.ScriptValue.Int(12i64) && n1 == n2)
+	assert(rt1.vm.steps_used == rt2.vm.steps_used)
+
+	// Division by zero produces RuntimeError with source line
+	let div_err = try rt1.call_fn("edge", "bad_div", [scripting.ScriptValue.Int(10i64), scripting.ScriptValue.Int(0i64)])
+	match div_err {
+		.Err(scripting.ScriptError.RuntimeError { line, .. }) => assert(line > 0u32),
+		_ => assert(false),
+	}
+
+	// Calling world_spawn() via call_fn (unbound world) fails cleanly
+	let spawn_err = try rt1.call_fn("edge", "try_spawn", [])
+	match spawn_err {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		_ => assert(false),
+	}
+}

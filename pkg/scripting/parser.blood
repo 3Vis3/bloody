@@ -1,0 +1,702 @@
+namespace scripting;
+
+// ---------------------------------------------------------------------------
+// AST and recursive-descent parser for Bloody scripts (`caps: []`, zero unsafe)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum scripting.UnaryOp {
+	Neg
+	Not
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum scripting.BinOp {
+	Add
+	Sub
+	Mul
+	Div
+	Mod
+	Eq
+	Ne
+	Lt
+	Le
+	Gt
+	Ge
+	And
+	Or
+}
+
+@derive(std.Eq, std.Show)
+pub enum scripting.ScriptExpr {
+	Null
+	Bool(bool)
+	Int(i64)
+	Float(f64)
+	Str(str)
+	Ident(str)
+	List(Vec<u32>)
+	Map(Vec<(u32, u32)>)
+	Unary { op: scripting.UnaryOp, expr: u32 }
+	Binary { op: scripting.BinOp, lhs: u32, rhs: u32 }
+	Index { target: u32, index: u32 }
+	Field { target: u32, name: str }
+	Call { callee: str, args: Vec<u32> }
+}
+
+@derive(std.Eq, std.Show)
+pub enum scripting.AssignTarget {
+	Var(str)
+	Index { target: u32, index: u32 }
+	Field { target: u32, name: str }
+}
+
+@derive(std.Eq, std.Show)
+pub enum scripting.ScriptStmt {
+	Let { name: str, value: u32 }
+	Assign { target: scripting.AssignTarget, value: u32 }
+	Expr(u32)
+	If { cond: u32, then_body: Vec<u32>, else_body: Vec<u32> }
+	While { cond: u32, body: Vec<u32> }
+	ForRange { var: str, start: u32, end: u32, body: Vec<u32> }
+	ForEach { var: str, iter: u32, body: Vec<u32> }
+	Return { value: Option<u32> }
+	Break
+	Continue
+}
+
+@derive(std.Eq, std.Show)
+pub struct scripting.ScriptFunc {
+	pub name: str
+	pub params: Vec<str>
+	pub body: Vec<u32>
+	pub line: u32
+	pub col: u32
+}
+
+@derive(std.Eq, std.Show)
+pub struct scripting.ScriptModule {
+	pub name: str
+	pub source: str
+	pub generation: u32 = 1u32
+	pub exprs: Vec<scripting.ScriptExpr>
+	pub expr_spans: Vec<scripting.Span>
+	pub stmts: Vec<scripting.ScriptStmt>
+	pub stmt_spans: Vec<scripting.Span>
+	pub top_stmts: Vec<u32>
+	pub funcs: Vec<scripting.ScriptFunc>
+}
+
+pub fn scripting.ScriptModule.find_func(m: scripting.ScriptModule, fn_name: str) -> Option<u64> {
+	for i in 0..m.funcs.len() {
+		if m.funcs[i].name == fn_name {
+			return .Some(i)
+		}
+	}
+	.None
+}
+
+priv struct Parser {
+	pub tokens: Vec<scripting.Token>
+	pub pos: u64
+	pub exprs: Vec<scripting.ScriptExpr>
+	pub expr_spans: Vec<scripting.Span>
+	pub stmts: Vec<scripting.ScriptStmt>
+	pub stmt_spans: Vec<scripting.Span>
+	pub funcs: Vec<scripting.ScriptFunc>
+	pub top_stmts: Vec<u32>
+	pub depth: u32
+}
+
+priv const MAX_PARSE_DEPTH: u32 = 128u32
+
+priv fn p_peek(p: Parser) -> scripting.Token {
+	if p.pos < p.tokens.len() {
+		p.tokens[p.pos].clone()
+	} else {
+		p.tokens[p.tokens.len() - 1u64].clone()
+	}
+}
+
+priv fn p_advance(mut p: Parser) -> scripting.Token {
+	let tok = p_peek(p)
+	if p.pos + 1u64 < p.tokens.len() {
+		p.pos += 1u64
+	}
+	tok
+}
+
+priv fn p_push_expr(mut p: Parser, move expr: scripting.ScriptExpr, line: u32, col: u32) -> u32 {
+	let id = p.exprs.len().to_u32()
+	p.exprs.push(move expr)
+	p.expr_spans.push(scripting.Span { line: line, col: col })
+	id
+}
+
+priv fn p_push_stmt(mut p: Parser, move stmt: scripting.ScriptStmt, line: u32, col: u32) -> u32 {
+	let id = p.stmts.len().to_u32()
+	p.stmts.push(move stmt)
+	p.stmt_spans.push(scripting.Span { line: line, col: col })
+	id
+}
+
+priv fn p_expect(mut p: Parser, expected: scripting.TokenKind, msg: str) -> scripting.Token fails { scripting.ScriptError } {
+	let tok = p_peek(p)
+	if tok.kind == expected {
+		return p_advance(mut p)
+	}
+	fail scripting.ScriptError.ParseError {
+		message: msg.clone(),
+		line: tok.line,
+		col: tok.col,
+	}
+}
+
+priv fn p_expect_ident(mut p: Parser, msg: str) -> (str, u32, u32) fails { scripting.ScriptError } {
+	let tok = p_peek(p)
+	match tok.kind {
+		scripting.TokenKind.Ident(name) => {
+			let _ = p_advance(mut p)
+			(name, tok.line, tok.col)
+		}
+		_ => fail scripting.ScriptError.ParseError {
+			message: msg.clone(),
+			line: tok.line,
+			col: tok.col,
+		},
+	}
+}
+
+priv fn p_skip_semis(mut p: Parser) {
+	while p_peek(p).kind == scripting.TokenKind.Semi {
+		let _ = p_advance(mut p)
+	}
+}
+
+priv fn p_parse_block(mut p: Parser) -> Vec<u32> fails { scripting.ScriptError } {
+	let _ = p_expect(mut p, scripting.TokenKind.LBrace, "expected '{'")?
+	let body: Vec<u32> = []
+	p_skip_semis(mut p)
+	while p_peek(p).kind != scripting.TokenKind.RBrace && p_peek(p).kind != scripting.TokenKind.Eof {
+		let sid = p_parse_stmt(mut p)?
+		body.push(sid)
+		p_skip_semis(mut p)
+	}
+	let _ = p_expect(mut p, scripting.TokenKind.RBrace, "expected '}'")?
+	body
+}
+
+priv fn p_parse_fn(mut p: Parser) -> scripting.ScriptFunc fails { scripting.ScriptError } {
+	let fn_tok = p_expect(mut p, scripting.TokenKind.Fn, "expected 'fn'")?
+	let (fn_name, _, _) = p_expect_ident(mut p, "expected function name")?
+	let _ = p_expect(mut p, scripting.TokenKind.LParen, "expected '(' after function name")?
+	let params: Vec<str> = []
+	if p_peek(p).kind != scripting.TokenKind.RParen {
+		while true {
+			let (pname, _, _) = p_expect_ident(mut p, "expected parameter name")?
+			params.push(pname)
+			if p_peek(p).kind == scripting.TokenKind.Comma {
+				let _ = p_advance(mut p)
+				if p_peek(p).kind == scripting.TokenKind.RParen {
+					break
+				}
+			} else {
+				break
+			}
+		}
+	}
+	let _ = p_expect(mut p, scripting.TokenKind.RParen, "expected ')' after parameters")?
+	let body = p_parse_block(mut p)?
+	scripting.ScriptFunc {
+		name: fn_name,
+		params: params,
+		body: body,
+		line: fn_tok.line,
+		col: fn_tok.col,
+	}
+}
+
+priv fn p_parse_if(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let if_tok = p_expect(mut p, scripting.TokenKind.If, "expected 'if'")?
+	let cond = p_parse_expr(mut p)?
+	let then_body = p_parse_block(mut p)?
+	let else_body: Vec<u32> = []
+	if p_peek(p).kind == scripting.TokenKind.Else {
+		let _ = p_advance(mut p)
+		if p_peek(p).kind == scripting.TokenKind.If {
+			let nested = p_parse_if(mut p)?
+			else_body.push(nested)
+		} else {
+			else_body = p_parse_block(mut p)?
+		}
+	}
+	p_push_stmt(
+		mut p,
+		scripting.ScriptStmt.If { cond: cond, then_body: then_body, else_body: else_body },
+		if_tok.line,
+		if_tok.col,
+	)
+}
+
+priv fn p_parse_stmt(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	if p.depth >= MAX_PARSE_DEPTH {
+		let tok = p_peek(p)
+		fail scripting.ScriptError.ParseError {
+			message: "nesting depth limit exceeded",
+			line: tok.line,
+			col: tok.col,
+		}
+	}
+	p.depth += 1u32
+	let res = p_parse_stmt_inner(mut p)?
+	p.depth -= 1u32
+	res
+}
+
+priv fn p_parse_stmt_inner(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let tok = p_peek(p)
+	match tok.kind {
+		scripting.TokenKind.Let => {
+			let _ = p_advance(mut p)
+			let (name, _, _) = p_expect_ident(mut p, "expected variable name after 'let'")?
+			let _ = p_expect(mut p, scripting.TokenKind.Eq, "expected '=' in let statement")?
+			let val = p_parse_expr(mut p)?
+			p_push_stmt(mut p, scripting.ScriptStmt.Let { name: name, value: val }, tok.line, tok.col)
+		}
+		scripting.TokenKind.If => p_parse_if(mut p)?,
+		scripting.TokenKind.While => {
+			let _ = p_advance(mut p)
+			let cond = p_parse_expr(mut p)?
+			let body = p_parse_block(mut p)?
+			p_push_stmt(mut p, scripting.ScriptStmt.While { cond: cond, body: body }, tok.line, tok.col)
+		}
+		scripting.TokenKind.For => {
+			let _ = p_advance(mut p)
+			let (var_name, _, _) = p_expect_ident(mut p, "expected loop variable after 'for'")?
+			let _ = p_expect(mut p, scripting.TokenKind.In, "expected 'in' after loop variable")?
+			let first = p_parse_expr(mut p)?
+			if p_peek(p).kind == scripting.TokenKind.DotDot {
+				let _ = p_advance(mut p)
+				let end_e = p_parse_expr(mut p)?
+				let body = p_parse_block(mut p)?
+				p_push_stmt(
+					mut p,
+					scripting.ScriptStmt.ForRange { var: var_name, start: first, end: end_e, body: body },
+					tok.line,
+					tok.col,
+				)
+			} else {
+				let body = p_parse_block(mut p)?
+				p_push_stmt(
+					mut p,
+					scripting.ScriptStmt.ForEach { var: var_name, iter: first, body: body },
+					tok.line,
+					tok.col,
+				)
+			}
+		}
+		scripting.TokenKind.Return => {
+			let _ = p_advance(mut p)
+			let next = p_peek(p)
+			let has_val = next.kind != scripting.TokenKind.RBrace
+				&& next.kind != scripting.TokenKind.Semi
+				&& next.kind != scripting.TokenKind.Eof
+				&& next.line == tok.line
+			let val_opt: Option<u32> = if has_val {
+				.Some(p_parse_expr(mut p)?)
+			} else {
+				.None
+			}
+			p_push_stmt(mut p, scripting.ScriptStmt.Return { value: val_opt }, tok.line, tok.col)
+		}
+		scripting.TokenKind.Break => {
+			let _ = p_advance(mut p)
+			p_push_stmt(mut p, scripting.ScriptStmt.Break, tok.line, tok.col)
+		}
+		scripting.TokenKind.Continue => {
+			let _ = p_advance(mut p)
+			p_push_stmt(mut p, scripting.ScriptStmt.Continue, tok.line, tok.col)
+		}
+		_ => {
+			let lhs = p_parse_expr(mut p)?
+			let next = p_peek(p)
+			let compound_op: Option<scripting.BinOp> = match next.kind {
+				scripting.TokenKind.PlusEq => .Some(scripting.BinOp.Add),
+				scripting.TokenKind.MinusEq => .Some(scripting.BinOp.Sub),
+				scripting.TokenKind.StarEq => .Some(scripting.BinOp.Mul),
+				scripting.TokenKind.SlashEq => .Some(scripting.BinOp.Div),
+				_ => .None,
+			}
+			if next.kind == scripting.TokenKind.Eq || compound_op.is_some() {
+				let _ = p_advance(mut p)
+				let rhs = p_parse_expr(mut p)?
+				let target = match p.exprs[lhs.to_u64()].clone() {
+					scripting.ScriptExpr.Ident(name) => scripting.AssignTarget.Var(name),
+					scripting.ScriptExpr.Index { target: t, index: idx } => scripting.AssignTarget.Index { target: t, index: idx },
+					scripting.ScriptExpr.Field { target: t, name: fname } => scripting.AssignTarget.Field { target: t, name: fname },
+					_ => fail scripting.ScriptError.ParseError {
+						message: "invalid assignment target",
+						line: next.line,
+						col: next.col,
+					},
+				}
+				let final_val = match compound_op {
+					.Some(op) => p_push_expr(
+						mut p,
+						scripting.ScriptExpr.Binary { op: op, lhs: lhs, rhs: rhs },
+						next.line,
+						next.col,
+					),
+					.None => rhs,
+				}
+				p_push_stmt(
+					mut p,
+					scripting.ScriptStmt.Assign { target: target, value: final_val },
+					next.line,
+					next.col,
+				)
+			} else {
+				p_push_stmt(mut p, scripting.ScriptStmt.Expr(lhs), tok.line, tok.col)
+			}
+		}
+	}
+}
+
+priv fn p_parse_expr(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	if p.depth >= MAX_PARSE_DEPTH {
+		let tok = p_peek(p)
+		fail scripting.ScriptError.ParseError {
+			message: "expression depth limit exceeded",
+			line: tok.line,
+			col: tok.col,
+		}
+	}
+	p.depth += 1u32
+	let res = p_parse_or(mut p)?
+	p.depth -= 1u32
+	res
+}
+
+priv fn p_parse_or(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let lhs = p_parse_and(mut p)?
+	while p_peek(p).kind == scripting.TokenKind.OrOr {
+		let op_tok = p_advance(mut p)
+		let rhs = p_parse_and(mut p)?
+		lhs = p_push_expr(
+			mut p,
+			scripting.ScriptExpr.Binary { op: scripting.BinOp.Or, lhs: lhs, rhs: rhs },
+			op_tok.line,
+			op_tok.col,
+		)
+	}
+	lhs
+}
+
+priv fn p_parse_and(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let lhs = p_parse_eq(mut p)?
+	while p_peek(p).kind == scripting.TokenKind.AndAnd {
+		let op_tok = p_advance(mut p)
+		let rhs = p_parse_eq(mut p)?
+		lhs = p_push_expr(
+			mut p,
+			scripting.ScriptExpr.Binary { op: scripting.BinOp.And, lhs: lhs, rhs: rhs },
+			op_tok.line,
+			op_tok.col,
+		)
+	}
+	lhs
+}
+
+priv fn p_parse_eq(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let lhs = p_parse_cmp(mut p)?
+	while true {
+		let tok = p_peek(p)
+		let op = match tok.kind {
+			scripting.TokenKind.EqEq => scripting.BinOp.Eq,
+			scripting.TokenKind.BangEq => scripting.BinOp.Ne,
+			_ => break,
+		}
+		let _ = p_advance(mut p)
+		let rhs = p_parse_cmp(mut p)?
+		lhs = p_push_expr(
+			mut p,
+			scripting.ScriptExpr.Binary { op: op, lhs: lhs, rhs: rhs },
+			tok.line,
+			tok.col,
+		)
+	}
+	lhs
+}
+
+priv fn p_parse_cmp(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let lhs = p_parse_add(mut p)?
+	while true {
+		let tok = p_peek(p)
+		let op = match tok.kind {
+			scripting.TokenKind.Lt => scripting.BinOp.Lt,
+			scripting.TokenKind.LtEq => scripting.BinOp.Le,
+			scripting.TokenKind.Gt => scripting.BinOp.Gt,
+			scripting.TokenKind.GtEq => scripting.BinOp.Ge,
+			_ => break,
+		}
+		let _ = p_advance(mut p)
+		let rhs = p_parse_add(mut p)?
+		lhs = p_push_expr(
+			mut p,
+			scripting.ScriptExpr.Binary { op: op, lhs: lhs, rhs: rhs },
+			tok.line,
+			tok.col,
+		)
+	}
+	lhs
+}
+
+priv fn p_parse_add(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let lhs = p_parse_mul(mut p)?
+	while true {
+		let tok = p_peek(p)
+		let op = match tok.kind {
+			scripting.TokenKind.Plus => scripting.BinOp.Add,
+			scripting.TokenKind.Minus => scripting.BinOp.Sub,
+			_ => break,
+		}
+		let _ = p_advance(mut p)
+		let rhs = p_parse_mul(mut p)?
+		lhs = p_push_expr(
+			mut p,
+			scripting.ScriptExpr.Binary { op: op, lhs: lhs, rhs: rhs },
+			tok.line,
+			tok.col,
+		)
+	}
+	lhs
+}
+
+priv fn p_parse_mul(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let lhs = p_parse_unary(mut p)?
+	while true {
+		let tok = p_peek(p)
+		let op = match tok.kind {
+			scripting.TokenKind.Star => scripting.BinOp.Mul,
+			scripting.TokenKind.Slash => scripting.BinOp.Div,
+			scripting.TokenKind.Percent => scripting.BinOp.Mod,
+			_ => break,
+		}
+		let _ = p_advance(mut p)
+		let rhs = p_parse_unary(mut p)?
+		lhs = p_push_expr(
+			mut p,
+			scripting.ScriptExpr.Binary { op: op, lhs: lhs, rhs: rhs },
+			tok.line,
+			tok.col,
+		)
+	}
+	lhs
+}
+
+priv fn p_parse_unary(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let tok = p_peek(p)
+	match tok.kind {
+		scripting.TokenKind.Minus => {
+			let _ = p_advance(mut p)
+			let inner = p_parse_unary(mut p)?
+			p_push_expr(mut p, scripting.ScriptExpr.Unary { op: scripting.UnaryOp.Neg, expr: inner }, tok.line, tok.col)
+		}
+		scripting.TokenKind.Bang => {
+			let _ = p_advance(mut p)
+			let inner = p_parse_unary(mut p)?
+			p_push_expr(mut p, scripting.ScriptExpr.Unary { op: scripting.UnaryOp.Not, expr: inner }, tok.line, tok.col)
+		}
+		_ => p_parse_postfix(mut p)?,
+	}
+}
+
+priv fn p_parse_postfix(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let expr_id = p_parse_primary(mut p)?
+	while true {
+		let tok = p_peek(p)
+		match tok.kind {
+			scripting.TokenKind.LParen => {
+				let callee_name = match p.exprs[expr_id.to_u64()].clone() {
+					scripting.ScriptExpr.Ident(name) => name,
+					_ => fail scripting.ScriptError.ParseError {
+						message: "call target must be a function name",
+						line: tok.line,
+						col: tok.col,
+					},
+				}
+				let _ = p_advance(mut p)
+				let args: Vec<u32> = []
+				if p_peek(p).kind != scripting.TokenKind.RParen {
+					while true {
+						let a = p_parse_expr(mut p)?
+						args.push(a)
+						if p_peek(p).kind == scripting.TokenKind.Comma {
+							let _ = p_advance(mut p)
+							if p_peek(p).kind == scripting.TokenKind.RParen {
+								break
+							}
+						} else {
+							break
+						}
+					}
+				}
+				let _ = p_expect(mut p, scripting.TokenKind.RParen, "expected ')' after call arguments")?
+				expr_id = p_push_expr(
+					mut p,
+					scripting.ScriptExpr.Call { callee: callee_name, args: args },
+					tok.line,
+					tok.col,
+				)
+			}
+			scripting.TokenKind.LBracket => {
+				let _ = p_advance(mut p)
+				let idx_e = p_parse_expr(mut p)?
+				let _ = p_expect(mut p, scripting.TokenKind.RBracket, "expected ']' after index")?
+				expr_id = p_push_expr(
+					mut p,
+					scripting.ScriptExpr.Index { target: expr_id, index: idx_e },
+					tok.line,
+					tok.col,
+				)
+			}
+			scripting.TokenKind.Dot => {
+				let _ = p_advance(mut p)
+				let (fname, _, _) = p_expect_ident(mut p, "expected field name after '.'")?
+				expr_id = p_push_expr(
+					mut p,
+					scripting.ScriptExpr.Field { target: expr_id, name: fname },
+					tok.line,
+					tok.col,
+				)
+			}
+			_ => break,
+		}
+	}
+	expr_id
+}
+
+priv fn p_parse_primary(mut p: Parser) -> u32 fails { scripting.ScriptError } {
+	let tok = p_peek(p)
+	match tok.kind {
+		scripting.TokenKind.Null => {
+			let _ = p_advance(mut p)
+			p_push_expr(mut p, scripting.ScriptExpr.Null, tok.line, tok.col)
+		}
+		scripting.TokenKind.True => {
+			let _ = p_advance(mut p)
+			p_push_expr(mut p, scripting.ScriptExpr.Bool(true), tok.line, tok.col)
+		}
+		scripting.TokenKind.False => {
+			let _ = p_advance(mut p)
+			p_push_expr(mut p, scripting.ScriptExpr.Bool(false), tok.line, tok.col)
+		}
+		scripting.TokenKind.Int(v) => {
+			let _ = p_advance(mut p)
+			p_push_expr(mut p, scripting.ScriptExpr.Int(v), tok.line, tok.col)
+		}
+		scripting.TokenKind.Float(v) => {
+			let _ = p_advance(mut p)
+			p_push_expr(mut p, scripting.ScriptExpr.Float(v), tok.line, tok.col)
+		}
+		scripting.TokenKind.Str(s) => {
+			let _ = p_advance(mut p)
+			p_push_expr(mut p, scripting.ScriptExpr.Str(s), tok.line, tok.col)
+		}
+		scripting.TokenKind.Ident(name) => {
+			let _ = p_advance(mut p)
+			p_push_expr(mut p, scripting.ScriptExpr.Ident(name), tok.line, tok.col)
+		}
+		scripting.TokenKind.LParen => {
+			let _ = p_advance(mut p)
+			let inner = p_parse_expr(mut p)?
+			let _ = p_expect(mut p, scripting.TokenKind.RParen, "expected ')' after expression")?
+			inner
+		}
+		scripting.TokenKind.LBracket => {
+			let _ = p_advance(mut p)
+			let items: Vec<u32> = []
+			if p_peek(p).kind != scripting.TokenKind.RBracket {
+				while true {
+					let item = p_parse_expr(mut p)?
+					items.push(item)
+					if p_peek(p).kind == scripting.TokenKind.Comma {
+						let _ = p_advance(mut p)
+						if p_peek(p).kind == scripting.TokenKind.RBracket {
+							break
+						}
+					} else {
+						break
+					}
+				}
+			}
+			let _ = p_expect(mut p, scripting.TokenKind.RBracket, "expected ']' after list literal")?
+			p_push_expr(mut p, scripting.ScriptExpr.List(items), tok.line, tok.col)
+		}
+		scripting.TokenKind.LBrace => {
+			let _ = p_advance(mut p)
+			let entries: Vec<(u32, u32)> = []
+			if p_peek(p).kind != scripting.TokenKind.RBrace {
+				while true {
+					let k = p_parse_expr(mut p)?
+					let _ = p_expect(mut p, scripting.TokenKind.Colon, "expected ':' in map literal")?
+					let v = p_parse_expr(mut p)?
+					entries.push((k, v))
+					if p_peek(p).kind == scripting.TokenKind.Comma {
+						let _ = p_advance(mut p)
+						if p_peek(p).kind == scripting.TokenKind.RBrace {
+							break
+						}
+					} else {
+						break
+					}
+				}
+			}
+			let _ = p_expect(mut p, scripting.TokenKind.RBrace, "expected '}' after map literal")?
+			p_push_expr(mut p, scripting.ScriptExpr.Map(entries), tok.line, tok.col)
+		}
+		_ => fail scripting.ScriptError.ParseError {
+			message: "unexpected token in expression",
+			line: tok.line,
+			col: tok.col,
+		},
+	}
+}
+
+/// Lexes and parses a script source string into a compiled `ScriptModule`.
+pub fn scripting.parse_module(name: str, src: str) -> scripting.ScriptModule fails { scripting.ScriptError } {
+	let tokens = scripting.lex(src)?
+	let p = Parser {
+		tokens: tokens,
+		pos: 0u64,
+		exprs: [],
+		expr_spans: [],
+		stmts: [],
+		stmt_spans: [],
+		funcs: [],
+		top_stmts: [],
+		depth: 0u32,
+	}
+	p_skip_semis(mut p)
+	while p_peek(p).kind != scripting.TokenKind.Eof {
+		if p_peek(p).kind == scripting.TokenKind.Fn {
+			let f = p_parse_fn(mut p)?
+			p.funcs.push(move f)
+		} else {
+			let sid = p_parse_stmt(mut p)?
+			p.top_stmts.push(sid)
+		}
+		p_skip_semis(mut p)
+	}
+	scripting.ScriptModule {
+		name: name.clone(),
+		source: src.clone(),
+		generation: 1u32,
+		exprs: p.exprs,
+		expr_spans: p.expr_spans,
+		stmts: p.stmts,
+		stmt_spans: p.stmt_spans,
+		top_stmts: p.top_stmts,
+		funcs: p.funcs,
+	}
+}
