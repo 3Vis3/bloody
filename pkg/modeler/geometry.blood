@@ -1,0 +1,1773 @@
+namespace modeler;
+
+// ---------------------------------------------------------------------------
+// EditableMesh, 2D Profiles, Analytic Beveled Generators, Ear-Clipping
+// Triangulation, Sharp-Edge Splitting, Face-Area Weighted Normals & Box UVs
+// ---------------------------------------------------------------------------
+
+/// General polygon mesh supporting triangles, quads, and n-gons during authoring and modification.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct modeler.EditableMesh {
+	pub positions: Vec<spatial.Vec3> = []
+	pub faces: Vec<Vec<u32>> = []
+	pub face_smooth: Vec<bool> = []
+	pub face_groups: Vec<u32> = []
+	pub uvs: Vec<spatial.Vec2> = []
+}
+
+pub fn modeler.EditableMesh.new() -> modeler.EditableMesh {
+	modeler.EditableMesh {
+		positions: [],
+		faces: [],
+		face_smooth: [],
+		face_groups: [],
+		uvs: [],
+	}
+}
+
+pub fn modeler.EditableMesh.add_vertex(mut em: modeler.EditableMesh, p: spatial.Vec3) -> u32 {
+	let idx = em.positions.len().to_u32()
+	em.positions.push(p)
+	idx
+}
+
+pub fn modeler.EditableMesh.add_face(mut em: modeler.EditableMesh, move verts: Vec<u32>, smooth: bool, group: u32) {
+	if verts.len() < 3u64 {
+		return ()
+	}
+	em.faces.push(move verts)
+	em.face_smooth.push(smooth)
+	em.face_groups.push(group)
+}
+
+pub fn modeler.EditableMesh.add_tri(mut em: modeler.EditableMesh, a: u32, b: u32, c: u32, smooth: bool, group: u32) {
+	if a == b || b == c || c == a {
+		return ()
+	}
+	em.faces.push([a, b, c])
+	em.face_smooth.push(smooth)
+	em.face_groups.push(group)
+}
+
+pub fn modeler.EditableMesh.add_quad(mut em: modeler.EditableMesh, a: u32, b: u32, c: u32, d: u32, smooth: bool, group: u32) {
+	if a == b && c == d {
+		return ()
+	}
+	if a == b {
+		em.add_tri(b, c, d, smooth, group)
+	} else if b == c {
+		em.add_tri(a, c, d, smooth, group)
+	} else if c == d {
+		em.add_tri(a, b, d, smooth, group)
+	} else if d == a {
+		em.add_tri(a, b, c, smooth, group)
+	} else {
+		em.faces.push([a, b, c, d])
+		em.face_smooth.push(smooth)
+		em.face_groups.push(group)
+	}
+}
+
+pub fn modeler.EditableMesh.append(mut dst: modeler.EditableMesh, src: modeler.EditableMesh) {
+	let base = dst.positions.len().to_u32()
+	for i in 0u64..src.positions.len() {
+		dst.positions.push(src.positions[i])
+	}
+	for i in 0u64..src.uvs.len() {
+		dst.uvs.push(src.uvs[i])
+	}
+	for fi in 0u64..src.faces.len() {
+		let f = src.faces[fi]
+		let nf: Vec<u32> = Vec.with_capacity<u32>(f.len())
+		for k in 0u64..f.len() {
+			nf.push(f[k] + base)
+		}
+		let sm = if fi < src.face_smooth.len() { src.face_smooth[fi] } else { true }
+		let grp = if fi < src.face_groups.len() { src.face_groups[fi] } else { 0u32 }
+		dst.add_face(move nf, sm, grp)
+	}
+}
+
+pub fn modeler.EditableMesh.flip_winding(mut em: modeler.EditableMesh) {
+	for f in mut em.faces {
+		let n = f.len()
+		let rev: Vec<u32> = Vec.with_capacity<u32>(n)
+		for k in 0u64..n {
+			rev.push(f[n - 1u64 - k])
+		}
+		f = rev
+	}
+}
+
+pub fn modeler.EditableMesh.transform(mut em: modeler.EditableMesh, mat: spatial.Mat4) {
+	for p in mut em.positions {
+		let v = mat.mul_vec4(spatial.Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0f32 })
+		p = spatial.Vec3.new(v.x, v.y, v.z)
+	}
+}
+
+/// Computes `(min, max)` local bounds of an `EditableMesh`.
+pub fn modeler.EditableMesh.bounds(em: modeler.EditableMesh) -> Option<(spatial.Vec3, spatial.Vec3)> {
+	if em.positions.is_empty() {
+		return .None
+	}
+	let lo = em.positions[0u64]
+	let hi = em.positions[0u64]
+	for i in 1u64..em.positions.len() {
+		let p = em.positions[i]
+		if p.x < lo.x { lo.x = p.x }
+		if p.y < lo.y { lo.y = p.y }
+		if p.z < lo.z { lo.z = p.z }
+		if p.x > hi.x { hi.x = p.x }
+		if p.y > hi.y { hi.y = p.y }
+		if p.z > hi.z { hi.z = p.z }
+	}
+	.Some((lo, hi))
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate Frame & 2D Profile Samplers
+// ---------------------------------------------------------------------------
+
+/// Returns right-handed orthonormal basis `(U, V, W)` with `U x V = W` aligned to `axis`.
+priv fn axis_basis(axis: str) -> (spatial.Vec3, spatial.Vec3, spatial.Vec3) {
+	if axis == "x" || axis == "X" {
+		(
+			spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+			spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+		)
+	} else if axis == "z" || axis == "Z" {
+		(
+			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+			spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+			spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+		)
+	} else {
+		// Default "y": +X x -Z = +Y
+		(
+			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+			spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+			spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		)
+	}
+}
+
+priv fn map_uvw(u: f32, v: f32, w: f32, bx: spatial.Vec3, by: spatial.Vec3, bz: spatial.Vec3) -> spatial.Vec3 {
+	spatial.Vec3.new(
+		bx.x * u + by.x * v + bz.x * w,
+		bx.y * u + by.y * v + bz.y * w,
+		bx.z * u + by.z * v + bz.z * w,
+	)
+}
+
+priv fn signed_area_2d(pts: Vec<spatial.Vec2>) -> f32 {
+	let n = pts.len()
+	if n < 3u64 {
+		return 0.0f32
+	}
+	let sum = 0.0f32
+	for i in 0u64..n {
+		let a = pts[i]
+		let b = pts[(i + 1u64) % n]
+		sum = sum + (a.x * b.y - b.x * a.y)
+	}
+	sum * 0.5f32
+}
+
+priv fn reverse_vec2(pts: Vec<spatial.Vec2>) -> Vec<spatial.Vec2> {
+	let n = pts.len()
+	let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n)
+	for i in 0u64..n {
+		out.push(pts[n - 1u64 - i])
+	}
+	out
+}
+
+priv fn dedup_loop_2d(pts: Vec<spatial.Vec2>, eps: f32) -> Vec<spatial.Vec2> {
+	let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(pts.len())
+	let eps_sq = eps * eps
+	for i in 0u64..pts.len() {
+		let p = pts[i]
+		if out.is_empty() {
+			out.push(p)
+		} else {
+			let prev = out[out.len() - 1u64]
+			if p.sub(prev).len_sq() > eps_sq {
+				out.push(p)
+			}
+		}
+	}
+	if out.len() > 2u64 {
+		let first = out[0u64]
+		let last = out[out.len() - 1u64]
+		if last.sub(first).len_sq() <= eps_sq {
+			let _ = out.pop() catch { std.NotFound { .. } => spatial.Vec2.new(0.0f32, 0.0f32) }
+		}
+	}
+	out
+}
+
+/// Samples a rounded rectangle CCW with a deterministic point count (`4 * (cs + 1)` if `use_arcs`, else `4`).
+priv fn sample_rrect_exact(w: f32, h: f32, radius: f32, corner_segs: u32, force_arcs: bool) -> Vec<spatial.Vec2> {
+	let hw = std.f32.max(w * 0.5f32, 0.00001f32)
+	let hh = std.f32.max(h * 0.5f32, 0.00001f32)
+	let max_r = std.f32.min(hw, hh) * 0.999f32
+	let r = std.f32.clamp(radius, 0.0f32, max_r)
+	let cs = if corner_segs < 1u32 { 1u32 } else { corner_segs }
+	if !force_arcs && r <= 0.000001f32 {
+		return [
+			spatial.Vec2.new(hw, -hh),
+			spatial.Vec2.new(hw, hh),
+			spatial.Vec2.new(-hw, hh),
+			spatial.Vec2.new(-hw, -hh),
+		]
+	}
+	let eff_r = if r <= 0.000001f32 { std.f32.min(hw, hh) * 0.001f32 } else { r }
+	let ix = hw - eff_r
+	let iy = hh - eff_r
+	let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>((4u32 * (cs + 1u32)).to_u64())
+	// 4 corners CCW: +X/+Y (0..PI/2), -X/+Y (PI/2..PI), -X/-Y (PI..3PI/2), +X/-Y (3PI/2..2PI)
+	let cx_arr: [f32; 4] = [ix, -ix, -ix, ix]
+	let cy_arr: [f32; 4] = [iy, iy, -iy, -iy]
+	let a0_arr: [f32; 4] = [0.0f32, std.f32.HALF_PI, std.f32.PI, std.f32.PI + std.f32.HALF_PI]
+	for c in 0u64..4u64 {
+		let cx = cx_arr[c]
+		let cy = cy_arr[c]
+		let a0 = a0_arr[c]
+		for k in 0u32..=cs {
+			let t = k.to_f32() / cs.to_f32()
+			let ang = a0 + t * std.f32.HALF_PI
+			out.push(spatial.Vec2.new(cx + eff_r * std.f32.cos(ang), cy + eff_r * std.f32.sin(ang)))
+		}
+	}
+	out
+}
+
+/// Samples a `modeler.Profile2D` into a clean CCW 2D vertex loop (scaled by `unit_scale`).
+pub fn modeler.sample_profile_2d(prof: modeler.Profile2D, unit_scale: f32) -> Vec<spatial.Vec2> {
+	let s = if unit_scale > 0.0f32 { unit_scale } else { 1.0f32 }
+	if prof.kind == "circle" {
+		let n = if prof.segs < 3u32 { 16u32 } else { prof.segs }
+		let r = std.f32.max(prof.radius * s, 0.00001f32)
+		let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n.to_u64())
+		for i in 0u32..n {
+			let ang = (i.to_f32() / n.to_f32()) * std.f32.TAU
+			out.push(spatial.Vec2.new(r * std.f32.cos(ang), r * std.f32.sin(ang)))
+		}
+		out
+	} else if prof.kind == "ellipse" {
+		let n = if prof.segs < 3u32 { 24u32 } else { prof.segs }
+		let rx = std.f32.max(prof.rx * s, 0.00001f32)
+		let ry = std.f32.max(prof.ry * s, 0.00001f32)
+		let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n.to_u64())
+		for i in 0u32..n {
+			let ang = (i.to_f32() / n.to_f32()) * std.f32.TAU
+			out.push(spatial.Vec2.new(rx * std.f32.cos(ang), ry * std.f32.sin(ang)))
+		}
+		out
+	} else if prof.kind == "ngon" {
+		let n = if prof.sides < 3u32 { 6u32 } else { prof.sides }
+		let r = std.f32.max(prof.radius * s, 0.00001f32)
+		let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n.to_u64())
+		for i in 0u32..n {
+			let ang = (i.to_f32() / n.to_f32()) * std.f32.TAU
+			out.push(spatial.Vec2.new(r * std.f32.cos(ang), r * std.f32.sin(ang)))
+		}
+		out
+	} else if prof.kind == "stadium" {
+		let w = std.f32.max(prof.w * s, 0.00002f32)
+		let h = std.f32.max(prof.h * s, 0.00002f32)
+		let r = std.f32.min(w, h) * 0.499f32
+		let cs = if prof.segs >= 8u32 { prof.segs / 4u32 } else { 4u32 }
+		dedup_loop_2d(sample_rrect_exact(w, h, r, cs, true), 0.000001f32)
+	} else if prof.kind == "polygon" {
+		let scaled: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(prof.points.len())
+		for i in 0u64..prof.points.len() {
+			scaled.push(prof.points[i].scale(s))
+		}
+		let cleaned = dedup_loop_2d(scaled, 0.000001f32)
+		if prof.closed && signed_area_2d(cleaned) < 0.0f32 {
+			reverse_vec2(cleaned)
+		} else {
+			cleaned
+		}
+	} else {
+		// Default "rrect"
+		let w = std.f32.max(prof.w * s, 0.00002f32)
+		let h = std.f32.max(prof.h * s, 0.00002f32)
+		let r = prof.radius * s
+		let cs = if prof.corner_segs < 1u32 { 4u32 } else { prof.corner_segs }
+		dedup_loop_2d(sample_rrect_exact(w, h, r, cs, false), 0.000001f32)
+	}
+}
+
+/// Resamples a closed 2D polygon by arc length into exactly `target_n` points.
+priv fn resample_loop_2d(pts: Vec<spatial.Vec2>, target_n: u64) -> Vec<spatial.Vec2> {
+	let n = pts.len()
+	if n == 0u64 || target_n == 0u64 {
+		return []
+	}
+	if n == target_n {
+		return pts.clone()
+	}
+	let cum: Vec<f32> = Vec.with_capacity<f32>(n + 1u64)
+	cum.push(0.0f32)
+	let total = 0.0f32
+	for i in 0u64..n {
+		let a = pts[i]
+		let b = pts[(i + 1u64) % n]
+		total = total + b.sub(a).len()
+		cum.push(total)
+	}
+	if total <= 0.000001f32 {
+		let flat: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(target_n)
+		for _ in 0u64..target_n {
+			flat.push(pts[0u64])
+		}
+		return flat
+	}
+	let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(target_n)
+	let seg: u64 = 0u64
+	for k in 0u64..target_n {
+		let dist = (k.to_f32() / target_n.to_f32()) * total
+		while seg + 1u64 < n && cum[seg + 1u64] < dist {
+			seg += 1u64
+		}
+		let seg_len = cum[seg + 1u64] - cum[seg]
+		let t = if seg_len > 0.0000001f32 {
+			std.f32.clamp((dist - cum[seg]) / seg_len, 0.0f32, 1.0f32)
+		} else {
+			0.0f32
+		}
+		let a = pts[seg]
+		let b = pts[(seg + 1u64) % n]
+		out.push(spatial.Vec2.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+	}
+	out
+}
+
+/// Computes an inward miter-offset copy of a CCW 2D polygon preserving exact vertex count.
+priv fn inset_polygon_2d(pts: Vec<spatial.Vec2>, inset: f32) -> Vec<spatial.Vec2> {
+	let n = pts.len()
+	if n < 3u64 || inset <= 0.000001f32 {
+		return pts.clone()
+	}
+	// Compute centroid and minimum radial distance to guard against inversion
+	let cx = 0.0f32
+	let cy = 0.0f32
+	for i in 0u64..n {
+		cx = cx + pts[i].x
+		cy = cy + pts[i].y
+	}
+	cx = cx / n.to_f32()
+	cy = cy / n.to_f32()
+	let min_r = 1_000_000.0f32
+	for i in 0u64..n {
+		let d = std.f32.sqrt((pts[i].x - cx) * (pts[i].x - cx) + (pts[i].y - cy) * (pts[i].y - cy))
+		if d < min_r {
+			min_r = d
+		}
+	}
+	let safe_d = std.f32.min(inset, min_r * 0.48f32)
+	let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n)
+	for i in 0u64..n {
+		let p_prev = pts[(i + n - 1u64) % n]
+		let p_curr = pts[i]
+		let p_next = pts[(i + 1u64) % n]
+		let e0 = p_curr.sub(p_prev)
+		let e1 = p_next.sub(p_curr)
+		let l0 = e0.len()
+		let l1 = e1.len()
+		let n0 = if l0 > 0.000001f32 { spatial.Vec2.new(-e0.y / l0, e0.x / l0) } else { spatial.Vec2.new(0.0f32, 0.0f32) }
+		let n1 = if l1 > 0.000001f32 { spatial.Vec2.new(-e1.y / l1, e1.x / l1) } else { spatial.Vec2.new(0.0f32, 0.0f32) }
+		let bis = n0.add(n1)
+		let bl = bis.len()
+		if bl <= 0.000001f32 {
+			out.push(p_curr.add(n0.scale(safe_d)))
+		} else {
+			let bdir = bis.scale(1.0f32 / bl)
+			let denom = bdir.dot(n0)
+			let miter = if denom > 0.35f32 {
+				std.f32.min(safe_d / denom, safe_d * 2.2f32)
+			} else {
+				safe_d * 1.5f32
+			}
+			out.push(p_curr.add(bdir.scale(miter)))
+		}
+	}
+	out
+}
+
+// ---------------------------------------------------------------------------
+// Primitive & Analytic Beveled Generators
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct BoxGridKey {
+	pub x: u32
+	pub y: u32
+	pub z: u32
+}
+
+priv fn box_grid_dir(g: u32, segs: u32) -> f32 {
+	if g <= segs {
+		let k = segs - g
+		let ang = (k.to_f32() / segs.to_f32()) * (std.f32.PI * 0.25f32)
+		-std.f32.tan(ang)
+	} else {
+		let k = g - (segs + 1u32)
+		let ang = (k.to_f32() / segs.to_f32()) * (std.f32.PI * 0.25f32)
+		std.f32.tan(ang)
+	}
+}
+
+priv fn box_grid_inner(g: u32, segs: u32, inner_h: f32) -> f32 {
+	if g <= segs { -inner_h } else { inner_h }
+}
+
+priv fn box_grid_vertex(
+	mut em: modeler.EditableMesh,
+	mut vmap: Map<BoxGridKey, u32>,
+	gx: u32,
+	gy: u32,
+	gz: u32,
+	segs: u32,
+	ix: f32,
+	iy: f32,
+	iz: f32,
+	r: f32,
+) -> u32 {
+	let key = BoxGridKey { x: gx, y: gy, z: gz }
+	if vmap.lookup(key) is .Some(idx) {
+		return idx
+	}
+	let d = spatial.Vec3.new(
+		box_grid_dir(gx, segs),
+		box_grid_dir(gy, segs),
+		box_grid_dir(gz, segs),
+	).normalize()
+	let p = spatial.Vec3.new(
+		box_grid_inner(gx, segs, ix) + d.x * r,
+		box_grid_inner(gy, segs, iy) + d.y * r,
+		box_grid_inner(gz, segs, iz) + d.z * r,
+	)
+	let idx = em.add_vertex(p)
+	let _ = vmap.insert(key, idx)
+	idx
+}
+
+/// Generates a box of dimensions `size`, with optional multi-segment analytic rounded bevels.
+pub fn modeler.gen_box(size: spatial.Vec3, bevel: f32, bevel_segs: u32) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	let hx = std.f32.max(std.f32.abs(size.x) * 0.5f32, 0.00001f32)
+	let hy = std.f32.max(std.f32.abs(size.y) * 0.5f32, 0.00001f32)
+	let hz = std.f32.max(std.f32.abs(size.z) * 0.5f32, 0.00001f32)
+	let min_h = std.f32.min(hx, std.f32.min(hy, hz))
+	let r = std.f32.clamp(bevel, 0.0f32, min_h * 0.49f32)
+	if r <= 0.000001f32 || bevel_segs == 0u32 {
+		let v0 = em.add_vertex(spatial.Vec3.new(-hx, -hy, hz))
+		let v1 = em.add_vertex(spatial.Vec3.new(hx, -hy, hz))
+		let v2 = em.add_vertex(spatial.Vec3.new(hx, hy, hz))
+		let v3 = em.add_vertex(spatial.Vec3.new(-hx, hy, hz))
+		let v4 = em.add_vertex(spatial.Vec3.new(-hx, -hy, -hz))
+		let v5 = em.add_vertex(spatial.Vec3.new(hx, -hy, -hz))
+		let v6 = em.add_vertex(spatial.Vec3.new(hx, hy, -hz))
+		let v7 = em.add_vertex(spatial.Vec3.new(-hx, hy, -hz))
+		em.add_quad(v0, v1, v2, v3, false, 0u32) // +Z
+		em.add_quad(v5, v4, v7, v6, false, 1u32) // -Z
+		em.add_quad(v1, v5, v6, v2, false, 2u32) // +X
+		em.add_quad(v4, v0, v3, v7, false, 3u32) // -X
+		em.add_quad(v3, v2, v6, v7, false, 4u32) // +Y
+		em.add_quad(v4, v5, v1, v0, false, 5u32) // -Y
+		return em
+	}
+
+	let segs = if bevel_segs > 8u32 { 8u32 } else { bevel_segs }
+	let m = 2u32 * segs + 1u32
+	let ix = hx - r
+	let iy = hy - r
+	let iz = hz - r
+	let vmap = Map.new<BoxGridKey, u32>()
+
+	// +Z face (gz = m)
+	for gy in 0u32..m {
+		for gx in 0u32..m {
+			let a = box_grid_vertex(mut em, mut vmap, gx, gy, m, segs, ix, iy, iz, r)
+			let b = box_grid_vertex(mut em, mut vmap, gx + 1u32, gy, m, segs, ix, iy, iz, r)
+			let c = box_grid_vertex(mut em, mut vmap, gx + 1u32, gy + 1u32, m, segs, ix, iy, iz, r)
+			let d = box_grid_vertex(mut em, mut vmap, gx, gy + 1u32, m, segs, ix, iy, iz, r)
+			let is_flat = gx == segs && gy == segs
+			em.add_quad(a, b, c, d, !is_flat, if is_flat { 0u32 } else { 10u32 })
+		}
+	}
+	// -Z face (gz = 0)
+	for gy in 0u32..m {
+		for gx in 0u32..m {
+			let a = box_grid_vertex(mut em, mut vmap, gx + 1u32, gy, 0u32, segs, ix, iy, iz, r)
+			let b = box_grid_vertex(mut em, mut vmap, gx, gy, 0u32, segs, ix, iy, iz, r)
+			let c = box_grid_vertex(mut em, mut vmap, gx, gy + 1u32, 0u32, segs, ix, iy, iz, r)
+			let d = box_grid_vertex(mut em, mut vmap, gx + 1u32, gy + 1u32, 0u32, segs, ix, iy, iz, r)
+			let is_flat = gx == segs && gy == segs
+			em.add_quad(a, b, c, d, !is_flat, if is_flat { 1u32 } else { 10u32 })
+		}
+	}
+	// +X face (gx = m)
+	for gy in 0u32..m {
+		for gz in 0u32..m {
+			let a = box_grid_vertex(mut em, mut vmap, m, gy, gz + 1u32, segs, ix, iy, iz, r)
+			let b = box_grid_vertex(mut em, mut vmap, m, gy, gz, segs, ix, iy, iz, r)
+			let c = box_grid_vertex(mut em, mut vmap, m, gy + 1u32, gz, segs, ix, iy, iz, r)
+			let d = box_grid_vertex(mut em, mut vmap, m, gy + 1u32, gz + 1u32, segs, ix, iy, iz, r)
+			let is_flat = gz == segs && gy == segs
+			em.add_quad(a, b, c, d, !is_flat, if is_flat { 2u32 } else { 10u32 })
+		}
+	}
+	// -X face (gx = 0)
+	for gy in 0u32..m {
+		for gz in 0u32..m {
+			let a = box_grid_vertex(mut em, mut vmap, 0u32, gy, gz, segs, ix, iy, iz, r)
+			let b = box_grid_vertex(mut em, mut vmap, 0u32, gy, gz + 1u32, segs, ix, iy, iz, r)
+			let c = box_grid_vertex(mut em, mut vmap, 0u32, gy + 1u32, gz + 1u32, segs, ix, iy, iz, r)
+			let d = box_grid_vertex(mut em, mut vmap, 0u32, gy + 1u32, gz, segs, ix, iy, iz, r)
+			let is_flat = gz == segs && gy == segs
+			em.add_quad(a, b, c, d, !is_flat, if is_flat { 3u32 } else { 10u32 })
+		}
+	}
+	// +Y face (gy = m)
+	for gz in 0u32..m {
+		for gx in 0u32..m {
+			let a = box_grid_vertex(mut em, mut vmap, gx, m, gz + 1u32, segs, ix, iy, iz, r)
+			let b = box_grid_vertex(mut em, mut vmap, gx + 1u32, m, gz + 1u32, segs, ix, iy, iz, r)
+			let c = box_grid_vertex(mut em, mut vmap, gx + 1u32, m, gz, segs, ix, iy, iz, r)
+			let d = box_grid_vertex(mut em, mut vmap, gx, m, gz, segs, ix, iy, iz, r)
+			let is_flat = gx == segs && gz == segs
+			em.add_quad(a, b, c, d, !is_flat, if is_flat { 4u32 } else { 10u32 })
+		}
+	}
+	// -Y face (gy = 0)
+	for gz in 0u32..m {
+		for gx in 0u32..m {
+			let a = box_grid_vertex(mut em, mut vmap, gx, 0u32, gz, segs, ix, iy, iz, r)
+			let b = box_grid_vertex(mut em, mut vmap, gx + 1u32, 0u32, gz, segs, ix, iy, iz, r)
+			let c = box_grid_vertex(mut em, mut vmap, gx + 1u32, 0u32, gz + 1u32, segs, ix, iy, iz, r)
+			let d = box_grid_vertex(mut em, mut vmap, gx, 0u32, gz + 1u32, segs, ix, iy, iz, r)
+			let is_flat = gx == segs && gz == segs
+			em.add_quad(a, b, c, d, !is_flat, if is_flat { 5u32 } else { 10u32 })
+		}
+	}
+	em
+}
+
+/// Generates a watertight smooth UV ellipsoid with semi-axes `radii`.
+pub fn modeler.gen_ellipsoid(radii: spatial.Vec3, lat_segs: u32, lon_segs: u32) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	let stacks = if lat_segs < 4u32 { 8u32 } else { lat_segs }
+	let slices = if lon_segs < 6u32 { 12u32 } else { lon_segs }
+	let rx = std.f32.max(std.f32.abs(radii.x), 0.00001f32)
+	let ry = std.f32.max(std.f32.abs(radii.y), 0.00001f32)
+	let rz = std.f32.max(std.f32.abs(radii.z), 0.00001f32)
+
+	let top_pole = em.add_vertex(spatial.Vec3.new(0.0f32, ry, 0.0f32))
+	let rings: Vec<Vec<u32>> = []
+	for iy in 1u32..stacks {
+		let phi = (iy.to_f32() / stacks.to_f32()) * std.f32.PI
+		let sp = std.f32.sin(phi)
+		let cp = std.f32.cos(phi)
+		let ring: Vec<u32> = Vec.with_capacity<u32>(slices.to_u64())
+		for ix in 0u32..slices {
+			let theta = (ix.to_f32() / slices.to_f32()) * std.f32.TAU
+			// Right-handed +Y up: cos(theta) along +X, -sin(theta) along +Z so increasing theta is CCW from +Y
+			let px = rx * sp * std.f32.cos(theta)
+			let py = ry * cp
+			let pz = -rz * sp * std.f32.sin(theta)
+			ring.push(em.add_vertex(spatial.Vec3.new(px, py, pz)))
+		}
+		rings.push(move ring)
+	}
+	let bot_pole = em.add_vertex(spatial.Vec3.new(0.0f32, -ry, 0.0f32))
+
+	// Top cap triangles (outward from +Y)
+	let r0 = rings[0u64]
+	for ix in 0u64..slices.to_u64() {
+		let next = (ix + 1u64) % slices.to_u64()
+		em.add_tri(top_pole, r0[ix], r0[next], true, 0u32)
+	}
+	// Middle quad bands
+	for iy in 0u64..(rings.len() - 1u64) {
+		let ra = rings[iy]
+		let rb = rings[iy + 1u64]
+		for ix in 0u64..slices.to_u64() {
+			let next = (ix + 1u64) % slices.to_u64()
+			em.add_quad(ra[ix], rb[ix], rb[next], ra[next], true, 0u32)
+		}
+	}
+	// Bottom cap triangles
+	let rlast = rings[rings.len() - 1u64]
+	for ix in 0u64..slices.to_u64() {
+		let next = (ix + 1u64) % slices.to_u64()
+		em.add_tri(rlast[ix], bot_pole, rlast[next], true, 0u32)
+	}
+	em
+}
+
+/// Generates a watertight torus around `axis`.
+pub fn modeler.gen_torus(major_r: f32, minor_r: f32, major_segs: u32, minor_segs: u32, axis: str) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	let maj = if major_segs < 6u32 { 16u32 } else { major_segs }
+	let min = if minor_segs < 4u32 { 12u32 } else { minor_segs }
+	let rmaj = std.f32.max(major_r, 0.0001f32)
+	let rmin = std.f32.max(minor_r, 0.00005f32)
+	let (bx, by, bz) = axis_basis(axis)
+
+	let rings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(maj.to_u64())
+	for i in 0u32..maj {
+		let theta = (i.to_f32() / maj.to_f32()) * std.f32.TAU
+		let ct = std.f32.cos(theta)
+		let st = std.f32.sin(theta)
+		let ring: Vec<u32> = Vec.with_capacity<u32>(min.to_u64())
+		for j in 0u32..min {
+			let phi = (j.to_f32() / min.to_f32()) * std.f32.TAU
+			let cp = std.f32.cos(phi)
+			let sp = std.f32.sin(phi)
+			let rad = rmaj + rmin * cp
+			let p = map_uvw(rad * ct, rad * st, rmin * sp, bx, by, bz)
+			ring.push(em.add_vertex(p))
+		}
+		rings.push(move ring)
+	}
+	for i in 0u64..maj.to_u64() {
+		let ni = (i + 1u64) % maj.to_u64()
+		for j in 0u64..min.to_u64() {
+			let nj = (j + 1u64) % min.to_u64()
+			// Outward normal: increasing theta (d/dtheta = tangent) x increasing phi (d/dphi = +W at phi=0) = +radial
+			em.add_quad(rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj], true, 0u32)
+		}
+	}
+	em
+}
+
+/// Generates a watertight cylinder, frustum, or cone with optional analytic rounded end-cap bevel rings.
+pub fn modeler.gen_cylinder(
+	radius: f32,
+	radius_top: f32,
+	length: f32,
+	axis: str,
+	segs: u32,
+	bevel: f32,
+	bevel_segs: u32,
+) -> modeler.EditableMesh {
+	let n = if segs < 3u32 { 16u32 } else { segs }
+	let len = std.f32.max(length, 0.00002f32)
+	let hh = len * 0.5f32
+	let r_bot = std.f32.max(radius, 0.0f32)
+	let r_top = if radius_top >= 0.0f32 { radius_top } else { r_bot }
+	if r_bot <= 0.000001f32 && r_top <= 0.000001f32 {
+		return modeler.EditableMesh.new()
+	}
+
+	let max_b = std.f32.min(hh * 0.85f32, std.f32.max(r_bot, r_top) * 0.45f32)
+	let b = std.f32.clamp(bevel, 0.0f32, max_b)
+	let bs = if b > 0.000001f32 && bevel_segs > 0u32 {
+		if bevel_segs > 8u32 { 8u32 } else { bevel_segs }
+	} else {
+		0u32
+	}
+
+	// Build 2D lathe stations (r, h) from bottom to top
+	let stations: Vec<spatial.Vec2> = []
+	let bot_bevel = bs > 0u32 && r_bot > b * 1.05f32
+	let top_bevel = bs > 0u32 && r_top > b * 1.05f32
+
+	if bot_bevel {
+		for k in 0u32..=bs {
+			let ang = (k.to_f32() / bs.to_f32()) * std.f32.HALF_PI
+			let rr = (r_bot - b) + b * std.f32.sin(ang)
+			let yy = (-hh + b) - b * std.f32.cos(ang)
+			stations.push(spatial.Vec2.new(rr, yy))
+		}
+	} else {
+		stations.push(spatial.Vec2.new(r_bot, -hh))
+	}
+
+	if top_bevel {
+		for k in 0u32..=bs {
+			let ang = (k.to_f32() / bs.to_f32()) * std.f32.HALF_PI
+			let rr = (r_top - b) + b * std.f32.cos(ang)
+			let yy = (hh - b) + b * std.f32.sin(ang)
+			stations.push(spatial.Vec2.new(rr, yy))
+		}
+	} else {
+		stations.push(spatial.Vec2.new(r_top, hh))
+	}
+
+	let em = modeler.gen_lathe(stations, axis, n, 360.0f32, true)
+	em
+}
+
+/// Revolves a 2D polyline (`x = radius`, `y = height`) around `axis` through `angle_deg`.
+pub fn modeler.gen_lathe(
+	points: Vec<spatial.Vec2>,
+	axis: str,
+	segs: u32,
+	angle_deg: f32,
+	cap_ends: bool,
+) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	if points.len() < 2u64 {
+		return em
+	}
+	let n = if segs < 3u32 { 16u32 } else { segs }
+	let full = angle_deg >= 359.99f32
+	let ang_rad = if full { std.f32.TAU } else { std.f32.clamp(angle_deg, 1.0f32, 360.0f32) * (std.f32.PI / 180.0f32) }
+	let (bx, by, bz) = axis_basis(axis)
+
+	// Ensure monotonic orientation check: if bottom->top reversed, keep user order and check closed volume later
+	let col_count = if full { n } else { n + 1u32 }
+	let ring_verts: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(points.len())
+	let is_pole: Vec<bool> = Vec.with_capacity<bool>(points.len())
+
+	for i in 0u64..points.len() {
+		let r = points[i].x
+		let h = points[i].y
+		if std.f32.abs(r) <= 0.000001f32 {
+			let pv = em.add_vertex(map_uvw(0.0f32, 0.0f32, h, bx, by, bz))
+			ring_verts.push([pv])
+			is_pole.push(true)
+		} else {
+			let ring: Vec<u32> = Vec.with_capacity<u32>(col_count.to_u64())
+			for j in 0u32..col_count {
+				let theta = (j.to_f32() / n.to_f32()) * ang_rad
+				let p = map_uvw(r * std.f32.cos(theta), r * std.f32.sin(theta), h, bx, by, bz)
+				ring.push(em.add_vertex(p))
+			}
+			ring_verts.push(move ring)
+			is_pole.push(false)
+		}
+	}
+
+	let seg_steps = n.to_u64()
+	for i in 0u64..(points.len() - 1u64) {
+		let p0 = is_pole[i]
+		let p1 = is_pole[i + 1u64]
+		if p0 && p1 {
+			continue
+		}
+		if p0 && !p1 {
+			let pole = ring_verts[i][0u64]
+			let r1 = ring_verts[i + 1u64]
+			for j in 0u64..seg_steps {
+				let nj = if full { (j + 1u64) % seg_steps } else { j + 1u64 }
+				em.add_tri(pole, r1[nj], r1[j], true, 1u32)
+			}
+		} else if !p0 && p1 {
+			let r0 = ring_verts[i]
+			let pole = ring_verts[i + 1u64][0u64]
+			for j in 0u64..seg_steps {
+				let nj = if full { (j + 1u64) % seg_steps } else { j + 1u64 }
+				em.add_tri(r0[j], r0[nj], pole, true, 1u32)
+			}
+		} else {
+			let r0 = ring_verts[i]
+			let r1 = ring_verts[i + 1u64]
+			for j in 0u64..seg_steps {
+				let nj = if full { (j + 1u64) % seg_steps } else { j + 1u64 }
+				em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
+			}
+		}
+	}
+
+	if cap_ends && full {
+		// Bottom cap (if first point radius > 0)
+		if !is_pole[0u64] {
+			let r0 = ring_verts[0u64]
+			let cap_bot: Vec<u32> = Vec.with_capacity<u32>(r0.len())
+			for j in 0u64..r0.len() {
+				cap_bot.push(r0[r0.len() - 1u64 - j])
+			}
+			em.add_face(move cap_bot, false, 2u32)
+		}
+		// Top cap (if last point radius > 0)
+		let last_i = points.len() - 1u64
+		if !is_pole[last_i] {
+			let rl = ring_verts[last_i]
+			let cap_top: Vec<u32> = Vec.with_capacity<u32>(rl.len())
+			for j in 0u64..rl.len() {
+				cap_top.push(rl[j])
+			}
+			em.add_face(move cap_top, false, 3u32)
+		}
+	}
+	em
+}
+
+/// Generates a rounded-rectangle slab with optional analytic beveled top and bottom edges.
+pub fn modeler.gen_slab(
+	w: f32,
+	h: f32,
+	radius: f32,
+	depth: f32,
+	axis: str,
+	bevel: f32,
+	bevel_segs: u32,
+	corner_segs: u32,
+) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	let ew = std.f32.max(w, 0.00002f32)
+	let eh = std.f32.max(h, 0.00002f32)
+	let ed = std.f32.max(depth, 0.00002f32)
+	let hd = ed * 0.5f32
+	let max_b = std.f32.min(hd * 0.9f32, std.f32.min(ew, eh) * 0.42f32)
+	let b = std.f32.clamp(bevel, 0.0f32, max_b)
+	let bs = if b > 0.000001f32 && bevel_segs > 0u32 {
+		if bevel_segs > 8u32 { 8u32 } else { bevel_segs }
+	} else {
+		0u32
+	}
+	let use_arcs = radius > 0.000001f32
+	let cs = if corner_segs < 1u32 { 4u32 } else { corner_segs }
+	let (bx, by, bz) = axis_basis(axis)
+
+	// Build station list: (inset_xy, z_coord)
+	let ins_list: Vec<f32> = []
+	let z_list: Vec<f32> = []
+	if bs > 0u32 {
+		for k in 0u32..=bs {
+			let ang = (k.to_f32() / bs.to_f32()) * std.f32.HALF_PI
+			ins_list.push(b * (1.0f32 - std.f32.sin(ang)))
+			z_list.push((-hd + b) - b * std.f32.cos(ang))
+		}
+		for k in 0u32..=bs {
+			let ang = (k.to_f32() / bs.to_f32()) * std.f32.HALF_PI
+			ins_list.push(b * (1.0f32 - std.f32.cos(ang)))
+			z_list.push((hd - b) + b * std.f32.sin(ang))
+		}
+	} else {
+		ins_list.push(0.0f32); z_list.push(-hd)
+		ins_list.push(0.0f32); z_list.push(hd)
+	}
+
+	let rings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(ins_list.len())
+	for si in 0u64..ins_list.len() {
+		let ins = ins_list[si]
+		let zc = z_list[si]
+		let rw = std.f32.max(ew - 2.0f32 * ins, 0.00002f32)
+		let rh = std.f32.max(eh - 2.0f32 * ins, 0.00002f32)
+		let rr = std.f32.max(radius - ins, 0.0f32)
+		let pts = sample_rrect_exact(rw, rh, rr, cs, use_arcs)
+		let ring: Vec<u32> = Vec.with_capacity<u32>(pts.len())
+		for pi in 0u64..pts.len() {
+			ring.push(em.add_vertex(map_uvw(pts[pi].x, pts[pi].y, zc, bx, by, bz)))
+		}
+		rings.push(move ring)
+	}
+
+	let rcount = rings.len()
+	let pcount = rings[0u64].len()
+	for si in 0u64..(rcount - 1u64) {
+		let r0 = rings[si]
+		let r1 = rings[si + 1u64]
+		for j in 0u64..pcount {
+			let nj = (j + 1u64) % pcount
+			em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
+		}
+	}
+	// Bottom cap (-W)
+	let bot_cap: Vec<u32> = Vec.with_capacity<u32>(pcount)
+	for j in 0u64..pcount {
+		bot_cap.push(rings[0u64][pcount - 1u64 - j])
+	}
+	em.add_face(move bot_cap, false, 2u32)
+	// Top cap (+W)
+	let top_cap: Vec<u32> = Vec.with_capacity<u32>(pcount)
+	for j in 0u64..pcount {
+		top_cap.push(rings[rcount - 1u64][j])
+	}
+	em.add_face(move top_cap, false, 3u32)
+	em
+}
+
+/// Generates a watertight hollow rounded-rectangle frame (rim/bezel) with optional analytic bevels.
+pub fn modeler.gen_rim(
+	w: f32,
+	h: f32,
+	radius: f32,
+	wall: f32,
+	depth: f32,
+	axis: str,
+	bevel: f32,
+	bevel_segs: u32,
+	corner_segs: u32,
+) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	let ew = std.f32.max(w, 0.0001f32)
+	let eh = std.f32.max(h, 0.0001f32)
+	let ed = std.f32.max(depth, 0.00002f32)
+	let hd = ed * 0.5f32
+	let max_wall = std.f32.min(ew, eh) * 0.45f32
+	let wt = std.f32.clamp(wall, 0.00005f32, max_wall)
+	let iw = ew - 2.0f32 * wt
+	let ih = eh - 2.0f32 * wt
+	let ir = std.f32.max(radius - wt, 0.0f32)
+
+	let max_b = std.f32.min(hd * 0.45f32, wt * 0.42f32)
+	let b = std.f32.clamp(bevel, 0.0f32, max_b)
+	let bs = if b > 0.000001f32 && bevel_segs > 0u32 {
+		if bevel_segs > 6u32 { 6u32 } else { bevel_segs }
+	} else {
+		0u32
+	}
+	let use_arcs = radius > 0.000001f32
+	let cs = if corner_segs < 1u32 { 4u32 } else { corner_segs }
+	let (bx, by, bz) = axis_basis(axis)
+
+	// Build a single closed cross-section loop of stations around the rim wall (outer bottom -> outer top -> inner top -> inner bottom)
+	let outer_rings: Vec<Vec<u32>> = []
+	let inner_rings: Vec<Vec<u32>> = []
+
+	let ins_list: Vec<f32> = []
+	let z_list: Vec<f32> = []
+	if bs > 0u32 {
+		for k in 0u32..=bs {
+			let ang = (k.to_f32() / bs.to_f32()) * std.f32.HALF_PI
+			ins_list.push(b * (1.0f32 - std.f32.sin(ang)))
+			z_list.push((-hd + b) - b * std.f32.cos(ang))
+		}
+		for k in 0u32..=bs {
+			let ang = (k.to_f32() / bs.to_f32()) * std.f32.HALF_PI
+			ins_list.push(b * (1.0f32 - std.f32.cos(ang)))
+			z_list.push((hd - b) + b * std.f32.sin(ang))
+		}
+	} else {
+		ins_list.push(0.0f32); z_list.push(-hd)
+		ins_list.push(0.0f32); z_list.push(hd)
+	}
+
+	for si in 0u64..ins_list.len() {
+		let ins = ins_list[si]
+		let zc = z_list[si]
+		// Outer ring shrinks inward by `ins`
+		let ow = std.f32.max(ew - 2.0f32 * ins, 0.00002f32)
+		let oh = std.f32.max(eh - 2.0f32 * ins, 0.00002f32)
+		let or_r = std.f32.max(radius - ins, 0.0f32)
+		let opts = sample_rrect_exact(ow, oh, or_r, cs, use_arcs)
+		let oring: Vec<u32> = Vec.with_capacity<u32>(opts.len())
+		for pi in 0u64..opts.len() {
+			oring.push(em.add_vertex(map_uvw(opts[pi].x, opts[pi].y, zc, bx, by, bz)))
+		}
+		outer_rings.push(move oring)
+
+		// Inner ring expands outward into wall by `ins`
+		let cw = iw + 2.0f32 * ins
+		let ch = ih + 2.0f32 * ins
+		let cr = ir + ins
+		let ipts = sample_rrect_exact(cw, ch, cr, cs, use_arcs)
+		let iring: Vec<u32> = Vec.with_capacity<u32>(ipts.len())
+		for pi in 0u64..ipts.len() {
+			iring.push(em.add_vertex(map_uvw(ipts[pi].x, ipts[pi].y, zc, bx, by, bz)))
+		}
+		inner_rings.push(move iring)
+	}
+
+	let rc = outer_rings.len()
+	let pc = outer_rings[0u64].len()
+	// Outer wall (normals outward)
+	for si in 0u64..(rc - 1u64) {
+		for j in 0u64..pc {
+			let nj = (j + 1u64) % pc
+			em.add_quad(outer_rings[si][j], outer_rings[si][nj], outer_rings[si + 1u64][nj], outer_rings[si + 1u64][j], true, 1u32)
+		}
+	}
+	// Inner wall (normals inward into hole -> reversed winding)
+	for si in 0u64..(rc - 1u64) {
+		for j in 0u64..pc {
+			let nj = (j + 1u64) % pc
+			em.add_quad(inner_rings[si][nj], inner_rings[si][j], inner_rings[si + 1u64][j], inner_rings[si + 1u64][nj], true, 2u32)
+		}
+	}
+	// Top annular cap (+W): connect outer top -> inner top
+	let ot = outer_rings[rc - 1u64]
+	let it = inner_rings[rc - 1u64]
+	for j in 0u64..pc {
+		let nj = (j + 1u64) % pc
+		em.add_quad(ot[j], ot[nj], it[nj], it[j], false, 3u32)
+	}
+	// Bottom annular cap (-W): connect inner bottom -> outer bottom
+	let ob = outer_rings[0u64]
+	let ib = inner_rings[0u64]
+	for j in 0u64..pc {
+		let nj = (j + 1u64) % pc
+		em.add_quad(ib[j], ib[nj], ob[nj], ob[j], false, 4u32)
+	}
+	em
+}
+
+/// Generates a lofted mesh across arbitrary 2D `LoftSection`s with optional loop closure and cap bevels.
+pub fn modeler.gen_loft(
+	axis: str,
+	sections: Vec<modeler.LoftSection>,
+	closed_loop: bool,
+	cap_bevel: f32,
+	cap_bevel_segs: u32,
+	unit_scale: f32,
+) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	if sections.len() < 2u64 {
+		return em
+	}
+	let s = if unit_scale > 0.0f32 { unit_scale } else { 1.0f32 }
+	let (bx, by, bz) = axis_basis(axis)
+
+	// Sample every section profile and find maximum vertex count
+	let raw_loops: Vec<Vec<spatial.Vec2>> = Vec.with_capacity<Vec<spatial.Vec2>>(sections.len())
+	let max_n: u64 = 0u64
+	for i in 0u64..sections.len() {
+		let sec = sections[i]
+		let base_pts = modeler.sample_profile_2d(sec.profile, s)
+		let rad = sec.twist_deg * (std.f32.PI / 180.0f32)
+		let c = std.f32.cos(rad)
+		let sn = std.f32.sin(rad)
+		let xformed: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(base_pts.len())
+		for k in 0u64..base_pts.len() {
+			let px = base_pts[k].x * sec.scale_x
+			let py = base_pts[k].y * sec.scale_y
+			let rx = px * c - py * sn + sec.dx * s
+			let ry = px * sn + py * c + sec.dy * s
+			xformed.push(spatial.Vec2.new(rx, ry))
+		}
+		if xformed.len() > max_n {
+			max_n = xformed.len()
+		}
+		raw_loops.push(move xformed)
+	}
+	if max_n < 3u64 {
+		return em
+	}
+
+	let loops: Vec<Vec<spatial.Vec2>> = Vec.with_capacity<Vec<spatial.Vec2>>(sections.len())
+	let offsets: Vec<f32> = Vec.with_capacity<f32>(sections.len())
+	for i in 0u64..sections.len() {
+		loops.push(resample_loop_2d(raw_loops[i], max_n))
+		offsets.push(sections[i].offset * s)
+	}
+
+	// Optional analytic cap bevels on open lofts
+	let final_loops: Vec<Vec<spatial.Vec2>> = []
+	let final_offsets: Vec<f32> = []
+	let cb = std.f32.max(cap_bevel * s, 0.0f32)
+	let cbs = if !closed_loop && cb > 0.000001f32 && cap_bevel_segs > 0u32 {
+		if cap_bevel_segs > 6u32 { 6u32 } else { cap_bevel_segs }
+	} else {
+		0u32
+	}
+
+	let sign_dir = if offsets[offsets.len() - 1u64] >= offsets[0u64] { 1.0f32 } else { -1.0f32 }
+
+	if cbs > 0u32 {
+		let l0 = loops[0u64]
+		let o0 = offsets[0u64]
+		for k in 0u32..cbs {
+			let ang = (k.to_f32() / cbs.to_f32()) * std.f32.HALF_PI
+			let ins = cb * (1.0f32 - std.f32.sin(ang))
+			let dz = sign_dir * (cb - cb * std.f32.cos(ang))
+			final_loops.push(inset_polygon_2d(l0, ins))
+			final_offsets.push(o0 + dz - sign_dir * cb)
+		}
+	}
+	for i in 0u64..loops.len() {
+		final_loops.push(loops[i].clone())
+		final_offsets.push(offsets[i])
+	}
+	if cbs > 0u32 {
+		let ll = loops[loops.len() - 1u64]
+		let ol = offsets[offsets.len() - 1u64]
+		for k in 1u32..=cbs {
+			let ang = (k.to_f32() / cbs.to_f32()) * std.f32.HALF_PI
+			let ins = cb * (1.0f32 - std.f32.cos(ang))
+			let dz = sign_dir * (cb * std.f32.sin(ang))
+			final_loops.push(inset_polygon_2d(ll, ins))
+			final_offsets.push(ol + dz)
+		}
+	}
+
+	let rings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(final_loops.len())
+	for si in 0u64..final_loops.len() {
+		let lp = final_loops[si]
+		let off = final_offsets[si]
+		let ring: Vec<u32> = Vec.with_capacity<u32>(max_n)
+		for k in 0u64..max_n {
+			ring.push(em.add_vertex(map_uvw(lp[k].x, lp[k].y, off, bx, by, bz)))
+		}
+		rings.push(move ring)
+	}
+
+	let rc = rings.len()
+	let span_count = if closed_loop { rc } else { rc - 1u64 }
+	for si in 0u64..span_count {
+		let r0 = rings[si]
+		let r1 = rings[(si + 1u64) % rc]
+		for j in 0u64..max_n {
+			let nj = (j + 1u64) % max_n
+			if sign_dir >= 0.0f32 {
+				em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
+			} else {
+				em.add_quad(r0[nj], r0[j], r1[j], r1[nj], true, 1u32)
+			}
+		}
+	}
+
+	if !closed_loop {
+		let bot: Vec<u32> = Vec.with_capacity<u32>(max_n)
+		let top: Vec<u32> = Vec.with_capacity<u32>(max_n)
+		for j in 0u64..max_n {
+			if sign_dir >= 0.0f32 {
+				bot.push(rings[0u64][max_n - 1u64 - j])
+				top.push(rings[rc - 1u64][j])
+			} else {
+				bot.push(rings[0u64][j])
+				top.push(rings[rc - 1u64][max_n - 1u64 - j])
+			}
+		}
+		em.add_face(move bot, false, 2u32)
+		em.add_face(move top, false, 3u32)
+	}
+	em
+}
+
+/// Evaluates uniform Catmull-Rom spline point at parameter `t in [0, 1]` between `p1` and `p2`.
+priv fn catmull_rom_point(p0: spatial.Vec3, p1: spatial.Vec3, p2: spatial.Vec3, p3: spatial.Vec3, t: f32) -> spatial.Vec3 {
+	let t2 = t * t
+	let t3 = t2 * t
+	let c0 = -0.5f32 * t3 + t2 - 0.5f32 * t
+	let c1 = 1.5f32 * t3 - 2.5f32 * t2 + 1.0f32
+	let c2 = -1.5f32 * t3 + 2.0f32 * t2 + 0.5f32 * t
+	let c3 = 0.5f32 * t3 - 0.5f32 * t2
+	spatial.Vec3.new(
+		p0.x * c0 + p1.x * c1 + p2.x * c2 + p3.x * c3,
+		p0.y * c0 + p1.y * c1 + p2.y * c2 + p3.y * c3,
+		p0.z * c0 + p1.z * c1 + p2.z * c2 + p3.z * c3,
+	)
+}
+
+priv fn resample_path_spline(path: Vec<spatial.Vec3>, segs_per_span: u32, smooth_spline: bool) -> Vec<spatial.Vec3> {
+	let n = path.len()
+	if n < 2u64 {
+		return path.clone()
+	}
+	if !smooth_spline || n < 3u64 {
+		return path.clone()
+	}
+	let steps = if segs_per_span < 1u32 { 6u32 } else { segs_per_span }
+	let out: Vec<spatial.Vec3> = []
+	for i in 0u64..(n - 1u64) {
+		let p0 = if i == 0u64 { path[0u64].add(path[0u64].sub(path[1u64])) } else { path[i - 1u64] }
+		let p1 = path[i]
+		let p2 = path[i + 1u64]
+		let p3 = if i + 2u64 >= n { path[n - 1u64].add(path[n - 1u64].sub(path[n - 2u64])) } else { path[i + 2u64] }
+		for s in 0u32..steps {
+			let t = s.to_f32() / steps.to_f32()
+			out.push(catmull_rom_point(p0, p1, p2, p3, t))
+		}
+	}
+	out.push(path[n - 1u64])
+	out
+}
+
+/// Options for `modeler.gen_tube_sweep`.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct modeler.SweepOptions {
+	pub use_circle_radius: bool = false
+	pub smooth_spline: bool = true
+	pub cap_ends: bool = true
+}
+
+/// Generates a swept tube or profile along a 3D path using Catmull-Rom smoothing and parallel-transport frames.
+pub fn modeler.gen_tube_sweep(
+	path: Vec<spatial.Vec3>,
+	profile: modeler.Profile2D,
+	radius: f32,
+	segs: u32,
+	path_segs_per_span: u32,
+	options: modeler.SweepOptions,
+	up_hint: spatial.Vec3,
+	unit_scale: f32,
+) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	if path.len() < 2u64 {
+		return em
+	}
+	let s = if unit_scale > 0.0f32 { unit_scale } else { 1.0f32 }
+	let scaled_path: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(path.len())
+	for i in 0u64..path.len() {
+		scaled_path.push(path[i].scale(s))
+	}
+	let pts = resample_path_spline(scaled_path, path_segs_per_span, options.smooth_spline)
+	// Remove zero-length consecutive segments
+	let clean_path: Vec<spatial.Vec3> = []
+	for i in 0u64..pts.len() {
+		if clean_path.is_empty() || pts[i].sub(clean_path[clean_path.len() - 1u64]).len_sq() > 0.0000000001f32 {
+			clean_path.push(pts[i])
+		}
+	}
+	if clean_path.len() < 2u64 {
+		return em
+	}
+
+	let prof_pts = if options.use_circle_radius {
+		let c_prof = modeler.Profile2D {
+			kind: "circle",
+			radius: if radius > 0.0f32 { radius } else { profile.radius },
+			segs: if segs >= 3u32 { segs } else { profile.segs },
+		}
+		modeler.sample_profile_2d(c_prof, s)
+	} else {
+		modeler.sample_profile_2d(profile, s)
+	}
+	if prof_pts.len() < 3u64 {
+		return em
+	}
+
+	// Compute tangents along the polyline
+	let m = clean_path.len()
+	let tangents: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(m)
+	for i in 0u64..m {
+		let t = if i == 0u64 {
+			clean_path[1u64].sub(clean_path[0u64]).normalize()
+		} else if i == m - 1u64 {
+			clean_path[m - 1u64].sub(clean_path[m - 2u64]).normalize()
+		} else {
+			let d0 = clean_path[i].sub(clean_path[i - 1u64]).normalize()
+			let d1 = clean_path[i + 1u64].sub(clean_path[i]).normalize()
+			let avg = d0.add(d1)
+			if avg.len_sq() > 0.000001f32 { avg.normalize() } else { d1 }
+		}
+		tangents.push(t)
+	}
+
+	// Parallel-transport (Bishop) frames: N x B = T (right-handed)
+	let t0 = tangents[0u64]
+	let ref_up = if up_hint.len_sq() > 0.000001f32 { up_hint.normalize() } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+	if std.f32.abs(ref_up.dot(t0)) > 0.95f32 {
+		ref_up = if std.f32.abs(t0.x) < 0.9f32 {
+			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		} else {
+			spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+		}
+	}
+	let cur_n = ref_up.sub(t0.scale(ref_up.dot(t0))).normalize()
+	let cur_b = t0.cross(cur_n).normalize()
+
+	let pcount = prof_pts.len()
+	let rings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(m)
+	for i in 0u64..m {
+		if i > 0u64 {
+			let q = spatial.Quat.from_rotation_arc(tangents[i - 1u64], tangents[i])
+			let rn = q.rotate_vec3(cur_n)
+			let ti = tangents[i]
+			let proj = rn.sub(ti.scale(rn.dot(ti)))
+			if proj.len_sq() > 0.000001f32 {
+				cur_n = proj.normalize()
+			}
+			cur_b = ti.cross(cur_n).normalize()
+		}
+		let center = clean_path[i]
+		let ring: Vec<u32> = Vec.with_capacity<u32>(pcount)
+		for k in 0u64..pcount {
+			let px = prof_pts[k].x
+			let py = prof_pts[k].y
+			let pos = center.add(cur_n.scale(px)).add(cur_b.scale(py))
+			ring.push(em.add_vertex(pos))
+		}
+		rings.push(move ring)
+	}
+
+	for i in 0u64..(m - 1u64) {
+		let r0 = rings[i]
+		let r1 = rings[i + 1u64]
+		for j in 0u64..pcount {
+			let nj = (j + 1u64) % pcount
+			em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
+		}
+	}
+
+	if options.cap_ends {
+		let bot: Vec<u32> = Vec.with_capacity<u32>(pcount)
+		let top: Vec<u32> = Vec.with_capacity<u32>(pcount)
+		for j in 0u64..pcount {
+			bot.push(rings[0u64][pcount - 1u64 - j])
+			top.push(rings[m - 1u64][j])
+		}
+		em.add_face(move bot, false, 2u32)
+		em.add_face(move top, false, 3u32)
+	}
+	em
+}
+
+/// Extrudes an arbitrary simple 2D profile (convex or concave) along `axis` with optional end bevels.
+pub fn modeler.gen_extrude(
+	profile: modeler.Profile2D,
+	depth: f32,
+	axis: str,
+	bevel: f32,
+	bevel_segs: u32,
+	unit_scale: f32,
+) -> modeler.EditableMesh {
+	let em = modeler.EditableMesh.new()
+	let s = if unit_scale > 0.0f32 { unit_scale } else { 1.0f32 }
+	let base_pts = modeler.sample_profile_2d(profile, s)
+	if base_pts.len() < 3u64 {
+		return em
+	}
+	let ed = std.f32.max(depth * s, 0.00002f32)
+	let hd = ed * 0.5f32
+	let b = std.f32.clamp(bevel * s, 0.0f32, hd * 0.85f32)
+	let bs = if b > 0.000001f32 && bevel_segs > 0u32 {
+		if bevel_segs > 6u32 { 6u32 } else { bevel_segs }
+	} else {
+		0u32
+	}
+	let (bx, by, bz) = axis_basis(axis)
+
+	let ins_list: Vec<f32> = []
+	let z_list: Vec<f32> = []
+	if bs > 0u32 {
+		for k in 0u32..=bs {
+			let ang = (k.to_f32() / bs.to_f32()) * std.f32.HALF_PI
+			ins_list.push(b * (1.0f32 - std.f32.sin(ang)))
+			z_list.push((-hd + b) - b * std.f32.cos(ang))
+		}
+		for k in 0u32..=bs {
+			let ang = (k.to_f32() / bs.to_f32()) * std.f32.HALF_PI
+			ins_list.push(b * (1.0f32 - std.f32.cos(ang)))
+			z_list.push((hd - b) + b * std.f32.sin(ang))
+		}
+	} else {
+		ins_list.push(0.0f32); z_list.push(-hd)
+		ins_list.push(0.0f32); z_list.push(hd)
+	}
+
+	let pcount = base_pts.len()
+	let rings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(ins_list.len())
+	for si in 0u64..ins_list.len() {
+		let zc = z_list[si]
+		let ring: Vec<u32> = Vec.with_capacity<u32>(pcount)
+		if ins_list[si] > 0.000001f32 {
+			let pts = inset_polygon_2d(base_pts, ins_list[si])
+			for k in 0u64..pcount {
+				ring.push(em.add_vertex(map_uvw(pts[k].x, pts[k].y, zc, bx, by, bz)))
+			}
+		} else {
+			for k in 0u64..pcount {
+				ring.push(em.add_vertex(map_uvw(base_pts[k].x, base_pts[k].y, zc, bx, by, bz)))
+			}
+		}
+		rings.push(move ring)
+	}
+
+	let rc = rings.len()
+	for si in 0u64..(rc - 1u64) {
+		for j in 0u64..pcount {
+			let nj = (j + 1u64) % pcount
+			em.add_quad(rings[si][j], rings[si][nj], rings[si + 1u64][nj], rings[si + 1u64][j], true, 1u32)
+		}
+	}
+	let bot: Vec<u32> = Vec.with_capacity<u32>(pcount)
+	let top: Vec<u32> = Vec.with_capacity<u32>(pcount)
+	for j in 0u64..pcount {
+		bot.push(rings[0u64][pcount - 1u64 - j])
+		top.push(rings[rc - 1u64][j])
+	}
+	em.add_face(move bot, false, 2u32)
+	em.add_face(move top, false, 3u32)
+	em
+}
+
+/// Builds an `EditableMesh` from a declarative `GeometrySpec` scaled by `unit_scale`.
+pub fn modeler.build_geometry(spec: modeler.GeometrySpec, unit_scale: f32) -> modeler.EditableMesh {
+	let s = if unit_scale > 0.0f32 { unit_scale } else { 1.0f32 }
+	if spec.kind == "box" {
+		modeler.gen_box(spec.size.scale(s), spec.bevel * s, spec.bevel_segs)
+	} else if spec.kind == "sphere" || spec.kind == "ellipsoid" {
+		let r = if spec.kind == "sphere" && spec.radii.x == 0.5f32 && spec.radii.y == 0.5f32 && spec.radii.z == 0.5f32 && spec.radius != 0.5f32 {
+			spatial.Vec3.new(spec.radius * s, spec.radius * s, spec.radius * s)
+		} else {
+			spec.radii.scale(s)
+		}
+		modeler.gen_ellipsoid(r, spec.lat_segs, spec.lon_segs)
+	} else if spec.kind == "cylinder" {
+		let rt = if spec.radius_top >= 0.0f32 { spec.radius_top * s } else { -1.0f32 }
+		modeler.gen_cylinder(spec.radius * s, rt, spec.length * s, spec.axis, spec.segs, spec.bevel * s, spec.bevel_segs)
+	} else if spec.kind == "torus" {
+		modeler.gen_torus(spec.major_r * s, spec.minor_r * s, spec.major_segs, spec.minor_segs, spec.axis)
+	} else if spec.kind == "loft" {
+		modeler.gen_loft(spec.axis, spec.sections, spec.closed_loop, spec.cap_bevel, spec.cap_bevel_segs, s)
+	} else if spec.kind == "slab" {
+		modeler.gen_slab(spec.w * s, spec.h * s, spec.radius * s, spec.depth * s, spec.axis, spec.bevel * s, spec.bevel_segs, spec.corner_segs)
+	} else if spec.kind == "rim" {
+		modeler.gen_rim(spec.w * s, spec.h * s, spec.radius * s, spec.wall * s, spec.depth * s, spec.axis, spec.bevel * s, spec.bevel_segs, spec.corner_segs)
+	} else if spec.kind == "lathe" {
+		let pts: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(spec.points.len())
+		for i in 0u64..spec.points.len() {
+			pts.push(spec.points[i].scale(s))
+		}
+		modeler.gen_lathe(pts, spec.axis, spec.segs, spec.angle_deg, spec.cap_ends)
+	} else if spec.kind == "tube" || spec.kind == "sweep" {
+		let use_rad = spec.kind == "tube" && spec.profile.kind == "circle"
+		modeler.gen_tube_sweep(
+			spec.path,
+			spec.profile,
+			spec.radius,
+			spec.segs,
+			spec.path_segs_per_span,
+			modeler.SweepOptions {
+				use_circle_radius: use_rad,
+				smooth_spline: spec.smooth_spline,
+				cap_ends: spec.cap_ends,
+			},
+			spec.up_hint,
+			s,
+		)
+	} else if spec.kind == "extrude" {
+		modeler.gen_extrude(spec.profile, spec.depth, spec.axis, spec.bevel, spec.bevel_segs, s)
+	} else if spec.kind == "mesh" {
+		let em = modeler.EditableMesh.new()
+		for i in 0u64..spec.positions.len() {
+			let _ = em.add_vertex(spec.positions[i].scale(s))
+		}
+		let vlen = em.positions.len().to_u32()
+		for fi in 0u64..spec.faces.len() {
+			let f = spec.faces[fi]
+			let valid = f.len() >= 3u64
+			for k in 0u64..f.len() {
+				if f[k] >= vlen {
+					valid = false
+				}
+			}
+			if valid {
+				em.add_face(f.clone(), spec.smooth, 0u32)
+			}
+		}
+		em
+	} else {
+		modeler.EditableMesh.new()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Triangulation (Ear-Clipping), Outward Winding Check, Dihedral Sharp-Edge
+// Splitting, Face-Area Weighted Vertex Normals & Box-Projected UVs
+// ---------------------------------------------------------------------------
+
+priv fn compute_face_normal_area(positions: Vec<spatial.Vec3>, face: Vec<u32>) -> (spatial.Vec3, f32) {
+	let n = face.len()
+	if n < 3u64 {
+		return (spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.0f32)
+	}
+	// Newell normal for arbitrary planar/slightly-nonplanar n-gon
+	let nx = 0.0f32
+	let ny = 0.0f32
+	let nz = 0.0f32
+	for i in 0u64..n {
+		let a = positions[face[i].to_u64()]
+		let b = positions[face[(i + 1u64) % n].to_u64()]
+		nx = nx + (a.y - b.y) * (a.z + b.z)
+		ny = ny + (a.z - b.z) * (a.x + b.x)
+		nz = nz + (a.x - b.x) * (a.y + b.y)
+	}
+	let raw = spatial.Vec3.new(nx, ny, nz)
+	let len = raw.len()
+	let area = len * 0.5f32
+	if len <= 0.00000001f32 {
+		(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.0f32)
+	} else {
+		(raw.scale(1.0f32 / len), area)
+	}
+}
+
+priv fn cross_2d(a: spatial.Vec2, b: spatial.Vec2, c: spatial.Vec2) -> f32 {
+	(b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn point_in_tri_2d(p: spatial.Vec2, a: spatial.Vec2, b: spatial.Vec2, c: spatial.Vec2) -> bool {
+	let c1 = cross_2d(a, b, p)
+	let c2 = cross_2d(b, c, p)
+	let c3 = cross_2d(c, a, p)
+	c1 >= -0.000001f32 && c2 >= -0.000001f32 && c3 >= -0.000001f32
+}
+
+/// Triangulates a single polygon face into local corner index triples `(c0, c1, c2)` using 2D ear-clipping.
+priv fn triangulate_face_corners(positions: Vec<spatial.Vec3>, face: Vec<u32>, face_normal: spatial.Vec3) -> Vec<(u64, u64, u64)> {
+	let n = face.len()
+	let tris: Vec<(u64, u64, u64)> = []
+	if n < 3u64 {
+		return tris
+	}
+	if n == 3u64 {
+		tris.push((0u64, 1u64, 2u64))
+		return tris
+	}
+
+	// Build orthonormal 2D basis (U, V) in the face plane with U x V = face_normal
+	let ref_v = if std.f32.abs(face_normal.y) < 0.9f32 {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	}
+	let u_ax = ref_v.cross(face_normal).normalize()
+	let v_ax = face_normal.cross(u_ax).normalize()
+
+	let p0 = positions[face[0u64].to_u64()]
+	let proj: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n)
+	for i in 0u64..n {
+		let rel = positions[face[i].to_u64()].sub(p0)
+		proj.push(spatial.Vec2.new(rel.dot(u_ax), rel.dot(v_ax)))
+	}
+
+	let rem: Vec<u64> = Vec.with_capacity<u64>(n)
+	for i in 0u64..n {
+		rem.push(i)
+	}
+
+	let guard = n * n + 8u64
+	let iters: u64 = 0u64
+	while rem.len() > 3u64 && iters < guard {
+		iters += 1u64
+		let m = rem.len()
+		let clipped = for i in 0u64..m {
+			let i_prev = rem[(i + m - 1u64) % m]
+			let i_curr = rem[i]
+			let i_next = rem[(i + 1u64) % m]
+			let a = proj[i_prev]
+			let b = proj[i_curr]
+			let c = proj[i_next]
+			if cross_2d(a, b, c) > 0.0000001f32 {
+				let has_inside = for j in 0u64..m {
+					let k = rem[j]
+					if k != i_prev && k != i_curr && k != i_next {
+						if point_in_tri_2d(proj[k], a, b, c) {
+							break true
+						}
+					}
+				} else {
+					false
+				}
+				if !has_inside {
+					tris.push((i_prev, i_curr, i_next))
+					let next_rem: Vec<u64> = Vec.with_capacity<u64>(m - 1u64)
+					for j in 0u64..m {
+						if j != i {
+							next_rem.push(rem[j])
+						}
+					}
+					rem = next_rem
+					break true
+				}
+			}
+		} else {
+			false
+		}
+		if !clipped {
+			// Fallback clip for nearly collinear/degenerate ears
+			tris.push((rem[0u64], rem[1u64], rem[2u64]))
+			let next_rem: Vec<u64> = Vec.with_capacity<u64>(m - 1u64)
+			for j in 0u64..m {
+				if j != 1u64 {
+					next_rem.push(rem[j])
+				}
+			}
+			rem = next_rem
+		}
+	}
+	if rem.len() == 3u64 {
+		tris.push((rem[0u64], rem[1u64], rem[2u64]))
+	}
+	tris
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct EdgeKey {
+	pub a: u32
+	pub b: u32
+}
+
+priv fn make_edge_key(u: u32, v: u32) -> EdgeKey {
+	if u < v { EdgeKey { a: u, b: v } } else { EdgeKey { a: v, b: u } }
+}
+
+/// Checks if a mesh is closed (zero open boundary edges) and ensures positive signed volume (outward winding).
+pub fn modeler.EditableMesh.ensure_outward_winding(mut em: modeler.EditableMesh) {
+	if em.faces.is_empty() || em.positions.is_empty() {
+		return ()
+	}
+	let edge_counts = Map.new<EdgeKey, u32>()
+	for fi in 0u64..em.faces.len() {
+		let f = em.faces[fi]
+		let n = f.len()
+		for k in 0u64..n {
+			let ek = make_edge_key(f[k], f[(k + 1u64) % n])
+			let prev = edge_counts.lookup(ek) ?? 0u32
+			let _ = edge_counts.insert(ek, prev + 1u32)
+		}
+	}
+	// Only auto-flip closed meshes (open shells like single quads or open lathes keep authored winding)
+	for fi in 0u64..em.faces.len() {
+		let f = em.faces[fi]
+		let n = f.len()
+		for k in 0u64..n {
+			let ek = make_edge_key(f[k], f[(k + 1u64) % n])
+			if (edge_counts.lookup(ek) ?? 0u32) != 2u32 {
+				return ()
+			}
+		}
+	}
+
+	let signed_vol6 = 0.0f32
+	for fi in 0u64..em.faces.len() {
+		let f = em.faces[fi]
+		let (fnorm, _) = compute_face_normal_area(em.positions, f)
+		let tris = triangulate_face_corners(em.positions, f, fnorm)
+		for ti in 0u64..tris.len() {
+			let (c0, c1, c2) = tris[ti]
+			let v0 = em.positions[f[c0].to_u64()]
+			let v1 = em.positions[f[c1].to_u64()]
+			let v2 = em.positions[f[c2].to_u64()]
+			signed_vol6 = signed_vol6 + v0.dot(v1.cross(v2))
+		}
+	}
+	if signed_vol6 < -0.000001f32 {
+		em.flip_winding()
+	}
+}
+
+/// Computes box-projected UV coordinates for position `p` using dominant face normal axis.
+priv fn box_project_uv(p: spatial.Vec3, n: spatial.Vec3) -> spatial.Vec2 {
+	let ax = std.f32.abs(n.x)
+	let ay = std.f32.abs(n.y)
+	let az = std.f32.abs(n.z)
+	if ax >= ay && ax >= az {
+		spatial.Vec2.new(p.z, p.y)
+	} else if ay >= ax && ay >= az {
+		spatial.Vec2.new(p.x, p.z)
+	} else {
+		spatial.Vec2.new(p.x, p.y)
+	}
+}
+
+/// Evaluates an `EditableMesh` into a GPU-ready `assets.MeshData` with outward winding check,
+/// ear-clipping triangulation, dihedral sharp-edge splitting, face-area weighted normals, and box UVs.
+pub fn modeler.evaluate_to_mesh_data(em_in: modeler.EditableMesh, auto_smooth_deg: f32) -> assets.MeshData {
+	let em = em_in.clone()
+	em.ensure_outward_winding()
+
+	let vcount = em.positions.len()
+	let fcount = em.faces.len()
+	if vcount == 0u64 || fcount == 0u64 {
+		return assets.MeshData { vertices: [], indices: [] }
+	}
+
+	// 1. Precompute face normals, face areas, and vertex->incident faces adjacency
+	let face_normals: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(fcount)
+	let face_areas: Vec<f32> = Vec.with_capacity<f32>(fcount)
+	let vert_faces: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(vcount)
+	for _ in 0u64..vcount {
+		vert_faces.push([])
+	}
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let (fnorm, farea) = compute_face_normal_area(em.positions, f)
+		face_normals.push(fnorm)
+		face_areas.push(std.f32.max(farea, 0.0000001f32))
+		for k in 0u64..f.len() {
+			let vi = f[k].to_u64()
+			if vi < vcount {
+				vert_faces[vi].push(fi)
+			}
+		}
+	}
+
+	let cos_thresh = std.f32.cos(std.f32.clamp(auto_smooth_deg, 0.0f32, 180.0f32) * (std.f32.PI / 180.0f32))
+	let has_uvs = em.uvs.len() == vcount
+
+	let out_verts: Vec<assets.Vertex3D> = []
+	let out_indices: Vec<u32> = []
+	// Map original vertex index -> list of emitted output vertex indices (for sharp-edge/UV deduplication)
+	let emitted_for_vert: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(vcount)
+	for _ in 0u64..vcount {
+		emitted_for_vert.push([])
+	}
+
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let fn_i = face_normals[fi]
+		let is_smooth = if fi < em.face_smooth.len() { em.face_smooth[fi] } else { true }
+		let tris = triangulate_face_corners(em.positions, f, fn_i)
+		if tris.is_empty() {
+			continue
+		}
+
+		// Compute output vertex index for each corner of face `fi`
+		let corner_out: Vec<u32> = Vec.with_capacity<u32>(f.len())
+		for k in 0u64..f.len() {
+			let vi = f[k].to_u64()
+			let p = em.positions[vi]
+			let cn = fn_i
+			if is_smooth {
+				let acc = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+				let inc = vert_faces[vi]
+				for ii in 0u64..inc.len() {
+					let gi = inc[ii]
+					let g_smooth = if gi < em.face_smooth.len() { em.face_smooth[gi] } else { true }
+					if g_smooth {
+						let gn = face_normals[gi]
+						if fn_i.dot(gn) >= cos_thresh {
+							// Face-area weighted normal accumulation
+							acc = acc.add(gn.scale(face_areas[gi]))
+						}
+					}
+				}
+				if acc.len_sq() > 0.0000000001f32 {
+					cn = acc.normalize()
+				}
+			}
+
+			let uv = if has_uvs { em.uvs[vi] } else { box_project_uv(p, fn_i) }
+
+			// Deduplicate output vertex if an emitted copy for `vi` matches normal and UV
+			let found: Option<u32> = .None
+			let cands = emitted_for_vert[vi]
+			for ci in 0u64..cands.len() {
+				let ev_idx = cands[ci]
+				let ev = out_verts[ev_idx.to_u64()]
+				let ndot = ev.nx * cn.x + ev.ny * cn.y + ev.nz * cn.z
+				let duv = std.f32.abs(ev.u - uv.x) + std.f32.abs(ev.v - uv.y)
+				if ndot >= 0.9999f32 && duv <= 0.0005f32 {
+					found = .Some(ev_idx)
+					break
+				}
+			}
+			let out_idx = match found {
+				.Some(existing) => existing,
+				.None => {
+					let nid = out_verts.len().to_u32()
+					out_verts.push(assets.Vertex3D {
+						px: p.x, py: p.y, pz: p.z,
+						nx: cn.x, ny: cn.y, nz: cn.z,
+						u: uv.x, v: uv.y,
+					})
+					emitted_for_vert[vi].push(nid)
+					nid
+				}
+			}
+			corner_out.push(out_idx)
+		}
+
+		for ti in 0u64..tris.len() {
+			let (c0, c1, c2) = tris[ti]
+			out_indices.push(corner_out[c0])
+			out_indices.push(corner_out[c1])
+			out_indices.push(corner_out[c2])
+		}
+	}
+
+	assets.MeshData { vertices: out_verts, indices: out_indices }
+}

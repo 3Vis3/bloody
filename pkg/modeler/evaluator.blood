@@ -1,0 +1,940 @@
+namespace modeler;
+
+// ---------------------------------------------------------------------------
+// Scene Graph Evaluator, Prototype Caching, glTF 2.0 Scene Builder, and
+// PBR / Diagnostic Studio Viewport Scene Builder
+// ---------------------------------------------------------------------------
+
+/// Camera and shading configuration for `EvaluatedScene.build_pbr_scene`.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.ViewConfig {
+	pub preset: str = "front_3q"
+	pub azimuth_deg: f32 = 35.0f32
+	pub elevation_deg: f32 = 22.0f32
+	pub distance_scale: f32 = 1.0f32
+	pub fov_deg: f32 = 40.0f32
+	pub shading: str = "pbr"
+	pub focus_node: str = ""
+	pub focus_visibility: str = "show"
+	pub cyclorama: bool = true
+}
+
+pub fn modeler.ViewConfig.default() -> modeler.ViewConfig {
+	modeler.ViewConfig {}
+}
+
+/// Returns canonical `(azimuth_deg, elevation_deg)` for named camera presets.
+pub fn modeler.camera_preset_angles(preset: str, fallback_az: f32, fallback_el: f32) -> (f32, f32) {
+	if preset == "front_3q" {
+		(35.0f32, 22.0f32)
+	} else if preset == "back_3q" {
+		(215.0f32, 22.0f32)
+	} else if preset == "front" {
+		(0.0f32, 10.0f32)
+	} else if preset == "side" {
+		(90.0f32, 10.0f32)
+	} else if preset == "back" {
+		(180.0f32, 10.0f32)
+	} else if preset == "top" {
+		(0.0f32, 85.0f32)
+	} else {
+		(fallback_az, fallback_el)
+	}
+}
+
+/// Resolved scene node after unit scaling, span orientation, and parent-child transform propagation.
+@derive(std.Show)
+pub struct modeler.EvaluatedNode {
+	pub id: str
+	pub name: str
+	pub parent_idx: i32 = -1i32
+	pub children: Vec<u32> = []
+	pub role: str = ""
+	pub side: str = ""
+	pub bind_bone: str = ""
+	pub local_pos: spatial.Vec3
+	pub local_rot: spatial.Quat
+	pub local_scale: spatial.Vec3
+	pub local_mat: spatial.Mat4
+	pub world_mat: spatial.Mat4
+	pub mesh_idx: Option<u32> = .None
+	pub material_idx: u32 = 0u32
+	pub visible: bool = true
+	pub world_bounds: Option<spatial.Aabb3D> = .None
+	pub sockets: Vec<modeler.SocketSpec> = []
+}
+
+/// Complete evaluated 3D model ready for glTF export, PBR rendering, and geometric auditing.
+@derive(std.Show)
+pub struct modeler.EvaluatedScene {
+	pub name: str
+	pub unit_scale: f32
+	pub materials: Vec<modeler.ModelMaterial> = []
+	pub meshes: Vec<assets.MeshData> = []
+	pub mesh_names: Vec<str> = []
+	pub nodes: Vec<modeler.EvaluatedNode> = []
+	pub root_nodes: Vec<u32> = []
+	pub scene_bounds: spatial.Aabb3D
+	pub has_bounds: bool = false
+	pub total_vertices: u64 = 0u64
+	pub total_triangles: u64 = 0u64
+	pub audit_expectation: modeler.AuditExpectation
+}
+
+priv fn deg_to_rad(deg: f32) -> f32 {
+	deg * (std.f32.PI / 180.0f32)
+}
+
+priv fn quat_from_deg_xyz(rot_deg: spatial.Vec3) -> spatial.Quat {
+	spatial.Quat.from_euler(deg_to_rad(rot_deg.y), deg_to_rad(rot_deg.x), deg_to_rad(rot_deg.z))
+}
+
+priv fn span_orientation(from: spatial.Vec3, to: spatial.Vec3, up_hint: spatial.Vec3) -> (spatial.Vec3, spatial.Quat, f32) {
+	let delta = to.sub(from)
+	let span_len = delta.len()
+	let mid = from.add(to).scale(0.5f32)
+	if span_len <= 0.000001f32 {
+		return (mid, spatial.Quat.identity(), 0.0f32)
+	}
+	let up_y = delta.scale(1.0f32 / span_len)
+	let ref_v = if up_hint.len_sq() > 0.000001f32 { up_hint.normalize() } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+	if std.f32.abs(ref_v.dot(up_y)) > 0.96f32 {
+		ref_v = if std.f32.abs(up_y.z) < 0.9f32 {
+			spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+		} else {
+			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		}
+	}
+	// Right-handed basis [X = right, Y = up_y, Z = fwd] with X x Y = Z => det = +1
+	let right = up_y.cross(ref_v).normalize()
+	let fwd = right.cross(up_y).normalize()
+	let basis = spatial.Mat4 {
+		m: [
+			right.x, right.y, right.z, 0.0f32,
+			up_y.x, up_y.y, up_y.z, 0.0f32,
+			fwd.x, fwd.y, fwd.z, 0.0f32,
+			0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		],
+	}
+	(mid, spatial.Quat.from_mat4(basis), span_len)
+}
+
+priv fn compute_world_bounds(mesh: assets.MeshData, world_mat: spatial.Mat4) -> Option<spatial.Aabb3D> {
+	if mesh.vertices.is_empty() {
+		return .None
+	}
+	let v0 = mesh.vertices[0u64]
+	let p0 = world_mat.mul_vec4(spatial.Vec4 { x: v0.px, y: v0.py, z: v0.pz, w: 1.0f32 })
+	let min_x = p0.x.to_f64()
+	let min_y = p0.y.to_f64()
+	let min_z = p0.z.to_f64()
+	let max_x = min_x
+	let max_y = min_y
+	let max_z = min_z
+	for i in 1u64..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		let p = world_mat.mul_vec4(spatial.Vec4 { x: v.px, y: v.py, z: v.pz, w: 1.0f32 })
+		let x = p.x.to_f64()
+		let y = p.y.to_f64()
+		let z = p.z.to_f64()
+		if x < min_x { min_x = x }
+		if y < min_y { min_y = y }
+		if z < min_z { min_z = z }
+		if x > max_x { max_x = x }
+		if y > max_y { max_y = y }
+		if z > max_z { max_z = z }
+	}
+	.Some(spatial.Aabb3D {
+		min_x: min_x, min_y: min_y, min_z: min_z,
+		max_x: max_x, max_y: max_y, max_z: max_z,
+	})
+}
+
+priv fn mesh_local_y_extent(mesh: assets.MeshData) -> f32 {
+	if mesh.vertices.is_empty() {
+		return 0.0f32
+	}
+	let lo = mesh.vertices[0u64].py
+	let hi = lo
+	for i in 1u64..mesh.vertices.len() {
+		let y = mesh.vertices[i].py
+		if y < lo { lo = y }
+		if y > hi { hi = y }
+	}
+	hi - lo
+}
+
+priv fn apply_smooth_flag(mut em: modeler.EditableMesh, smooth: bool) {
+	if !smooth {
+		for s in mut em.face_smooth {
+			s = false
+		}
+	}
+}
+
+/// Evaluates a declarative `ModelDocument` into an `EvaluatedScene` with cached prototypes,
+/// unit scaling, span orientation, topological parent-child transforms, and world bounds.
+pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.EvaluatedScene {
+	let unit_scale = doc.unit_scale()
+
+	// 1. Resolve materials
+	let materials: Vec<modeler.ModelMaterial> = []
+	let mat_by_name = Map.new<str, u32>()
+	for i in 0u64..doc.materials.len() {
+		let idx = materials.len().to_u32()
+		let m = doc.materials[i]
+		materials.push(m.clone())
+		if !m.name.is_empty() {
+			let _ = mat_by_name.insert(m.name.clone(), idx)
+		}
+	}
+	if materials.is_empty() {
+		materials.push(modeler.ModelMaterial.default())
+		let _ = mat_by_name.insert("default", 0u32)
+	}
+
+	// 2. Evaluate and cache prototypes once (deduplicating identical prototype meshes)
+	let meshes: Vec<assets.MeshData> = []
+	let mesh_names: Vec<str> = []
+	let proto_mesh_idx = Map.new<str, u32>()
+	let proto_mat_idx = Map.new<str, u32>()
+	for i in 0u64..doc.prototypes.len() {
+		let pr = doc.prototypes[i]
+		let em = modeler.build_geometry(pr.geometry, unit_scale)
+		apply_smooth_flag(mut em, pr.smooth)
+		let (mod_em, smooth_deg) = modeler.apply_modifiers(em, pr.modifiers, unit_scale, pr.auto_smooth_deg)
+		let md = modeler.evaluate_to_mesh_data(mod_em, smooth_deg)
+		if !md.vertices.is_empty() && !md.indices.is_empty() {
+			let mid = meshes.len().to_u32()
+			meshes.push(move md)
+			mesh_names.push(if !pr.id.is_empty() { pr.id.clone() } else { "proto_${i}" })
+			if !pr.id.is_empty() {
+				let _ = proto_mesh_idx.insert(pr.id.clone(), mid)
+			}
+		}
+		if !pr.id.is_empty() && !pr.material.is_empty() {
+			if mat_by_name.lookup(pr.material) is .Some(mi) {
+				let _ = proto_mat_idx.insert(pr.id.clone(), mi)
+			}
+		}
+	}
+
+	// 3. Index nodes by id
+	let node_count = doc.nodes.len()
+	let node_by_id = Map.new<str, u32>()
+	for i in 0u64..node_count {
+		let nid = if !doc.nodes[i].id.is_empty() { doc.nodes[i].id.clone() } else { "node_${i}" }
+		let _ = node_by_id.insert(nid, i.to_u32())
+	}
+
+	// 4. Build per-node geometry, material, and local TRS
+	let eval_nodes: Vec<modeler.EvaluatedNode> = Vec.with_capacity<modeler.EvaluatedNode>(node_count)
+	for i in 0u64..node_count {
+		let spec = doc.nodes[i]
+		let nid = if !spec.id.is_empty() { spec.id.clone() } else { "node_${i}" }
+		let nname = if !spec.name.is_empty() { spec.name.clone() } else { nid.clone() }
+
+		// Resolve mirror_of fallback inheritance
+		let eff_proto = spec.prototype.clone()
+		let eff_geom = spec.geometry.clone()
+		let eff_mods = spec.modifiers.clone()
+		let eff_mat_name = spec.material.clone()
+		let eff_pos = spec.pos
+		let eff_rot_deg = spec.rot_deg
+		let eff_has_span = spec.has_span
+		let eff_span_from = spec.span_from
+		let eff_span_to = spec.span_to
+		let eff_span_up = spec.span_up
+		let eff_smooth = spec.smooth
+		let eff_auto_smooth = spec.auto_smooth_deg
+
+		if !spec.mirror_of.is_empty() {
+			if node_by_id.lookup(spec.mirror_of) is .Some(src_idx) {
+				let src = doc.nodes[src_idx.to_u64()]
+				if eff_proto.is_empty() && eff_geom.kind.is_empty() {
+					eff_proto = src.prototype.clone()
+					eff_geom = src.geometry.clone()
+					if eff_mods.is_empty() {
+						eff_mods = src.modifiers.clone()
+					}
+					eff_smooth = src.smooth
+					eff_auto_smooth = src.auto_smooth_deg
+				}
+				if eff_mat_name.is_empty() {
+					eff_mat_name = src.material.clone()
+				}
+				let pos_is_zero = eff_pos.x == 0.0f32 && eff_pos.y == 0.0f32 && eff_pos.z == 0.0f32
+				if !eff_has_span && src.has_span && pos_is_zero {
+					eff_has_span = true
+					eff_span_from = spatial.Vec3.new(-src.span_from.x, src.span_from.y, src.span_from.z)
+					eff_span_to = spatial.Vec3.new(-src.span_to.x, src.span_to.y, src.span_to.z)
+					eff_span_up = src.span_up
+				} else if !eff_has_span && pos_is_zero {
+					eff_pos = spatial.Vec3.new(-src.pos.x, src.pos.y, src.pos.z)
+					if eff_rot_deg.x == 0.0f32 && eff_rot_deg.y == 0.0f32 && eff_rot_deg.z == 0.0f32 {
+						eff_rot_deg = spatial.Vec3.new(src.rot_deg.x, -src.rot_deg.y, -src.rot_deg.z)
+					}
+				}
+			}
+		}
+
+		// Compute local transform (with span support)
+		let local_pos = eff_pos.scale(unit_scale)
+		let local_rot = quat_from_deg_xyz(eff_rot_deg)
+		let local_scale = spec.scale
+		let span_len_m = 0.0f32
+		let inline_span_sized = false
+
+		if eff_has_span {
+			let (mid, srot, slen) = span_orientation(eff_span_from.scale(unit_scale), eff_span_to.scale(unit_scale), eff_span_up)
+			local_pos = mid
+			local_rot = srot
+			span_len_m = slen
+			// For inline cylinders along Y, set length directly in unit space so bevels remain undistorted
+			if eff_proto.is_empty() && eff_geom.kind == "cylinder" && (eff_geom.axis == "y" || eff_geom.axis == "Y" || eff_geom.axis.is_empty()) && slen > 0.00001f32 {
+				eff_geom.length = slen / unit_scale
+				inline_span_sized = true
+			}
+		}
+
+		// Resolve mesh (prototype reuse vs inline build)
+		let mesh_idx: Option<u32> = .None
+		let mat_idx: u32 = 0u32
+		if !eff_proto.is_empty() {
+			if proto_mesh_idx.lookup(eff_proto) is .Some(pm) {
+				if eff_mods.is_empty() {
+					mesh_idx = .Some(pm)
+				} else {
+					// If node adds modifiers on top of prototype, rebuild from prototype spec
+					for pi in 0u64..doc.prototypes.len() {
+						if doc.prototypes[pi].id == eff_proto {
+							let pr = doc.prototypes[pi]
+							let em = modeler.build_geometry(pr.geometry, unit_scale)
+							apply_smooth_flag(mut em, pr.smooth)
+							let (em1, sd1) = modeler.apply_modifiers(em, pr.modifiers, unit_scale, pr.auto_smooth_deg)
+							let (em2, sd2) = modeler.apply_modifiers(em1, eff_mods, unit_scale, sd1)
+							let md = modeler.evaluate_to_mesh_data(em2, sd2)
+							if !md.vertices.is_empty() && !md.indices.is_empty() {
+								let mid = meshes.len().to_u32()
+								meshes.push(move md)
+								mesh_names.push(nname.clone())
+								mesh_idx = .Some(mid)
+							}
+							break
+						}
+					}
+				}
+			}
+			if proto_mat_idx.lookup(eff_proto) is .Some(pm_i) {
+				mat_idx = pm_i
+			}
+		} else if !eff_geom.kind.is_empty() {
+			let em = modeler.build_geometry(eff_geom, unit_scale)
+			let use_smooth = eff_smooth && eff_geom.smooth
+			apply_smooth_flag(mut em, use_smooth)
+			let deg = if eff_geom.kind == "mesh" { eff_geom.auto_smooth_deg } else { eff_auto_smooth }
+			let (mod_em, smooth_deg) = modeler.apply_modifiers(em, eff_mods, unit_scale, deg)
+			let md = modeler.evaluate_to_mesh_data(mod_em, smooth_deg)
+			if !md.vertices.is_empty() && !md.indices.is_empty() {
+				let mid = meshes.len().to_u32()
+				meshes.push(move md)
+				mesh_names.push(nname.clone())
+				mesh_idx = .Some(mid)
+			}
+		}
+
+		// If span is used on a prototype or non-cylinder geometry, fit Y scale to exact span length
+		if eff_has_span && !inline_span_sized && span_len_m > 0.00001f32 {
+			if mesh_idx is .Some(mid) {
+				let hy = mesh_local_y_extent(meshes[mid.to_u64()])
+				if hy > 0.00001f32 {
+					local_scale = spatial.Vec3.new(local_scale.x, local_scale.y * (span_len_m / hy), local_scale.z)
+				} else {
+					local_scale = spatial.Vec3.new(local_scale.x, local_scale.y * span_len_m, local_scale.z)
+				}
+			}
+		}
+
+		if !eff_mat_name.is_empty() {
+			if mat_by_name.lookup(eff_mat_name) is .Some(mi) {
+				mat_idx = mi
+			}
+		}
+
+		let parent_idx: i32 = if !spec.parent.is_empty() {
+			match node_by_id.lookup(spec.parent) {
+				.Some(pi) => if pi.to_u64() != i { pi.to_i32() } else { -1i32 },
+				.None => -1i32,
+			}
+		} else {
+			-1i32
+		}
+
+		let scaled_sockets: Vec<modeler.SocketSpec> = Vec.with_capacity<modeler.SocketSpec>(spec.sockets.len())
+		for si in 0u64..spec.sockets.len() {
+			let sk = spec.sockets[si]
+			scaled_sockets.push(modeler.SocketSpec {
+				name: sk.name.clone(),
+				pos: sk.pos.scale(unit_scale),
+				rot_deg: sk.rot_deg,
+				scale: sk.scale,
+			})
+		}
+
+		let lmat = spatial.Mat4.from_trs(local_pos, local_rot, local_scale)
+		eval_nodes.push(modeler.EvaluatedNode {
+			id: nid,
+			name: nname,
+			parent_idx: parent_idx,
+			children: [],
+			role: spec.role.clone(),
+			side: spec.side.clone(),
+			bind_bone: spec.bind_bone.clone(),
+			local_pos: local_pos,
+			local_rot: local_rot,
+			local_scale: local_scale,
+			local_mat: lmat,
+			world_mat: lmat,
+			mesh_idx: mesh_idx,
+			material_idx: mat_idx,
+			visible: spec.visible,
+			world_bounds: .None,
+			sockets: scaled_sockets,
+		})
+	}
+
+	// 5. Link parent -> children and identify roots
+	let root_nodes: Vec<u32> = []
+	for i in 0u64..node_count {
+		let p = eval_nodes[i].parent_idx
+		if p >= 0i32 && p.to_u64() < node_count {
+			eval_nodes[p.to_u64()].children.push(i.to_u32())
+		} else {
+			root_nodes.push(i.to_u32())
+		}
+	}
+
+	// 6. Topological world matrix propagation with cycle protection
+	let resolved: Vec<bool> = Vec.with_capacity<bool>(node_count)
+	for _ in 0u64..node_count {
+		resolved.push(false)
+	}
+	for i in 0u64..node_count {
+		if resolved[i] {
+			continue
+		}
+		let chain: Vec<u64> = []
+		let visiting = Set.new<u64>()
+		let cur = i
+		while !resolved[cur] && visiting.insert(cur) {
+			chain.push(cur)
+			let p = eval_nodes[cur].parent_idx
+			if p < 0i32 || p.to_u64() >= node_count {
+				break
+			}
+			cur = p.to_u64()
+		}
+		while !chain.is_empty() {
+			let idx = chain.pop() catch { std.NotFound { .. } => 0u64 }
+			let p = eval_nodes[idx].parent_idx
+			if p >= 0i32 && p.to_u64() < node_count && resolved[p.to_u64()] {
+				eval_nodes[idx].world_mat = eval_nodes[p.to_u64()].world_mat.mul(eval_nodes[idx].local_mat)
+				// Inherit hidden visibility from parent
+				if !eval_nodes[p.to_u64()].visible {
+					eval_nodes[idx].visible = false
+				}
+			} else {
+				eval_nodes[idx].world_mat = eval_nodes[idx].local_mat
+			}
+			resolved[idx] = true
+		}
+	}
+
+	// 7. Compute exact world-space AABBs and total counts
+	let has_bounds = false
+	let scene_bounds = spatial.Aabb3D {
+		min_x: 0.0, min_y: 0.0, min_z: 0.0,
+		max_x: 0.0, max_y: 0.0, max_z: 0.0,
+	}
+	let total_verts: u64 = 0u64
+	let total_tris: u64 = 0u64
+	for i in 0u64..node_count {
+		if eval_nodes[i].visible {
+			if eval_nodes[i].mesh_idx is .Some(mid) {
+				let md = meshes[mid.to_u64()]
+				total_verts += md.vertices.len()
+				total_tris += md.indices.len() / 3u64
+				if compute_world_bounds(md, eval_nodes[i].world_mat) is .Some(nb) {
+					eval_nodes[i].world_bounds = .Some(nb)
+					if !has_bounds {
+						scene_bounds = nb
+						has_bounds = true
+					} else {
+						scene_bounds = scene_bounds.union(nb)
+					}
+				}
+			}
+		}
+	}
+
+	modeler.EvaluatedScene {
+		name: doc.name.clone(),
+		unit_scale: unit_scale,
+		materials: materials,
+		meshes: meshes,
+		mesh_names: mesh_names,
+		nodes: eval_nodes,
+		root_nodes: root_nodes,
+		scene_bounds: scene_bounds,
+		has_bounds: has_bounds,
+		total_vertices: total_verts,
+		total_triangles: total_tris,
+		audit_expectation: doc.audit.clone(),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchical glTF 2.0 Scene Data Builder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct GltfMeshMatKey {
+	pub mesh_idx: u32
+	pub mat_idx: u32
+}
+
+/// Converts an `EvaluatedScene` into a complete hierarchical `assets.GltfSceneData`
+/// with local TRS transforms, parent/child links, shared meshes, linear PBR materials,
+/// and socket empty child nodes.
+pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> assets.GltfSceneData {
+	// 1. Convert materials (glTF 2.0 expects linear RGB baseColorFactor and emissiveFactor)
+	let gltf_mats: Vec<assets.GltfMaterial> = Vec.with_capacity<assets.GltfMaterial>(sc.materials.len())
+	for i in 0u64..sc.materials.len() {
+		let m = sc.materials[i]
+		let lin_base = modeler.hex_to_linear(m.base_hex)
+		let lin_em = modeler.hex_to_linear(m.emissive_hex).scale(m.emissive_strength)
+		gltf_mats.push(assets.GltfMaterial {
+			name: m.name.clone(),
+			base_color_factor: spatial.Vec4 { x: lin_base.x, y: lin_base.y, z: lin_base.z, w: 1.0f32 },
+			metallic_factor: std.f32.clamp(m.metallic, 0.0f32, 1.0f32),
+			roughness_factor: std.f32.clamp(m.roughness, 0.045f32, 1.0f32),
+			emissive_factor: lin_em,
+			alpha_mode: assets.GltfAlphaMode.Opaque,
+			alpha_cutoff: 0.5f32,
+			double_sided: m.double_sided,
+		})
+	}
+
+	// 2. Deduplicate glTF meshes by (mesh_idx, material_idx) so prototype instances share meshes
+	let gltf_meshes: Vec<assets.GltfMesh> = []
+	let mesh_map = Map.new<GltfMeshMatKey, u32>()
+
+	// 3. Emit nodes with local TRS and children
+	let gltf_nodes: Vec<assets.GltfNode> = Vec.with_capacity<assets.GltfNode>(sc.nodes.len())
+	for i in 0u64..sc.nodes.len() {
+		let n = sc.nodes[i]
+		let gm_opt: Option<u32> = if n.visible {
+			match n.mesh_idx {
+				.Some(mid) => {
+					let key = GltfMeshMatKey { mesh_idx: mid, mat_idx: n.material_idx }
+					let gmid = match mesh_map.lookup(key) {
+						.Some(existing) => existing,
+						.None => {
+							let idx = gltf_meshes.len().to_u32()
+							let mname = if mid.to_u64() < sc.mesh_names.len() { sc.mesh_names[mid.to_u64()].clone() } else { "mesh_${mid}" }
+							let prim = assets.GltfPrimitive {
+								mesh: sc.meshes[mid.to_u64()].clone(),
+								material: .Some(n.material_idx),
+							}
+							gltf_meshes.push(assets.GltfMesh { name: mname, primitives: [prim] })
+							let _ = mesh_map.insert(key, idx)
+							idx
+						}
+					}
+					.Some(gmid)
+				}
+				.None => .None,
+			}
+		} else {
+			.None
+		}
+		gltf_nodes.push(assets.GltfNode {
+			name: n.name.clone(),
+			parent: n.parent_idx,
+			children: n.children.clone(),
+			mesh: gm_opt,
+			translation: n.local_pos,
+			rotation: n.local_rot,
+			scale: n.local_scale,
+		})
+	}
+
+	// 4. Emit empty child nodes for all sockets
+	for i in 0u64..sc.nodes.len() {
+		let socks = sc.nodes[i].sockets
+		for si in 0u64..socks.len() {
+			let sk = socks[si]
+			let sock_node_idx = gltf_nodes.len().to_u32()
+			let sname = if !sk.name.is_empty() { sk.name.clone() } else { "${sc.nodes[i].id}_socket_${si}" }
+			gltf_nodes.push(assets.GltfNode {
+				name: sname,
+				parent: i.to_i32(),
+				children: [],
+				mesh: .None,
+				translation: sk.pos,
+				rotation: quat_from_deg_xyz(sk.rot_deg),
+				scale: sk.scale,
+			})
+			gltf_nodes[i].children.push(sock_node_idx)
+		}
+	}
+
+	let scene_entry = assets.GltfScene {
+		name: sc.name.clone(),
+		nodes: sc.root_nodes.clone(),
+	}
+
+	assets.GltfSceneData {
+		default_scene: .Some(0u32),
+		scenes: [scene_entry],
+		nodes: gltf_nodes,
+		meshes: gltf_meshes,
+		materials: gltf_mats,
+		textures: [],
+		images: [],
+		skins: [],
+		animations: [],
+	}
+}
+
+// ---------------------------------------------------------------------------
+// PBR & Diagnostic Studio Scene Builder
+// ---------------------------------------------------------------------------
+
+/// Generates a smooth curved photography studio cyclorama sweep floor-to-backdrop mesh.
+priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f32, back_dir: spatial.Vec3) -> assets.MeshData {
+	let em = modeler.EditableMesh.new()
+	let width = span * 5.0f32
+	let flat_len = span * 2.2f32
+	let curve_r = span * 1.4f32
+	let wall_h = span * 2.4f32
+	let curve_segs: u32 = 12u32
+
+	// Horizontal direction pointing from center toward backdrop wall (opposite camera view)
+	let horiz = spatial.Vec3.new(back_dir.x, 0.0f32, back_dir.z)
+	let bdir = if horiz.len_sq() > 0.0001f32 { horiz.normalize() } else { spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+	let right = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32).cross(bdir).normalize()
+	let origin = spatial.Vec3.new(center_x, floor_y, center_z)
+
+	// Build 2D profile stations (forward_along_bdir, height_above_floor)
+	let prof_d: Vec<f32> = [-flat_len, flat_len * 0.55f32]
+	let prof_y: Vec<f32> = [0.0f32, 0.0f32]
+	let curve_start = flat_len * 0.55f32
+	for k in 1u32..=curve_segs {
+		let ang = (k.to_f32() / curve_segs.to_f32()) * std.f32.HALF_PI
+		prof_d.push(curve_start + curve_r * std.f32.sin(ang))
+		prof_y.push(curve_r * (1.0f32 - std.f32.cos(ang)))
+	}
+	prof_d.push(curve_start + curve_r)
+	prof_y.push(curve_r + wall_h)
+
+	let hw = width * 0.5f32
+	let rows: Vec<(u32, u32)> = Vec.with_capacity< (u32, u32) >(prof_d.len())
+	for i in 0u64..prof_d.len() {
+		let base_p = origin.add(bdir.scale(prof_d[i])).add(spatial.Vec3.new(0.0f32, prof_y[i], 0.0f32))
+		let vl = em.add_vertex(base_p.sub(right.scale(hw)))
+		let vr = em.add_vertex(base_p.add(right.scale(hw)))
+		rows.push((vl, vr))
+	}
+	for i in 0u64..(rows.len() - 1u64) {
+		let (l0, r0) = rows[i]
+		let (l1, r1) = rows[i + 1u64]
+		// Winding facing +Y / -bdir (toward camera and model)
+		em.add_quad(l0, r0, r1, l1, true, 0u32)
+	}
+	modeler.evaluate_to_mesh_data(em, 65.0f32)
+}
+
+/// Deterministic high-contrast golden-ratio HSV color palette for `"part_id"` diagnostic mode.
+priv fn part_id_color(idx: u64) -> render.Color {
+	let h = std.f32.rem_euclid(idx.to_f32() * 0.61803398875f32 + 0.12f32, 1.0f32)
+	let s = 0.72f32
+	let v = 0.88f32
+	let sector = (h * 6.0f32).to_i32()
+	let f = h * 6.0f32 - sector.to_f32()
+	let p = v * (1.0f32 - s)
+	let q = v * (1.0f32 - f * s)
+	let t = v * (1.0f32 - (1.0f32 - f) * s)
+	let m = sector % 6i32
+	if m == 0i32 {
+		render.Color.rgb(v, t, p)
+	} else if m == 1i32 {
+		render.Color.rgb(q, v, p)
+	} else if m == 2i32 {
+		render.Color.rgb(p, v, t)
+	} else if m == 3i32 {
+		render.Color.rgb(p, q, v)
+	} else if m == 4i32 {
+		render.Color.rgb(t, p, v)
+	} else {
+		render.Color.rgb(v, p, q)
+	}
+}
+
+/// Checks if `node_idx` equals `target_idx` or is a descendant of `target_idx`.
+priv fn is_in_focus_subtree(nodes: Vec<modeler.EvaluatedNode>, node_idx: u64, target_idx: u64) -> bool {
+	let cur = node_idx
+	let steps: u64 = 0u64
+	while steps <= nodes.len() {
+		if cur == target_idx {
+			return true
+		}
+		let p = nodes[cur].parent_idx
+		if p < 0i32 || p.to_u64() >= nodes.len() {
+			return false
+		}
+		cur = p.to_u64()
+		steps += 1u64
+	}
+	false
+}
+
+/// Computes the union world bounds of `target_idx` and all its visible descendants.
+priv fn subtree_bounds(nodes: Vec<modeler.EvaluatedNode>, target_idx: u64) -> Option<spatial.Aabb3D> {
+	let out: Option<spatial.Aabb3D> = .None
+	for i in 0u64..nodes.len() {
+		if nodes[i].visible && is_in_focus_subtree(nodes, i, target_idx) {
+			if nodes[i].world_bounds is .Some(b) {
+				out = match out {
+					.Some(prev) => .Some(prev.union(b)),
+					.None => .Some(b),
+				}
+			}
+		}
+	}
+	out
+}
+
+/// Builds a studio-lit `render.PbrScene` framed tightly to either `view.focus_node` or the full model,
+/// supporting `"pbr"`, `"clay"`, `"normals"`, and `"part_id"` shading modes, focus visibility,
+/// optional curved cyclorama backdrop, 4-point studio lighting, and AgX tonemapping.
+pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: modeler.ViewConfig) -> render.PbrScene {
+	let pbr = render.PbrScene.new()
+
+	// 1. Resolve focus node and framing bounds
+	let focus_idx: Option<u64> = .None
+	if !view.focus_node.is_empty() {
+		for i in 0u64..sc.nodes.len() {
+			if sc.nodes[i].id == view.focus_node || sc.nodes[i].name == view.focus_node {
+				focus_idx = .Some(i)
+				break
+			}
+		}
+	}
+
+	let frame_bounds = match focus_idx {
+		.Some(fi) => subtree_bounds(sc.nodes, fi) ?? sc.scene_bounds,
+		.None => sc.scene_bounds,
+	}
+	let has_any_bounds = sc.has_bounds
+
+	let cx = if has_any_bounds { ((frame_bounds.min_x + frame_bounds.max_x) * 0.5).to_f32() } else { 0.0f32 }
+	let cy = if has_any_bounds { ((frame_bounds.min_y + frame_bounds.max_y) * 0.5).to_f32() } else { 0.5f32 }
+	let cz = if has_any_bounds { ((frame_bounds.min_z + frame_bounds.max_z) * 0.5).to_f32() } else { 0.0f32 }
+	let ex = if has_any_bounds { ((frame_bounds.max_x - frame_bounds.min_x) * 0.5).to_f32() } else { 0.5f32 }
+	let ey = if has_any_bounds { ((frame_bounds.max_y - frame_bounds.min_y) * 0.5).to_f32() } else { 0.5f32 }
+	let ez = if has_any_bounds { ((frame_bounds.max_z - frame_bounds.min_z) * 0.5).to_f32() } else { 0.5f32 }
+	let radius = std.f32.max(std.f32.sqrt(ex * ex + ey * ey + ez * ez), 0.05f32)
+
+	let (az_deg, el_deg) = modeler.camera_preset_angles(view.preset, view.azimuth_deg, view.elevation_deg)
+	let az = deg_to_rad(az_deg)
+	let el = deg_to_rad(std.f32.clamp(el_deg, -89.0f32, 89.0f32))
+	let fov_rad = deg_to_rad(std.f32.clamp(view.fov_deg, 15.0f32, 95.0f32))
+	let dscale = std.f32.clamp(view.distance_scale, 0.25f32, 6.0f32)
+	let sin_half = std.f32.max(std.f32.sin(fov_rad * 0.5f32), 0.1f32)
+	let dist = (radius / sin_half) * 1.18f32 * dscale
+
+	let target = spatial.Vec3.new(cx, cy, cz)
+	let ce = std.f32.cos(el)
+	let cam_dir = spatial.Vec3.new(
+		std.f32.sin(az) * ce,
+		std.f32.sin(el),
+		std.f32.cos(az) * ce,
+	).normalize()
+	let eye = target.add(cam_dir.scale(dist))
+	let cam_up = if std.f32.abs(el_deg) > 84.0f32 {
+		spatial.Vec3.new(-std.f32.sin(az), 0.0f32, -std.f32.cos(az)).normalize()
+	} else {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+
+	pbr.camera = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: eye,
+		target: target,
+		up: cam_up,
+		fov_y_rad: fov_rad,
+		z_near: std.f32.max(dist * 0.02f32, 0.005f32),
+		z_far: std.f32.max(dist * 12.0f32, 40.0f32),
+	}
+
+	// 2. 4-point studio lighting + AgX tonemapping
+	let key_dir = spatial.Vec3.new(0.45f32, 0.78f32, 0.55f32).normalize()
+	pbr.sun_dir = key_dir
+	pbr.sun_color = render.Color.rgb(1.0f32, 0.96f32, 0.90f32)
+	pbr.sun_intensity = 2.8f32
+	pbr.ambient = render.Color.rgb(0.22f32, 0.24f32, 0.28f32)
+	pbr.exposure = 1.08f32
+	pbr.bloom_strength = 0.18f32
+	pbr.tonemap = render.TONEMAP_AGX
+	pbr.fxaa = true
+	pbr.vignette = 0.12f32
+	pbr.csm_split_dist = std.f32.max(radius * 4.0f32, 4.0f32)
+
+	let light_r = std.f32.max(radius * 3.2f32, 2.0f32)
+	let light_reach = light_r * 3.5f32
+	let intensity_scale = light_r * light_r * 0.75f32
+	// Fill light (cool soft fill opposite key)
+	pbr.add_light(render.PointLight {
+		pos: target.add(spatial.Vec3.new(-light_r * 0.9f32, light_r * 0.45f32, light_r * 0.75f32)),
+		color: render.Color.rgb(0.80f32, 0.88f32, 1.0f32),
+		intensity: intensity_scale * 0.85f32,
+		radius: light_reach,
+	})
+	// Rim/back light (crisp silhouette separation)
+	pbr.add_light(render.PointLight {
+		pos: target.add(spatial.Vec3.new(-light_r * 0.35f32, light_r * 0.85f32, -light_r * 1.15f32)),
+		color: render.Color.rgb(0.95f32, 0.97f32, 1.0f32),
+		intensity: intensity_scale * 1.35f32,
+		radius: light_reach,
+	})
+	// Soft studio bounce / under-fill light
+	pbr.add_light(render.PointLight {
+		pos: target.add(spatial.Vec3.new(light_r * 0.6f32, -light_r * 0.35f32, light_r * 0.85f32)),
+		color: render.Color.rgb(0.92f32, 0.90f32, 0.88f32),
+		intensity: intensity_scale * 0.42f32,
+		radius: light_reach,
+	})
+
+	// 3. Register model meshes once in PbrScene
+	let reg_mesh_ids: Vec<u32> = Vec.with_capacity<u32>(sc.meshes.len())
+	for i in 0u64..sc.meshes.len() {
+		reg_mesh_ids.push(pbr.register_mesh(sc.meshes[i].clone()))
+	}
+
+	// 4. Optional curved studio cyclorama backdrop
+	if view.cyclorama {
+		let floor_y = if has_any_bounds { sc.scene_bounds.min_y.to_f32() - 0.001f32 } else { -0.001f32 }
+		let full_cx = if has_any_bounds { ((sc.scene_bounds.min_x + sc.scene_bounds.max_x) * 0.5).to_f32() } else { 0.0f32 }
+		let full_cz = if has_any_bounds { ((sc.scene_bounds.min_z + sc.scene_bounds.max_z) * 0.5).to_f32() } else { 0.0f32 }
+		let full_span = if has_any_bounds {
+			let sx = (sc.scene_bounds.max_x - sc.scene_bounds.min_x).to_f32()
+			let sy = (sc.scene_bounds.max_y - sc.scene_bounds.min_y).to_f32()
+			let sz = (sc.scene_bounds.max_z - sc.scene_bounds.min_z).to_f32()
+			std.f32.max(std.f32.max(sx, std.f32.max(sy, sz)), 0.5f32)
+		} else {
+			1.0f32
+		}
+		let cyc_mesh = build_cyclorama_mesh(full_cx, floor_y, full_cz, full_span, cam_dir.scale(-1.0f32))
+		let cyc_id = pbr.register_mesh(move cyc_mesh)
+		pbr.add_draw(render.PbrMeshDraw {
+			mesh_id: cyc_id,
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(0.36f32, 0.38f32, 0.42f32),
+				metallic: 0.0f32,
+				roughness: 0.92f32,
+				double_sided: true,
+			},
+			model: spatial.Mat4.identity(),
+			bounding_radius: full_span * 10.0f32,
+		})
+	}
+
+	// 5. Emit draw calls for every visible mesh node according to shading & focus visibility
+	for i in 0u64..sc.nodes.len() {
+		let n = sc.nodes[i]
+		if !n.visible {
+			continue
+		}
+		let .Some(mid) = n.mesh_idx else {
+			continue
+		}
+		let in_focus = match focus_idx {
+			.Some(fi) => is_in_focus_subtree(sc.nodes, i, fi),
+			.None => true,
+		}
+		if !in_focus && view.focus_visibility == "hide" {
+			continue
+		}
+
+		let src_mat = if n.material_idx.to_u64() < sc.materials.len() {
+			sc.materials[n.material_idx.to_u64()].clone()
+		} else {
+			modeler.ModelMaterial.default()
+		}
+
+		let pbr_mat = if !in_focus && view.focus_visibility == "ghost" {
+			render.PbrMaterial {
+				albedo: render.Color.rgba(0.62f32, 0.72f32, 0.85f32, 0.22f32),
+				metallic: 0.0f32,
+				roughness: 0.65f32,
+				alpha_mode: render.AlphaMode.Blend,
+				double_sided: true,
+			}
+		} else if view.shading == "clay" {
+			render.PbrMaterial {
+				albedo: render.Color.rgb(0.82f32, 0.80f32, 0.77f32),
+				metallic: 0.0f32,
+				roughness: 0.78f32,
+				double_sided: src_mat.double_sided,
+			}
+		} else if view.shading == "normals" {
+			// Diagnostic normal-oriented tint derived from node's world +Y/+Z orientation
+			let wy = spatial.Vec3.new(n.world_mat.m[4], n.world_mat.m[5], n.world_mat.m[6]).normalize()
+			render.PbrMaterial {
+				albedo: render.Color.rgb(wy.x * 0.5f32 + 0.5f32, wy.y * 0.5f32 + 0.5f32, wy.z * 0.5f32 + 0.5f32),
+				metallic: 0.0f32,
+				roughness: 0.85f32,
+				emissive: render.Color.rgb((wy.x * 0.5f32 + 0.5f32) * 0.18f32, (wy.y * 0.5f32 + 0.5f32) * 0.18f32, (wy.z * 0.5f32 + 0.5f32) * 0.18f32),
+				double_sided: src_mat.double_sided,
+			}
+		} else if view.shading == "part_id" {
+			let pc = part_id_color(i)
+			render.PbrMaterial {
+				albedo: pc,
+				metallic: 0.0f32,
+				roughness: 0.62f32,
+				emissive: render.Color.rgb(pc.r * 0.08f32, pc.g * 0.08f32, pc.b * 0.08f32),
+				double_sided: src_mat.double_sided,
+			}
+		} else {
+			// Default "pbr"
+			render.PbrMaterial {
+				albedo: modeler.hex_to_srgb_color(src_mat.base_hex, 1.0f32),
+				metallic: std.f32.clamp(src_mat.metallic, 0.0f32, 1.0f32),
+				roughness: std.f32.clamp(src_mat.roughness, 0.045f32, 1.0f32),
+				emissive: modeler.hex_to_linear_color(src_mat.emissive_hex, src_mat.emissive_strength),
+				double_sided: src_mat.double_sided,
+			}
+		}
+
+		let brad = match n.world_bounds {
+			.Some(wb) => {
+				let bx = ((wb.max_x - wb.min_x) * 0.5).to_f32()
+				let by = ((wb.max_y - wb.min_y) * 0.5).to_f32()
+				let bz = ((wb.max_z - wb.min_z) * 0.5).to_f32()
+				std.f32.max(std.f32.sqrt(bx * bx + by * by + bz * bz), 0.05f32)
+			}
+			.None => 1.0f32,
+		}
+
+		pbr.add_draw(render.PbrMeshDraw {
+			mesh_id: reg_mesh_ids[mid.to_u64()],
+			material: pbr_mat,
+			model: n.world_mat,
+			bounding_radius: brad,
+		})
+	}
+
+	pbr
+}

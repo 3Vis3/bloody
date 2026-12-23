@@ -1,0 +1,719 @@
+namespace modeler;
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit Tests for pkg/modeler
+// ---------------------------------------------------------------------------
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+	std.f32.abs(a - b) <= eps
+}
+
+priv fn count_open_edges_mesh(md: assets.MeshData) -> u32 {
+	let sc = modeler.EvaluatedScene {
+		name: "check",
+		unit_scale: 1.0f32,
+		materials: [modeler.ModelMaterial.default()],
+		meshes: [md.clone()],
+		mesh_names: ["m"],
+		nodes: [
+			modeler.EvaluatedNode {
+				id: "n0",
+				name: "n0",
+				local_pos: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+				local_rot: spatial.Quat.identity(),
+				local_scale: spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+				local_mat: spatial.Mat4.identity(),
+				world_mat: spatial.Mat4.identity(),
+				mesh_idx: .Some(0u32),
+				world_bounds: .Some(spatial.Aabb3D { min_x: -1.0, min_y: -1.0, min_z: -1.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 }),
+			},
+		],
+		root_nodes: [0u32],
+		scene_bounds: spatial.Aabb3D { min_x: -1.0, min_y: -1.0, min_z: -1.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 },
+		has_bounds: true,
+		audit_expectation: modeler.AuditExpectation { require_floor_contact: false },
+	}
+	let rep = modeler.audit_scene(sc)
+	if rep.mesh_health.is_empty() { 0u32 } else { rep.mesh_health[0u64].open_boundary_edges }
+}
+
+test "modeler color hex helpers and ModelDocument JSON roundtrip" {
+	let s = modeler.hex_to_srgb("#FF8000")
+	assert(approx(s.x, 1.0f32, 0.005f32))
+	assert(approx(s.y, 128.0f32 / 255.0f32, 0.005f32))
+	assert(approx(s.z, 0.0f32, 0.005f32))
+
+	let lin = modeler.hex_to_linear("#FF8000")
+	assert(approx(lin.x, 1.0f32, 0.005f32))
+	assert(lin.y > 0.20f32 && lin.y < 0.23f32)
+	assert(approx(lin.z, 0.0f32, 0.005f32))
+
+	let short_c = modeler.hex_to_srgb("#0F0")
+	assert(approx(short_c.x, 0.0f32, 0.005f32) && approx(short_c.y, 1.0f32, 0.005f32) && approx(short_c.z, 0.0f32, 0.005f32))
+
+	let doc = modeler.ModelDocument {
+		name: "test_doc",
+		units: "mm",
+		materials: [modeler.ModelMaterial { name: "steel", base_hex: "#A0AAB4", metallic: 0.9f32, roughness: 0.25f32 }],
+		nodes: [
+			modeler.NodeSpec {
+				id: "base",
+				pos: spatial.Vec3.new(0.0f32, 50.0f32, 0.0f32),
+				material: "steel",
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(200.0f32, 100.0f32, 200.0f32) },
+			},
+		],
+	}
+	assert(approx(doc.unit_scale(), 0.001f32, 0.00001f32))
+	let encoded = doc.to_json()
+	let .Some(decoded) = modeler.ModelDocument.from_json(encoded) else { assert(false); return () }
+	assert(decoded.name == "test_doc" && decoded.units == "mm" && decoded.nodes.len() == 1u64)
+}
+
+test "modeler 2D profile samplers produce clean CCW polygons" {
+	let p_rr = modeler.sample_profile_2d(modeler.Profile2D { kind: "rrect", w: 2.0f32, h: 1.0f32, radius: 0.2f32, corner_segs: 3u32 }, 1.0f32)
+	assert(p_rr.len() == 16u64)
+
+	let p_c = modeler.sample_profile_2d(modeler.Profile2D { kind: "circle", radius: 0.5f32, segs: 12u32 }, 1.0f32)
+	assert(p_c.len() == 12u64)
+
+	let p_e = modeler.sample_profile_2d(modeler.Profile2D { kind: "ellipse", rx: 1.0f32, ry: 0.5f32, segs: 16u32 }, 1.0f32)
+	assert(p_e.len() == 16u64)
+
+	let p_n = modeler.sample_profile_2d(modeler.Profile2D { kind: "ngon", radius: 0.5f32, sides: 6u32 }, 1.0f32)
+	assert(p_n.len() == 6u64)
+
+	let p_st = modeler.sample_profile_2d(modeler.Profile2D { kind: "stadium", w: 2.0f32, h: 0.6f32, segs: 16u32 }, 1.0f32)
+	assert(p_st.len() >= 12u64)
+
+	// CW input polygon gets auto-reversed to CCW
+	let cw_poly = modeler.Profile2D {
+		kind: "polygon",
+		points: [
+			spatial.Vec2.new(0.0f32, 0.0f32),
+			spatial.Vec2.new(0.0f32, 1.0f32),
+			spatial.Vec2.new(1.0f32, 1.0f32),
+			spatial.Vec2.new(1.0f32, 0.0f32),
+		],
+		closed: true,
+	}
+	let p_poly = modeler.sample_profile_2d(cw_poly, 1.0f32)
+	assert(p_poly.len() == 4u64)
+	// Signed area of CCW square is positive
+	let area = 0.0f32
+	for i in 0u64..p_poly.len() {
+		let a = p_poly[i]
+		let b = p_poly[(i + 1u64) % p_poly.len()]
+		area = area + (a.x * b.y - b.x * a.y)
+	}
+	assert(area > 0.0f32)
+}
+
+test "modeler primitive and beveled geometry builders are watertight and outward-wound" {
+	// 1. Sharp box
+	let b_sharp = modeler.gen_box(spatial.Vec3.new(2.0f32, 1.0f32, 0.5f32), 0.0f32, 0u32)
+	let md_sharp = modeler.evaluate_to_mesh_data(b_sharp, 35.0f32)
+	assert(md_sharp.indices.len() == 36u64)
+	assert(count_open_edges_mesh(md_sharp) == 0u32)
+
+	// 2. Multi-segment beveled box
+	let b_bev = modeler.gen_box(spatial.Vec3.new(1.0f32, 0.8f32, 0.6f32), 0.08f32, 3u32)
+	assert(b_bev.faces.len() > 100u64)
+	let .Some((blo, bhi)) = b_bev.bounds() else { assert(false); return () }
+	assert(approx(bhi.x - blo.x, 1.0f32, 0.002f32))
+	assert(approx(bhi.y - blo.y, 0.8f32, 0.002f32))
+	assert(approx(bhi.z - blo.z, 0.6f32, 0.002f32))
+	let md_bev = modeler.evaluate_to_mesh_data(b_bev, 45.0f32)
+	assert(count_open_edges_mesh(md_bev) == 0u32)
+
+	// 3. Ellipsoid
+	let ell = modeler.gen_ellipsoid(spatial.Vec3.new(0.4f32, 0.6f32, 0.3f32), 10u32, 16u32)
+	let md_ell = modeler.evaluate_to_mesh_data(ell, 60.0f32)
+	assert(md_ell.indices.len() > 0u64)
+	assert(count_open_edges_mesh(md_ell) == 0u32)
+
+	// 4. Beveled cylinder & tapered frustum/cone
+	let cyl = modeler.gen_cylinder(0.3f32, 0.15f32, 1.2f32, "y", 16u32, 0.04f32, 2u32)
+	let md_cyl = modeler.evaluate_to_mesh_data(cyl, 45.0f32)
+	assert(md_cyl.indices.len() > 0u64)
+	assert(count_open_edges_mesh(md_cyl) == 0u32)
+
+	let cone = modeler.gen_cylinder(0.4f32, 0.0f32, 1.0f32, "z", 12u32, 0.0f32, 0u32)
+	let md_cone = modeler.evaluate_to_mesh_data(cone, 45.0f32)
+	assert(count_open_edges_mesh(md_cone) == 0u32)
+
+	// 5. Torus
+	let tor = modeler.gen_torus(0.5f32, 0.12f32, 16u32, 10u32, "x")
+	let md_tor = modeler.evaluate_to_mesh_data(tor, 60.0f32)
+	assert(count_open_edges_mesh(md_tor) == 0u32)
+
+	// 6. Slab with bevel
+	let slab = modeler.gen_slab(1.2f32, 0.8f32, 0.15f32, 0.2f32, "z", 0.03f32, 2u32, 3u32)
+	let md_slab = modeler.evaluate_to_mesh_data(slab, 45.0f32)
+	assert(count_open_edges_mesh(md_slab) == 0u32)
+
+	// 7. Rim (hollow frame with bevel)
+	let rim = modeler.gen_rim(1.0f32, 0.8f32, 0.12f32, 0.1f32, 0.15f32, "z", 0.02f32, 2u32, 3u32)
+	let md_rim = modeler.evaluate_to_mesh_data(rim, 45.0f32)
+	assert(count_open_edges_mesh(md_rim) == 0u32)
+}
+
+test "modeler loft, lathe, sweep/tube, concave extrude, and raw mesh builders" {
+	// 1. Loft across mixed profiles (rrect -> circle) with twist and cap bevel
+	let loft = modeler.gen_loft(
+		"y",
+		[
+			modeler.LoftSection {
+				offset: 0.0f32,
+				profile: modeler.Profile2D { kind: "rrect", w: 0.6f32, h: 0.4f32, radius: 0.08f32, corner_segs: 2u32 },
+			},
+			modeler.LoftSection {
+				offset: 0.5f32,
+				twist_deg: 25.0f32,
+				scale_x: 0.8f32,
+				scale_y: 0.8f32,
+				profile: modeler.Profile2D { kind: "circle", radius: 0.25f32, segs: 16u32 },
+			},
+		],
+		false,
+		0.03f32,
+		2u32,
+		1.0f32,
+	)
+	let md_loft = modeler.evaluate_to_mesh_data(loft, 45.0f32)
+	assert(md_loft.indices.len() > 0u64)
+	assert(count_open_edges_mesh(md_loft) == 0u32)
+
+	// 2. Lathe with pole welding
+	let lathe = modeler.gen_lathe(
+		[
+			spatial.Vec2.new(0.0f32, 0.0f32),
+			spatial.Vec2.new(0.3f32, 0.05f32),
+			spatial.Vec2.new(0.22f32, 0.4f32),
+			spatial.Vec2.new(0.35f32, 0.8f32),
+			spatial.Vec2.new(0.0f32, 0.85f32),
+		],
+		"y",
+		16u32,
+		360.0f32,
+		true,
+	)
+	let md_lathe = modeler.evaluate_to_mesh_data(lathe, 50.0f32)
+	assert(count_open_edges_mesh(md_lathe) == 0u32)
+
+	// 3. Tube / sweep along curved 3D spline with parallel-transport frames
+	let tube = modeler.gen_tube_sweep(
+		[
+			spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+			spatial.Vec3.new(0.3f32, 0.4f32, 0.0f32),
+			spatial.Vec3.new(0.3f32, 0.9f32, 0.4f32),
+			spatial.Vec3.new(0.0f32, 1.2f32, 0.6f32),
+		],
+		modeler.Profile2D { kind: "circle", radius: 0.06f32, segs: 10u32 },
+		0.06f32,
+		10u32,
+		4u32,
+		modeler.SweepOptions { use_circle_radius: true, smooth_spline: true, cap_ends: true },
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		1.0f32,
+	)
+	let md_tube = modeler.evaluate_to_mesh_data(tube, 50.0f32)
+	assert(md_tube.indices.len() > 0u64)
+	assert(count_open_edges_mesh(md_tube) == 0u32)
+
+	// 4. Concave L-shaped polygon extrude with ear-clipping triangulation and bevel
+	let l_prof = modeler.Profile2D {
+		kind: "polygon",
+		points: [
+			spatial.Vec2.new(0.0f32, 0.0f32),
+			spatial.Vec2.new(1.0f32, 0.0f32),
+			spatial.Vec2.new(1.0f32, 0.3f32),
+			spatial.Vec2.new(0.3f32, 0.3f32),
+			spatial.Vec2.new(0.3f32, 1.0f32),
+			spatial.Vec2.new(0.0f32, 1.0f32),
+		],
+		closed: true,
+	}
+	let ext = modeler.gen_extrude(l_prof, 0.25f32, "z", 0.02f32, 2u32, 1.0f32)
+	let md_ext = modeler.evaluate_to_mesh_data(ext, 45.0f32)
+	assert(md_ext.indices.len() > 0u64)
+	assert(count_open_edges_mesh(md_ext) == 0u32)
+
+	// 5. Raw mesh with inverted winding gets auto-flipped outward
+	let raw = modeler.build_geometry(
+		modeler.GeometrySpec {
+			kind: "mesh",
+			positions: [
+				spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+				spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+				spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+			],
+			// Deliberately inward faces for tetrahedron
+			faces: [
+				[0u32, 1u32, 2u32],
+				[0u32, 3u32, 1u32],
+				[0u32, 2u32, 3u32],
+				[1u32, 3u32, 2u32],
+			],
+			smooth: false,
+		},
+		1.0f32,
+	)
+	let md_raw = modeler.evaluate_to_mesh_data(raw, 30.0f32)
+	assert(md_raw.indices.len() == 12u64)
+	assert(count_open_edges_mesh(md_raw) == 0u32)
+}
+
+test "modeler modifiers: mirror weld, linear/radial array, Catmull-Clark subdiv, solidify, taper, bend, twist" {
+	// 1. Mirror with seam welding on a half-box shifted to x in [0, 1]
+	let half = modeler.gen_box(spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32), 0.0f32, 0u32)
+	half.transform(spatial.Mat4.translation(spatial.Vec3.new(0.5f32, 0.5f32, 0.0f32)))
+	let mirrored = modeler.apply_mirror(half, "x", true, 0.001f32)
+	let .Some((mlo, mhi)) = mirrored.bounds() else { assert(false); return () }
+	assert(approx(mlo.x, -1.0f32, 0.002f32) && approx(mhi.x, 1.0f32, 0.002f32))
+	// Seam face on x=0 removed -> 5 orig + 5 mirrored = 10 faces, watertight!
+	assert(mirrored.faces.len() == 10u64)
+	assert(count_open_edges_mesh(modeler.evaluate_to_mesh_data(mirrored, 35.0f32)) == 0u32)
+
+	// 2. Linear array
+	let box1 = modeler.gen_box(spatial.Vec3.new(0.2f32, 0.2f32, 0.2f32), 0.0f32, 0u32)
+	let lin = modeler.apply_array_linear(box1, 4u32, spatial.Vec3.new(0.5f32, 0.0f32, 0.0f32))
+	assert(lin.faces.len() == 24u64)
+	let .Some((llo, lhi)) = lin.bounds() else { assert(false); return () }
+	assert(approx(lhi.x - llo.x, 1.7f32, 0.005f32))
+
+	// 3. Radial array
+	let rad = modeler.apply_array_radial(box1, 6u32, "y", 1.0f32, 360.0f32, 0.0f32)
+	assert(rad.faces.len() == 36u64)
+	let .Some((rlo, rhi)) = rad.bounds() else { assert(false); return () }
+	assert(rhi.x > 0.9f32 && rlo.x < -0.9f32)
+
+	// 4. Catmull-Clark subdivision (1 level turns 6 cube quads into 24 quads; 2 levels -> 96 quads)
+	let cube = modeler.gen_box(spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32), 0.0f32, 0u32)
+	let sub1 = modeler.apply_catmull_clark(cube, 1u32)
+	assert(sub1.faces.len() == 24u64)
+	let sub2 = modeler.apply_catmull_clark(cube, 2u32)
+	assert(sub2.faces.len() == 96u64)
+	assert(count_open_edges_mesh(modeler.evaluate_to_mesh_data(sub2, 60.0f32)) == 0u32)
+
+	// 5. Solidify turns a single open quad into a watertight closed 6-face shell
+	let quad = modeler.EditableMesh.new()
+	let q0 = quad.add_vertex(spatial.Vec3.new(-0.5f32, 0.0f32, -0.5f32))
+	let q1 = quad.add_vertex(spatial.Vec3.new(0.5f32, 0.0f32, -0.5f32))
+	let q2 = quad.add_vertex(spatial.Vec3.new(0.5f32, 0.0f32, 0.5f32))
+	let q3 = quad.add_vertex(spatial.Vec3.new(-0.5f32, 0.0f32, 0.5f32))
+	quad.add_quad(q0, q3, q2, q1, false, 0u32)
+	let solid = modeler.apply_solidify(quad, 0.1f32)
+	assert(solid.faces.len() == 6u64)
+	assert(count_open_edges_mesh(modeler.evaluate_to_mesh_data(solid, 30.0f32)) == 0u32)
+
+	// 6. Taper narrows top of cube
+	let tap = modeler.apply_taper(cube, "y", -0.5f32)
+	let .Some((tlo, thi)) = tap.bounds() else { assert(false); return () }
+	assert(approx(thi.y - tlo.y, 1.0f32, 0.005f32))
+	// Top vertices at y=+0.5 should have |x| == 0.25
+	let top_max_x = 0.0f32
+	for i in 0u64..tap.positions.len() {
+		if tap.positions[i].y > 0.4f32 && std.f32.abs(tap.positions[i].x) > top_max_x {
+			top_max_x = std.f32.abs(tap.positions[i].x)
+		}
+	}
+	assert(approx(top_max_x, 0.25f32, 0.01f32))
+
+	// 7. Bend curves a subdivided bar along +X toward +Y
+	let bar = modeler.gen_box(spatial.Vec3.new(2.0f32, 0.2f32, 0.2f32), 0.04f32, 2u32)
+	let bent = modeler.apply_bend(bar, "x", "y", 90.0f32)
+	let .Some((bnlo, bnhi)) = bent.bounds() else { assert(false); return () }
+	assert(bnhi.y > 0.4f32 && (bnhi.x - bnlo.x) < 1.95f32)
+
+	// 8. Twist rotates top of cube by 90 deg around Y
+	let tw = modeler.apply_twist(cube, "y", 90.0f32)
+	assert(tw.positions.len() == cube.positions.len())
+	let (mod_em, new_deg) = modeler.apply_modifiers(
+		cube,
+		[modeler.ModifierSpec { kind: "weighted_normals", auto_smooth_deg: 42.0f32 }],
+		1.0f32,
+		30.0f32,
+	)
+	assert(mod_em.faces.len() == 6u64 && approx(new_deg, 42.0f32, 0.01f32))
+}
+
+test "modeler evaluator handles units=mm, span struts, prototypes, mirror_of, glTF export, and PBR scene" {
+	let doc = modeler.ModelDocument {
+		name: "bench_mm",
+		units: "mm",
+		materials: [
+			modeler.ModelMaterial { name: "oak", base_hex: "#9C6B3B", metallic: 0.0f32, roughness: 0.65f32 },
+			modeler.ModelMaterial { name: "iron", base_hex: "#30343A", metallic: 0.85f32, roughness: 0.35f32 },
+		],
+		prototypes: [
+			modeler.PrototypeSpec {
+				id: "foot_pad",
+				material: "iron",
+				geometry: modeler.GeometrySpec { kind: "cylinder", radius: 30.0f32, length: 20.0f32, segs: 12u32 },
+			},
+		],
+		nodes: [
+			// Seat at y = 460mm (40mm thick -> 440..480mm)
+			modeler.NodeSpec {
+				id: "seat",
+				name: "Seat",
+				role: "surface",
+				pos: spatial.Vec3.new(0.0f32, 460.0f32, 0.0f32),
+				material: "oak",
+				geometry: modeler.GeometrySpec { kind: "slab", w: 1000.0f32, h: 400.0f32, radius: 30.0f32, depth: 40.0f32, axis: "y", bevel: 5.0f32, bevel_segs: 2u32 },
+				sockets: [modeler.SocketSpec { name: "sit_socket", pos: spatial.Vec3.new(0.0f32, 20.0f32, 0.0f32) }],
+			},
+			// Left leg spanning from floor foot top (y=20mm) to seat underside (y=440mm)
+			modeler.NodeSpec {
+				id: "leg_L",
+				name: "Leg.L",
+				parent: "seat",
+				role: "support",
+				side: "L",
+				has_span: true,
+				span_from: spatial.Vec3.new(400.0f32, -440.0f32, 0.0f32),
+				span_to: spatial.Vec3.new(400.0f32, -20.0f32, 0.0f32),
+				material: "iron",
+				geometry: modeler.GeometrySpec { kind: "cylinder", radius: 22.0f32, segs: 12u32 },
+			},
+			// Mirrored right leg via mirror_of
+			modeler.NodeSpec {
+				id: "leg_R",
+				name: "Leg.R",
+				parent: "seat",
+				role: "support",
+				side: "R",
+				mirror_of: "leg_L",
+			},
+			// Two prototype instances for foot pads resting on y = 0..20mm
+			modeler.NodeSpec {
+				id: "pad_L",
+				prototype: "foot_pad",
+				pos: spatial.Vec3.new(400.0f32, 10.0f32, 0.0f32),
+			},
+			modeler.NodeSpec {
+				id: "pad_R",
+				prototype: "foot_pad",
+				pos: spatial.Vec3.new(-400.0f32, 10.0f32, 0.0f32),
+			},
+		],
+		audit: modeler.AuditExpectation {
+			expected_components: 1u32,
+			require_floor_contact: true,
+			floor_tol: 5.0f32,
+			target_height: 480.0f32,
+			height_tol: 10.0f32,
+			contact_tolerance: 5.0f32,
+		},
+	}
+
+	let sc = modeler.evaluate_document(doc)
+	assert(sc.has_bounds)
+	// World height should be ~0.48 m, min_y ~ 0.0 m, width ~ 1.0 m
+	assert(approx(sc.scene_bounds.min_y.to_f32(), 0.0f32, 0.005f32))
+	assert(approx(sc.scene_bounds.max_y.to_f32(), 0.48f32, 0.005f32))
+	assert(approx((sc.scene_bounds.max_x - sc.scene_bounds.min_x).to_f32(), 1.0f32, 0.01f32))
+	// Prototype deduplication: pad_L and pad_R share the exact same mesh index!
+	assert(sc.nodes[3u64].mesh_idx == sc.nodes[4u64].mesh_idx)
+	// mirror_of placed leg_R at x = -0.4m
+	assert(approx(sc.nodes[2u64].local_pos.x, -0.4f32, 0.005f32))
+
+	// Audit passes cleanly!
+	let rep = modeler.audit_scene(sc)
+	assert(rep.passed)
+	assert(rep.floor_contact_ok)
+	assert(rep.component_count == 1u32)
+	assert(rep.floating_nodes.is_empty())
+
+	// glTF 2.0 hierarchical scene data (5 nodes + 1 socket empty node = 6 nodes)
+	let gltf = sc.to_gltf_scene_data()
+	assert(gltf.default_scene == .Some(0u32))
+	assert(gltf.scenes.len() == 1u64)
+	assert(gltf.nodes.len() == 6u64)
+	assert(gltf.nodes[5u64].name == "sit_socket" && gltf.nodes[5u64].mesh.is_none() && gltf.nodes[5u64].parent == 0i32)
+	assert(gltf.materials.len() == 2u64)
+	// Shared prototype mesh deduplicated in glTF too
+	assert(gltf.nodes[3u64].mesh == gltf.nodes[4u64].mesh)
+
+	// PBR scene builder across shading & focus visibility modes
+	let pbr_full = sc.build_pbr_scene(modeler.ViewConfig { preset: "front_3q", shading: "pbr", cyclorama: true })
+	assert(pbr_full.tonemap == render.TONEMAP_AGX)
+	assert(pbr_full.lights.len() == 3u64)
+	// 5 model draws + 1 cyclorama draw = 6
+	assert(pbr_full.draws.len() == 6u64)
+
+	let pbr_hide = sc.build_pbr_scene(modeler.ViewConfig { preset: "side", shading: "clay", focus_node: "pad_L", focus_visibility: "hide", cyclorama: false })
+	assert(pbr_hide.draws.len() == 1u64)
+
+	let pbr_ghost = sc.build_pbr_scene(modeler.ViewConfig { preset: "top", shading: "part_id", focus_node: "pad_L", focus_visibility: "ghost", cyclorama: false })
+	assert(pbr_ghost.draws.len() == 5u64)
+	let ghost_count: u32 = 0u32
+	for i in 0u64..pbr_ghost.draws.len() {
+		match pbr_ghost.draws[i].material.alpha_mode {
+			.Blend => ghost_count += 1u32,
+			_ => (),
+		}
+	}
+	assert(ghost_count == 4u32)
+
+	let pbr_norm = sc.build_pbr_scene(modeler.ViewConfig { preset: "back_3q", shading: "normals", cyclorama: false })
+	assert(pbr_norm.draws.len() == 5u64)
+}
+
+test "modeler audit detects floating parts, deep penetration, buried parts, floor gap, and coplanar z-fighting" {
+	// 1. Floating part + floor contact OK on base
+	let float_doc = modeler.ModelDocument {
+		name: "floating_test",
+		nodes: [
+			modeler.NodeSpec {
+				id: "base",
+				pos: spatial.Vec3.new(0.0f32, 0.25f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.5f32, 0.5f32, 0.5f32) },
+			},
+			modeler.NodeSpec {
+				id: "floater",
+				pos: spatial.Vec3.new(0.0f32, 1.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.2f32, 0.2f32, 0.2f32) },
+			},
+		],
+	}
+	let rep_float = modeler.audit_scene(modeler.evaluate_document(float_doc))
+	assert(!rep_float.passed)
+	assert(rep_float.floor_contact_ok)
+	assert(rep_float.component_count == 2u32)
+	assert(rep_float.floating_nodes.len() == 1u64 && rep_float.floating_nodes[0u64] == "floater")
+
+	// 2. Coplanar same-facing z-fighting overlap vs clean flush opposite-facing contact
+	let coplanar_doc = modeler.ModelDocument {
+		name: "coplanar_test",
+		nodes: [
+			modeler.NodeSpec {
+				id: "a",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32) },
+			},
+			modeler.NodeSpec {
+				id: "b",
+				// Same top/front plane at z = +0.5 and y = 1.0, overlapping in X/Y -> same-facing coplanar faces!
+				pos: spatial.Vec3.new(0.25f32, 0.5f32, 0.25f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.5f32, 1.0f32, 0.5f32) },
+			},
+		],
+	}
+	let rep_cop = modeler.audit_scene(modeler.evaluate_document(coplanar_doc))
+	assert(!rep_cop.passed)
+	assert(!rep_cop.coplanar_warnings.is_empty())
+	assert(rep_cop.coplanar_warnings[0u64].relation == "coplanar_overlap")
+
+	// 3. Buried part + floor gap
+	let buried_doc = modeler.ModelDocument {
+		name: "buried_test",
+		nodes: [
+			modeler.NodeSpec {
+				id: "outer",
+				pos: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32) },
+			},
+			modeler.NodeSpec {
+				id: "inner",
+				pos: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.2f32, 0.2f32, 0.2f32) },
+			},
+		],
+	}
+	let rep_bur = modeler.audit_scene(modeler.evaluate_document(buried_doc))
+	assert(!rep_bur.floor_contact_ok)
+	assert(rep_bur.buried_nodes.len() == 1u64 && rep_bur.buried_nodes[0u64] == "inner")
+
+	// 4. Clean stacked flush contact (opposite-facing touching faces -> NOT z-fighting!)
+	let stack_doc = modeler.ModelDocument {
+		name: "stack_test",
+		nodes: [
+			modeler.NodeSpec {
+				id: "bottom",
+				pos: spatial.Vec3.new(0.0f32, 0.25f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(1.0f32, 0.5f32, 1.0f32) },
+			},
+			modeler.NodeSpec {
+				id: "top",
+				pos: spatial.Vec3.new(0.0f32, 0.75f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.6f32, 0.5f32, 0.6f32) },
+			},
+		],
+		audit: modeler.AuditExpectation {
+			expected_components: 1u32,
+			require_floor_contact: true,
+			required_contacts: [["bottom", "top"]],
+		},
+	}
+	let rep_stack = modeler.audit_scene(modeler.evaluate_document(stack_doc))
+	assert(rep_stack.passed)
+	assert(rep_stack.coplanar_warnings.is_empty())
+	assert(rep_stack.component_count == 1u32)
+	assert(rep_stack.pairs.len() == 1u64 && rep_stack.pairs[0u64].relation == "contact")
+	assert(!rep_stack.to_json().is_empty())
+
+	// 5. Deep penetration fails penetration_limit unless explicitly allowed
+	let pen_doc = modeler.ModelDocument {
+		name: "penetration_test",
+		nodes: [
+			modeler.NodeSpec {
+				id: "post",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.4f32, 1.0f32, 0.4f32) },
+			},
+			modeler.NodeSpec {
+				id: "beam",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(1.2f32, 0.3f32, 0.3f32) },
+			},
+		],
+		audit: modeler.AuditExpectation {
+			expected_components: 1u32,
+			require_floor_contact: true,
+			max_penetration: 0.05f32,
+		},
+	}
+	let rep_pen = modeler.audit_scene(modeler.evaluate_document(pen_doc))
+	assert(!rep_pen.passed)
+	assert(rep_pen.pairs.len() == 1u64 && rep_pen.pairs[0u64].relation == "penetration")
+	assert(rep_pen.pairs[0u64].penetration_depth > 0.25f32)
+
+	pen_doc.audit.allowed_penetrations = [["post", "beam"]]
+	let rep_pen_ok = modeler.audit_scene(modeler.evaluate_document(pen_doc))
+	assert(rep_pen_ok.passed)
+}
+
+test "modeler ModelerPlugin implements Studio Workspace and handles UI widgets and JSON-RPC commands" {
+	let p = modeler.ModelerPlugin.new()
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	assert(plugin.Plugin.meta(p).id == "bloody.modeler")
+	plugin.Plugin.init(mut p, mut ctx)
+
+	let doc = modeler.ModelDocument {
+		name: "crate",
+		nodes: [
+			modeler.NodeSpec {
+				id: "body",
+				name: "Crate Body",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32), bevel: 0.05f32, bevel_segs: 2u32 },
+			},
+			modeler.NodeSpec {
+				id: "lid",
+				name: "Crate Lid",
+				parent: "body",
+				pos: spatial.Vec3.new(0.0f32, 0.55f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(1.04f32, 0.1f32, 1.04f32) },
+			},
+		],
+	}
+
+	// Load document via JSON-RPC Command
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.Command { command_id: "load_document", params_json: doc.to_json() },
+		mut ctx,
+	))
+	assert(p.scene.is_some())
+	assert(p.build_pbr_scene().is_some())
+	assert(p.to_gltf_scene_data().is_some())
+
+	// Studio view emits Workspace contribution with PreviewImage + TreeList + controls
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery {}) else { assert(false); return () }
+	assert(contrib.id == "bloody.modeler")
+	assert(contrib.slot == agent.StudioSlot.Workspace { tab_label: "Modeler" })
+	let has_preview = false
+	let has_tree = false
+	for i in 0u64..contrib.widgets.len() {
+		match contrib.widgets[i] {
+			agent.StudioWidget.PreviewImage { image_key, .. } => {
+				if image_key == "modeler.viewport" { has_preview = true }
+			}
+			agent.StudioWidget.TreeList { id, items } => {
+				if id == "outliner" && items.len() == 2u64 && items[0u64].depth == 0u32 && items[1u64].depth == 1u32 {
+					has_tree = true
+				}
+			}
+			_ => (),
+		}
+	}
+	assert(has_preview && has_tree)
+
+	// Clicking tree item focuses node; clicking again clears focus
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.WidgetChanged { widget_id: "outliner", value_json: "\"lid\"" },
+		mut ctx,
+	))
+	assert(p.selected_node == "lid" && p.view.focus_node == "lid")
+
+	// Camera preset, shading mode, cyclorama, sliders
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.WidgetChanged { widget_id: "camera_preset", value_json: "3" },
+		mut ctx,
+	))
+	assert(p.view.preset == "side" && approx(p.view.azimuth_deg, 90.0f32, 0.1f32))
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.WidgetChanged { widget_id: "shading_mode", value_json: "1" },
+		mut ctx,
+	))
+	assert(p.view.shading == "clay")
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.WidgetChanged { widget_id: "cyclorama", value_json: "false" },
+		mut ctx,
+	))
+	assert(!p.view.cyclorama)
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.WidgetChanged { widget_id: "azimuth_deg", value_json: "120.0" },
+		mut ctx,
+	))
+	assert(p.view.preset == "custom" && approx(p.view.azimuth_deg, 120.0f32, 0.1f32))
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.WidgetChanged { widget_id: "distance_scale", value_json: "1.5" },
+		mut ctx,
+	))
+	assert(approx(p.view.distance_scale, 1.5f32, 0.01f32))
+
+	// JSON-RPC audit, set_focus, set_view, reset_view, clear
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.Command { command_id: "audit", params_json: "{}" },
+		mut ctx,
+	))
+	assert(p.last_audit.is_some())
+	let .Some(rep) = p.last_audit else { assert(false); return () }
+	assert(rep.passed)
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.Command { command_id: "set_focus", params_json: "{\"node_id\":\"body\",\"visibility\":\"ghost\"}" },
+		mut ctx,
+	))
+	assert(p.view.focus_node == "body" && p.view.focus_visibility == "ghost")
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.Command { command_id: "reset_view", params_json: "{}" },
+		mut ctx,
+	))
+	assert(p.view.preset == "front_3q" && p.selected_node.is_empty())
+
+	assert(plugin.Plugin.on_studio_event(
+		mut p,
+		agent.StudioEvent.Command { command_id: "clear", params_json: "{}" },
+		mut ctx,
+	))
+	assert(p.scene.is_none() && p.doc.is_none())
+}

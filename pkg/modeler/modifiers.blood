@@ -1,0 +1,509 @@
+namespace modeler;
+
+// ---------------------------------------------------------------------------
+// EditableMesh Modifiers: Mirror Weld, Linear/Radial Array, Catmull-Clark
+// Subdivision, Solidify, Taper, Bend, Twist, Weighted Normals
+// ---------------------------------------------------------------------------
+
+priv fn axis_coord(p: spatial.Vec3, axis: str) -> f32 {
+	if axis == "x" || axis == "X" {
+		p.x
+	} else if axis == "z" || axis == "Z" {
+		p.z
+	} else {
+		p.y
+	}
+}
+
+priv fn set_axis_coord(p: spatial.Vec3, axis: str, val: f32) -> spatial.Vec3 {
+	if axis == "x" || axis == "X" {
+		spatial.Vec3.new(val, p.y, p.z)
+	} else if axis == "z" || axis == "Z" {
+		spatial.Vec3.new(p.x, p.y, val)
+	} else {
+		spatial.Vec3.new(p.x, val, p.z)
+	}
+}
+
+priv fn rotate_around_axis(p: spatial.Vec3, axis: str, rad: f32) -> spatial.Vec3 {
+	let c = std.f32.cos(rad)
+	let s = std.f32.sin(rad)
+	if axis == "x" || axis == "X" {
+		spatial.Vec3.new(p.x, p.y * c - p.z * s, p.y * s + p.z * c)
+	} else if axis == "z" || axis == "Z" {
+		spatial.Vec3.new(p.x * c - p.y * s, p.x * s + p.y * c, p.z)
+	} else {
+		// Around +Y
+		spatial.Vec3.new(p.x * c + p.z * s, p.y, -p.x * s + p.z * c)
+	}
+}
+
+/// Mirrors `em` across the symmetry plane (`x=0`, `y=0`, or `z=0`), flips mirrored winding,
+/// and optionally welds vertices within `weld_eps` of the mirror plane.
+pub fn modeler.apply_mirror(em: modeler.EditableMesh, axis: str, weld: bool, weld_eps: f32) -> modeler.EditableMesh {
+	let out = modeler.EditableMesh.new()
+	let eps = if weld_eps > 0.0f32 { weld_eps } else { 0.0005f32 }
+	let orig_vcount = em.positions.len()
+	let mirror_map: Vec<u32> = Vec.with_capacity<u32>(orig_vcount)
+	let on_plane: Vec<bool> = Vec.with_capacity<bool>(orig_vcount)
+
+	// 1. Copy original vertices, snapping seam vertices to 0 if welding
+	for i in 0u64..orig_vcount {
+		let p = em.positions[i]
+		let c = axis_coord(p, axis)
+		let at_seam = weld && std.f32.abs(c) <= eps
+		let snapped = if at_seam { set_axis_coord(p, axis, 0.0f32) } else { p }
+		let idx = out.add_vertex(snapped)
+		mirror_map.push(idx)
+		on_plane.push(at_seam)
+	}
+
+	// 2. Emit mirrored vertices for vertices not welded on the plane
+	for i in 0u64..orig_vcount {
+		if !on_plane[i] {
+			let p = out.positions[i]
+			let mp = set_axis_coord(p, axis, -axis_coord(p, axis))
+			mirror_map[i] = out.add_vertex(mp)
+		}
+	}
+
+	// 3. Emit original and mirrored faces (skipping faces lying wholly on the welded symmetry plane)
+	for fi in 0u64..em.faces.len() {
+		let f = em.faces[fi]
+		let sm = if fi < em.face_smooth.len() { em.face_smooth[fi] } else { true }
+		let grp = if fi < em.face_groups.len() { em.face_groups[fi] } else { 0u32 }
+		let all_seam = weld
+		for k in 0u64..f.len() {
+			if !on_plane[f[k].to_u64()] {
+				all_seam = false
+			}
+		}
+		if all_seam {
+			continue
+		}
+		out.add_face(f.clone(), sm, grp)
+		// Reverse mirrored winding so normals remain outward
+		let mf: Vec<u32> = Vec.with_capacity<u32>(f.len())
+		for k in 0u64..f.len() {
+			mf.push(mirror_map[f[f.len() - 1u64 - k].to_u64()])
+		}
+		out.add_face(move mf, sm, grp)
+	}
+	out
+}
+
+/// Duplicates `em` `count` times with linear translation step `offset`.
+pub fn modeler.apply_array_linear(em: modeler.EditableMesh, count: u32, offset: spatial.Vec3) -> modeler.EditableMesh {
+	let n = if count < 1u32 { 1u32 } else { count }
+	let out = modeler.EditableMesh.new()
+	for k in 0u32..n {
+		let copy = em.clone()
+		let shift = offset.scale(k.to_f32())
+		for p in mut copy.positions {
+			p = p.add(shift)
+		}
+		out.append(copy)
+	}
+	out
+}
+
+/// Duplicates `em` `count` times radially around `axis` at radial offset `radius`.
+pub fn modeler.apply_array_radial(
+	em: modeler.EditableMesh,
+	count: u32,
+	axis: str,
+	radius: f32,
+	angle_deg: f32,
+	start_deg: f32,
+) -> modeler.EditableMesh {
+	let n = if count < 1u32 { 1u32 } else { count }
+	let out = modeler.EditableMesh.new()
+	let full = std.f32.abs(angle_deg) >= 359.99f32
+	let step_deg = if full || n <= 1u32 {
+		angle_deg / n.to_f32()
+	} else {
+		angle_deg / (n - 1u32).to_f32()
+	}
+	let (bx, _, _) = axis_basis(axis)
+	let rad_offset = bx.scale(radius)
+	for k in 0u32..n {
+		let ang_rad = (start_deg + step_deg * k.to_f32()) * (std.f32.PI / 180.0f32)
+		let copy = em.clone()
+		for p in mut copy.positions {
+			let shifted = p.add(rad_offset)
+			p = rotate_around_axis(shifted, axis, ang_rad)
+		}
+		out.append(copy)
+	}
+	out
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct SubdivEdgeKey {
+	pub a: u32
+	pub b: u32
+}
+
+priv fn make_subdiv_edge(u: u32, v: u32) -> SubdivEdgeKey {
+	if u < v { SubdivEdgeKey { a: u, b: v } } else { SubdivEdgeKey { a: v, b: u } }
+}
+
+/// Performs one iteration of Catmull-Clark subdivision surface refinement with boundary handling.
+priv fn catmull_clark_step(em: modeler.EditableMesh) -> modeler.EditableMesh {
+	let vcount = em.positions.len()
+	let fcount = em.faces.len()
+	if vcount == 0u64 || fcount == 0u64 {
+		return em.clone()
+	}
+
+	// 1. Face points F_f = average of face vertices
+	let face_pts: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(fcount)
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let acc = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		for k in 0u64..f.len() {
+			acc = acc.add(em.positions[f[k].to_u64()])
+		}
+		face_pts.push(acc.scale(1.0f32 / f.len().to_f32()))
+	}
+
+	// 2. Collect unique edges and incident faces
+	let edge_to_id = Map.new<SubdivEdgeKey, u64>()
+	let edge_verts: Vec<SubdivEdgeKey> = []
+	let edge_faces: Vec<Vec<u64>> = []
+	let vert_faces: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(vcount)
+	let vert_edges: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(vcount)
+	for _ in 0u64..vcount {
+		vert_faces.push([])
+		vert_edges.push([])
+	}
+
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let n = f.len()
+		for k in 0u64..n {
+			let va = f[k]
+			let vb = f[(k + 1u64) % n]
+			vert_faces[va.to_u64()].push(fi)
+			let ek = make_subdiv_edge(va, vb)
+			let eid = match edge_to_id.lookup(ek) {
+				.Some(existing) => existing,
+				.None => {
+					let nid = edge_verts.len()
+					let _ = edge_to_id.insert(ek, nid)
+					edge_verts.push(ek)
+					edge_faces.push([])
+					vert_edges[ek.a.to_u64()].push(nid)
+					vert_edges[ek.b.to_u64()].push(nid)
+					nid
+				}
+			}
+			edge_faces[eid].push(fi)
+		}
+	}
+
+	// 3. Edge points E_e
+	let ecount = edge_verts.len()
+	let edge_pts: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(ecount)
+	let edge_mids: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(ecount)
+	let edge_boundary: Vec<bool> = Vec.with_capacity<bool>(ecount)
+	for ei in 0u64..ecount {
+		let ek = edge_verts[ei]
+		let pa = em.positions[ek.a.to_u64()]
+		let pb = em.positions[ek.b.to_u64()]
+		let mid = pa.add(pb).scale(0.5f32)
+		edge_mids.push(mid)
+		let ef = edge_faces[ei]
+		if ef.len() == 2u64 {
+			let ep = pa.add(pb).add(face_pts[ef[0u64]]).add(face_pts[ef[1u64]]).scale(0.25f32)
+			edge_pts.push(ep)
+			edge_boundary.push(false)
+		} else {
+			edge_pts.push(mid)
+			edge_boundary.push(true)
+		}
+	}
+
+	// 4. Updated original vertices V'_i
+	let new_verts: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(vcount)
+	for vi in 0u64..vcount {
+		let p = em.positions[vi]
+		let ve = vert_edges[vi]
+		let vf = vert_faces[vi]
+		let b_sum = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		let b_count: u64 = 0u64
+		for k in 0u64..ve.len() {
+			let ei = ve[k]
+			if edge_boundary[ei] {
+				b_sum = b_sum.add(edge_mids[ei])
+				b_count += 1u64
+			}
+		}
+		if b_count > 0u64 {
+			// Boundary vertex rule
+			if b_count == 2u64 {
+				let avg_b = b_sum.scale(0.5f32)
+				new_verts.push(p.scale(0.5f32).add(avg_b.scale(0.5f32)))
+			} else {
+				new_verts.push(p)
+			}
+		} else if vf.len() >= 3u64 && ve.len() >= 3u64 {
+			let n = vf.len().to_f32()
+			let f_avg = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+			for k in 0u64..vf.len() {
+				f_avg = f_avg.add(face_pts[vf[k]])
+			}
+			f_avg = f_avg.scale(1.0f32 / n)
+
+			let r_avg = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+			for k in 0u64..ve.len() {
+				r_avg = r_avg.add(edge_mids[ve[k]])
+			}
+			r_avg = r_avg.scale(1.0f32 / ve.len().to_f32())
+
+			let vp = f_avg.add(r_avg.scale(2.0f32)).add(p.scale(n - 3.0f32)).scale(1.0f32 / n)
+			new_verts.push(vp)
+		} else {
+			new_verts.push(p)
+		}
+	}
+
+	// 5. Assemble subdivided all-quad EditableMesh
+	let out = modeler.EditableMesh.new()
+	for i in 0u64..vcount {
+		let _ = out.add_vertex(new_verts[i])
+	}
+	let face_pt_base = out.positions.len().to_u32()
+	for fi in 0u64..fcount {
+		let _ = out.add_vertex(face_pts[fi])
+	}
+	let edge_pt_base = out.positions.len().to_u32()
+	for ei in 0u64..ecount {
+		let _ = out.add_vertex(edge_pts[ei])
+	}
+
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let n = f.len()
+		let f_idx = face_pt_base + fi.to_u32()
+		let grp = if fi < em.face_groups.len() { em.face_groups[fi] } else { 0u32 }
+		for k in 0u64..n {
+			let v_curr = f[k]
+			let v_next = f[(k + 1u64) % n]
+			let v_prev = f[(k + n - 1u64) % n]
+			let e_next = edge_pt_base + (edge_to_id.lookup(make_subdiv_edge(v_curr, v_next)) ?? 0u64).to_u32()
+			let e_prev = edge_pt_base + (edge_to_id.lookup(make_subdiv_edge(v_prev, v_curr)) ?? 0u64).to_u32()
+			out.add_quad(v_curr, e_next, f_idx, e_prev, true, grp)
+		}
+	}
+	out
+}
+
+/// Applies `levels` iterations (clamped to `1..=3`) of Catmull-Clark subdivision.
+pub fn modeler.apply_catmull_clark(em: modeler.EditableMesh, levels: u32) -> modeler.EditableMesh {
+	if levels == 0u32 {
+		return em.clone()
+	}
+	let iters = if levels > 3u32 { 3u32 } else { levels }
+	let cur = em.clone()
+	for _ in 0u32..iters {
+		cur = catmull_clark_step(cur)
+	}
+	cur
+}
+
+/// Solidifies an open shell into a watertight shell of thickness `thickness` along vertex normals.
+pub fn modeler.apply_solidify(em: modeler.EditableMesh, thickness: f32) -> modeler.EditableMesh {
+	let vcount = em.positions.len()
+	let fcount = em.faces.len()
+	if vcount == 0u64 || fcount == 0u64 || std.f32.abs(thickness) <= 0.0000001f32 {
+		return em.clone()
+	}
+
+	// Accumulate area-weighted smooth vertex normals
+	let vnorm: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(vcount)
+	for _ in 0u64..vcount {
+		vnorm.push(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+	}
+	let edge_counts = Map.new<SubdivEdgeKey, u32>()
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let (fnorm, farea) = compute_face_normal_area(em.positions, f)
+		let w = std.f32.max(farea, 0.000001f32)
+		for k in 0u64..f.len() {
+			let vi = f[k].to_u64()
+			vnorm[vi] = vnorm[vi].add(fnorm.scale(w))
+			let ek = make_subdiv_edge(f[k], f[(k + 1u64) % f.len()])
+			let prev = edge_counts.lookup(ek) ?? 0u32
+			let _ = edge_counts.insert(ek, prev + 1u32)
+		}
+	}
+
+	let out = modeler.EditableMesh.new()
+	for i in 0u64..vcount {
+		let _ = out.add_vertex(em.positions[i])
+	}
+	let inner_base = vcount.to_u32()
+	for i in 0u64..vcount {
+		let n = if vnorm[i].len_sq() > 0.000001f32 { vnorm[i].normalize() } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+		let _ = out.add_vertex(em.positions[i].sub(n.scale(thickness)))
+	}
+
+	// Outer faces + flipped inner faces
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let sm = if fi < em.face_smooth.len() { em.face_smooth[fi] } else { true }
+		let grp = if fi < em.face_groups.len() { em.face_groups[fi] } else { 0u32 }
+		out.add_face(f.clone(), sm, grp)
+		let inv: Vec<u32> = Vec.with_capacity<u32>(f.len())
+		for k in 0u64..f.len() {
+			inv.push(inner_base + f[f.len() - 1u64 - k])
+		}
+		out.add_face(move inv, sm, grp)
+	}
+
+	// Stitch open boundary edges with rim quads
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let n = f.len()
+		for k in 0u64..n {
+			let a = f[k]
+			let b = f[(k + 1u64) % n]
+			if (edge_counts.lookup(make_subdiv_edge(a, b)) ?? 0u32) == 1u32 {
+				// Outer edge goes a -> b, inner reversed edge goes b' -> a', so rim quad is (b, a, a', b')
+				out.add_quad(b, a, inner_base + a, inner_base + b, false, 99u32)
+			}
+		}
+	}
+	out
+}
+
+/// Tapers perpendicular coordinates along `axis` linearly from `1.0` at min to `1.0 + factor` at max.
+pub fn modeler.apply_taper(em: modeler.EditableMesh, axis: str, factor: f32) -> modeler.EditableMesh {
+	let out = em.clone()
+	if out.positions.is_empty() {
+		return out
+	}
+	let lo = axis_coord(out.positions[0u64], axis)
+	let hi = lo
+	for i in 1u64..out.positions.len() {
+		let c = axis_coord(out.positions[i], axis)
+		if c < lo { lo = c }
+		if c > hi { hi = c }
+	}
+	let span = hi - lo
+	if span <= 0.000001f32 {
+		return out
+	}
+	for i in 0u64..out.positions.len() {
+		let p = out.positions[i]
+		let t = (axis_coord(p, axis) - lo) / span
+		let sc = std.f32.max(0.01f32, 1.0f32 + factor * t)
+		if axis == "x" || axis == "X" {
+			out.positions[i] = spatial.Vec3.new(p.x, p.y * sc, p.z * sc)
+		} else if axis == "z" || axis == "Z" {
+			out.positions[i] = spatial.Vec3.new(p.x * sc, p.y * sc, p.z)
+		} else {
+			out.positions[i] = spatial.Vec3.new(p.x * sc, p.y, p.z * sc)
+		}
+	}
+	out
+}
+
+/// Bends `em` along `axis` curving toward `bend_axis` by `angle_deg`.
+pub fn modeler.apply_bend(em: modeler.EditableMesh, axis: str, bend_axis: str, angle_deg: f32) -> modeler.EditableMesh {
+	let out = em.clone()
+	if out.positions.is_empty() || std.f32.abs(angle_deg) <= 0.001f32 {
+		return out
+	}
+	let effective_bend = if bend_axis == axis {
+		if axis == "y" || axis == "Y" { "x" } else { "y" }
+	} else {
+		bend_axis
+	}
+	let lo = axis_coord(out.positions[0u64], axis)
+	let hi = lo
+	for i in 1u64..out.positions.len() {
+		let c = axis_coord(out.positions[i], axis)
+		if c < lo { lo = c }
+		if c > hi { hi = c }
+	}
+	let span = hi - lo
+	if span <= 0.000001f32 {
+		return out
+	}
+	let mid = (lo + hi) * 0.5f32
+	let ang_rad = angle_deg * (std.f32.PI / 180.0f32)
+	let radius = span / ang_rad
+
+	for p in mut out.positions {
+		let u = axis_coord(p, axis) - mid
+		let v = axis_coord(p, effective_bend)
+		let theta = u / radius
+		let new_u = mid + (radius - v) * std.f32.sin(theta)
+		let new_v = radius - (radius - v) * std.f32.cos(theta)
+		let p1 = set_axis_coord(p, axis, new_u)
+		p = set_axis_coord(p1, effective_bend, new_v)
+	}
+	out
+}
+
+/// Twists `em` around `axis` linearly from `0` at min to `angle_deg` at max.
+pub fn modeler.apply_twist(em: modeler.EditableMesh, axis: str, angle_deg: f32) -> modeler.EditableMesh {
+	let out = em.clone()
+	if out.positions.is_empty() || std.f32.abs(angle_deg) <= 0.001f32 {
+		return out
+	}
+	let lo = axis_coord(out.positions[0u64], axis)
+	let hi = lo
+	for i in 1u64..out.positions.len() {
+		let c = axis_coord(out.positions[i], axis)
+		if c < lo { lo = c }
+		if c > hi { hi = c }
+	}
+	let span = hi - lo
+	if span <= 0.000001f32 {
+		return out
+	}
+	let ang_rad = angle_deg * (std.f32.PI / 180.0f32)
+	for p in mut out.positions {
+		let t = (axis_coord(p, axis) - lo) / span
+		p = rotate_around_axis(p, axis, t * ang_rad)
+	}
+	out
+}
+
+/// Applies an ordered stack of `ModifierSpec`s to `em`, returning the modified mesh and updated `auto_smooth_deg`.
+pub fn modeler.apply_modifiers(
+	em_in: modeler.EditableMesh,
+	mods: Vec<modeler.ModifierSpec>,
+	unit_scale: f32,
+	auto_smooth_deg: f32,
+) -> (modeler.EditableMesh, f32) {
+	let s = if unit_scale > 0.0f32 { unit_scale } else { 1.0f32 }
+	let cur = em_in.clone()
+	let smooth_deg = auto_smooth_deg
+	for i in 0u64..mods.len() {
+		let m = mods[i]
+		if m.kind == "mirror" {
+			cur = modeler.apply_mirror(cur, m.axis, m.weld, m.weld_eps * s)
+		} else if m.kind == "array_linear" {
+			cur = modeler.apply_array_linear(cur, m.count, m.offset.scale(s))
+		} else if m.kind == "array_radial" {
+			cur = modeler.apply_array_radial(cur, m.count, m.axis, m.radius * s, m.angle_deg, m.start_deg)
+		} else if m.kind == "subdiv" {
+			cur = modeler.apply_catmull_clark(cur, m.levels)
+		} else if m.kind == "solidify" {
+			cur = modeler.apply_solidify(cur, m.thickness * s)
+		} else if m.kind == "taper" {
+			cur = modeler.apply_taper(cur, m.axis, m.factor)
+		} else if m.kind == "bend" {
+			cur = modeler.apply_bend(cur, m.axis, m.bend_axis, m.angle_deg)
+		} else if m.kind == "twist" {
+			cur = modeler.apply_twist(cur, m.axis, m.angle_deg)
+		} else if m.kind == "weighted_normals" {
+			smooth_deg = m.auto_smooth_deg
+		}
+	}
+	(cur, smooth_deg)
+}

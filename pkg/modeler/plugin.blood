@@ -1,0 +1,497 @@
+namespace modeler;
+
+// ---------------------------------------------------------------------------
+// Bloody Studio 3D Modeler Plugin (`plugin.Plugin`, `caps: []`)
+// Contributes a full `StudioSlot.Workspace { tab_label: "Modeler" }` with
+// node hierarchy outliner, viewport PreviewImage, camera/shading/focus
+// controls, and JSON-RPC document/view/audit command handlers.
+// ---------------------------------------------------------------------------
+
+@derive(std.Show, std.Json)
+pub struct modeler.FocusParams {
+	pub node_id: str = ""
+	pub visibility: str = ""
+}
+
+pub struct modeler.ModelerPlugin {
+	pub doc: Option<modeler.ModelDocument>
+	pub scene: Option<modeler.EvaluatedScene>
+	pub last_audit: Option<modeler.AuditReport>
+	pub view: modeler.ViewConfig
+	pub selected_node: str
+	pub preview_width: u32
+	pub preview_height: u32
+	pub dirty: bool
+	pub version_seq: u64
+}
+
+pub fn modeler.ModelerPlugin.new() -> modeler.ModelerPlugin {
+	modeler.ModelerPlugin {
+		doc: .None,
+		scene: .None,
+		last_audit: .None,
+		view: modeler.ViewConfig.default(),
+		selected_node: "",
+		preview_width: 640u32,
+		preview_height: 480u32,
+		dirty: false,
+		version_seq: 0u64,
+	}
+}
+
+/// Loads and evaluates a declarative `ModelDocument` into the plugin workspace.
+pub fn modeler.ModelerPlugin.load_document(mut p: modeler.ModelerPlugin, move doc: modeler.ModelDocument) {
+	let sc = modeler.evaluate_document(doc)
+	p.doc = .Some(move doc)
+	p.scene = .Some(move sc)
+	p.last_audit = .None
+	p.selected_node = ""
+	p.view.focus_node = ""
+	p.dirty = true
+	p.version_seq += 1u64
+}
+
+/// Runs geometric and contact audit on the active evaluated scene.
+pub fn modeler.ModelerPlugin.run_audit(mut p: modeler.ModelerPlugin) -> Option<modeler.AuditReport> {
+	let .Some(sc) = p.scene else {
+		return .None
+	}
+	let rep = modeler.audit_scene(sc)
+	p.last_audit = .Some(rep.clone())
+	.Some(rep)
+}
+
+/// Builds a `render.PbrScene` for the active model using current workspace `ViewConfig`.
+pub fn modeler.ModelerPlugin.build_pbr_scene(p: modeler.ModelerPlugin) -> Option<render.PbrScene> {
+	let .Some(sc) = p.scene else {
+		return .None
+	}
+	.Some(sc.build_pbr_scene(p.view))
+}
+
+/// Builds a hierarchical `assets.GltfSceneData` for the active model.
+pub fn modeler.ModelerPlugin.to_gltf_scene_data(p: modeler.ModelerPlugin) -> Option<assets.GltfSceneData> {
+	let .Some(sc) = p.scene else {
+		return .None
+	}
+	.Some(sc.to_gltf_scene_data())
+}
+
+/// Clears the loaded model and resets selection and audit state.
+pub fn modeler.ModelerPlugin.clear(mut p: modeler.ModelerPlugin) {
+	p.doc = .None
+	p.scene = .None
+	p.last_audit = .None
+	p.selected_node = ""
+	p.view.focus_node = ""
+	p.dirty = true
+	p.version_seq += 1u64
+}
+
+priv fn preset_options() -> Vec<str> {
+	["front_3q", "back_3q", "front", "side", "back", "top"]
+}
+
+priv fn shading_options() -> Vec<str> {
+	["pbr", "clay", "normals", "part_id"]
+}
+
+priv fn focus_vis_options() -> Vec<str> {
+	["show", "hide", "ghost"]
+}
+
+priv fn option_index(opts: Vec<str>, val: str) -> u64 {
+	for i in 0u64..opts.len() {
+		if opts[i] == val {
+			return i
+		}
+	}
+	0u64
+}
+
+priv fn decode_json_str(raw: str) -> str {
+	try {
+		std.json.decode<str>(raw)?
+	} catch {
+		std.json.Bad { .. } => raw.clone(),
+	}
+}
+
+priv fn decode_select_option(opts: Vec<str>, raw: str) -> Option<str> {
+	let idx_opt: Option<u64> = try {
+		.Some(std.json.decode<u64>(raw)?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+	if idx_opt is .Some(idx) {
+		if idx < opts.len() {
+			return .Some(opts[idx].clone())
+		}
+	}
+	let name = decode_json_str(raw)
+	for i in 0u64..opts.len() {
+		if opts[i] == name {
+			return .Some(opts[i].clone())
+		}
+	}
+	.None
+}
+
+priv fn decode_bool_json(raw: str) -> Option<bool> {
+	if raw == "true" {
+		.Some(true)
+	} else if raw == "false" {
+		.Some(false)
+	} else {
+		try {
+			.Some(std.json.decode<bool>(raw)?)
+		} catch {
+			std.json.Bad { .. } => .None,
+		}
+	}
+}
+
+priv fn fmt_f2(v: f32) -> str {
+	let r = std.f32.round(v * 100.0f32) / 100.0f32
+	"${r}"
+}
+
+/// Depth-first traversal of `EvaluatedScene` hierarchy producing Studio `TreeItem` rows.
+priv fn collect_outliner_items(
+	sc: modeler.EvaluatedScene,
+	selected_id: str,
+	mut out: Vec<agent.TreeItem>,
+) {
+	// Iterative DFS stack of (node_idx, depth)
+	let stack_node: Vec<u64> = []
+	let stack_depth: Vec<u32> = []
+	let visited = Set.new<u64>()
+	let rlen = sc.root_nodes.len()
+	for i in 0u64..rlen {
+		let r = sc.root_nodes[rlen - 1u64 - i].to_u64()
+		stack_node.push(r)
+		stack_depth.push(0u32)
+	}
+	while !stack_node.is_empty() {
+		let ni = stack_node.pop() catch { std.NotFound { .. } => 0u64 }
+		let dep = stack_depth.pop() catch { std.NotFound { .. } => 0u32 }
+		if ni >= sc.nodes.len() || !visited.insert(ni) {
+			continue
+		}
+		let n = sc.nodes[ni]
+		let badge = match n.mesh_idx {
+			.Some(mid) => {
+				let tris = sc.meshes[mid.to_u64()].indices.len() / 3u64
+				if !n.role.is_empty() { "${n.role} ${tris}t" } else { "${tris}t" }
+			}
+			.None => if !n.role.is_empty() { n.role.clone() } else { "group" },
+		}
+		out.push(agent.TreeItem {
+			id: n.id.clone(),
+			label: n.name.clone(),
+			depth: dep,
+			badge: badge,
+			selected: !selected_id.is_empty() && n.id == selected_id,
+		})
+		let clen = n.children.len()
+		for ci in 0u64..clen {
+			let child = n.children[clen - 1u64 - ci].to_u64()
+			stack_node.push(child)
+			stack_depth.push(dep + 1u32)
+		}
+	}
+}
+
+impl plugin.Plugin for modeler.ModelerPlugin {
+	fn meta(_p: modeler.ModelerPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta {
+			id: "bloody.modeler",
+			name: "3D Modeler",
+			version: "0.1",
+			stage_mask: plugin.STAGE_UPDATE,
+		}
+	}
+
+	fn init(mut _p: modeler.ModelerPlugin, mut ctx: plugin.PluginCtx) {
+		ctx.log("modeler:init")
+	}
+
+	fn fixed_update(mut _p: modeler.ModelerPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn update(mut _p: modeler.ModelerPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn post_update(mut _p: modeler.ModelerPlugin, mut _ctx: plugin.PluginCtx) {}
+
+	fn extract(_p: modeler.ModelerPlugin, mut _rw: render.RenderWorld) {}
+
+	fn studio_view(p: modeler.ModelerPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		let tree_items: Vec<agent.TreeItem> = []
+		let model_title = "3D Modeler"
+		let meta_txt = "empty"
+		let node_count: u64 = 0u64
+		let total_tris: u64 = 0u64
+		let total_verts: u64 = 0u64
+		let bounds_txt = "0 x 0 x 0 m"
+		let floor_txt = "n/a"
+
+		if p.scene is .Some(sc) {
+			if !sc.name.is_empty() {
+				model_title = sc.name.clone()
+			}
+			node_count = sc.nodes.len()
+			total_tris = sc.total_triangles
+			total_verts = sc.total_vertices
+			meta_txt = "${node_count} nodes, ${total_tris} tris"
+			collect_outliner_items(sc, p.selected_node, mut tree_items)
+			if sc.has_bounds {
+				let sx = (sc.scene_bounds.max_x - sc.scene_bounds.min_x).to_f32()
+				let sy = (sc.scene_bounds.max_y - sc.scene_bounds.min_y).to_f32()
+				let sz = (sc.scene_bounds.max_z - sc.scene_bounds.min_z).to_f32()
+				bounds_txt = "${fmt_f2(sx)} x ${fmt_f2(sy)} x ${fmt_f2(sz)} m"
+				floor_txt = "${fmt_f2(sc.scene_bounds.min_y.to_f32())} m"
+			}
+		}
+
+		let audit_val = "not run"
+		let audit_status = "info"
+		let comp_val = "-"
+		if p.last_audit is .Some(rep) {
+			audit_val = if rep.passed { "pass" } else { "fail" }
+			audit_status = if rep.passed { "ok" } else { "warn" }
+			comp_val = "${rep.component_count}"
+		}
+
+		let caption = if !p.view.focus_node.is_empty() {
+			"${p.view.preset} | ${p.view.shading} | focus: ${p.view.focus_node}"
+		} else {
+			"${p.view.preset} | ${p.view.shading}"
+		}
+
+		let p_opts = preset_options()
+		let s_opts = shading_options()
+		let f_opts = focus_vis_options()
+
+		let widgets: Vec<agent.StudioWidget> = [
+			agent.StudioWidget.SectionHeader { title: model_title, meta: meta_txt },
+			agent.StudioWidget.PreviewImage {
+				image_key: "modeler.viewport",
+				width: p.preview_width,
+				height: p.preview_height,
+				caption: caption,
+			},
+			agent.StudioWidget.TreeList { id: "outliner", items: tree_items },
+			agent.StudioWidget.Select {
+				id: "camera_preset",
+				label: "Camera",
+				options: p_opts.clone(),
+				selected_idx: option_index(p_opts, p.view.preset),
+			},
+			agent.StudioWidget.Select {
+				id: "shading_mode",
+				label: "Shading",
+				options: s_opts.clone(),
+				selected_idx: option_index(s_opts, p.view.shading),
+			},
+			agent.StudioWidget.Select {
+				id: "focus_visibility",
+				label: "Unfocused",
+				options: f_opts.clone(),
+				selected_idx: option_index(f_opts, p.view.focus_visibility),
+			},
+			agent.StudioWidget.Toggle {
+				id: "cyclorama",
+				label: "Cyclorama",
+				value: p.view.cyclorama,
+			},
+			agent.StudioWidget.Slider {
+				id: "azimuth_deg",
+				label: "Azimuth",
+				value: p.view.azimuth_deg,
+				min: -180.0f32,
+				max: 180.0f32,
+				step: 5.0f32,
+			},
+			agent.StudioWidget.Slider {
+				id: "elevation_deg",
+				label: "Elevation",
+				value: p.view.elevation_deg,
+				min: -60.0f32,
+				max: 89.0f32,
+				step: 5.0f32,
+			},
+			agent.StudioWidget.Slider {
+				id: "distance_scale",
+				label: "Zoom",
+				value: p.view.distance_scale,
+				min: 0.3f32,
+				max: 3.0f32,
+				step: 0.05f32,
+			},
+			agent.StudioWidget.Button { id: "run_audit", label: "Run Audit", accent: "blue" },
+			agent.StudioWidget.Button { id: "reset_view", label: "Reset View", accent: "amber" },
+			agent.StudioWidget.Metric { label: "nodes", value: "${node_count}", status: "info" },
+			agent.StudioWidget.Metric { label: "triangles", value: "${total_tris}", status: "info" },
+			agent.StudioWidget.Metric { label: "vertices", value: "${total_verts}", status: "info" },
+			agent.StudioWidget.Metric { label: "bounds", value: bounds_txt, status: "info" },
+			agent.StudioWidget.Metric { label: "floor_y", value: floor_txt, status: "info" },
+			agent.StudioWidget.Metric { label: "components", value: comp_val, status: "info" },
+			agent.StudioWidget.Metric { label: "audit", value: audit_val, status: audit_status },
+		]
+
+		.Some(agent.StudioContribution {
+			id: "bloody.modeler",
+			name: "3D Modeler",
+			version: "0.1",
+			slot: agent.StudioSlot.Workspace { tab_label: "Modeler" },
+			widgets: widgets,
+			overlays: [],
+			handles: [],
+			media_entries: [],
+		})
+	}
+
+	fn on_studio_event(mut p: modeler.ModelerPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "outliner" {
+					let clicked = decode_json_str(value_json)
+					if clicked == p.selected_node {
+						p.selected_node = ""
+						p.view.focus_node = ""
+					} else {
+						p.selected_node = clicked.clone()
+						p.view.focus_node = clicked
+					}
+					p.dirty = true
+					true
+				} else if widget_id == "camera_preset" {
+					if decode_select_option(preset_options(), value_json) is .Some(preset) {
+						let (az, el) = modeler.camera_preset_angles(preset, p.view.azimuth_deg, p.view.elevation_deg)
+						p.view.preset = preset
+						p.view.azimuth_deg = az
+						p.view.elevation_deg = el
+						p.dirty = true
+						return true
+					}
+					false
+				} else if widget_id == "shading_mode" {
+					if decode_select_option(shading_options(), value_json) is .Some(mode) {
+						p.view.shading = mode
+						p.dirty = true
+						return true
+					}
+					false
+				} else if widget_id == "focus_visibility" {
+					if decode_select_option(focus_vis_options(), value_json) is .Some(fv) {
+						p.view.focus_visibility = fv
+						p.dirty = true
+						return true
+					}
+					false
+				} else if widget_id == "cyclorama" {
+					if decode_bool_json(value_json) is .Some(v) {
+						p.view.cyclorama = v
+						p.dirty = true
+						return true
+					}
+					false
+				} else if widget_id == "azimuth_deg" {
+					let val = try { std.json.decode<f32>(value_json)? } catch { std.json.Bad { .. } => return false }
+					p.view.azimuth_deg = std.f32.clamp(val, -180.0f32, 180.0f32)
+					p.view.preset = "custom"
+					p.dirty = true
+					true
+				} else if widget_id == "elevation_deg" {
+					let val = try { std.json.decode<f32>(value_json)? } catch { std.json.Bad { .. } => return false }
+					p.view.elevation_deg = std.f32.clamp(val, -60.0f32, 89.0f32)
+					p.view.preset = "custom"
+					p.dirty = true
+					true
+				} else if widget_id == "distance_scale" {
+					let val = try { std.json.decode<f32>(value_json)? } catch { std.json.Bad { .. } => return false }
+					p.view.distance_scale = std.f32.clamp(val, 0.25f32, 6.0f32)
+					p.dirty = true
+					true
+				} else {
+					false
+				}
+			}
+			agent.StudioEvent.Command { command_id, params_json } => {
+				if command_id == "load_document" {
+					if modeler.ModelDocument.from_json(params_json) is .Some(doc) {
+						let dname = doc.name.clone()
+						p.load_document(move doc)
+						ctx.log("modeler:loaded:${dname}")
+						ctx.emit_message("modeler.loaded", "bloody.modeler", "{\"name\":\"${dname}\"}")
+						return true
+					}
+					ctx.log("modeler:load_document_bad_json")
+					false
+				} else if command_id == "set_view" {
+					let next_v = try {
+						std.json.decode<modeler.ViewConfig>(params_json)?
+					} catch {
+						std.json.Bad { .. } => {
+							ctx.log("modeler:set_view_bad_json")
+							return false
+						}
+					}
+					p.view = next_v
+					p.selected_node = p.view.focus_node.clone()
+					p.dirty = true
+					true
+				} else if command_id == "set_focus" {
+					let fp_opt: Option<modeler.FocusParams> = try {
+						.Some(std.json.decode<modeler.FocusParams>(params_json)?)
+					} catch {
+						std.json.Bad { .. } => .None,
+					}
+					match fp_opt {
+						.Some(fp) => {
+							p.selected_node = fp.node_id.clone()
+							p.view.focus_node = fp.node_id
+							if !fp.visibility.is_empty() {
+								p.view.focus_visibility = fp.visibility
+							}
+							p.dirty = true
+							true
+						}
+						.None => {
+							let nid = decode_json_str(params_json)
+							p.selected_node = nid.clone()
+							p.view.focus_node = nid
+							p.dirty = true
+							true
+						}
+					}
+				} else if command_id == "audit" || command_id == "run_audit" {
+					if p.run_audit() is .Some(rep) {
+						let rep_json = rep.to_json()
+						ctx.emit_message("modeler.audit", "bloody.modeler", rep_json)
+						ctx.log("modeler:audit:passed=${rep.passed}:components=${rep.component_count}")
+						return true
+					}
+					ctx.log("modeler:audit:no_scene")
+					false
+				} else if command_id == "reset_view" {
+					p.view = modeler.ViewConfig.default()
+					p.selected_node = ""
+					p.dirty = true
+					true
+				} else if command_id == "clear" {
+					p.clear()
+					ctx.log("modeler:cleared")
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+
+	fn shutdown(mut p: modeler.ModelerPlugin, mut ctx: plugin.PluginCtx) {
+		p.clear()
+		ctx.log("modeler:shutdown")
+	}
+}

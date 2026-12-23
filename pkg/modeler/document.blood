@@ -1,0 +1,302 @@
+namespace modeler;
+
+// ---------------------------------------------------------------------------
+// Declarative 3D Model Document IR (`std.Json`) & Color/Unit Helpers
+// Canonical conventions:
+//   - Right-handed coordinate system: +Y up, +Z front, .L on +X, floor at y = 0
+//   - Canonical internal units: meters (`units: "m"` or `"mm"` -> scale 0.001)
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit_val(b: u8) -> i32 {
+	if b >= 48u8 && b <= 57u8 {
+		(b - 48u8).to_i32()
+	} else if b >= 65u8 && b <= 70u8 {
+		(b - 65u8 + 10u8).to_i32()
+	} else if b >= 97u8 && b <= 102u8 {
+		(b - 97u8 + 10u8).to_i32()
+	} else {
+		-1i32
+	}
+}
+
+/// Converts an sRGB hex string (`"#RRGGBB"`, `"RRGGBB"`, or `"#RGB"`) into sRGB `[0, 1]` channels.
+pub fn modeler.hex_to_srgb(hex: str) -> spatial.Vec3 {
+	let raw = std.bytes.of_str(hex)
+	let start: u64 = 0u64
+	if raw.len() > 0u64 && raw[0u64] == 35u8 {
+		start = 1u64
+	}
+	let rem = raw.len() - start
+	if rem >= 6u64 {
+		let r0 = hex_digit_val(raw[start])
+		let r1 = hex_digit_val(raw[start + 1u64])
+		let g0 = hex_digit_val(raw[start + 2u64])
+		let g1 = hex_digit_val(raw[start + 3u64])
+		let b0 = hex_digit_val(raw[start + 4u64])
+		let b1 = hex_digit_val(raw[start + 5u64])
+		if r0 >= 0i32 && r1 >= 0i32 && g0 >= 0i32 && g1 >= 0i32 && b0 >= 0i32 && b1 >= 0i32 {
+			return spatial.Vec3.new(
+				(r0 * 16i32 + r1).to_f32() / 255.0f32,
+				(g0 * 16i32 + g1).to_f32() / 255.0f32,
+				(b0 * 16i32 + b1).to_f32() / 255.0f32,
+			)
+		}
+	} else if rem == 3u64 {
+		let r = hex_digit_val(raw[start])
+		let g = hex_digit_val(raw[start + 1u64])
+		let b = hex_digit_val(raw[start + 2u64])
+		if r >= 0i32 && g >= 0i32 && b >= 0i32 {
+			return spatial.Vec3.new(
+				(r * 17i32).to_f32() / 255.0f32,
+				(g * 17i32).to_f32() / 255.0f32,
+				(b * 17i32).to_f32() / 255.0f32,
+			)
+		}
+	}
+	spatial.Vec3.new(0.8f32, 0.8f32, 0.8f32)
+}
+
+/// IEC 61966-2-1 sRGB channel to linear-light transfer function.
+pub fn modeler.srgb_to_linear_channel(c: f32) -> f32 {
+	let clamped = std.f32.clamp(c, 0.0f32, 1.0f32)
+	if clamped <= 0.04045f32 {
+		clamped / 12.92f32
+	} else {
+		std.f32.pow((clamped + 0.055f32) / 1.055f32, 2.4f32)
+	}
+}
+
+/// Converts an sRGB hex string (`"#RRGGBB"`) into linear-light RGB `[0, 1]` channels (glTF 2.0 PBR).
+pub fn modeler.hex_to_linear(hex: str) -> spatial.Vec3 {
+	let s = modeler.hex_to_srgb(hex)
+	spatial.Vec3.new(
+		modeler.srgb_to_linear_channel(s.x),
+		modeler.srgb_to_linear_channel(s.y),
+		modeler.srgb_to_linear_channel(s.z),
+	)
+}
+
+/// Converts an sRGB hex string into a `render.Color` in sRGB `[0, 1]` (matching `render.PbrMaterial.albedo`).
+pub fn modeler.hex_to_srgb_color(hex: str, alpha: f32) -> render.Color {
+	let s = modeler.hex_to_srgb(hex)
+	render.Color.rgba(s.x, s.y, s.z, std.f32.clamp(alpha, 0.0f32, 1.0f32))
+}
+
+/// Converts an sRGB hex string into a linear-light `render.Color` scaled by `strength` (for HDR emissive).
+pub fn modeler.hex_to_linear_color(hex: str, strength: f32) -> render.Color {
+	let l = modeler.hex_to_linear(hex)
+	render.Color.rgba(l.x * strength, l.y * strength, l.z * strength, 1.0f32)
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.ModelMaterial {
+	pub name: str = ""
+	pub base_hex: str = "#CCCCCC"
+	pub metallic: f32 = 0.0f32
+	pub roughness: f32 = 0.5f32
+	pub clearcoat: f32 = 0.0f32
+	pub clearcoat_roughness: f32 = 0.2f32
+	pub emissive_hex: str = "#000000"
+	pub emissive_strength: f32 = 0.0f32
+	pub double_sided: bool = false
+}
+
+pub fn modeler.ModelMaterial.default() -> modeler.ModelMaterial {
+	modeler.ModelMaterial { name: "default" }
+}
+
+/// General 2D cross-section profile (`"rrect"`, `"circle"`, `"ellipse"`, `"ngon"`, `"stadium"`, `"polygon"`).
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.Profile2D {
+	pub kind: str = "rrect"
+	pub w: f32 = 1.0f32
+	pub h: f32 = 1.0f32
+	pub radius: f32 = 0.1f32
+	pub rx: f32 = 0.5f32
+	pub ry: f32 = 0.5f32
+	pub segs: u32 = 24u32
+	pub sides: u32 = 6u32
+	pub corner_segs: u32 = 4u32
+	pub points: Vec<spatial.Vec2> = []
+	pub closed: bool = true
+}
+
+/// Cross-section station along a `"loft"` geometry axis.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.LoftSection {
+	pub offset: f32 = 0.0f32
+	pub dx: f32 = 0.0f32
+	pub dy: f32 = 0.0f32
+	pub scale_x: f32 = 1.0f32
+	pub scale_y: f32 = 1.0f32
+	pub twist_deg: f32 = 0.0f32
+	pub profile: modeler.Profile2D = modeler.Profile2D {}
+}
+
+/// Declarative geometry generator specification supporting primitives, analytic bevels, lofts, lathes, sweeps, and raw meshes.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.GeometrySpec {
+	pub kind: str = ""
+	pub size: spatial.Vec3 = spatial.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+	pub radii: spatial.Vec3 = spatial.Vec3 { x: 0.5f32, y: 0.5f32, z: 0.5f32 }
+	pub lat_segs: u32 = 16u32
+	pub lon_segs: u32 = 24u32
+	pub radius: f32 = 0.5f32
+	pub radius_top: f32 = -1.0f32
+	pub length: f32 = 1.0f32
+	pub axis: str = "y"
+	pub segs: u32 = 24u32
+	pub bevel: f32 = 0.0f32
+	pub bevel_segs: u32 = 3u32
+	pub major_r: f32 = 0.5f32
+	pub minor_r: f32 = 0.15f32
+	pub major_segs: u32 = 24u32
+	pub minor_segs: u32 = 16u32
+	pub sections: Vec<modeler.LoftSection> = []
+	pub closed_loop: bool = false
+	pub cap_bevel: f32 = 0.0f32
+	pub cap_bevel_segs: u32 = 2u32
+	pub w: f32 = 1.0f32
+	pub h: f32 = 1.0f32
+	pub wall: f32 = 0.1f32
+	pub depth: f32 = 0.2f32
+	pub corner_segs: u32 = 4u32
+	pub points: Vec<spatial.Vec2> = []
+	pub angle_deg: f32 = 360.0f32
+	pub cap_ends: bool = true
+	pub path: Vec<spatial.Vec3> = []
+	pub profile: modeler.Profile2D = modeler.Profile2D { kind: "circle", radius: 0.1f32, segs: 16u32 }
+	pub path_segs_per_span: u32 = 8u32
+	pub smooth_spline: bool = true
+	pub up_hint: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+	pub positions: Vec<spatial.Vec3> = []
+	pub faces: Vec<Vec<u32>> = []
+	pub smooth: bool = true
+	pub auto_smooth_deg: f32 = 35.0f32
+}
+
+/// Declarative mesh modifier (`"mirror"`, `"array_linear"`, `"array_radial"`, `"subdiv"`, `"solidify"`, `"taper"`, `"bend"`, `"twist"`, `"weighted_normals"`).
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.ModifierSpec {
+	pub kind: str = ""
+	pub axis: str = "x"
+	pub bend_axis: str = "y"
+	pub weld: bool = true
+	pub weld_eps: f32 = 0.0005f32
+	pub count: u32 = 2u32
+	pub offset: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub radius: f32 = 0.0f32
+	pub angle_deg: f32 = 360.0f32
+	pub start_deg: f32 = 0.0f32
+	pub levels: u32 = 1u32
+	pub thickness: f32 = 0.02f32
+	pub factor: f32 = 0.5f32
+	pub auto_smooth_deg: f32 = 30.0f32
+}
+
+/// Optional articulation joint metadata attached to a node.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.JointSpec {
+	pub kind: str = "fixed"
+	pub axis: spatial.Vec3 = spatial.Vec3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 }
+	pub min_deg: f32 = -90.0f32
+	pub max_deg: f32 = 90.0f32
+	pub pivot: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+/// Named attachment socket exported as an empty child node in glTF.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.SocketSpec {
+	pub name: str = ""
+	pub pos: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub rot_deg: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub scale: spatial.Vec3 = spatial.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+}
+
+/// Reusable instanced geometry prototype referenced by `NodeSpec.prototype`.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.PrototypeSpec {
+	pub id: str = ""
+	pub geometry: modeler.GeometrySpec = modeler.GeometrySpec {}
+	pub modifiers: Vec<modeler.ModifierSpec> = []
+	pub material: str = ""
+	pub smooth: bool = true
+	pub auto_smooth_deg: f32 = 35.0f32
+}
+
+/// Scene graph node in a declarative `ModelDocument`.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.NodeSpec {
+	pub id: str = ""
+	pub name: str = ""
+	pub parent: str = ""
+	pub role: str = ""
+	pub pos: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub rot_deg: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub scale: spatial.Vec3 = spatial.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+	pub has_span: bool = false
+	pub span_from: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub span_to: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub span_up: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+	pub material: str = ""
+	pub geometry: modeler.GeometrySpec = modeler.GeometrySpec {}
+	pub prototype: str = ""
+	pub modifiers: Vec<modeler.ModifierSpec> = []
+	pub joint: Option<modeler.JointSpec> = .None
+	pub sockets: Vec<modeler.SocketSpec> = []
+	pub bind_bone: str = ""
+	pub mirror_of: str = ""
+	pub side: str = ""
+	pub smooth: bool = true
+	pub auto_smooth_deg: f32 = 35.0f32
+	pub visible: bool = true
+}
+
+/// Quality expectations validated by `modeler.audit_scene`.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.AuditExpectation {
+	pub expected_components: u32 = 1u32
+	pub require_floor_contact: bool = true
+	pub floor_tol: f32 = 0.005f32
+	pub max_penetration: f32 = 0.05f32
+	pub allow_coplanar: bool = false
+	pub target_height: f32 = 0.0f32
+	pub height_tol: f32 = 0.05f32
+	pub contact_tolerance: f32 = 0.005f32
+	pub required_contacts: Vec<Vec<str>> = []
+	pub allowed_penetrations: Vec<Vec<str>> = []
+	pub floating_allowed: Vec<str> = []
+}
+
+/// Top-level declarative 3D model document IR.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.ModelDocument {
+	pub schema_version: u32 = 1u32
+	pub name: str = "untitled"
+	pub units: str = "m"
+	pub materials: Vec<modeler.ModelMaterial> = []
+	pub prototypes: Vec<modeler.PrototypeSpec> = []
+	pub nodes: Vec<modeler.NodeSpec> = []
+	pub audit: modeler.AuditExpectation = modeler.AuditExpectation {}
+}
+
+/// Returns the linear scale multiplier converting document units into canonical meters.
+pub fn modeler.ModelDocument.unit_scale(doc: modeler.ModelDocument) -> f32 {
+	if doc.units == "mm" {
+		0.001f32
+	} else {
+		1.0f32
+	}
+}
+
+pub fn modeler.ModelDocument.from_json(json: str) -> Option<modeler.ModelDocument> {
+	try {
+		.Some(std.json.decode<modeler.ModelDocument>(json)?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+pub fn modeler.ModelDocument.to_json(doc: modeler.ModelDocument) -> str {
+	std.json.encode(doc)
+}

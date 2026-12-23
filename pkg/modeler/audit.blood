@@ -1,0 +1,818 @@
+namespace modeler;
+
+// ---------------------------------------------------------------------------
+// BVH & Exact Triangle Contact, Penetration, Coplanar Z-Fighting,
+// Connectivity (Union-Find), Buried Part, and Mesh Health Audit
+// ---------------------------------------------------------------------------
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.PairRelation {
+	pub node_a: str
+	pub node_b: str
+	pub relation: str
+	pub min_distance: f32
+	pub penetration_depth: f32
+	pub coplanar_tri_pairs: u32
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.MeshHealthIssue {
+	pub node_id: str
+	pub non_finite_verts: u32
+	pub degenerate_tris: u32
+	pub open_boundary_edges: u32
+	pub empty_mesh: bool
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.AuditCheck {
+	pub name: str
+	pub passed: bool
+	pub detail: str
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.AuditReport {
+	pub passed: bool
+	pub node_count: u32
+	pub visible_mesh_nodes: u32
+	pub total_vertices: u64
+	pub total_triangles: u64
+	pub bounds_min: spatial.Vec3
+	pub bounds_max: spatial.Vec3
+	pub size: spatial.Vec3
+	pub floor_min_y: f32
+	pub floor_contact_ok: bool
+	pub component_count: u32
+	pub components: Vec<Vec<str>>
+	pub floating_nodes: Vec<str>
+	pub pairs: Vec<modeler.PairRelation>
+	pub coplanar_warnings: Vec<modeler.PairRelation>
+	pub buried_nodes: Vec<str>
+	pub mesh_health: Vec<modeler.MeshHealthIssue>
+	pub checks: Vec<modeler.AuditCheck>
+}
+
+pub fn modeler.AuditReport.to_json(rep: modeler.AuditReport) -> str {
+	std.json.encode(rep)
+}
+
+@derive(Copy)
+priv struct AuditTri {
+	pub a: spatial.Vec3
+	pub b: spatial.Vec3
+	pub c: spatial.Vec3
+	pub n: spatial.Vec3
+	pub min_x: f32
+	pub min_y: f32
+	pub min_z: f32
+	pub max_x: f32
+	pub max_y: f32
+	pub max_z: f32
+}
+
+priv fn make_audit_tri(a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3) -> AuditTri {
+	let n = b.sub(a).cross(c.sub(a)).normalize()
+	AuditTri {
+		a: a, b: b, c: c, n: n,
+		min_x: std.f32.min(a.x, std.f32.min(b.x, c.x)),
+		min_y: std.f32.min(a.y, std.f32.min(b.y, c.y)),
+		min_z: std.f32.min(a.z, std.f32.min(b.z, c.z)),
+		max_x: std.f32.max(a.x, std.f32.max(b.x, c.x)),
+		max_y: std.f32.max(a.y, std.f32.max(b.y, c.y)),
+		max_z: std.f32.max(a.z, std.f32.max(b.z, c.z)),
+	}
+}
+
+priv fn tri_aabb_within(t1: AuditTri, t2: AuditTri, margin: f32) -> bool {
+	t1.min_x <= t2.max_x + margin && t1.max_x + margin >= t2.min_x
+		&& t1.min_y <= t2.max_y + margin && t1.max_y + margin >= t2.min_y
+		&& t1.min_z <= t2.max_z + margin && t1.max_z + margin >= t2.min_z
+}
+
+/// Closest point on 3D triangle `(a, b, c)` to point `p` (Ericson, Real-Time Collision Detection).
+priv fn closest_pt_on_tri(p: spatial.Vec3, a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3) -> spatial.Vec3 {
+	let ab = b.sub(a)
+	let ac = c.sub(a)
+	let ap = p.sub(a)
+	let d1 = ab.dot(ap)
+	let d2 = ac.dot(ap)
+	if d1 <= 0.0f32 && d2 <= 0.0f32 {
+		return a
+	}
+	let bp = p.sub(b)
+	let d3 = ab.dot(bp)
+	let d4 = ac.dot(bp)
+	if d3 >= 0.0f32 && d4 <= d3 {
+		return b
+	}
+	let vc = d1 * d4 - d3 * d2
+	if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+		let v = d1 / std.f32.max(d1 - d3, 0.0000001f32)
+		return a.add(ab.scale(v))
+	}
+	let cp = p.sub(c)
+	let d5 = ab.dot(cp)
+	let d6 = ac.dot(cp)
+	if d6 >= 0.0f32 && d5 <= d6 {
+		return c
+	}
+	let vb = d5 * d2 - d1 * d6
+	if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+		let w = d2 / std.f32.max(d2 - d6, 0.0000001f32)
+		return a.add(ac.scale(w))
+	}
+	let va = d3 * d6 - d5 * d4
+	if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+		let w = (d4 - d3) / std.f32.max((d4 - d3) + (d5 - d6), 0.0000001f32)
+		return b.add(c.sub(b).scale(w))
+	}
+	let denom = 1.0f32 / std.f32.max(va + vb + vc, 0.0000001f32)
+	let v = vb * denom
+	let w = vc * denom
+	a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+/// Squared minimum distance between two 3D line segments `(p1, q1)` and `(p2, q2)`.
+priv fn seg_seg_dist_sq(p1: spatial.Vec3, q1: spatial.Vec3, p2: spatial.Vec3, q2: spatial.Vec3) -> f32 {
+	let d1 = q1.sub(p1)
+	let d2 = q2.sub(p2)
+	let r = p1.sub(p2)
+	let a = d1.dot(d1)
+	let e = d2.dot(d2)
+	let f = d2.dot(r)
+	let eps = 0.00000001f32
+	let s = 0.0f32
+	let t = 0.0f32
+	if a <= eps && e <= eps {
+		return r.len_sq()
+	}
+	if a <= eps {
+		t = std.f32.clamp(f / e, 0.0f32, 1.0f32)
+	} else {
+		let c = d1.dot(r)
+		if e <= eps {
+			s = std.f32.clamp(-c / a, 0.0f32, 1.0f32)
+		} else {
+			let b = d1.dot(d2)
+			let denom = a * e - b * b
+			if denom != 0.0f32 {
+				s = std.f32.clamp((b * f - c * e) / denom, 0.0f32, 1.0f32)
+			} else {
+				s = 0.0f32
+			}
+			t = (b * s + f) / e
+			if t < 0.0f32 {
+				t = 0.0f32
+				s = std.f32.clamp(-c / a, 0.0f32, 1.0f32)
+			} else if t > 1.0f32 {
+				t = 1.0f32
+				s = std.f32.clamp((b - c) / a, 0.0f32, 1.0f32)
+			}
+		}
+	}
+	let c1 = p1.add(d1.scale(s))
+	let c2 = p2.add(d2.scale(t))
+	c1.sub(c2).len_sq()
+}
+
+priv fn project_point_2d(p: spatial.Vec3, drop_axis: u32) -> spatial.Vec2 {
+	if drop_axis == 0u32 {
+		spatial.Vec2.new(p.y, p.z)
+	} else if drop_axis == 1u32 {
+		spatial.Vec2.new(p.x, p.z)
+	} else {
+		spatial.Vec2.new(p.x, p.y)
+	}
+}
+
+priv fn orient_2d(a: spatial.Vec2, b: spatial.Vec2, c: spatial.Vec2) -> f32 {
+	(b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Checks if two 2D triangles strictly overlap with positive interior area (Sutherland-Hodgman clip).
+priv fn tris_2d_overlap_area(
+	a0: spatial.Vec2, a1: spatial.Vec2, a2: spatial.Vec2,
+	b0: spatial.Vec2, b1: spatial.Vec2, b2: spatial.Vec2,
+) -> f32 {
+	let poly: Vec<spatial.Vec2> = if orient_2d(a0, a1, a2) >= 0.0f32 { [a0, a1, a2] } else { [a0, a2, a1] }
+	let clip: Vec<spatial.Vec2> = if orient_2d(b0, b1, b2) >= 0.0f32 { [b0, b1, b2] } else { [b0, b2, b1] }
+
+	for ci in 0u64..3u64 {
+		if poly.is_empty() {
+			return 0.0f32
+		}
+		let e0 = clip[ci]
+		let e1 = clip[(ci + 1u64) % 3u64]
+		let next_poly: Vec<spatial.Vec2> = []
+		let pn = poly.len()
+		for pi in 0u64..pn {
+			let cur = poly[pi]
+			let prev = poly[(pi + pn - 1u64) % pn]
+			let d_cur = orient_2d(e0, e1, cur)
+			let d_prev = orient_2d(e0, e1, prev)
+			let cur_in = d_cur >= -0.0000001f32
+			let prev_in = d_prev >= -0.0000001f32
+			if cur_in {
+				if !prev_in {
+					let denom = d_prev - d_cur
+					let t = if std.f32.abs(denom) > 0.00000001f32 { d_prev / denom } else { 0.5f32 }
+					next_poly.push(spatial.Vec2.new(prev.x + (cur.x - prev.x) * t, prev.y + (cur.y - prev.y) * t))
+				}
+				next_poly.push(cur)
+			} else if prev_in {
+				let denom = d_prev - d_cur
+				let t = if std.f32.abs(denom) > 0.00000001f32 { d_prev / denom } else { 0.5f32 }
+				next_poly.push(spatial.Vec2.new(prev.x + (cur.x - prev.x) * t, prev.y + (cur.y - prev.y) * t))
+			}
+		}
+		poly = next_poly
+	}
+
+	if poly.len() < 3u64 {
+		return 0.0f32
+	}
+	let area2 = 0.0f32
+	for i in 0u64..poly.len() {
+		let p = poly[i]
+		let q = poly[(i + 1u64) % poly.len()]
+		area2 = area2 + (p.x * q.y - q.x * p.y)
+	}
+	std.f32.abs(area2) * 0.5f32
+}
+
+/// Checks if segment `(p, q)` strictly crosses triangle `(a, b, c)` in its interior (Möller-Trumbore).
+priv fn segment_crosses_tri_strict(p: spatial.Vec3, q: spatial.Vec3, t: AuditTri) -> bool {
+	let dir = q.sub(p)
+	let e1 = t.b.sub(t.a)
+	let e2 = t.c.sub(t.a)
+	let h = dir.cross(e2)
+	let det = e1.dot(h)
+	if std.f32.abs(det) <= 0.0000001f32 {
+		return false
+	}
+	let inv_det = 1.0f32 / det
+	let s = p.sub(t.a)
+	let u = inv_det * s.dot(h)
+	if u < 0.0005f32 || u > 0.9995f32 {
+		return false
+	}
+	let qv = s.cross(e1)
+	let v = inv_det * dir.dot(qv)
+	if v < 0.0005f32 || u + v > 0.9995f32 {
+		return false
+	}
+	let param = inv_det * e2.dot(qv)
+	param > 0.0005f32 && param < 0.9995f32
+}
+
+/// Tests triangle pair `(t1, t2)` returning `(strict_intersect, same_facing_coplanar_overlap, min_dist)`.
+priv fn test_tri_pair(t1: AuditTri, t2: AuditTri) -> (bool, bool, f32) {
+	// 1. Check coplanarity first
+	let ndot = t1.n.dot(t2.n)
+	if std.f32.abs(ndot) > 0.995f32 {
+		let d0 = std.f32.abs(t2.a.sub(t1.a).dot(t1.n))
+		let d1 = std.f32.abs(t2.b.sub(t1.a).dot(t1.n))
+		let d2 = std.f32.abs(t2.c.sub(t1.a).dot(t1.n))
+		if d0 <= 0.0002f32 && d1 <= 0.0002f32 && d2 <= 0.0002f32 {
+			let ax = std.f32.abs(t1.n.x)
+			let ay = std.f32.abs(t1.n.y)
+			let az = std.f32.abs(t1.n.z)
+			let drop: u32 = if ax >= ay && ax >= az { 0u32 } else if ay >= ax && ay >= az { 1u32 } else { 2u32 }
+			let area = tris_2d_overlap_area(
+				project_point_2d(t1.a, drop), project_point_2d(t1.b, drop), project_point_2d(t1.c, drop),
+				project_point_2d(t2.a, drop), project_point_2d(t2.b, drop), project_point_2d(t2.c, drop),
+			)
+			if area > 0.000001f32 {
+				// Same-facing coplanar overlap => z-fighting warning; opposite-facing => clean flush contact
+				if ndot > 0.995f32 {
+					return (false, true, 0.0f32)
+				} else {
+					return (false, false, 0.0f32)
+				}
+			}
+		}
+	}
+
+	// 2. Check strict piercing intersection (edge of one crossing interior of the other)
+	let pierces = segment_crosses_tri_strict(t1.a, t1.b, t2)
+		|| segment_crosses_tri_strict(t1.b, t1.c, t2)
+		|| segment_crosses_tri_strict(t1.c, t1.a, t2)
+		|| segment_crosses_tri_strict(t2.a, t2.b, t1)
+		|| segment_crosses_tri_strict(t2.b, t2.c, t1)
+		|| segment_crosses_tri_strict(t2.c, t2.a, t1)
+	if pierces {
+		return (true, false, 0.0f32)
+	}
+
+	// 3. Exact minimum distance (6 vertex-to-tri + 9 edge-to-edge)
+	let best_sq = t1.a.sub(closest_pt_on_tri(t1.a, t2.a, t2.b, t2.c)).len_sq()
+	let d = t1.b.sub(closest_pt_on_tri(t1.b, t2.a, t2.b, t2.c)).len_sq()
+	if d < best_sq { best_sq = d }
+	d = t1.c.sub(closest_pt_on_tri(t1.c, t2.a, t2.b, t2.c)).len_sq()
+	if d < best_sq { best_sq = d }
+	d = t2.a.sub(closest_pt_on_tri(t2.a, t1.a, t1.b, t1.c)).len_sq()
+	if d < best_sq { best_sq = d }
+	d = t2.b.sub(closest_pt_on_tri(t2.b, t1.a, t1.b, t1.c)).len_sq()
+	if d < best_sq { best_sq = d }
+	d = t2.c.sub(closest_pt_on_tri(t2.c, t1.a, t1.b, t1.c)).len_sq()
+	if d < best_sq { best_sq = d }
+
+	if best_sq > 0.0000000001f32 {
+		let e1a: [spatial.Vec3; 3] = [t1.a, t1.b, t1.c]
+		let e1b: [spatial.Vec3; 3] = [t1.b, t1.c, t1.a]
+		let e2a: [spatial.Vec3; 3] = [t2.a, t2.b, t2.c]
+		let e2b: [spatial.Vec3; 3] = [t2.b, t2.c, t2.a]
+		for i in 0u64..3u64 {
+			for j in 0u64..3u64 {
+				let ed = seg_seg_dist_sq(e1a[i], e1b[i], e2a[j], e2b[j])
+				if ed < best_sq { best_sq = ed }
+			}
+		}
+	}
+	(false, false, std.f32.sqrt(std.f32.max(best_sq, 0.0f32)))
+}
+
+priv fn aabb_overlap_min_axis(a: spatial.Aabb3D, b: spatial.Aabb3D) -> f32 {
+	let ox = std.f64.min(a.max_x, b.max_x) - std.f64.max(a.min_x, b.min_x)
+	let oy = std.f64.min(a.max_y, b.max_y) - std.f64.max(a.min_y, b.min_y)
+	let oz = std.f64.min(a.max_z, b.max_z) - std.f64.max(a.min_z, b.min_z)
+	if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 {
+		return 0.0f32
+	}
+	std.f64.min(ox, std.f64.min(oy, oz)).to_f32()
+}
+
+priv fn aabb_contains(outer: spatial.Aabb3D, inner: spatial.Aabb3D, eps: f64) -> bool {
+	inner.min_x >= outer.min_x - eps && inner.max_x <= outer.max_x + eps
+		&& inner.min_y >= outer.min_y - eps && inner.max_y <= outer.max_y + eps
+		&& inner.min_z >= outer.min_z - eps && inner.max_z <= outer.max_z + eps
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct PosKey {
+	pub x: i64
+	pub y: i64
+	pub z: i64
+}
+
+priv fn quantize_pos(p: spatial.Vec3) -> PosKey {
+	PosKey {
+		x: std.f32.round(p.x * 10000.0f32).to_i64(),
+		y: std.f32.round(p.y * 10000.0f32).to_i64(),
+		z: std.f32.round(p.z * 10000.0f32).to_i64(),
+	}
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct PosEdgeKey {
+	pub a: PosKey
+	pub b: PosKey
+}
+
+priv fn pos_key_lt(a: PosKey, b: PosKey) -> bool {
+	if a.x != b.x { return a.x < b.x }
+	if a.y != b.y { return a.y < b.y }
+	a.z < b.z
+}
+
+priv fn make_pos_edge_key(a: PosKey, b: PosKey) -> PosEdgeKey {
+	if pos_key_lt(a, b) { PosEdgeKey { a: a, b: b } } else { PosEdgeKey { a: b, b: a } }
+}
+
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+	let r = x
+	while parent[r] != r {
+		r = parent[r]
+	}
+	let c = x
+	while parent[c] != r {
+		let next = parent[c]
+		parent[c] = r
+		c = next
+	}
+	r
+}
+
+priv fn uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
+	let ra = uf_find(mut parent, a)
+	let rb = uf_find(mut parent, b)
+	if ra != rb {
+		if ra < rb {
+			parent[rb] = ra
+		} else {
+			parent[ra] = rb
+		}
+	}
+}
+
+priv fn pair_in_list(list: Vec<Vec<str>>, a: str, b: str) -> bool {
+	for i in 0u64..list.len() {
+		let item = list[i]
+		if item.len() >= 2u64 {
+			if (item[0u64] == a && item[1u64] == b) || (item[0u64] == b && item[1u64] == a) {
+				return true
+			}
+		}
+	}
+	false
+}
+
+/// Runs a complete BVH + triangle geometric, contact, penetration, coplanar, connectivity,
+/// buried-part, and mesh-health audit on `sc`.
+pub fn modeler.audit_scene(sc: modeler.EvaluatedScene) -> modeler.AuditReport {
+	let exp = sc.audit_expectation
+	let scale = if sc.unit_scale > 0.0f32 { sc.unit_scale } else { 1.0f32 }
+	let floor_tol = std.f32.max(exp.floor_tol * scale, 0.0001f32)
+	let contact_tol = std.f32.max(exp.contact_tolerance * scale, 0.0001f32)
+	let max_pen = std.f32.max(exp.max_penetration * scale, 0.0001f32)
+	let target_h = exp.target_height * scale
+	let height_tol = std.f32.max(exp.height_tol * scale, 0.001f32)
+
+	// 1. Collect visible mesh nodes, extract world triangles, check mesh health, build BVH
+	let mesh_node_indices: Vec<u64> = []
+	let node_world_tris: Vec<Vec<AuditTri>> = []
+	let node_bounds: Vec<spatial.Aabb3D> = []
+	let health_issues: Vec<modeler.MeshHealthIssue> = []
+	let bvh = spatial.Bvh3D.new()
+
+	for i in 0u64..sc.nodes.len() {
+		let n = sc.nodes[i]
+		if !n.visible {
+			continue
+		}
+		let .Some(mid) = n.mesh_idx else {
+			continue
+		}
+		let md = sc.meshes[mid.to_u64()]
+		let non_finite: u32 = 0u32
+		let degen: u32 = 0u32
+		let world_verts: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(md.vertices.len())
+		let qkeys: Vec<PosKey> = Vec.with_capacity<PosKey>(md.vertices.len())
+
+		for vi in 0u64..md.vertices.len() {
+			let v = md.vertices[vi]
+			if !std.f32.is_finite(v.px) || !std.f32.is_finite(v.py) || !std.f32.is_finite(v.pz)
+				|| !std.f32.is_finite(v.nx) || !std.f32.is_finite(v.ny) || !std.f32.is_finite(v.nz)
+			{
+				non_finite += 1u32
+				world_verts.push(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+				qkeys.push(PosKey { x: 0i64, y: 0i64, z: 0i64 })
+			} else {
+				let wp4 = n.world_mat.mul_vec4(spatial.Vec4 { x: v.px, y: v.py, z: v.pz, w: 1.0f32 })
+				let wp = spatial.Vec3.new(wp4.x, wp4.y, wp4.z)
+				world_verts.push(wp)
+				qkeys.push(quantize_pos(wp))
+			}
+		}
+
+		// Position-welded edge counts (so sharp-edge duplicated vertices still count as closed manifold edges)
+		let edge_counts = Map.new<PosEdgeKey, u32>()
+		let tris: Vec<AuditTri> = []
+		let tcount = md.indices.len() / 3u64
+		for ti in 0u64..tcount {
+			let i0 = md.indices[ti * 3u64].to_u64()
+			let i1 = md.indices[ti * 3u64 + 1u64].to_u64()
+			let i2 = md.indices[ti * 3u64 + 2u64].to_u64()
+			if i0 >= world_verts.len() || i1 >= world_verts.len() || i2 >= world_verts.len() || i0 == i1 || i1 == i2 || i2 == i0 {
+				degen += 1u32
+				continue
+			}
+			let a = world_verts[i0]
+			let b = world_verts[i1]
+			let c = world_verts[i2]
+			let area2 = b.sub(a).cross(c.sub(a)).len()
+			if area2 <= 0.000000001f32 {
+				degen += 1u32
+				continue
+			}
+			tris.push(make_audit_tri(a, b, c))
+			let e0 = make_pos_edge_key(qkeys[i0], qkeys[i1])
+			let e1 = make_pos_edge_key(qkeys[i1], qkeys[i2])
+			let e2 = make_pos_edge_key(qkeys[i2], qkeys[i0])
+			let _ = edge_counts.insert(e0, (edge_counts.lookup(e0) ?? 0u32) + 1u32)
+			let _ = edge_counts.insert(e1, (edge_counts.lookup(e1) ?? 0u32) + 1u32)
+			let _ = edge_counts.insert(e2, (edge_counts.lookup(e2) ?? 0u32) + 1u32)
+		}
+
+		let open_edges: u32 = 0u32
+		for ti in 0u64..tcount {
+			let i0 = md.indices[ti * 3u64].to_u64()
+			let i1 = md.indices[ti * 3u64 + 1u64].to_u64()
+			let i2 = md.indices[ti * 3u64 + 2u64].to_u64()
+			if i0 < qkeys.len() && i1 < qkeys.len() && i2 < qkeys.len() {
+				if (edge_counts.lookup(make_pos_edge_key(qkeys[i0], qkeys[i1])) ?? 0u32) == 1u32 { open_edges += 1u32 }
+				if (edge_counts.lookup(make_pos_edge_key(qkeys[i1], qkeys[i2])) ?? 0u32) == 1u32 { open_edges += 1u32 }
+				if (edge_counts.lookup(make_pos_edge_key(qkeys[i2], qkeys[i0])) ?? 0u32) == 1u32 { open_edges += 1u32 }
+			}
+		}
+
+		let empty = md.vertices.is_empty() || tris.is_empty()
+		if non_finite > 0u32 || degen > 0u32 || open_edges > 0u32 || empty {
+			health_issues.push(modeler.MeshHealthIssue {
+				node_id: n.id.clone(),
+				non_finite_verts: non_finite,
+				degenerate_tris: degen,
+				open_boundary_edges: open_edges,
+				empty_mesh: empty,
+			})
+		}
+
+		if n.world_bounds is .Some(wb) {
+			let local_idx = mesh_node_indices.len().to_u32()
+			mesh_node_indices.push(i)
+			node_world_tris.push(move tris)
+			node_bounds.push(wb)
+			bvh.insert(ecs.Entity { index: local_idx, gen: 1u32 }, wb)
+		}
+	}
+	bvh.rebuild()
+
+	// 2. Broadphase BVH queries + exact triangle-triangle contact/penetration/coplanar analysis
+	let mcount = mesh_node_indices.len()
+	let uf_parent: Vec<u64> = Vec.with_capacity<u64>(mcount)
+	for i in 0u64..mcount {
+		uf_parent.push(i)
+	}
+
+	let pairs: Vec<modeler.PairRelation> = []
+	let coplanar_warnings: Vec<modeler.PairRelation> = []
+	let buried_nodes: Vec<str> = []
+	let buried_set = Set.new<u64>()
+	let tol_d = contact_tol.to_f64()
+
+	for a in 0u64..mcount {
+		let ba = node_bounds[a]
+		let expanded = spatial.Aabb3D {
+			min_x: ba.min_x - tol_d, min_y: ba.min_y - tol_d, min_z: ba.min_z - tol_d,
+			max_x: ba.max_x + tol_d, max_y: ba.max_y + tol_d, max_z: ba.max_z + tol_d,
+		}
+		let cands = bvh.query_box(expanded)
+		for ci in 0u64..cands.len() {
+			let b = cands[ci].index.to_u64()
+			if b <= a || b >= mcount {
+				continue
+			}
+			let bb = node_bounds[b]
+			let id_a = sc.nodes[mesh_node_indices[a]].id.clone()
+			let id_b = sc.nodes[mesh_node_indices[b]].id.clone()
+
+			// Check buried containment
+			if aabb_contains(bb, ba, 0.0001) && !aabb_contains(ba, bb, 0.0001) {
+				if buried_set.insert(a) {
+					buried_nodes.push(id_a.clone())
+				}
+			} else if aabb_contains(ba, bb, 0.0001) && !aabb_contains(bb, ba, 0.0001) {
+				if buried_set.insert(b) {
+					buried_nodes.push(id_b.clone())
+				}
+			}
+
+			// Triangle-level narrowphase with per-triangle AABB culling
+			let tris_a = node_world_tris[a]
+			let tris_b = node_world_tris[b]
+			let min_dist = 1_000_000.0f32
+			let any_pierce = false
+			let coplanar_count: u32 = 0u32
+
+			for ia in 0u64..tris_a.len() {
+				let ta = tris_a[ia]
+				for ib in 0u64..tris_b.len() {
+					let tb = tris_b[ib]
+					let cull_margin = std.f32.min(min_dist, contact_tol * 4.0f32)
+					if !tri_aabb_within(ta, tb, std.f32.max(cull_margin, contact_tol)) {
+						continue
+					}
+					let (pierce, coplanar, dist) = test_tri_pair(ta, tb)
+					if pierce {
+						any_pierce = true
+						min_dist = 0.0f32
+					}
+					if coplanar {
+						coplanar_count += 1u32
+						min_dist = 0.0f32
+					}
+					if dist < min_dist {
+						min_dist = dist
+					}
+				}
+			}
+
+			let pen_depth = if any_pierce { aabb_overlap_min_axis(ba, bb) } else { 0.0f32 }
+			let rel = if coplanar_count > 0u32 {
+				"coplanar_overlap"
+			} else if any_pierce && pen_depth > contact_tol {
+				"penetration"
+			} else if any_pierce || min_dist <= contact_tol {
+				"contact"
+			} else {
+				""
+			}
+
+			if !rel.is_empty() {
+				uf_union(mut uf_parent, a, b)
+				let pr = modeler.PairRelation {
+					node_a: id_a,
+					node_b: id_b,
+					relation: rel.clone(),
+					min_distance: min_dist,
+					penetration_depth: pen_depth,
+					coplanar_tri_pairs: coplanar_count,
+				}
+				if rel == "coplanar_overlap" {
+					coplanar_warnings.push(pr.clone())
+				}
+				pairs.push(move pr)
+			}
+		}
+	}
+
+	// 3. Connected components & floating part detection
+	let comp_map = Map.new<u64, u64>()
+	let components: Vec<Vec<str>> = []
+	let comp_touches_floor: Vec<bool> = []
+	for i in 0u64..mcount {
+		let root = uf_find(mut uf_parent, i)
+		let cid = match comp_map.lookup(root) {
+			.Some(existing) => existing,
+			.None => {
+				let nid = components.len()
+				let _ = comp_map.insert(root, nid)
+				components.push([])
+				comp_touches_floor.push(false)
+				nid
+			}
+		}
+		components[cid].push(sc.nodes[mesh_node_indices[i]].id.clone())
+		if std.f64.abs(node_bounds[i].min_y) <= floor_tol.to_f64() {
+			comp_touches_floor[cid] = true
+		}
+	}
+
+	// Find main component (prefers floor-touching largest component)
+	let main_comp: u64 = 0u64
+	let best_score: u64 = 0u64
+	for ci in 0u64..components.len() {
+		let score = components[ci].len() + (if comp_touches_floor[ci] { 100_000u64 } else { 0u64 })
+		if score > best_score {
+			best_score = score
+			main_comp = ci
+		}
+	}
+
+	let floating_nodes: Vec<str> = []
+	for ci in 0u64..components.len() {
+		if ci != main_comp && !comp_touches_floor[ci] {
+			for k in 0u64..components[ci].len() {
+				let nid = components[ci][k]
+				if !exp.floating_allowed.contains(nid) {
+					floating_nodes.push(nid.clone())
+				}
+			}
+		}
+	}
+
+	// 4. Bounds & floor metrics
+	let bmin = if sc.has_bounds {
+		spatial.Vec3.new(sc.scene_bounds.min_x.to_f32(), sc.scene_bounds.min_y.to_f32(), sc.scene_bounds.min_z.to_f32())
+	} else {
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let bmax = if sc.has_bounds {
+		spatial.Vec3.new(sc.scene_bounds.max_x.to_f32(), sc.scene_bounds.max_y.to_f32(), sc.scene_bounds.max_z.to_f32())
+	} else {
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let sz = bmax.sub(bmin)
+	let floor_min_y = bmin.y
+	let floor_ok = if !sc.has_bounds {
+		false
+	} else if exp.require_floor_contact {
+		std.f32.abs(floor_min_y) <= floor_tol
+	} else {
+		true
+	}
+
+	// 5. Evaluate AuditExpectation checks
+	let checks: Vec<modeler.AuditCheck> = []
+	let all_passed = true
+
+	if exp.require_floor_contact {
+		checks.push(modeler.AuditCheck {
+			name: "floor_contact",
+			passed: floor_ok,
+			detail: "min_y=${floor_min_y} (tol=${floor_tol})",
+		})
+		if !floor_ok { all_passed = false }
+	}
+
+	if exp.expected_components > 0u32 {
+		let comp_ok = components.len().to_u32() <= exp.expected_components
+		checks.push(modeler.AuditCheck {
+			name: "connected_components",
+			passed: comp_ok,
+			detail: "found=${components.len()}, expected<=${exp.expected_components}",
+		})
+		if !comp_ok { all_passed = false }
+	}
+
+	let float_ok = floating_nodes.is_empty()
+	checks.push(modeler.AuditCheck {
+		name: "no_floating_parts",
+		passed: float_ok,
+		detail: "floating=${floating_nodes.len()}",
+	})
+	if !float_ok { all_passed = false }
+
+	if !exp.allow_coplanar {
+		let cop_ok = coplanar_warnings.is_empty()
+		checks.push(modeler.AuditCheck {
+			name: "no_coplanar_z_fighting",
+			passed: cop_ok,
+			detail: "coplanar_pairs=${coplanar_warnings.len()}",
+		})
+		if !cop_ok { all_passed = false }
+	}
+
+	let bad_pens: u32 = 0u32
+	for pi in 0u64..pairs.len() {
+		let pr = pairs[pi]
+		if pr.relation == "penetration" && pr.penetration_depth > max_pen {
+			if !pair_in_list(exp.allowed_penetrations, pr.node_a, pr.node_b) {
+				bad_pens += 1u32
+			}
+		}
+	}
+	let pen_ok = bad_pens == 0u32
+	checks.push(modeler.AuditCheck {
+		name: "penetration_limit",
+		passed: pen_ok,
+		detail: "excess_penetrations=${bad_pens} (max=${max_pen})",
+	})
+	if !pen_ok { all_passed = false }
+
+	if target_h > 0.0f32 {
+		let h_ok = std.f32.abs(sz.y - target_h) <= height_tol
+		checks.push(modeler.AuditCheck {
+			name: "target_height",
+			passed: h_ok,
+			detail: "height=${sz.y}, target=${target_h} +/- ${height_tol}",
+		})
+		if !h_ok { all_passed = false }
+	}
+
+	for ri in 0u64..exp.required_contacts.len() {
+		let req = exp.required_contacts[ri]
+		if req.len() >= 2u64 {
+			let ra = req[0u64]
+			let rb = req[1u64]
+			let found = for pi in 0u64..pairs.len() {
+				if (pairs[pi].node_a == ra && pairs[pi].node_b == rb) || (pairs[pi].node_a == rb && pairs[pi].node_b == ra) {
+					break true
+				}
+			} else {
+				false
+			}
+			checks.push(modeler.AuditCheck {
+				name: "required_contact:${ra}:${rb}",
+				passed: found,
+				detail: if found { "touching" } else { "separated" },
+			})
+			if !found { all_passed = false }
+		}
+	}
+
+	let fatal_health = false
+	for hi in 0u64..health_issues.len() {
+		if health_issues[hi].non_finite_verts > 0u32 || health_issues[hi].empty_mesh {
+			fatal_health = true
+		}
+	}
+	checks.push(modeler.AuditCheck {
+		name: "mesh_health",
+		passed: !fatal_health,
+		detail: "issues=${health_issues.len()}",
+	})
+	if fatal_health { all_passed = false }
+
+	modeler.AuditReport {
+		passed: all_passed,
+		node_count: sc.nodes.len().to_u32(),
+		visible_mesh_nodes: mcount.to_u32(),
+		total_vertices: sc.total_vertices,
+		total_triangles: sc.total_triangles,
+		bounds_min: bmin,
+		bounds_max: bmax,
+		size: sz,
+		floor_min_y: floor_min_y,
+		floor_contact_ok: floor_ok,
+		component_count: components.len().to_u32(),
+		components: components,
+		floating_nodes: floating_nodes,
+		pairs: pairs,
+		coplanar_warnings: coplanar_warnings,
+		buried_nodes: buried_nodes,
+		mesh_health: health_issues,
+		checks: checks,
+	}
+}
