@@ -100,7 +100,10 @@ struct VsOut {
   return o;
 }
 @fragment fn fs_2d(i: VsOut) -> @location(0) vec4<f32> {
-  let texel = textureSample(sprite_tex, sprite_samp, i.uv);
+  var texel = textureSample(sprite_tex, sprite_samp, i.uv);
+  if (texel.a > 0.001) {
+    texel = vec4<f32>(texel.rgb / texel.a, texel.a);
+  }
   let p = i.uv * 2.0 - vec2<f32>(1.0, 1.0);
   let r = length(p);
   var alpha = i.color.a;
@@ -179,13 +182,15 @@ out vec4 outColor;
 void main() {
   vec4 texel = texture(u_tex, v_uv);
   if (v_shape < 0.5) {
+    if (texel.a > 0.001) { texel.rgb /= texel.a; }
     vec4 c = vec4(v_color.rgb * texel.rgb, v_color.a * texel.a);
     if (c.a <= 0.005) discard;
     outColor = c;
     return;
   }
   if (v_shape >= 3.5 && v_shape < 4.5) {
-    vec4 c = texel * v_color;
+    if (texel.a <= 0.004) discard;
+    vec4 c = vec4((texel.rgb / texel.a) * v_color.rgb, texel.a * v_color.a);
     if (c.a <= 0.01) discard;
     outColor = c;
     return;
@@ -316,13 +321,23 @@ function createWebGL2Backend(canvas, textureMap) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   glTextures.set(0, whiteTex);
 
-  function uploadTexture(id, source) {
+  const anisoExt =
+    gl.getExtension("EXT_texture_filter_anisotropic") ||
+    gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+  const maxAniso = anisoExt
+    ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1)
+    : 1;
+
+  function uploadTexture(id, source, opts = {}) {
     let tex = glTextures.get(id);
     if (!tex) {
       tex = gl.createTexture();
       glTextures.set(id, tex);
     }
     gl.bindTexture(gl.TEXTURE_2D, tex);
+    // Upload premultiplied alpha so bilinear and mipmap filtering around transparent
+    // sprite and glyph edges never bleeds dark RGB fringe into visible pixels.
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     const w = source.width || source.displayWidth || 2;
     const h = source.height || source.displayHeight || 2;
     if (source.data) {
@@ -330,12 +345,22 @@ function createWebGL2Backend(canvas, textureMap) {
     } else if (source instanceof ImageBitmap || source instanceof HTMLCanvasElement || source instanceof HTMLImageElement) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     }
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    if (w >= 16 && h >= 16) {
+
+    // Keep font atlases (HTMLCanvasElement) and small textures crisp with pure LINEAR;
+    // use LINEAR_MIPMAP_NEAREST + anisotropy on large art sheets to avoid trilinear blur
+    // while preventing shimmer when downscaling large sprites.
+    const isCanvasFont = typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement;
+    const useMips = opts.mipmaps !== undefined ? !!opts.mipmaps : (!isCanvasFont && w >= 256 && h >= 256);
+    if (useMips) {
       gl.generateMipmap(gl.TEXTURE_2D);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
+      if (anisoExt && maxAniso > 1) {
+        gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+      }
     } else {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     }
@@ -405,7 +430,7 @@ function createWebGL2Backend(canvas, textureMap) {
         scissorEnabled = false;
       }
       gl.viewport(0, 0, w, h);
-      gl.clearColor(clearR, clearG, clearB, clearA);
+      gl.clearColor(clearR * clearA, clearG * clearA, clearB * clearA, clearA);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.useProgram(prog);
       gl.uniform1f(uFlipYLoc, -1.0);
@@ -421,8 +446,8 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       if (activeRtTex) {
         gl.bindTexture(gl.TEXTURE_2D, activeRtTex);
-        gl.generateMipmap(gl.TEXTURE_2D);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       }
       activeRtTex = null;
       activeRtId = -1;
@@ -566,14 +591,23 @@ async function createWebGPUBackend(canvas, textureMap) {
       }));
     }
     if (source.data) {
+      const src = source.data;
+      const premul = new Uint8Array(src.length);
+      for (let i = 0; i < src.length; i += 4) {
+        const a = src[i + 3] / 255;
+        premul[i] = Math.round(src[i] * a);
+        premul[i + 1] = Math.round(src[i + 1] * a);
+        premul[i + 2] = Math.round(src[i + 2] * a);
+        premul[i + 3] = src[i + 3];
+      }
       device.queue.writeTexture(
         { texture: tex },
-        source.data,
+        premul,
         { bytesPerRow: width * 4, rowsPerImage: height },
         [width, height],
       );
     } else if (source instanceof ImageBitmap || source instanceof HTMLCanvasElement) {
-      device.queue.copyExternalImageToTexture({ source }, { texture: tex }, [width, height]);
+      device.queue.copyExternalImageToTexture({ source }, { texture: tex, premultipliedAlpha: true }, [width, height]);
     }
   }
 

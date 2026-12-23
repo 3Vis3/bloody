@@ -173,10 +173,10 @@ priv fn render_frame_inner(mut app: brainrot_wasm.WasmApp) -> u32 needs { platfo
 			defer render.Batch2DCache.destroy(move cache)
 			if needs_terrain && cur_stage != app.cached_terrain_stage && cur_stage >= 1u32 {
 				app.rw.reset()
-				brainrot_sim.extract_stage_terrain_baked(app.shell.world, mut app.rw, app.atlas, 1536.0f32, 896.0f32, 1180.0f32)
+				brainrot_sim.extract_stage_terrain_baked(app.shell.world, mut app.rw, app.atlas, 2048.0f32, 1184.0f32, 1180.0f32)
 				let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-					width: 1536u32,
-					height: 896u32,
+					width: 2048u32,
+					height: 1184u32,
 					format: .Rgba8Unorm,
 					usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
 					slot_hint: 250u32,
@@ -186,7 +186,7 @@ priv fn render_frame_inner(mut app: brainrot_wasm.WasmApp) -> u32 needs { platfo
 				app.cached_terrain_stage = cur_stage
 			}
 			app.rw.reset()
-			brainrot_sim.extract_shell_frame(mut app.shell, mut app.rw, app.atlas, 1280.0f32, 720.0f32, 250u32, 1536.0f32, 896.0f32, 1180.0f32)
+			brainrot_sim.extract_shell_frame(mut app.shell, mut app.rw, app.atlas, 1280.0f32, 720.0f32, 250u32, 2048.0f32, 1184.0f32, 1180.0f32)
 			let _ = render.render_2d_swapchain_cached(mut cache, app.rw, mut app.scratch)?
 			true
 		} catch {

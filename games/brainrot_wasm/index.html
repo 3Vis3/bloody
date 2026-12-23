@@ -169,21 +169,21 @@ async function boot() {
   const fontDisplay = buildWebFontAtlas({
     family: "'Fugaz One', 'Barlow Condensed', system-ui, sans-serif",
     weight: "400",
-    pixelSize: 44,
-    outlinePx: 3,
+    pixelSize: 64,
+    outlinePx: 4,
     outlineColor: "rgba(9, 10, 21, 0.96)",
   });
   const fontUi = buildWebFontAtlas({
     family: "'Barlow Condensed', system-ui, sans-serif",
     weight: "800",
-    pixelSize: 42,
-    outlinePx: 2.5,
+    pixelSize: 60,
+    outlinePx: 3.5,
     outlineColor: "rgba(9, 10, 21, 0.94)",
   });
   const fontUiSolid = buildWebFontAtlas({
     family: "'Barlow Condensed', system-ui, sans-serif",
     weight: "800",
-    pixelSize: 42,
+    pixelSize: 60,
     outlinePx: 0,
   });
 
@@ -200,7 +200,7 @@ async function boot() {
   exp.apply_font_desc(2, 202);
 
   const web2d = await createBloodyWeb2D(canvas, textures);
-  const maxDpr = web2d.isSoftware ? 1.0 : 2.0;
+  const maxDpr = web2d.isSoftware ? 1.5 : 2.0;
   const initDpr = fitCanvasDpr(canvas, maxDpr);
   exp.set_canvas(canvas.width, canvas.height, initDpr);
   window.addEventListener("resize", () => {

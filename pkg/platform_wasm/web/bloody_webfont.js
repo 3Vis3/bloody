@@ -15,7 +15,7 @@ export function buildWebFontAtlas({
   family = "system-ui, sans-serif",
   weight = "700",
   style = "normal",
-  pixelSize = 44,
+  pixelSize = 64,
   outlinePx = 3,
   outlineColor = "rgba(9, 10, 21, 0.96)",
 } = {}) {
