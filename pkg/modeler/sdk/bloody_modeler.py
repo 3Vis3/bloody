@@ -33,6 +33,13 @@ __all__ = [
     "ngon",
     "stadium",
     "polygon",
+    "sdf_sphere",
+    "sdf_ellipsoid",
+    "sdf_capsule",
+    "sdf_cone",
+    "sdf_box",
+    "sdf_torus",
+    "sdf_chain",
     "blender_to_bloody",
     "send_studio_command",
     "NodeHandle",
@@ -202,11 +209,174 @@ def stadium(w: float, h: float, segs: int = 16) -> dict[str, Any]:
 
 
 def polygon(pts: Sequence[Vec2Like], closed: bool = True) -> dict[str, Any]:
-    """Arbitrary 2D polygon profile (auto-oriented CCW by evaluator)."""
+    """Arbitrary 2D polygon profile (auto-oriented CCW when closed=True; open polyline when closed=False)."""
     return {
         "kind": "polygon",
         "points": [_vec2(p) for p in pts],
         "closed": bool(closed),
+    }
+
+
+# ---------------------------------------------------------------------------
+# SDF Primitive Constructors (`modeler.SdfPrim`)
+# ---------------------------------------------------------------------------
+
+
+def sdf_sphere(
+    pos: Vec3Like,
+    radius: float,
+    blend: float = 0.0,
+    op: str = "union",
+    mirror_x: bool = False,
+) -> dict[str, Any]:
+    """Signed-distance sphere primitive."""
+    return {
+        "shape": "sphere",
+        "op": str(op),
+        "blend": float(blend),
+        "pos": _vec3(pos),
+        "radius": float(radius),
+        "mirror_x": bool(mirror_x),
+    }
+
+
+def sdf_ellipsoid(
+    pos: Vec3Like,
+    radii: float | Vec3Like,
+    blend: float = 0.0,
+    op: str = "union",
+    mirror_x: bool = False,
+    rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+) -> dict[str, Any]:
+    """Signed-distance ellipsoid primitive."""
+    if isinstance(radii, (int, float)):
+        r3 = (float(radii), float(radii), float(radii))
+    else:
+        r3 = (float(radii[0]), float(radii[1]), float(radii[2]))
+    return {
+        "shape": "ellipsoid",
+        "op": str(op),
+        "blend": float(blend),
+        "pos": _vec3(pos),
+        "rot_deg": _vec3(rot_deg),
+        "radii": _vec3(r3),
+        "mirror_x": bool(mirror_x),
+    }
+
+
+def sdf_capsule(
+    a: Vec3Like,
+    b: Vec3Like,
+    radius: float,
+    blend: float = 0.0,
+    op: str = "union",
+    mirror_x: bool = False,
+    pos: Vec3Like = (0.0, 0.0, 0.0),
+    rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+) -> dict[str, Any]:
+    """Signed-distance capsule from point `a` to point `b` with constant radius."""
+    return {
+        "shape": "capsule",
+        "op": str(op),
+        "blend": float(blend),
+        "pos": _vec3(pos),
+        "rot_deg": _vec3(rot_deg),
+        "a": _vec3(a),
+        "b": _vec3(b),
+        "radius": float(radius),
+        "mirror_x": bool(mirror_x),
+    }
+
+
+def sdf_cone(
+    a: Vec3Like,
+    b: Vec3Like,
+    r1: float,
+    r2: float,
+    blend: float = 0.0,
+    op: str = "union",
+    mirror_x: bool = False,
+    pos: Vec3Like = (0.0, 0.0, 0.0),
+    rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+) -> dict[str, Any]:
+    """Signed-distance round cone from `a` (radius `r1`) to `b` (radius `r2`)."""
+    return {
+        "shape": "round_cone",
+        "op": str(op),
+        "blend": float(blend),
+        "pos": _vec3(pos),
+        "rot_deg": _vec3(rot_deg),
+        "a": _vec3(a),
+        "b": _vec3(b),
+        "radius": float(r1),
+        "radius_b": float(r2),
+        "mirror_x": bool(mirror_x),
+    }
+
+
+def sdf_box(
+    pos: Vec3Like,
+    half_extents: Vec3Like,
+    radius: float = 0.0,
+    blend: float = 0.0,
+    op: str = "union",
+    mirror_x: bool = False,
+    rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+) -> dict[str, Any]:
+    """Signed-distance rounded box with outer half-extents and corner rounding `radius`."""
+    return {
+        "shape": "round_box",
+        "op": str(op),
+        "blend": float(blend),
+        "pos": _vec3(pos),
+        "rot_deg": _vec3(rot_deg),
+        "radii": _vec3(half_extents),
+        "radius": float(radius),
+        "mirror_x": bool(mirror_x),
+    }
+
+
+def sdf_torus(
+    pos: Vec3Like,
+    major_r: float,
+    minor_r: float,
+    blend: float = 0.0,
+    op: str = "union",
+    mirror_x: bool = False,
+    rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+) -> dict[str, Any]:
+    """Signed-distance torus in the XZ plane around +Y."""
+    return {
+        "shape": "torus",
+        "op": str(op),
+        "blend": float(blend),
+        "pos": _vec3(pos),
+        "rot_deg": _vec3(rot_deg),
+        "radius": float(major_r),
+        "radius_b": float(minor_r),
+        "mirror_x": bool(mirror_x),
+    }
+
+
+def sdf_chain(
+    points: Sequence[Vec3Like],
+    radii: Sequence[float],
+    blend: float = 0.0,
+    op: str = "union",
+    mirror_x: bool = False,
+    pos: Vec3Like = (0.0, 0.0, 0.0),
+    rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+) -> dict[str, Any]:
+    """Signed-distance Catmull-Rom chain of smooth-joined round cones."""
+    return {
+        "shape": "chain",
+        "op": str(op),
+        "blend": float(blend),
+        "pos": _vec3(pos),
+        "rot_deg": _vec3(rot_deg),
+        "points": [_vec3(p) for p in points],
+        "point_radii": [float(r) for r in radii],
+        "mirror_x": bool(mirror_x),
     }
 
 
@@ -828,6 +998,8 @@ class _BuilderMixin:
         smooth_spline: bool = True,
         cap_ends: bool = True,
         up_hint: Vec3Like | None = None,
+        scales: Sequence[float] | None = None,
+        cap: str = "flat",
         *,
         segs: int = 24,
         at: Vec3Like = (0.0, 0.0, 0.0),
@@ -841,6 +1013,8 @@ class _BuilderMixin:
         geom = {
             "kind": "tube" if profile is None else "sweep",
             "path": [_vec3(p) for p in path],
+            "path_scale": [float(s) for s in scales] if scales is not None else [],
+            "cap_style": str(cap),
             "radius": float(radius),
             "segs": int(segs),
             "profile": prof,
@@ -852,6 +1026,37 @@ class _BuilderMixin:
         return self._geom_node(
             id, at, geom, material,
             rot_deg=rot_deg, scale=scale, parent=parent, name=name, role=role,
+        )
+
+    def sdf(
+        self,
+        id: str,
+        prims: Sequence[dict[str, Any]],
+        material: str,
+        voxel: float | None = 0.0,
+        at: Vec3Like = (0.0, 0.0, 0.0),
+        rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+        *,
+        scale: Vec3Like = (1.0, 1.0, 1.0),
+        parent: str | None = None,
+        name: str | None = None,
+        role: str = "",
+    ) -> "NodeHandle":
+        """Creates a smooth watertight all-quad Surface Nets mesh from SDF primitives.
+
+        Use one SDF per material region (for example the fur body, with a white muzzle
+        as a separate SDF under a `seated` expectation). Place eyes and nose as separate
+        ellipsoids inside `subtract` sockets.
+        """
+        geom = {
+            "kind": "sdf",
+            "voxel": 0.0 if voxel is None else float(voxel),
+            "sdf": [dict(p) for p in prims],
+        }
+        return self._geom_node(
+            id, at, geom, material,
+            rot_deg=rot_deg, scale=scale, parent=parent, name=name, role=role,
+            smooth=True, auto_smooth_deg=180.0,
         )
 
     def extrude(
@@ -1065,12 +1270,10 @@ class Model(_BuilderMixin):
             "allow_coplanar": False,
             "target_height": float(target_height_m) * unit_mult if target_height_m > 0.0 else 0.0,
             "height_tol": 0.05 * unit_mult,
-            "contact_tolerance": 0.005 * unit_mult,
-            "required_contacts": [],
-            "allowed_penetrations": [],
+            "contact_tolerance": 0.001 * unit_mult,
+            "pair_expectations": [],
             "floating_allowed": [],
         }
-        self._expected_clearances: list[tuple[str, str, float]] = []
 
     def material(
         self,
@@ -1121,22 +1324,27 @@ class Model(_BuilderMixin):
 
     # Audit expectations
 
-    def expect_contact(self, a: str, b: str, tol: float = 1.0) -> "Model":
-        self._audit["required_contacts"].append([str(a), str(b)])
-        if float(tol) > self._audit["contact_tolerance"]:
-            self._audit["contact_tolerance"] = float(tol)
+    def _pair(self, a: Any, b: Any, kind: str, distance: float) -> "Model":
+        self._audit["pair_expectations"].append({
+            "a": str(getattr(a, "id", a)),
+            "b": str(getattr(b, "id", b)),
+            "kind": kind,
+            "distance": float(distance),
+        })
         return self
 
-    def expect_clearance(self, a: str, b: str, tol: float = 1.0) -> "Model":
-        self._expected_clearances.append((str(a), str(b), float(tol)))
-        return self
+    def expect_contact(self, a: Any, b: Any, max_gap: float | None = None) -> "Model":
+        gap = self._audit["contact_tolerance"] if max_gap is None else float(max_gap)
+        return self._pair(a, b, "contact", gap)
 
-    def allow_intersection(self, a: str, b: str) -> "Model":
-        self._audit["allowed_penetrations"].append([str(a), str(b)])
-        return self
+    def expect_clearance(self, a: Any, b: Any, min_gap: float) -> "Model":
+        return self._pair(a, b, "clearance", float(min_gap))
 
-    def allow_detached(self, a: str) -> "Model":
-        self._audit["floating_allowed"].append(str(a))
+    def allow_intersection(self, a: Any, b: Any, max_depth: float = 0.0) -> "Model":
+        return self._pair(a, b, "seated", float(max_depth))
+
+    def allow_detached(self, a: Any) -> "Model":
+        self._audit["floating_allowed"].append(str(getattr(a, "id", a)))
         return self
 
     # Serialization

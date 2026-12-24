@@ -55,7 +55,7 @@ print(res["timings"], res["audit_passed"], res["round_trip_ok"])
 - `ellipse(rx, ry, segs=32)`: ellipse.
 - `ngon(r, sides)`: regular polygon.
 - `stadium(w, h, segs=16)`: capsule/stadium profile.
-- `polygon(pts, closed=True)`: arbitrary 2D polygon (auto-oriented CCW).
+- `polygon(pts, closed=True)`: arbitrary 2D polygon (auto-oriented CCW when `closed=True`; open polyline when `closed=False` for open-shell lofts).
 
 ### Hierarchy and instancing
 
@@ -76,9 +76,10 @@ All geometry builders work on both `Model` and any `NodeHandle` and return a `No
 - `torus(id, at, major_r, minor_r, material, axis="y", major_segs=48, minor_segs=14)`
 - `slab(id, at, w, h, r, depth, material, axis="z", bevel=0, bevel_segs=3, corner_segs=10)`
 - `rim(id, at, w, h, r, wall, depth, material, axis="z", bevel=0, bevel_segs=3, corner_segs=10)`
-- `loft(id, at, sections, material, axis="y", closed_loop=False, cap_bevel=0, cap_bevel_segs=3)` (sections accept `(offset, profile)`, `(offset, w, h, r)`, `(offset, w, h, r, dx, dy)`, or a `LoftSection` dict)
+- `loft(id, at, sections, material, axis="y", closed_loop=False, cap_bevel=0, cap_bevel_segs=3)` (sections accept `(offset, profile)`, `(offset, w, h, r)`, `(offset, w, h, r, dx, dy)`, or a `LoftSection` dict). Pass open profiles (`polygon(pts, closed=False)`) followed by `.solidify(thickness)` and `.bend(...)` to author cloaks, capes, and leaves as open shells without end caps.
 - `lathe(id, at, points, material, axis="y", segs=32, angle_deg=360.0, cap_ends=True)`
-- `tube(id, path, radius, material, profile=None, segs_per_span=8, smooth_spline=True, cap_ends=True, up_hint=None)`
+- `tube(id, path, radius, material, profile=None, segs_per_span=8, smooth_spline=True, cap_ends=True, up_hint=None, scales=None, cap="flat")`: Catmull-Rom swept tube or profile with optional per-point `scales` and `cap` styles (`"flat"`, `"round"`, or `"point"`).
+- `sdf(id, prims, material, voxel=0.0, at=(0,0,0), rot_deg=(0,0,0))`: smooth all-quad watertight Surface Nets mesh from SDF primitives (`sdf_sphere`, `sdf_ellipsoid`, `sdf_capsule`, `sdf_cone`, `sdf_box`, `sdf_torus`, `sdf_chain`). Setting `voxel=0.0` picks `max_extent / 160` (capped at 256 grid cells per axis). Use one SDF per material region (for example the fur body, with a separate muzzle SDF under `allow_intersection`), and place eyes and noses in `op="subtract"` sockets.
 - `extrude(id, at, profile, depth, material, axis="z", bevel=0, bevel_segs=2)`
 - `mesh(id, positions, faces, material, at=(0,0,0), smooth=True, auto_smooth_deg=29.0)`
 
@@ -100,10 +101,14 @@ Every `NodeHandle` supports chaining:
 
 ### Audit expectations
 
-- `m.expect_contact(a, b, tol=1.0)`
-- `m.expect_clearance(a, b, tol=1.0)`
-- `m.allow_intersection(a, b)`
-- `m.allow_detached(a)`
+Typed `pair_expectations` accept node IDs or `NodeHandle`s and resolve groups to all visible mesh nodes in their subtrees. Default `contact_tolerance` is 1 mm (`0.001` m).
+
+- `m.expect_contact(a, b, max_gap=None)`: passes if the pair pierces or `min_distance <= max_gap` (defaults to `contact_tolerance`).
+- `m.expect_clearance(a, b, min_gap)`: passes if the pair does not pierce and `min_distance >= min_gap`.
+- `m.allow_intersection(a, b, max_depth=0.0)`: emits a `"seated"` expectation excluded from `penetration_limit`, passing when `max_depth == 0` or `depth <= max_depth`.
+- `m.allow_detached(a)`: excludes node `a` from floating-part failures.
+
+For emissive materials, set `emissive_strength >= 3.0` so bloom activates cleanly.
 
 ## Native CLI usage
 

@@ -9,8 +9,8 @@ namespace modeler;
 @derive(ecs.CanonicalEq, std.Show, std.Json)
 pub struct modeler.ViewConfig {
 	pub preset: str = "front_3q"
-	pub azimuth_deg: f32 = 35.0f32
-	pub elevation_deg: f32 = 22.0f32
+	pub azimuth_deg: f32 = 32.0f32
+	pub elevation_deg: f32 = 12.0f32
 	pub distance_scale: f32 = 1.0f32
 	pub fov_deg: f32 = 40.0f32
 	pub ortho: bool = false
@@ -28,17 +28,17 @@ pub fn modeler.ViewConfig.default() -> modeler.ViewConfig {
 /// Returns canonical `(azimuth_deg, elevation_deg)` for named camera presets.
 pub fn modeler.camera_preset_angles(preset: str, fallback_az: f32, fallback_el: f32) -> (f32, f32) {
 	if preset == "front_3q" {
-		(35.0f32, 22.0f32)
+		(32.0f32, 12.0f32)
 	} else if preset == "back_3q" {
-		(215.0f32, 22.0f32)
+		(-145.0f32, 12.0f32)
 	} else if preset == "front" {
-		(0.0f32, 10.0f32)
+		(0.0f32, 2.0f32)
 	} else if preset == "side" {
-		(90.0f32, 10.0f32)
+		(90.0f32, 2.0f32)
 	} else if preset == "back" {
-		(180.0f32, 10.0f32)
+		(180.0f32, 2.0f32)
 	} else if preset == "top" {
-		(0.0f32, 85.0f32)
+		(0.0f32, 89.0f32)
 	} else {
 		(fallback_az, fallback_el)
 	}
@@ -205,7 +205,8 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 		let pr = doc.prototypes[i]
 		let em = modeler.build_geometry(pr.geometry, unit_scale)
 		apply_smooth_flag(mut em, pr.smooth)
-		let (mod_em, smooth_deg) = modeler.apply_modifiers(em, pr.modifiers, unit_scale, pr.auto_smooth_deg)
+		let base_deg = if pr.geometry.kind == "sdf" { 180.0f32 } else { pr.auto_smooth_deg }
+		let (mod_em, smooth_deg) = modeler.apply_modifiers(em, pr.modifiers, unit_scale, base_deg)
 		let md = modeler.evaluate_to_mesh_data(mod_em, smooth_deg)
 		if !md.vertices.is_empty() && !md.indices.is_empty() {
 			let mid = meshes.len().to_u32()
@@ -314,7 +315,8 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 							let pr = doc.prototypes[pi]
 							let em = modeler.build_geometry(pr.geometry, unit_scale)
 							apply_smooth_flag(mut em, pr.smooth)
-							let (em1, sd1) = modeler.apply_modifiers(em, pr.modifiers, unit_scale, pr.auto_smooth_deg)
+							let base_deg = if pr.geometry.kind == "sdf" { 180.0f32 } else { pr.auto_smooth_deg }
+							let (em1, sd1) = modeler.apply_modifiers(em, pr.modifiers, unit_scale, base_deg)
 							let (em2, sd2) = modeler.apply_modifiers(em1, eff_mods, unit_scale, sd1)
 							let md = modeler.evaluate_to_mesh_data(em2, sd2)
 							if !md.vertices.is_empty() && !md.indices.is_empty() {
@@ -335,7 +337,13 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 			let em = modeler.build_geometry(eff_geom, unit_scale)
 			let use_smooth = eff_smooth && eff_geom.smooth
 			apply_smooth_flag(mut em, use_smooth)
-			let deg = if eff_geom.kind == "mesh" { eff_geom.auto_smooth_deg } else { eff_auto_smooth }
+			let deg = if eff_geom.kind == "sdf" {
+				180.0f32
+			} else if eff_geom.kind == "mesh" {
+				eff_geom.auto_smooth_deg
+			} else {
+				eff_auto_smooth
+			}
 			let (mod_em, smooth_deg) = modeler.apply_modifiers(em, eff_mods, unit_scale, deg)
 			let md = modeler.evaluate_to_mesh_data(mod_em, smooth_deg)
 			if !md.vertices.is_empty() && !md.indices.is_empty() {

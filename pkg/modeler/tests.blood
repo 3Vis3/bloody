@@ -209,11 +209,12 @@ test "modeler loft, lathe, sweep/tube, concave extrude, and raw mesh builders" {
 			spatial.Vec3.new(0.3f32, 0.9f32, 0.4f32),
 			spatial.Vec3.new(0.0f32, 1.2f32, 0.6f32),
 		],
+		[],
 		modeler.Profile2D { kind: "circle", radius: 0.06f32, segs: 10u32 },
 		0.06f32,
 		10u32,
 		4u32,
-		modeler.SweepOptions { use_circle_radius: true, smooth_spline: true, cap_ends: true },
+		modeler.SweepOptions { use_circle_radius: true, smooth_spline: true, cap_ends: true, cap_style: "flat" },
 		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
 		1.0f32,
 	)
@@ -563,7 +564,7 @@ test "modeler audit detects floating parts, deep penetration, buried parts, floo
 		audit: modeler.AuditExpectation {
 			expected_components: 1u32,
 			require_floor_contact: true,
-			required_contacts: [["bottom", "top"]],
+			pair_expectations: [modeler.PairExpectation { a: "bottom", b: "top", kind: "contact", distance: 0.0f32 }],
 		},
 	}
 	let rep_stack = modeler.audit_scene(modeler.evaluate_document(stack_doc))
@@ -599,7 +600,7 @@ test "modeler audit detects floating parts, deep penetration, buried parts, floo
 	assert(rep_pen.pairs.len() == 1u64 && rep_pen.pairs[0u64].relation == "penetration")
 	assert(rep_pen.pairs[0u64].penetration_depth > 0.25f32)
 
-	pen_doc.audit.allowed_penetrations = [["post", "beam"]]
+	pen_doc.audit.pair_expectations = [modeler.PairExpectation { a: "post", b: "beam", kind: "seated", distance: 0.0f32 }]
 	let rep_pen_ok = modeler.audit_scene(modeler.evaluate_document(pen_doc))
 	assert(rep_pen_ok.passed)
 }
@@ -814,4 +815,398 @@ test "modeler exports clearcoat, emissive_strength, linear albedo, and joint ext
 	assert(approx(m.clearcoat, 0.9f32, 0.001f32))
 	assert(approx(m.clearcoat_roughness, 0.08f32, 0.001f32))
 	assert(m.emissive.r > 3.4f32)
+}
+
+test "modeler audit local SAT measures 1 mm overlap on 45-degree bars and pin depth" {
+	// Gate 1a: Two parallel 45-degree bars overlapping by exactly 1.0 mm along their tilted normal
+	let n_tilt = spatial.Vec3.new(-0.70710678f32, 0.70710678f32, 0.0f32)
+	let shift = n_tilt.scale(0.039f32) // thickness 0.04 m minus 0.001 m overlap = 0.039 m
+	let bars_doc = modeler.ModelDocument {
+		name: "bars_45_parallel",
+		nodes: [
+			modeler.NodeSpec {
+				id: "bar_a",
+				pos: spatial.Vec3.new(0.0f32, 0.3f32, 0.0f32),
+				rot_deg: spatial.Vec3.new(0.0f32, 0.0f32, 45.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.4f32, 0.04f32, 0.04f32) },
+			},
+			modeler.NodeSpec {
+				id: "bar_b",
+				pos: spatial.Vec3.new(shift.x, 0.3f32 + shift.y, 0.0f32),
+				rot_deg: spatial.Vec3.new(0.0f32, 0.0f32, 45.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.36f32, 0.04f32, 0.03f32) },
+			},
+		],
+		audit: modeler.AuditExpectation {
+			require_floor_contact: false,
+			contact_tolerance: 0.0002f32,
+		},
+	}
+	let rep_p = modeler.audit_scene(modeler.evaluate_document(bars_doc))
+	assert(rep_p.pairs.len() == 1u64)
+	assert(rep_p.pairs[0u64].relation == "penetration")
+	assert(approx(rep_p.pairs[0u64].penetration_depth, 0.001f32, 0.0002f32))
+	assert(std.f32.abs(rep_p.pairs[0u64].penetration_axis.dot(n_tilt)) > 0.99f32)
+
+	// Gate 1b: Two crossed 45-degree bars overlapping by 1.0 mm in Z
+	let crossed_doc = modeler.ModelDocument {
+		name: "bars_45_crossed",
+		nodes: [
+			modeler.NodeSpec {
+				id: "bar_1",
+				pos: spatial.Vec3.new(0.0f32, 0.3f32, 0.0f32),
+				rot_deg: spatial.Vec3.new(0.0f32, 0.0f32, 45.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.4f32, 0.04f32, 0.04f32) },
+			},
+			modeler.NodeSpec {
+				id: "bar_2",
+				pos: spatial.Vec3.new(0.0f32, 0.3f32, 0.039f32),
+				rot_deg: spatial.Vec3.new(0.0f32, 0.0f32, -45.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.4f32, 0.04f32, 0.04f32) },
+			},
+		],
+		audit: modeler.AuditExpectation {
+			require_floor_contact: false,
+			contact_tolerance: 0.0002f32,
+		},
+	}
+	let rep_c = modeler.audit_scene(modeler.evaluate_document(crossed_doc))
+	assert(rep_c.pairs.len() == 1u64)
+	assert(rep_c.pairs[0u64].relation == "penetration")
+	assert(approx(rep_c.pairs[0u64].penetration_depth, 0.001f32, 0.0002f32))
+	assert(std.f32.abs(rep_c.pairs[0u64].penetration_axis.z) > 0.99f32)
+
+	// Pin seated 10 mm into a solid mount reports ~10 mm depth (not box height)
+	let pin_doc = modeler.ModelDocument {
+		name: "pin_seated",
+		nodes: [
+			modeler.NodeSpec {
+				id: "mount",
+				pos: spatial.Vec3.new(0.0f32, 0.1f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.4f32, 0.2f32, 0.4f32) },
+			},
+			modeler.NodeSpec {
+				id: "pin",
+				// Mount top is y = 0.20; pin length 0.10 centered at 0.24 -> spans [0.19, 0.29], 10 mm inside mount!
+				pos: spatial.Vec3.new(0.0f32, 0.24f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "cylinder", radius: 0.02f32, length: 0.10f32, segs: 16u32 },
+			},
+		],
+		audit: modeler.AuditExpectation {
+			require_floor_contact: true,
+			pair_expectations: [modeler.PairExpectation { a: "pin", b: "mount", kind: "seated", distance: 0.015f32 }],
+		},
+	}
+	let rep_pin = modeler.audit_scene(modeler.evaluate_document(pin_doc))
+	assert(rep_pin.passed)
+	assert(rep_pin.pairs.len() == 1u64)
+	assert(approx(rep_pin.pairs[0u64].penetration_depth, 0.010f32, 0.0005f32))
+}
+
+test "modeler typed pair expectations validate clearance across gaps, group subtrees, and invalid specs" {
+	// Gate 2: 10 mm clearance across a 4 mm gap must fail independently of global contact_tolerance
+	let gap_doc = modeler.ModelDocument {
+		name: "clearance_gate",
+		nodes: [
+			modeler.NodeSpec {
+				id: "left",
+				pos: spatial.Vec3.new(-0.052f32, 0.05f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.10f32, 0.10f32, 0.10f32) },
+			},
+			modeler.NodeSpec {
+				id: "right_grp",
+				pos: spatial.Vec3.new(0.052f32, 0.05f32, 0.0f32),
+			},
+			modeler.NodeSpec {
+				id: "right_mesh",
+				parent: "right_grp",
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(0.10f32, 0.10f32, 0.10f32) },
+			},
+		],
+		audit: modeler.AuditExpectation {
+			expected_components: 2u32,
+			require_floor_contact: true,
+			contact_tolerance: 0.001f32,
+			pair_expectations: [
+				modeler.PairExpectation { a: "left", b: "right_grp", kind: "clearance", distance: 0.010f32 },
+			],
+		},
+	}
+	let (errs_ok, _) = modeler.validate_document(gap_doc)
+	assert(errs_ok.is_empty())
+	let rep_fail = modeler.audit_scene(modeler.evaluate_document(gap_doc))
+	assert(!rep_fail.passed)
+	let found_clear_fail = false
+	for ci in 0u64..rep_fail.checks.len() {
+		if rep_fail.checks[ci].name == "pair:clearance:left:right_grp" && !rep_fail.checks[ci].passed {
+			found_clear_fail = true
+		}
+	}
+	assert(found_clear_fail)
+
+	// Tightening required clearance to 3 mm across the 4 mm gap passes!
+	gap_doc.audit.pair_expectations = [
+		modeler.PairExpectation { a: "left", b: "right_grp", kind: "clearance", distance: 0.003f32 },
+	]
+	let rep_pass = modeler.audit_scene(modeler.evaluate_document(gap_doc))
+	assert(rep_pass.passed)
+
+	// Unknown kind and unknown node id are rejected by validate_document and fail audit_scene
+	let bad_doc = gap_doc.clone()
+	bad_doc.audit.pair_expectations = [
+		modeler.PairExpectation { a: "left", b: "missing_node", kind: "bogus", distance: 0.01f32 },
+	]
+	let (bad_errs, _) = modeler.validate_document(bad_doc)
+	assert(bad_errs.len() == 2u64)
+	let rep_bad = modeler.audit_scene(modeler.evaluate_document(bad_doc))
+	assert(!rep_bad.passed)
+}
+
+test "modeler visibility-based buried and embedded detection distinguishes rim opening, solid box, and hollow shell" {
+	// Gate 3: Eye inside a hollow rim sees out through the opening -> NOT buried!
+	let rim_eye_doc = modeler.ModelDocument {
+		name: "eye_in_rim",
+		nodes: [
+			modeler.NodeSpec {
+				id: "rim",
+				pos: spatial.Vec3.new(0.0f32, 0.10f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "rim", w: 0.20f32, h: 0.20f32, radius: 0.03f32, wall: 0.03f32, depth: 0.10f32, axis: "z" },
+			},
+			modeler.NodeSpec {
+				id: "eye",
+				pos: spatial.Vec3.new(0.0f32, 0.10f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "ellipsoid", radii: spatial.Vec3.new(0.03f32, 0.03f32, 0.03f32), lat_segs: 10u32, lon_segs: 16u32 },
+			},
+		],
+		audit: modeler.AuditExpectation { require_floor_contact: false },
+	}
+	let rep_rim = modeler.audit_scene(modeler.evaluate_document(rim_eye_doc))
+	assert(rep_rim.buried_nodes.is_empty())
+	assert(rep_rim.embedded_nodes.is_empty())
+
+	// Gate 4: Sphere inside a closed solid box -> buried AND embedded!
+	let solid_doc = modeler.ModelDocument {
+		name: "sphere_in_solid",
+		nodes: [
+			modeler.NodeSpec {
+				id: "solid_box",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32) },
+			},
+			modeler.NodeSpec {
+				id: "sphere",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "ellipsoid", radii: spatial.Vec3.new(0.10f32, 0.10f32, 0.10f32), lat_segs: 10u32, lon_segs: 16u32 },
+			},
+		],
+		audit: modeler.AuditExpectation { require_floor_contact: false },
+	}
+	let rep_solid = modeler.audit_scene(modeler.evaluate_document(solid_doc))
+	assert(rep_solid.buried_nodes.len() == 1u64 && rep_solid.buried_nodes[0u64] == "sphere")
+	assert(rep_solid.embedded_nodes.len() == 1u64 && rep_solid.embedded_nodes[0u64] == "sphere")
+
+	// Gate 5: Sphere inside a closed hollow shell (closed outer cube + inward-facing inner cavity cube) -> buried, NOT embedded!
+	let outer_em = modeler.gen_box(spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32), 0.0f32, 0u32)
+	let inner_em = modeler.gen_box(spatial.Vec3.new(0.7f32, 0.7f32, 0.7f32), 0.0f32, 0u32)
+	inner_em.flip_winding()
+	outer_em.append(inner_em)
+
+	let hollow_doc = modeler.ModelDocument {
+		name: "sphere_in_hollow",
+		nodes: [
+			modeler.NodeSpec {
+				id: "hollow_shell",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec {
+					kind: "mesh",
+					positions: outer_em.positions,
+					faces: outer_em.faces,
+					smooth: false,
+				},
+			},
+			modeler.NodeSpec {
+				id: "sphere",
+				pos: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "ellipsoid", radii: spatial.Vec3.new(0.10f32, 0.10f32, 0.10f32), lat_segs: 10u32, lon_segs: 16u32 },
+			},
+		],
+		audit: modeler.AuditExpectation { require_floor_contact: false },
+	}
+	let rep_hollow = modeler.audit_scene(modeler.evaluate_document(hollow_doc))
+	assert(rep_hollow.mesh_health.is_empty())
+	assert(rep_hollow.buried_nodes.len() == 1u64 && rep_hollow.buried_nodes[0u64] == "sphere")
+	assert(rep_hollow.embedded_nodes.is_empty())
+}
+
+test "modeler SDF Surface Nets, variable-radius sweep caps, open-profile loft+solidify, and camera presets" {
+	// 1. SDF Surface Nets smooth-union creature (all quads, watertight, mirror_x, subtract, chain, round_box, torus)
+	let creature_prims: Vec<modeler.SdfPrim> = [
+		modeler.SdfPrim {
+			shape: "ellipsoid",
+			op: "union",
+			pos: spatial.Vec3.new(0.0f32, 0.25f32, 0.0f32),
+			radii: spatial.Vec3.new(0.14f32, 0.18f32, 0.12f32),
+		},
+		modeler.SdfPrim {
+			shape: "sphere",
+			op: "union",
+			blend: 0.05f32,
+			pos: spatial.Vec3.new(0.0f32, 0.48f32, 0.02f32),
+			radius: 0.12f32,
+		},
+		modeler.SdfPrim {
+			shape: "round_cone",
+			op: "union",
+			blend: 0.02f32,
+			a: spatial.Vec3.new(0.06f32, 0.56f32, 0.0f32),
+			b: spatial.Vec3.new(0.11f32, 0.70f32, -0.02f32),
+			radius: 0.04f32,
+			radius_b: 0.015f32,
+			mirror_x: true,
+		},
+		modeler.SdfPrim {
+			shape: "sphere",
+			op: "subtract",
+			blend: 0.01f32,
+			pos: spatial.Vec3.new(0.05f32, 0.50f32, 0.11f32),
+			radius: 0.025f32,
+			mirror_x: true,
+		},
+		modeler.SdfPrim {
+			shape: "chain",
+			op: "union",
+			blend: 0.03f32,
+			points: [
+				spatial.Vec3.new(0.0f32, 0.18f32, -0.10f32),
+				spatial.Vec3.new(0.0f32, 0.20f32, -0.24f32),
+				spatial.Vec3.new(0.0f32, 0.30f32, -0.34f32),
+			],
+			point_radii: [0.05f32, 0.06f32, 0.02f32],
+		},
+		modeler.SdfPrim {
+			shape: "round_box",
+			op: "union",
+			blend: 0.02f32,
+			pos: spatial.Vec3.new(0.0f32, 0.08f32, 0.0f32),
+			radii: spatial.Vec3.new(0.10f32, 0.08f32, 0.08f32),
+			radius: 0.03f32,
+		},
+	]
+	let sdf_em = modeler.gen_sdf(creature_prims, 0.025f32, 1.0f32)
+	assert(sdf_em.faces.len() > 200u64)
+	for fi in 0u64..sdf_em.faces.len() {
+		assert(sdf_em.faces[fi].len() == 4u64)
+		assert(sdf_em.face_smooth[fi])
+	}
+	let sdf_md = modeler.evaluate_to_mesh_data(sdf_em, 180.0f32)
+	assert(count_open_edges_mesh(sdf_md) == 0u32)
+
+	// Validate SDF rules: first prim must be union, and fine voxel triggers 256-cap warning
+	let bad_sdf_doc = modeler.ModelDocument {
+		name: "bad_sdf",
+		nodes: [
+			modeler.NodeSpec {
+				id: "s0",
+				geometry: modeler.GeometrySpec {
+					kind: "sdf",
+					voxel: 0.0005f32,
+					sdf: [modeler.SdfPrim { shape: "sphere", op: "subtract", radius: 0.5f32 }],
+				},
+			},
+		],
+	}
+	let (sdf_errs, _) = modeler.validate_document(bad_sdf_doc)
+	assert(!sdf_errs.is_empty())
+
+	let fine_sdf_doc = modeler.ModelDocument {
+		name: "fine_sdf",
+		nodes: [
+			modeler.NodeSpec {
+				id: "s0",
+				geometry: modeler.GeometrySpec {
+					kind: "sdf",
+					voxel: 0.001f32,
+					sdf: [modeler.SdfPrim { shape: "sphere", op: "union", radius: 0.5f32 }],
+				},
+			},
+		],
+	}
+	let (fine_errs, fine_warns) = modeler.validate_document(fine_sdf_doc)
+	assert(fine_errs.is_empty() && fine_warns.len() == 1u64)
+
+	// 2. Variable-radius sweep with point cap and round cap (both watertight)
+	let sweep_path: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(0.15f32, 0.25f32, 0.05f32),
+		spatial.Vec3.new(0.25f32, 0.50f32, 0.15f32),
+		spatial.Vec3.new(0.20f32, 0.70f32, 0.25f32),
+	]
+	let pt_tube = modeler.gen_tube_sweep(
+		sweep_path,
+		[1.0f32, 0.75f32, 0.40f32, 0.05f32],
+		modeler.Profile2D { kind: "circle", radius: 0.05f32, segs: 12u32 },
+		0.05f32,
+		12u32,
+		4u32,
+		modeler.SweepOptions { use_circle_radius: true, smooth_spline: true, cap_ends: true, cap_style: "point" },
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		1.0f32,
+	)
+	assert(count_open_edges_mesh(modeler.evaluate_to_mesh_data(pt_tube, 60.0f32)) == 0u32)
+
+	let rd_tube = modeler.gen_tube_sweep(
+		sweep_path,
+		[0.8f32, 1.2f32, 0.9f32, 0.6f32],
+		modeler.Profile2D { kind: "circle", radius: 0.04f32, segs: 12u32 },
+		0.04f32,
+		12u32,
+		4u32,
+		modeler.SweepOptions { use_circle_radius: true, smooth_spline: true, cap_ends: true, cap_style: "round" },
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		1.0f32,
+	)
+	assert(count_open_edges_mesh(modeler.evaluate_to_mesh_data(rd_tube, 60.0f32)) == 0u32)
+
+	// 3. Open-profile loft (cloak/cape arc) produces an uncapped open quad grid; solidify makes it watertight
+	let open_arc = modeler.Profile2D {
+		kind: "polygon",
+		closed: false,
+		points: [
+			spatial.Vec2.new(-0.30f32, 0.0f32),
+			spatial.Vec2.new(-0.15f32, 0.12f32),
+			spatial.Vec2.new(0.15f32, 0.12f32),
+			spatial.Vec2.new(0.30f32, 0.0f32),
+		],
+	}
+	let cloak_open = modeler.gen_loft(
+		"y",
+		[
+			modeler.LoftSection { offset: 0.0f32, scale_x: 1.4f32, scale_y: 1.3f32, profile: open_arc.clone() },
+			modeler.LoftSection { offset: 0.4f32, scale_x: 1.0f32, scale_y: 1.0f32, profile: open_arc.clone() },
+			modeler.LoftSection { offset: 0.8f32, scale_x: 0.6f32, scale_y: 0.7f32, profile: open_arc },
+		],
+		false,
+		0.0f32,
+		0u32,
+		1.0f32,
+	)
+	// 3 sections -> 2 vertical spans, 4 open points -> 3 horizontal spans => exactly 6 quads (no wrap-around, no caps!)
+	assert(cloak_open.faces.len() == 6u64)
+	let cloak_solid = modeler.apply_solidify(cloak_open, 0.02f32)
+	let cloak_bent = modeler.apply_bend(cloak_solid, "y", "z", 20.0f32)
+	assert(count_open_edges_mesh(modeler.evaluate_to_mesh_data(cloak_bent, 45.0f32)) == 0u32)
+
+	// 4. Camera preset angles
+	let (az_f, el_f) = modeler.camera_preset_angles("front", 0.0f32, 0.0f32)
+	assert(approx(az_f, 0.0f32, 0.01f32) && approx(el_f, 2.0f32, 0.01f32))
+	let (az_s, el_s) = modeler.camera_preset_angles("side", 0.0f32, 0.0f32)
+	assert(approx(az_s, 90.0f32, 0.01f32) && approx(el_s, 2.0f32, 0.01f32))
+	let (az_b, el_b) = modeler.camera_preset_angles("back", 0.0f32, 0.0f32)
+	assert(approx(az_b, 180.0f32, 0.01f32) && approx(el_b, 2.0f32, 0.01f32))
+	let (az_t, el_t) = modeler.camera_preset_angles("top", 0.0f32, 0.0f32)
+	assert(approx(az_t, 0.0f32, 0.01f32) && approx(el_t, 89.0f32, 0.01f32))
+	let (az_f3, el_f3) = modeler.camera_preset_angles("front_3q", 0.0f32, 0.0f32)
+	assert(approx(az_f3, 32.0f32, 0.01f32) && approx(el_f3, 12.0f32, 0.01f32))
+	let (az_b3, el_b3) = modeler.camera_preset_angles("back_3q", 0.0f32, 0.0f32)
+	assert(approx(az_b3, -145.0f32, 0.01f32) && approx(el_b3, 12.0f32, 0.01f32))
 }

@@ -302,6 +302,50 @@ pub fn modeler.sample_profile_2d(prof: modeler.Profile2D, unit_scale: f32) -> Ve
 	}
 }
 
+/// Resamples an open 2D polyline by arc length into exactly `target_n` points, preserving endpoints.
+priv fn resample_open_polyline_2d(pts: Vec<spatial.Vec2>, target_n: u64) -> Vec<spatial.Vec2> {
+	let n = pts.len()
+	if n == 0u64 || target_n == 0u64 {
+		return []
+	}
+	if n == target_n || n == 1u64 {
+		return pts.clone()
+	}
+	let cum: Vec<f32> = Vec.with_capacity<f32>(n)
+	cum.push(0.0f32)
+	let total = 0.0f32
+	for i in 0u64..(n - 1u64) {
+		total = total + pts[i + 1u64].sub(pts[i]).len()
+		cum.push(total)
+	}
+	if total <= 0.000001f32 {
+		let flat: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(target_n)
+		for _ in 0u64..target_n {
+			flat.push(pts[0u64])
+		}
+		return flat
+	}
+	let out: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(target_n)
+	let seg: u64 = 0u64
+	let denom = if target_n > 1u64 { (target_n - 1u64).to_f32() } else { 1.0f32 }
+	for k in 0u64..target_n {
+		let dist = (k.to_f32() / denom) * total
+		while seg + 2u64 < n && cum[seg + 1u64] < dist {
+			seg += 1u64
+		}
+		let seg_len = cum[seg + 1u64] - cum[seg]
+		let t = if seg_len > 0.0000001f32 {
+			std.f32.clamp((dist - cum[seg]) / seg_len, 0.0f32, 1.0f32)
+		} else {
+			0.0f32
+		}
+		let a = pts[seg]
+		let b = pts[seg + 1u64]
+		out.push(spatial.Vec2.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+	}
+	out
+}
+
 /// Resamples a closed 2D polygon by arc length into exactly `target_n` points.
 priv fn resample_loop_2d(pts: Vec<spatial.Vec2>, target_n: u64) -> Vec<spatial.Vec2> {
 	let n = pts.len()
@@ -1019,10 +1063,14 @@ pub fn modeler.gen_loft(
 	let (bx, by, bz) = axis_basis(axis)
 
 	// Sample every section profile and find maximum vertex count
+	let profile_closed = true
 	let raw_loops: Vec<Vec<spatial.Vec2>> = Vec.with_capacity<Vec<spatial.Vec2>>(sections.len())
 	let max_n: u64 = 0u64
 	for i in 0u64..sections.len() {
 		let sec = sections[i]
+		if !sec.profile.closed {
+			profile_closed = false
+		}
 		let base_pts = modeler.sample_profile_2d(sec.profile, s)
 		let rad = sec.twist_deg * (std.f32.PI / 180.0f32)
 		let c = std.f32.cos(rad)
@@ -1040,22 +1088,27 @@ pub fn modeler.gen_loft(
 		}
 		raw_loops.push(move xformed)
 	}
-	if max_n < 3u64 {
+	let min_pts: u64 = if profile_closed { 3u64 } else { 2u64 }
+	if max_n < min_pts {
 		return em
 	}
 
 	let loops: Vec<Vec<spatial.Vec2>> = Vec.with_capacity<Vec<spatial.Vec2>>(sections.len())
 	let offsets: Vec<f32> = Vec.with_capacity<f32>(sections.len())
 	for i in 0u64..sections.len() {
-		loops.push(resample_loop_2d(raw_loops[i], max_n))
+		if profile_closed {
+			loops.push(resample_loop_2d(raw_loops[i], max_n))
+		} else {
+			loops.push(resample_open_polyline_2d(raw_loops[i], max_n))
+		}
 		offsets.push(sections[i].offset * s)
 	}
 
-	// Optional analytic cap bevels on open lofts
+	// Optional analytic cap bevels on closed-profile open lofts
 	let final_loops: Vec<Vec<spatial.Vec2>> = []
 	let final_offsets: Vec<f32> = []
 	let cb = std.f32.max(cap_bevel * s, 0.0f32)
-	let cbs = if !closed_loop && cb > 0.000001f32 && cap_bevel_segs > 0u32 {
+	let cbs = if !closed_loop && profile_closed && cb > 0.000001f32 && cap_bevel_segs > 0u32 {
 		if cap_bevel_segs > 6u32 { 6u32 } else { cap_bevel_segs }
 	} else {
 		0u32
@@ -1103,11 +1156,12 @@ pub fn modeler.gen_loft(
 
 	let rc = rings.len()
 	let span_count = if closed_loop { rc } else { rc - 1u64 }
+	let edge_count = if profile_closed { max_n } else { max_n - 1u64 }
 	for si in 0u64..span_count {
 		let r0 = rings[si]
 		let r1 = rings[(si + 1u64) % rc]
-		for j in 0u64..max_n {
-			let nj = (j + 1u64) % max_n
+		for j in 0u64..edge_count {
+			let nj = if profile_closed { (j + 1u64) % max_n } else { j + 1u64 }
 			if sign_dir >= 0.0f32 {
 				em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
 			} else {
@@ -1116,7 +1170,7 @@ pub fn modeler.gen_loft(
 		}
 	}
 
-	if !closed_loop {
+	if !closed_loop && profile_closed {
 		let bot: Vec<u32> = Vec.with_capacity<u32>(max_n)
 		let top: Vec<u32> = Vec.with_capacity<u32>(max_n)
 		for j in 0u64..max_n {
@@ -1149,41 +1203,77 @@ priv fn catmull_rom_point(p0: spatial.Vec3, p1: spatial.Vec3, p2: spatial.Vec3, 
 	)
 }
 
-priv fn resample_path_spline(path: Vec<spatial.Vec3>, segs_per_span: u32, smooth_spline: bool) -> Vec<spatial.Vec3> {
+priv fn catmull_rom_scalar(v0: f32, v1: f32, v2: f32, v3: f32, t: f32) -> f32 {
+	let t2 = t * t
+	let t3 = t2 * t
+	let c0 = -0.5f32 * t3 + t2 - 0.5f32 * t
+	let c1 = 1.5f32 * t3 - 2.5f32 * t2 + 1.0f32
+	let c2 = -1.5f32 * t3 + 2.0f32 * t2 + 0.5f32 * t
+	let c3 = 0.5f32 * t3 - 0.5f32 * t2
+	v0 * c0 + v1 * c1 + v2 * c2 + v3 * c3
+}
+
+/// Resamples a 3D path and a parallel scalar track (radius or scale) via uniform Catmull-Rom interpolation.
+pub fn modeler.resample_path_spline_scalar(
+	path: Vec<spatial.Vec3>,
+	scales: Vec<f32>,
+	segs_per_span: u32,
+	smooth_spline: bool,
+) -> (Vec<spatial.Vec3>, Vec<f32>) {
 	let n = path.len()
-	if n < 2u64 {
-		return path.clone()
+	let eff_scales: Vec<f32> = Vec.with_capacity<f32>(n)
+	for i in 0u64..n {
+		let v = if i < scales.len() {
+			scales[i]
+		} else if !scales.is_empty() {
+			scales[scales.len() - 1u64]
+		} else {
+			1.0f32
+		}
+		eff_scales.push(std.f32.max(v, 0.0f32))
 	}
-	if !smooth_spline || n < 3u64 {
-		return path.clone()
+	if n < 2u64 || !smooth_spline || n < 3u64 {
+		return (path.clone(), eff_scales)
 	}
 	let steps = if segs_per_span < 1u32 { 6u32 } else { segs_per_span }
-	let out: Vec<spatial.Vec3> = []
+	let out_p: Vec<spatial.Vec3> = []
+	let out_s: Vec<f32> = []
 	for i in 0u64..(n - 1u64) {
 		let p0 = if i == 0u64 { path[0u64].add(path[0u64].sub(path[1u64])) } else { path[i - 1u64] }
 		let p1 = path[i]
 		let p2 = path[i + 1u64]
 		let p3 = if i + 2u64 >= n { path[n - 1u64].add(path[n - 1u64].sub(path[n - 2u64])) } else { path[i + 2u64] }
-		for s in 0u32..steps {
-			let t = s.to_f32() / steps.to_f32()
-			out.push(catmull_rom_point(p0, p1, p2, p3, t))
+
+		let s0 = if i == 0u64 { eff_scales[0u64] + (eff_scales[0u64] - eff_scales[1u64]) } else { eff_scales[i - 1u64] }
+		let s1 = eff_scales[i]
+		let s2 = eff_scales[i + 1u64]
+		let s3 = if i + 2u64 >= n { eff_scales[n - 1u64] + (eff_scales[n - 1u64] - eff_scales[n - 2u64]) } else { eff_scales[i + 2u64] }
+
+		for st in 0u32..steps {
+			let t = st.to_f32() / steps.to_f32()
+			out_p.push(catmull_rom_point(p0, p1, p2, p3, t))
+			out_s.push(std.f32.max(catmull_rom_scalar(s0, s1, s2, s3, t), 0.0f32))
 		}
 	}
-	out.push(path[n - 1u64])
-	out
+	out_p.push(path[n - 1u64])
+	out_s.push(eff_scales[n - 1u64])
+	(out_p, out_s)
 }
 
 /// Options for `modeler.gen_tube_sweep`.
-@derive(Copy, std.Eq, std.Show, std.Json)
+@derive(std.Eq, std.Show, std.Json)
 pub struct modeler.SweepOptions {
 	pub use_circle_radius: bool = false
 	pub smooth_spline: bool = true
 	pub cap_ends: bool = true
+	pub cap_style: str = "flat"
 }
 
-/// Generates a swept tube or profile along a 3D path using Catmull-Rom smoothing and parallel-transport frames.
+/// Generates a swept tube or profile along a 3D path using Catmull-Rom smoothing,
+/// per-point variable scaling, parallel-transport frames, and flat/round/point end caps.
 pub fn modeler.gen_tube_sweep(
 	path: Vec<spatial.Vec3>,
+	path_scale: Vec<f32>,
 	profile: modeler.Profile2D,
 	radius: f32,
 	segs: u32,
@@ -1201,12 +1291,14 @@ pub fn modeler.gen_tube_sweep(
 	for i in 0u64..path.len() {
 		scaled_path.push(path[i].scale(s))
 	}
-	let pts = resample_path_spline(scaled_path, path_segs_per_span, options.smooth_spline)
-	// Remove zero-length consecutive segments
+	let (pts, sc_pts) = modeler.resample_path_spline_scalar(scaled_path, path_scale, path_segs_per_span, options.smooth_spline)
+	// Remove zero-length consecutive segments while keeping scales aligned
 	let clean_path: Vec<spatial.Vec3> = []
+	let clean_scales: Vec<f32> = []
 	for i in 0u64..pts.len() {
 		if clean_path.is_empty() || pts[i].sub(clean_path[clean_path.len() - 1u64]).len_sq() > 0.0000000001f32 {
 			clean_path.push(pts[i])
+			clean_scales.push(sc_pts[i])
 		}
 	}
 	if clean_path.len() < 2u64 {
@@ -1225,6 +1317,12 @@ pub fn modeler.gen_tube_sweep(
 	}
 	if prof_pts.len() < 3u64 {
 		return em
+	}
+
+	let prof_max_r = 0.0f32
+	for k in 0u64..prof_pts.len() {
+		let pr_l = prof_pts[k].len()
+		if pr_l > prof_max_r { prof_max_r = pr_l }
 	}
 
 	// Compute tangents along the polyline
@@ -1256,9 +1354,15 @@ pub fn modeler.gen_tube_sweep(
 	}
 	let cur_n = ref_up.sub(t0.scale(ref_up.dot(t0))).normalize()
 	let cur_b = t0.cross(cur_n).normalize()
+	let start_n = cur_n
+	let start_b = cur_b
 
 	let pcount = prof_pts.len()
-	let rings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(m)
+	let cap_is_point = options.cap_ends && options.cap_style == "point"
+	let cap_is_round = options.cap_ends && options.cap_style == "round"
+	let end_ring_count = if cap_is_point { m - 1u64 } else { m }
+	let rings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(end_ring_count)
+
 	for i in 0u64..m {
 		if i > 0u64 {
 			let q = spatial.Quat.from_rotation_arc(tangents[i - 1u64], tangents[i])
@@ -1270,18 +1374,23 @@ pub fn modeler.gen_tube_sweep(
 			}
 			cur_b = ti.cross(cur_n).normalize()
 		}
-		let center = clean_path[i]
-		let ring: Vec<u32> = Vec.with_capacity<u32>(pcount)
-		for k in 0u64..pcount {
-			let px = prof_pts[k].x
-			let py = prof_pts[k].y
-			let pos = center.add(cur_n.scale(px)).add(cur_b.scale(py))
-			ring.push(em.add_vertex(pos))
+		if i < end_ring_count {
+			let center = clean_path[i]
+			let sc_i = std.f32.max(clean_scales[i], 0.0001f32)
+			let ring: Vec<u32> = Vec.with_capacity<u32>(pcount)
+			for k in 0u64..pcount {
+				let px = prof_pts[k].x * sc_i
+				let py = prof_pts[k].y * sc_i
+				let pos = center.add(cur_n.scale(px)).add(cur_b.scale(py))
+				ring.push(em.add_vertex(pos))
+			}
+			rings.push(move ring)
 		}
-		rings.push(move ring)
 	}
+	let end_n = cur_n
+	let end_b = cur_b
 
-	for i in 0u64..(m - 1u64) {
+	for i in 0u64..(rings.len() - 1u64) {
 		let r0 = rings[i]
 		let r1 = rings[i + 1u64]
 		for j in 0u64..pcount {
@@ -1291,14 +1400,81 @@ pub fn modeler.gen_tube_sweep(
 	}
 
 	if options.cap_ends {
-		let bot: Vec<u32> = Vec.with_capacity<u32>(pcount)
-		let top: Vec<u32> = Vec.with_capacity<u32>(pcount)
-		for j in 0u64..pcount {
-			bot.push(rings[0u64][pcount - 1u64 - j])
-			top.push(rings[m - 1u64][j])
+		if cap_is_point {
+			// Flat cap at start, apex triangle fan collapsing the last ring at end
+			let bot: Vec<u32> = Vec.with_capacity<u32>(pcount)
+			for j in 0u64..pcount {
+				bot.push(rings[0u64][pcount - 1u64 - j])
+			}
+			em.add_face(move bot, false, 2u32)
+
+			let apex = em.add_vertex(clean_path[m - 1u64])
+			let last_r = rings[rings.len() - 1u64]
+			for j in 0u64..pcount {
+				let nj = (j + 1u64) % pcount
+				em.add_tri(last_r[j], last_r[nj], apex, true, 1u32)
+			}
+		} else if cap_is_round {
+			// 4 hemispherical rings + apex at both ends
+			let start_sc = std.f32.max(clean_scales[0u64], 0.0001f32)
+			let r_start = start_sc * prof_max_r
+			let prev_s = rings[0u64].clone()
+			for step in 1u32..=4u32 {
+				let theta = (step.to_f32() / 5.0f32) * std.f32.HALF_PI
+				let off = r_start * std.f32.sin(theta)
+				let rsc = start_sc * std.f32.cos(theta)
+				let ctr = clean_path[0u64].sub(tangents[0u64].scale(off))
+				let hr: Vec<u32> = Vec.with_capacity<u32>(pcount)
+				for k in 0u64..pcount {
+					let pos = ctr.add(start_n.scale(prof_pts[k].x * rsc)).add(start_b.scale(prof_pts[k].y * rsc))
+					hr.push(em.add_vertex(pos))
+				}
+				for j in 0u64..pcount {
+					let nj = (j + 1u64) % pcount
+					em.add_quad(hr[j], hr[nj], prev_s[nj], prev_s[j], true, 1u32)
+				}
+				prev_s = move hr
+			}
+			let start_apex = em.add_vertex(clean_path[0u64].sub(tangents[0u64].scale(r_start)))
+			for j in 0u64..pcount {
+				let nj = (j + 1u64) % pcount
+				em.add_tri(start_apex, prev_s[nj], prev_s[j], true, 1u32)
+			}
+
+			let end_sc = std.f32.max(clean_scales[m - 1u64], 0.0001f32)
+			let r_end = end_sc * prof_max_r
+			let prev_e = rings[rings.len() - 1u64].clone()
+			for step in 1u32..=4u32 {
+				let theta = (step.to_f32() / 5.0f32) * std.f32.HALF_PI
+				let off = r_end * std.f32.sin(theta)
+				let rsc = end_sc * std.f32.cos(theta)
+				let ctr = clean_path[m - 1u64].add(tangents[m - 1u64].scale(off))
+				let hr: Vec<u32> = Vec.with_capacity<u32>(pcount)
+				for k in 0u64..pcount {
+					let pos = ctr.add(end_n.scale(prof_pts[k].x * rsc)).add(end_b.scale(prof_pts[k].y * rsc))
+					hr.push(em.add_vertex(pos))
+				}
+				for j in 0u64..pcount {
+					let nj = (j + 1u64) % pcount
+					em.add_quad(prev_e[j], prev_e[nj], hr[nj], hr[j], true, 1u32)
+				}
+				prev_e = move hr
+			}
+			let end_apex = em.add_vertex(clean_path[m - 1u64].add(tangents[m - 1u64].scale(r_end)))
+			for j in 0u64..pcount {
+				let nj = (j + 1u64) % pcount
+				em.add_tri(prev_e[j], prev_e[nj], end_apex, true, 1u32)
+			}
+		} else {
+			let bot: Vec<u32> = Vec.with_capacity<u32>(pcount)
+			let top: Vec<u32> = Vec.with_capacity<u32>(pcount)
+			for j in 0u64..pcount {
+				bot.push(rings[0u64][pcount - 1u64 - j])
+				top.push(rings[rings.len() - 1u64][j])
+			}
+			em.add_face(move bot, false, 2u32)
+			em.add_face(move top, false, 3u32)
 		}
-		em.add_face(move bot, false, 2u32)
-		em.add_face(move top, false, 3u32)
 	}
 	em
 }
@@ -1415,6 +1591,7 @@ pub fn modeler.build_geometry(spec: modeler.GeometrySpec, unit_scale: f32) -> mo
 		let use_rad = spec.kind == "tube" && spec.profile.kind == "circle"
 		modeler.gen_tube_sweep(
 			spec.path,
+			spec.path_scale,
 			spec.profile,
 			spec.radius,
 			spec.segs,
@@ -1423,10 +1600,13 @@ pub fn modeler.build_geometry(spec: modeler.GeometrySpec, unit_scale: f32) -> mo
 				use_circle_radius: use_rad,
 				smooth_spline: spec.smooth_spline,
 				cap_ends: spec.cap_ends,
+				cap_style: spec.cap_style.clone(),
 			},
 			spec.up_hint,
 			s,
 		)
+	} else if spec.kind == "sdf" {
+		modeler.gen_sdf(spec.sdf, spec.voxel, s)
 	} else if spec.kind == "extrude" {
 		modeler.gen_extrude(spec.profile, spec.depth, spec.axis, spec.bevel, spec.bevel_segs, s)
 	} else if spec.kind == "mesh" {

@@ -72,6 +72,8 @@ pub struct modeler_native.ValidateResult {
 	pub materials: u64
 	pub bounds_m: modeler_native.BoundsBox
 	pub bounds_mm: modeler_native.BoundsBox
+	pub errors: Vec<str> = []
+	pub warnings: Vec<str> = []
 }
 
 @derive(std.Show, std.Json)
@@ -87,6 +89,7 @@ pub struct modeler_native.AuditSummary {
 	pub floating_nodes: Vec<str>
 	pub coplanar_warnings: u64
 	pub buried_nodes: Vec<str>
+	pub embedded_nodes: Vec<str> = []
 	pub checks: Vec<modeler.AuditCheck>
 	pub out: str = ""
 }
@@ -261,12 +264,14 @@ priv fn make_bounds_boxes(sc: modeler.EvaluatedScene) -> (modeler_native.BoundsB
 	(bm, bmm)
 }
 
-/// Evaluates `doc` and returns compact stats including meter and millimeter bounds.
+/// Evaluates `doc` and returns compact stats including meter and millimeter bounds,
+/// schema validation errors, and deterministic warnings.
 pub fn modeler_native.validate_doc(doc: modeler.ModelDocument) -> modeler_native.ValidateResult {
+	let (errors, warnings) = modeler.validate_document(doc)
 	let sc = modeler.evaluate_document(doc)
 	let (bm, bmm) = make_bounds_boxes(sc)
 	modeler_native.ValidateResult {
-		ok: true,
+		ok: errors.is_empty(),
 		name: sc.name.clone(),
 		units: doc.units.clone(),
 		nodes: sc.nodes.len(),
@@ -276,6 +281,8 @@ pub fn modeler_native.validate_doc(doc: modeler.ModelDocument) -> modeler_native
 		materials: sc.materials.len(),
 		bounds_m: bm,
 		bounds_mm: bmm,
+		errors: errors,
+		warnings: warnings,
 	}
 }
 
@@ -394,6 +401,7 @@ priv fn make_audit_summary(rep: modeler.AuditReport, out_path: str) -> modeler_n
 		floating_nodes: rep.floating_nodes.clone(),
 		coplanar_warnings: rep.coplanar_warnings.len(),
 		buried_nodes: rep.buried_nodes.clone(),
+		embedded_nodes: rep.embedded_nodes.clone(),
 		checks: rep.checks.clone(),
 		out: out_path.clone(),
 	}
@@ -428,7 +436,7 @@ priv fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
 	let .Some(doc) = load_document_file(args[1u64]) else { return 1u8 }
 	let res = modeler_native.validate_doc(doc)
 	std.sys.Stdio.write_out("${std.json.encode(res)}\n")?
-	0u8
+	if res.ok { 0u8 } else { 1u8 }
 }
 
 priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {

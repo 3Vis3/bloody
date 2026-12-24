@@ -128,7 +128,25 @@ pub struct modeler.LoftSection {
 	pub profile: modeler.Profile2D = modeler.Profile2D {}
 }
 
-/// Declarative geometry generator specification supporting primitives, analytic bevels, lofts, lathes, sweeps, and raw meshes.
+/// Signed-distance primitive evaluated in a `"sdf"` geometry node.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.SdfPrim {
+	pub shape: str = "sphere"
+	pub op: str = "union"
+	pub blend: f32 = 0.0f32
+	pub pos: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub rot_deg: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub radii: spatial.Vec3 = spatial.Vec3 { x: 0.5f32, y: 0.5f32, z: 0.5f32 }
+	pub radius: f32 = 0.1f32
+	pub radius_b: f32 = -1.0f32
+	pub a: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+	pub b: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+	pub points: Vec<spatial.Vec3> = []
+	pub point_radii: Vec<f32> = []
+	pub mirror_x: bool = false
+}
+
+/// Declarative geometry generator specification supporting primitives, analytic bevels, lofts, lathes, sweeps, SDFs, and raw meshes.
 @derive(ecs.CanonicalEq, std.Show, std.Json)
 pub struct modeler.GeometrySpec {
 	pub kind: str = ""
@@ -160,10 +178,14 @@ pub struct modeler.GeometrySpec {
 	pub angle_deg: f32 = 360.0f32
 	pub cap_ends: bool = true
 	pub path: Vec<spatial.Vec3> = []
+	pub path_scale: Vec<f32> = []
+	pub cap_style: str = "flat"
 	pub profile: modeler.Profile2D = modeler.Profile2D { kind: "circle", radius: 0.1f32, segs: 16u32 }
 	pub path_segs_per_span: u32 = 8u32
 	pub smooth_spline: bool = true
 	pub up_hint: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+	pub voxel: f32 = 0.0f32
+	pub sdf: Vec<modeler.SdfPrim> = []
 	pub positions: Vec<spatial.Vec3> = []
 	pub faces: Vec<Vec<u32>> = []
 	pub smooth: bool = true
@@ -247,6 +269,15 @@ pub struct modeler.NodeSpec {
 	pub visible: bool = true
 }
 
+/// Typed geometric expectation between two nodes or subtrees (`"contact"`, `"clearance"`, or `"seated"`).
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.PairExpectation {
+	pub a: str
+	pub b: str
+	pub kind: str = "contact"
+	pub distance: f32 = 0.0f32
+}
+
 /// Quality expectations validated by `modeler.audit_scene`.
 @derive(ecs.CanonicalEq, std.Show, std.Json)
 pub struct modeler.AuditExpectation {
@@ -257,9 +288,8 @@ pub struct modeler.AuditExpectation {
 	pub allow_coplanar: bool = false
 	pub target_height: f32 = 0.0f32
 	pub height_tol: f32 = 0.05f32
-	pub contact_tolerance: f32 = 0.005f32
-	pub required_contacts: Vec<Vec<str>> = []
-	pub allowed_penetrations: Vec<Vec<str>> = []
+	pub contact_tolerance: f32 = 0.001f32
+	pub pair_expectations: Vec<modeler.PairExpectation> = []
 	pub floating_allowed: Vec<str> = []
 }
 

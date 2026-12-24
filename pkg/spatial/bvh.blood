@@ -571,3 +571,46 @@ pub fn spatial.Bvh3D.raycast(b: spatial.Bvh3D, ray: spatial.Ray3D, max_t: f64) -
 		.None
 	}
 }
+
+/// Queries all entities whose bounds are intersected by `ray` within `[0, max_t]`, pruning via the SAH BVH.
+pub fn spatial.Bvh3D.query_ray(b: spatial.Bvh3D, ray: spatial.Ray3D, max_t: f64) -> Vec<ecs.Entity> {
+	let out: Vec<ecs.Entity> = []
+	if b.entries.is_empty() || max_t < 0.0 {
+		return out
+	}
+	if b.dirty || b.nodes.is_empty() {
+		for i in 0..b.entries.len() {
+			if ray.intersect_aabb(b.entries[i].bounds, max_t).is_some() {
+				out.push(b.entries[i].entity)
+			}
+		}
+		return out
+	}
+	if ray.intersect_aabb(b.nodes[0].bounds, max_t).is_none() {
+		return out
+	}
+	let stack: Vec<u64> = [0u64]
+	while !stack.is_empty() {
+		let ni = stack.pop() catch { std.NotFound { .. } => 0u64 }
+		let node = b.nodes[ni]
+		if node.count > 0u32 {
+			let first = node.left_or_first.to_u64()
+			let end = first + node.count.to_u64()
+			for i in first..end {
+				if ray.intersect_aabb(b.entries[i].bounds, max_t).is_some() {
+					out.push(b.entries[i].entity)
+				}
+			}
+		} else {
+			let li = node.left_or_first.to_u64()
+			let ri = node.right.to_u64()
+			if ray.intersect_aabb(b.nodes[ri].bounds, max_t).is_some() {
+				stack.push(ri)
+			}
+			if ray.intersect_aabb(b.nodes[li].bounds, max_t).is_some() {
+				stack.push(li)
+			}
+		}
+	}
+	out
+}

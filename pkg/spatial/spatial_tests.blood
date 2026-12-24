@@ -383,4 +383,29 @@ test "SAH Bvh3D rebuild, query_box, query_frustum, and raycast match brute force
 	// Ray pointing +Z away from all boxes misses
 	let ray_miss = spatial.Ray3D.new(spatial.WorldPos.new(3.0, 3.0, 0.0), spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32))
 	assert(bvh.raycast(ray_miss, 100.0).is_none())
+
+	// query_ray returns every AABB hit along the ray within max_t and matches brute force
+	let all_ray_hits = bvh.query_ray(ray, 100.0)
+	let ray_expected: u64 = 0u64
+	for i in 0..all_ents.len() {
+		if ray.intersect_aabb(all_boxes[i], 100.0).is_some() {
+			ray_expected += 1u64
+			assert(all_ray_hits.contains(all_ents[i]))
+		}
+	}
+	assert(all_ray_hits.len() == ray_expected && ray_expected == 8u64)
+
+	// query_ray respects max_t cutoff (z=-5 front at t=4, z=-10 front at t=9, z=-15 front at t=14)
+	let partial_hits = bvh.query_ray(ray, 10.0)
+	assert(partial_hits.len() == 2u64)
+	assert(bvh.query_ray(ray, 3.5).is_empty())
+	assert(bvh.query_ray(ray_miss, 100.0).is_empty())
+
+	// Dirty (unbuilt) BVH query_ray fallback matches built results
+	let dirty_bvh = spatial.Bvh3D.new()
+	for i in 0..all_ents.len() {
+		dirty_bvh.insert(all_ents[i], all_boxes[i])
+	}
+	let dirty_hits = dirty_bvh.query_ray(ray, 100.0)
+	assert(dirty_hits.len() == ray_expected)
 }
