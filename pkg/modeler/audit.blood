@@ -749,41 +749,51 @@ priv fn uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
 }
 
 /// Builds a local-space triangle index, SAH BVH, unique vertex list, and manifold health stats once per unique mesh.
-priv fn build_mesh_tri_index(md: assets.MeshData) -> MeshTriIndex {
+/// Concatenates all material parts so quantized `qkeys` stitch duplicated seam vertices and keep `closed` accurate.
+priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 	let non_finite: u32 = 0u32
 	let degen: u32 = 0u32
-	let local_verts: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(md.vertices.len())
-	let qkeys: Vec<PosKey> = Vec.with_capacity<PosKey>(md.vertices.len())
+	let total_v = emesh.total_vertices()
+	let local_verts: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(total_v)
+	let qkeys: Vec<PosKey> = Vec.with_capacity<PosKey>(total_v)
 	let unique_verts: Vec<spatial.Vec3> = []
 	let seen_pos = Set.new<PosKey>()
+	let all_indices: Vec<u32> = []
 
-	for vi in 0u64..md.vertices.len() {
-		let v = md.vertices[vi]
-		if !std.f32.is_finite(v.px) || !std.f32.is_finite(v.py) || !std.f32.is_finite(v.pz)
-			|| !std.f32.is_finite(v.nx) || !std.f32.is_finite(v.ny) || !std.f32.is_finite(v.nz)
-		{
-			non_finite += 1u32
-			local_verts.push(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
-			qkeys.push(PosKey { x: 0i64, y: 0i64, z: 0i64 })
-		} else {
-			let lp = spatial.Vec3.new(v.px, v.py, v.pz)
-			let qk = quantize_pos(lp)
-			local_verts.push(lp)
-			qkeys.push(qk)
-			if seen_pos.insert(qk) {
-				unique_verts.push(lp)
+	for pi in 0u64..emesh.parts.len() {
+		let md = emesh.parts[pi].mesh
+		let v_base = local_verts.len().to_u32()
+		for vi in 0u64..md.vertices.len() {
+			let v = md.vertices[vi]
+			if !std.f32.is_finite(v.px) || !std.f32.is_finite(v.py) || !std.f32.is_finite(v.pz)
+				|| !std.f32.is_finite(v.nx) || !std.f32.is_finite(v.ny) || !std.f32.is_finite(v.nz)
+			{
+				non_finite += 1u32
+				local_verts.push(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+				qkeys.push(PosKey { x: 0i64, y: 0i64, z: 0i64 })
+			} else {
+				let lp = spatial.Vec3.new(v.px, v.py, v.pz)
+				let qk = quantize_pos(lp)
+				local_verts.push(lp)
+				qkeys.push(qk)
+				if seen_pos.insert(qk) {
+					unique_verts.push(lp)
+				}
 			}
+		}
+		for ii in 0u64..md.indices.len() {
+			all_indices.push(v_base + md.indices[ii])
 		}
 	}
 
 	let edge_counts = Map.new<PosEdgeKey, u32>()
 	let tris: Vec<AuditTri> = []
 	let bvh = spatial.Bvh3D.new()
-	let tcount = md.indices.len() / 3u64
+	let tcount = all_indices.len() / 3u64
 	for ti in 0u64..tcount {
-		let i0 = md.indices[ti * 3u64].to_u64()
-		let i1 = md.indices[ti * 3u64 + 1u64].to_u64()
-		let i2 = md.indices[ti * 3u64 + 2u64].to_u64()
+		let i0 = all_indices[ti * 3u64].to_u64()
+		let i1 = all_indices[ti * 3u64 + 1u64].to_u64()
+		let i2 = all_indices[ti * 3u64 + 2u64].to_u64()
 		if i0 >= local_verts.len() || i1 >= local_verts.len() || i2 >= local_verts.len() || i0 == i1 || i1 == i2 || i2 == i0 {
 			degen += 1u32
 			continue
@@ -812,9 +822,9 @@ priv fn build_mesh_tri_index(md: assets.MeshData) -> MeshTriIndex {
 
 	let open_edges: u32 = 0u32
 	for ti in 0u64..tcount {
-		let i0 = md.indices[ti * 3u64].to_u64()
-		let i1 = md.indices[ti * 3u64 + 1u64].to_u64()
-		let i2 = md.indices[ti * 3u64 + 2u64].to_u64()
+		let i0 = all_indices[ti * 3u64].to_u64()
+		let i1 = all_indices[ti * 3u64 + 1u64].to_u64()
+		let i2 = all_indices[ti * 3u64 + 2u64].to_u64()
 		if i0 < qkeys.len() && i1 < qkeys.len() && i2 < qkeys.len() {
 			if (edge_counts.lookup(make_pos_edge_key(qkeys[i0], qkeys[i1])) ?? 0u32) == 1u32 { open_edges += 1u32 }
 			if (edge_counts.lookup(make_pos_edge_key(qkeys[i1], qkeys[i2])) ?? 0u32) == 1u32 { open_edges += 1u32 }
@@ -822,7 +832,7 @@ priv fn build_mesh_tri_index(md: assets.MeshData) -> MeshTriIndex {
 		}
 	}
 
-	let empty = md.vertices.is_empty() || tris.is_empty()
+	let empty = local_verts.is_empty() || tris.is_empty()
 	MeshTriIndex {
 		tris: tris,
 		verts: unique_verts,

@@ -42,6 +42,7 @@ priv fn rotate_around_axis(p: spatial.Vec3, axis: str, rad: f32) -> spatial.Vec3
 /// and optionally welds vertices within `weld_eps` of the mirror plane.
 pub fn modeler.apply_mirror(em: modeler.EditableMesh, axis: str, weld: bool, weld_eps: f32) -> modeler.EditableMesh {
 	let out = modeler.EditableMesh.new()
+	out.mat_names = em.mat_names.clone()
 	let eps = if weld_eps > 0.0f32 { weld_eps } else { 0.0005f32 }
 	let orig_vcount = em.positions.len()
 	let mirror_map: Vec<u32> = Vec.with_capacity<u32>(orig_vcount)
@@ -71,7 +72,7 @@ pub fn modeler.apply_mirror(em: modeler.EditableMesh, axis: str, weld: bool, wel
 	for fi in 0u64..em.faces.len() {
 		let f = em.faces[fi]
 		let sm = if fi < em.face_smooth.len() { em.face_smooth[fi] } else { true }
-		let grp = if fi < em.face_groups.len() { em.face_groups[fi] } else { 0u32 }
+		let mat_slot = if fi < em.face_mats.len() { em.face_mats[fi] } else { 0u32 }
 		let all_seam = weld
 		for k in 0u64..f.len() {
 			if !on_plane[f[k].to_u64()] {
@@ -81,13 +82,13 @@ pub fn modeler.apply_mirror(em: modeler.EditableMesh, axis: str, weld: bool, wel
 		if all_seam {
 			continue
 		}
-		out.add_face(f.clone(), sm, grp)
+		out.add_face(f.clone(), sm, mat_slot)
 		// Reverse mirrored winding so normals remain outward
 		let mf: Vec<u32> = Vec.with_capacity<u32>(f.len())
 		for k in 0u64..f.len() {
 			mf.push(mirror_map[f[f.len() - 1u64 - k].to_u64()])
 		}
-		out.add_face(move mf, sm, grp)
+		out.add_face(move mf, sm, mat_slot)
 	}
 	out
 }
@@ -270,6 +271,7 @@ priv fn catmull_clark_step(em: modeler.EditableMesh) -> modeler.EditableMesh {
 
 	// 5. Assemble subdivided all-quad EditableMesh
 	let out = modeler.EditableMesh.new()
+	out.mat_names = em.mat_names.clone()
 	for i in 0u64..vcount {
 		let _ = out.add_vertex(new_verts[i])
 	}
@@ -286,14 +288,14 @@ priv fn catmull_clark_step(em: modeler.EditableMesh) -> modeler.EditableMesh {
 		let f = em.faces[fi]
 		let n = f.len()
 		let f_idx = face_pt_base + fi.to_u32()
-		let grp = if fi < em.face_groups.len() { em.face_groups[fi] } else { 0u32 }
+		let mat_slot = if fi < em.face_mats.len() { em.face_mats[fi] } else { 0u32 }
 		for k in 0u64..n {
 			let v_curr = f[k]
 			let v_next = f[(k + 1u64) % n]
 			let v_prev = f[(k + n - 1u64) % n]
 			let e_next = edge_pt_base + (edge_to_id.lookup(make_subdiv_edge(v_curr, v_next)) ?? 0u64).to_u32()
 			let e_prev = edge_pt_base + (edge_to_id.lookup(make_subdiv_edge(v_prev, v_curr)) ?? 0u64).to_u32()
-			out.add_quad(v_curr, e_next, f_idx, e_prev, true, grp)
+			out.add_quad(v_curr, e_next, f_idx, e_prev, true, mat_slot)
 		}
 	}
 	out
@@ -340,6 +342,7 @@ pub fn modeler.apply_solidify(em: modeler.EditableMesh, thickness: f32) -> model
 	}
 
 	let out = modeler.EditableMesh.new()
+	out.mat_names = em.mat_names.clone()
 	for i in 0u64..vcount {
 		let _ = out.add_vertex(em.positions[i])
 	}
@@ -353,25 +356,26 @@ pub fn modeler.apply_solidify(em: modeler.EditableMesh, thickness: f32) -> model
 	for fi in 0u64..fcount {
 		let f = em.faces[fi]
 		let sm = if fi < em.face_smooth.len() { em.face_smooth[fi] } else { true }
-		let grp = if fi < em.face_groups.len() { em.face_groups[fi] } else { 0u32 }
-		out.add_face(f.clone(), sm, grp)
+		let mat_slot = if fi < em.face_mats.len() { em.face_mats[fi] } else { 0u32 }
+		out.add_face(f.clone(), sm, mat_slot)
 		let inv: Vec<u32> = Vec.with_capacity<u32>(f.len())
 		for k in 0u64..f.len() {
 			inv.push(inner_base + f[f.len() - 1u64 - k])
 		}
-		out.add_face(move inv, sm, grp)
+		out.add_face(move inv, sm, mat_slot)
 	}
 
-	// Stitch open boundary edges with rim quads
+	// Stitch open boundary edges with rim quads copying the adjacent source face material slot
 	for fi in 0u64..fcount {
 		let f = em.faces[fi]
 		let n = f.len()
+		let mat_slot = if fi < em.face_mats.len() { em.face_mats[fi] } else { 0u32 }
 		for k in 0u64..n {
 			let a = f[k]
 			let b = f[(k + 1u64) % n]
 			if (edge_counts.lookup(make_subdiv_edge(a, b)) ?? 0u32) == 1u32 {
 				// Outer edge goes a -> b, inner reversed edge goes b' -> a', so rim quad is (b, a, a', b')
-				out.add_quad(b, a, inner_base + a, inner_base + b, false, 99u32)
+				out.add_quad(b, a, inner_base + a, inner_base + b, false, mat_slot)
 			}
 		}
 	}

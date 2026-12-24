@@ -144,6 +144,14 @@ pub struct modeler.SdfPrim {
 	pub points: Vec<spatial.Vec3> = []
 	pub point_radii: Vec<f32> = []
 	pub mirror_x: bool = false
+	pub material: str = ""
+}
+
+/// Arc-length material band for `"tube"` and `"sweep"` geometries.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct modeler.MaterialBand {
+	pub from_t: f32 = 0.0f32
+	pub material: str = ""
 }
 
 /// Declarative geometry generator specification supporting primitives, analytic bevels, lofts, lathes, sweeps, SDFs, and raw meshes.
@@ -180,6 +188,7 @@ pub struct modeler.GeometrySpec {
 	pub path: Vec<spatial.Vec3> = []
 	pub path_scale: Vec<f32> = []
 	pub cap_style: str = "flat"
+	pub material_bands: Vec<modeler.MaterialBand> = []
 	pub profile: modeler.Profile2D = modeler.Profile2D { kind: "circle", radius: 0.1f32, segs: 16u32 }
 	pub path_segs_per_span: u32 = 8u32
 	pub smooth_spline: bool = true

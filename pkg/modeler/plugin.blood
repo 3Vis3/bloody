@@ -187,7 +187,7 @@ priv fn collect_outliner_items(
 		let n = sc.nodes[ni]
 		let badge = match n.mesh_idx {
 			.Some(mid) => {
-				let tris = sc.meshes[mid.to_u64()].indices.len() / 3u64
+				let tris = sc.meshes[mid.to_u64()].total_triangles()
 				if !n.role.is_empty() { "${n.role} ${tris}t" } else { "${tris}t" }
 			}
 			.None => if !n.role.is_empty() { n.role.clone() } else { "group" },

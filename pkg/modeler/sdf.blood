@@ -6,7 +6,7 @@ namespace modeler;
 // ---------------------------------------------------------------------------
 
 // Shape ids: 0=sphere, 1=ellipsoid, 2=capsule, 3=round_cone, 4=round_box, 5=torus, 6=chain
-// Op ids:    0=union, 1=subtract, 2=intersect
+// Op ids:    0=union, 1=subtract, 2=intersect, 3=paint
 
 @derive(Copy)
 priv struct CompiledChainSeg {
@@ -29,6 +29,8 @@ priv struct CompiledSdfPrim {
 	pub b: spatial.Vec3
 	pub chain_segs: Vec<CompiledChainSeg>
 	pub mirror_x: bool
+	pub material: str
+	pub mat_slot: u32
 	pub raw_min: spatial.Vec3
 	pub raw_max: spatial.Vec3
 	pub world_min: spatial.Vec3
@@ -85,6 +87,8 @@ priv fn parse_sdf_op(s: str) -> Option<u32> {
 		.Some(1u32)
 	} else if s == "intersect" {
 		.Some(2u32)
+	} else if s == "paint" {
+		.Some(3u32)
 	} else {
 		.None
 	}
@@ -253,6 +257,8 @@ priv fn compile_sdf_prims(prims: Vec<modeler.SdfPrim>, unit_scale: f32) -> Vec<C
 			b: b,
 			chain_segs: chain_segs,
 			mirror_x: pr.mirror_x,
+			material: pr.material.clone(),
+			mat_slot: 0u32,
 			raw_min: rmin,
 			raw_max: rmax,
 			world_min: wmin,
@@ -438,17 +444,30 @@ priv fn smax_poly(a: f32, b: f32, k: f32) -> f32 {
 	std.f32.max(a, b) + h * h * k * 0.25f32
 }
 
+priv fn eval_prim_world(pr: CompiledSdfPrim, p: spatial.Vec3) -> f32 {
+	let qp = if pr.mirror_x { spatial.Vec3.new(std.f32.abs(p.x), p.y, p.z) } else { p }
+	eval_prim_local(pr, pr.inv_rot.rotate_vec3(qp.sub(pr.pos)))
+}
+
 priv fn eval_sdf(compiled: Vec<CompiledSdfPrim>, p: spatial.Vec3) -> f32 {
 	if compiled.is_empty() {
 		return 1_000_000.0f32
 	}
-	let p0 = compiled[0u64]
-	let q0 = if p0.mirror_x { spatial.Vec3.new(std.f32.abs(p.x), p.y, p.z) } else { p }
-	let d = eval_prim_local(p0, p0.inv_rot.rotate_vec3(q0.sub(p0.pos)))
+	let d = 1_000_000.0f32
+	let started = false
 
-	for i in 1u64..compiled.len() {
+	for i in 0u64..compiled.len() {
 		let pr = compiled[i]
+		if pr.op == 3u32 {
+			// "paint" adds no geometry
+			continue
+		}
 		let qp = if pr.mirror_x { spatial.Vec3.new(std.f32.abs(p.x), p.y, p.z) } else { p }
+		if !started {
+			d = eval_prim_local(pr, pr.inv_rot.rotate_vec3(qp.sub(pr.pos)))
+			started = true
+			continue
+		}
 		// Per-primitive AABB culling (safe for union and subtract; intersect must always evaluate)
 		if pr.op != 2u32 {
 			let bdist = pt_to_box_dist(qp, pr.raw_min, pr.raw_max)
@@ -466,6 +485,330 @@ priv fn eval_sdf(compiled: Vec<CompiledSdfPrim>, p: spatial.Vec3) -> f32 {
 		}
 	}
 	d
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct SdfSplitEdgeKey {
+	pub a: u32
+	pub b: u32
+}
+
+priv fn make_sdf_split_edge(u: u32, v: u32) -> SdfSplitEdgeKey {
+	if u < v { SdfSplitEdgeKey { a: u, b: v } } else { SdfSplitEdgeKey { a: v, b: u } }
+}
+
+priv fn label_sdf_vertex(compiled: Vec<CompiledSdfPrim>, p: spatial.Vec3, vox: f32) -> u32 {
+	let best_union_d = 1_000_000.0f32
+	let slot: u32 = 0u32
+	for i in 0u64..compiled.len() {
+		let pr = compiled[i]
+		if pr.op != 0u32 {
+			continue
+		}
+		let qp = if pr.mirror_x { spatial.Vec3.new(std.f32.abs(p.x), p.y, p.z) } else { p }
+		let bdist = pt_to_box_dist(qp, pr.raw_min, pr.raw_max)
+		if bdist > std.f32.max(best_union_d, 0.0f32) {
+			continue
+		}
+		let di = eval_prim_local(pr, pr.inv_rot.rotate_vec3(qp.sub(pr.pos)))
+		if di < best_union_d {
+			best_union_d = di
+			slot = pr.mat_slot
+		}
+	}
+
+	// Subtract surface coloring when |d_sub| < 0.5 * voxel and subtract material is set
+	let sub_band = 0.5f32 * vox
+	for i in 0u64..compiled.len() {
+		let pr = compiled[i]
+		if pr.op != 1u32 || pr.mat_slot == 0u32 {
+			continue
+		}
+		let qp = if pr.mirror_x { spatial.Vec3.new(std.f32.abs(p.x), p.y, p.z) } else { p }
+		if pt_to_box_dist(qp, pr.raw_min, pr.raw_max) > sub_band {
+			continue
+		}
+		let di = eval_prim_local(pr, pr.inv_rot.rotate_vec3(qp.sub(pr.pos)))
+		if std.f32.abs(di) < sub_band {
+			slot = pr.mat_slot
+		}
+	}
+
+	// Paint primitives in list order wherever d_paint(v) < 0
+	for i in 0u64..compiled.len() {
+		let pr = compiled[i]
+		if pr.op != 3u32 {
+			continue
+		}
+		let qp = if pr.mirror_x { spatial.Vec3.new(std.f32.abs(p.x), p.y, p.z) } else { p }
+		if pt_to_box_dist(qp, pr.raw_min, pr.raw_max) > 0.0f32 {
+			continue
+		}
+		let di = eval_prim_local(pr, pr.inv_rot.rotate_vec3(qp.sub(pr.pos)))
+		if di < 0.0f32 {
+			slot = pr.mat_slot
+		}
+	}
+	slot
+}
+
+priv fn min_union_slot_dist(compiled: Vec<CompiledSdfPrim>, slot: u32, p: spatial.Vec3) -> f32 {
+	let best = 1_000_000.0f32
+	for i in 0u64..compiled.len() {
+		let pr = compiled[i]
+		if pr.op == 0u32 && pr.mat_slot == slot {
+			let d = eval_prim_world(pr, p)
+			if d < best {
+				best = d
+			}
+		}
+	}
+	best
+}
+
+priv fn compute_sdf_edge_cut_t(
+	compiled: Vec<CompiledSdfPrim>,
+	pu: spatial.Vec3,
+	pv: spatial.Vec3,
+	lu: u32,
+	lv: u32,
+	vox: f32,
+) -> f32 {
+	let (la, lb) = if lu < lv { (lu, lv) } else { (lv, lu) }
+
+	// 1. Check paint boundaries in reverse list order (last paint wins)
+	let n = compiled.len()
+	for rev in 0u64..n {
+		let pr = compiled[n - 1u64 - rev]
+		if pr.op == 3u32 && (pr.mat_slot == la || pr.mat_slot == lb) {
+			let du = eval_prim_world(pr, pu)
+			let dv = eval_prim_world(pr, pv)
+			if (du < 0.0f32) != (dv < 0.0f32) {
+				let denom = du - dv
+				if std.f32.abs(denom) > 0.00000001f32 {
+					return std.f32.clamp(du / denom, 0.05f32, 0.95f32)
+				}
+			}
+		}
+	}
+
+	// 2. Check subtract surface boundaries
+	let sub_band = 0.5f32 * vox
+	for rev in 0u64..n {
+		let pr = compiled[n - 1u64 - rev]
+		if pr.op == 1u32 && pr.mat_slot != 0u32 && (pr.mat_slot == la || pr.mat_slot == lb) {
+			let fu = std.f32.abs(eval_prim_world(pr, pu)) - sub_band
+			let fv = std.f32.abs(eval_prim_world(pr, pv)) - sub_band
+			if (fu < 0.0f32) != (fv < 0.0f32) {
+				let denom = fu - fv
+				if std.f32.abs(denom) > 0.00000001f32 {
+					return std.f32.clamp(fu / denom, 0.05f32, 0.95f32)
+				}
+			}
+		}
+	}
+
+	// 3. Union-union boundary: f = d_A - d_B
+	let fu = min_union_slot_dist(compiled, la, pu) - min_union_slot_dist(compiled, lb, pu)
+	let fv = min_union_slot_dist(compiled, la, pv) - min_union_slot_dist(compiled, lb, pv)
+	if (fu < 0.0f32) != (fv < 0.0f32) {
+		let denom = fu - fv
+		if std.f32.abs(denom) > 0.00000001f32 {
+			return std.f32.clamp(fu / denom, 0.05f32, 0.95f32)
+		}
+	}
+	0.5f32
+}
+
+priv fn project_sdf_once(compiled: Vec<CompiledSdfPrim>, p_in: spatial.Vec3, vox: f32) -> spatial.Vec3 {
+	let grad_h = 0.25f32 * vox
+	let inv_2h = 1.0f32 / (2.0f32 * grad_h)
+	let max_proj = 0.75f32 * vox
+	let dp = eval_sdf(compiled, p_in)
+	let gx = (eval_sdf(compiled, spatial.Vec3.new(p_in.x + grad_h, p_in.y, p_in.z))
+		- eval_sdf(compiled, spatial.Vec3.new(p_in.x - grad_h, p_in.y, p_in.z))) * inv_2h
+	let gy = (eval_sdf(compiled, spatial.Vec3.new(p_in.x, p_in.y + grad_h, p_in.z))
+		- eval_sdf(compiled, spatial.Vec3.new(p_in.x, p_in.y - grad_h, p_in.z))) * inv_2h
+	let gz = (eval_sdf(compiled, spatial.Vec3.new(p_in.x, p_in.y, p_in.z + grad_h))
+		- eval_sdf(compiled, spatial.Vec3.new(p_in.x, p_in.y, p_in.z - grad_h))) * inv_2h
+	let g = spatial.Vec3.new(gx, gy, gz)
+	let g2 = g.len_sq()
+	if g2 > 0.000001f32 {
+		let glen = std.f32.sqrt(g2)
+		let shift = std.f32.clamp(dp / glen, -max_proj, max_proj)
+		p_in.sub(g.scale(shift / glen))
+	} else {
+		p_in
+	}
+}
+
+priv fn label_and_split_sdf_materials(
+	mut em: modeler.EditableMesh,
+	mut compiled: Vec<CompiledSdfPrim>,
+	vox: f32,
+) {
+	let has_multi_mat = false
+	for i in 0u64..compiled.len() {
+		if !compiled[i].material.is_empty() {
+			has_multi_mat = true
+			compiled[i].mat_slot = em.intern_material(compiled[i].material)
+		}
+	}
+	if !has_multi_mat || em.positions.is_empty() || em.faces.is_empty() {
+		return ()
+	}
+
+	let vcount = em.positions.len()
+	let vert_labels: Vec<u32> = Vec.with_capacity<u32>(vcount)
+	for vi in 0u64..vcount {
+		vert_labels.push(label_sdf_vertex(compiled, em.positions[vi], vox))
+	}
+
+	let fcount = em.faces.len()
+	let edge_cut_cache = Map.new<SdfSplitEdgeKey, u32>()
+
+	// Pass 1: Precompute shared edge-cut vertices for all 2-label faces
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let n = f.len()
+		let distinct: Vec<u32> = []
+		for k in 0u64..n {
+			let lbl = vert_labels[f[k].to_u64()]
+			if !distinct.contains(lbl) {
+				distinct.push(lbl)
+			}
+		}
+		if distinct.len() != 2u64 {
+			continue
+		}
+		for k in 0u64..n {
+			let u = f[k]
+			let v = f[(k + 1u64) % n]
+			let lu = vert_labels[u.to_u64()]
+			let lv = vert_labels[v.to_u64()]
+			if lu != lv {
+				let ek = make_sdf_split_edge(u, v)
+				if edge_cut_cache.lookup(ek).is_none() {
+					let pu = em.positions[ek.a.to_u64()]
+					let pv = em.positions[ek.b.to_u64()]
+					let la = vert_labels[ek.a.to_u64()]
+					let lb = vert_labels[ek.b.to_u64()]
+					let t = compute_sdf_edge_cut_t(compiled, pu, pv, la, lb, vox)
+					let raw_p = pu.add(pv.sub(pu).scale(t))
+					let proj_p = project_sdf_once(compiled, raw_p, vox)
+					let w = em.add_vertex(proj_p)
+					let _ = edge_cut_cache.insert(ek, w)
+				}
+			}
+		}
+	}
+
+	// Pass 2: Rebuild face list with clean 2-label splits and T-junction-free 3+-label faces
+	let new_faces: Vec<Vec<u32>> = []
+	let new_smooth: Vec<bool> = []
+	let new_mats: Vec<u32> = []
+
+	for fi in 0u64..fcount {
+		let f = em.faces[fi]
+		let n = f.len()
+		let sm = if fi < em.face_smooth.len() { em.face_smooth[fi] } else { true }
+		let distinct: Vec<u32> = []
+		for k in 0u64..n {
+			let lbl = vert_labels[f[k].to_u64()]
+			if !distinct.contains(lbl) {
+				distinct.push(lbl)
+			}
+		}
+
+		if distinct.len() == 1u64 {
+			new_faces.push(f.clone())
+			new_smooth.push(sm)
+			new_mats.push(distinct[0u64])
+		} else if distinct.len() == 2u64 {
+			let la = if distinct[0u64] < distinct[1u64] { distinct[0u64] } else { distinct[1u64] }
+			let lb = if distinct[0u64] < distinct[1u64] { distinct[1u64] } else { distinct[0u64] }
+
+			// Check rare 4-vertex alternating checkerboard quad (l0, l1, l0, l1)
+			let is_checker = n == 4u64
+				&& vert_labels[f[0u64].to_u64()] == vert_labels[f[2u64].to_u64()]
+				&& vert_labels[f[1u64].to_u64()] == vert_labels[f[3u64].to_u64()]
+				&& vert_labels[f[0u64].to_u64()] != vert_labels[f[1u64].to_u64()]
+			if is_checker {
+				let l0 = vert_labels[f[0u64].to_u64()]
+				let l1 = vert_labels[f[1u64].to_u64()]
+				let w0 = edge_cut_cache.lookup(make_sdf_split_edge(f[0u64], f[1u64])) ?? f[0u64]
+				let w1 = edge_cut_cache.lookup(make_sdf_split_edge(f[1u64], f[2u64])) ?? f[1u64]
+				let w2 = edge_cut_cache.lookup(make_sdf_split_edge(f[2u64], f[3u64])) ?? f[2u64]
+				let w3 = edge_cut_cache.lookup(make_sdf_split_edge(f[3u64], f[0u64])) ?? f[3u64]
+				new_faces.push([f[0u64], w0, w3]); new_smooth.push(sm); new_mats.push(l0)
+				new_faces.push([f[2u64], w2, w1]); new_smooth.push(sm); new_mats.push(l0)
+				new_faces.push([w0, f[1u64], w1, w2, f[3u64], w3]); new_smooth.push(sm); new_mats.push(l1)
+			} else {
+				let poly_a: Vec<u32> = []
+				let poly_b: Vec<u32> = []
+				for k in 0u64..n {
+					let u = f[k]
+					let v = f[(k + 1u64) % n]
+					let lu = vert_labels[u.to_u64()]
+					let lv = vert_labels[v.to_u64()]
+					if lu == la {
+						poly_a.push(u)
+					} else {
+						poly_b.push(u)
+					}
+					if lu != lv {
+						if edge_cut_cache.lookup(make_sdf_split_edge(u, v)) is .Some(w) {
+							poly_a.push(w)
+							poly_b.push(w)
+						}
+					}
+				}
+				if poly_a.len() >= 3u64 {
+					new_faces.push(move poly_a)
+					new_smooth.push(sm)
+					new_mats.push(la)
+				}
+				if poly_b.len() >= 3u64 {
+					new_faces.push(move poly_b)
+					new_smooth.push(sm)
+					new_mats.push(lb)
+				}
+			}
+		} else {
+			// 3+ distinct labels: majority label, inserting any cached edge cut vertices to preserve watertightness
+			let best_lbl = distinct[0u64]
+			let best_cnt: u32 = 0u32
+			for di in 0u64..distinct.len() {
+				let cand = distinct[di]
+				let cnt: u32 = 0u32
+				for k in 0u64..n {
+					if vert_labels[f[k].to_u64()] == cand {
+						cnt += 1u32
+					}
+				}
+				if cnt > best_cnt || (cnt == best_cnt && cand < best_lbl) {
+					best_cnt = cnt
+					best_lbl = cand
+				}
+			}
+			let poly: Vec<u32> = []
+			for k in 0u64..n {
+				let u = f[k]
+				let v = f[(k + 1u64) % n]
+				poly.push(u)
+				if edge_cut_cache.lookup(make_sdf_split_edge(u, v)) is .Some(w) {
+					poly.push(w)
+				}
+			}
+			new_faces.push(move poly)
+			new_smooth.push(sm)
+			new_mats.push(best_lbl)
+		}
+	}
+
+	em.faces = new_faces
+	em.face_smooth = new_smooth
+	em.face_mats = new_mats
 }
 
 /// Evaluates an SDF primitive list and meshes the zero isosurface into a watertight all-quad
@@ -773,16 +1116,36 @@ pub fn modeler.gen_sdf(prims: Vec<modeler.SdfPrim>, voxel_req: f32, unit_scale: 
 	}
 
 	em.ensure_outward_winding()
+	label_and_split_sdf_materials(mut em, mut compiled, vox)
 	em
 }
 
 priv fn validate_sdf_geom(
 	owner: str,
 	geom: modeler.GeometrySpec,
+	mat_names: Set<str>,
 	unit_scale: f32,
 	mut errors: Vec<str>,
 	mut warnings: Vec<str>,
 ) {
+	if !geom.material_bands.is_empty() {
+		if geom.kind != "tube" && geom.kind != "sweep" {
+			errors.push("geometry '${owner}': material_bands is only supported on 'tube' and 'sweep', got '${geom.kind}'")
+		}
+		for bi in 0u64..geom.material_bands.len() {
+			let b = geom.material_bands[bi]
+			if b.from_t < 0.0f32 || b.from_t > 1.0f32 {
+				errors.push("geometry '${owner}': material_bands[${bi}].from_t (${b.from_t}) must be in [0, 1]")
+			}
+			if bi > 0u64 && b.from_t < geom.material_bands[bi - 1u64].from_t {
+				errors.push("geometry '${owner}': material_bands must be sorted ascending by from_t")
+			}
+			if !b.material.is_empty() && !mat_names.contains(b.material) {
+				errors.push("geometry '${owner}': material_bands[${bi}] references unknown material '${b.material}'")
+			}
+		}
+	}
+
 	if geom.kind != "sdf" {
 		return ()
 	}
@@ -801,6 +1164,12 @@ priv fn validate_sdf_geom(
 		if parse_sdf_op(pr.op).is_none() {
 			errors.push("sdf '${owner}': primitive ${i} has unknown op '${pr.op}'")
 		}
+		if pr.op == "paint" && pr.material.is_empty() {
+			errors.push("sdf '${owner}': primitive ${i} has op 'paint' without a material")
+		}
+		if !pr.material.is_empty() && !mat_names.contains(pr.material) {
+			errors.push("sdf '${owner}': primitive ${i} references unknown material '${pr.material}'")
+		}
 	}
 	let compiled = compile_sdf_prims(geom.sdf, unit_scale)
 	let grid = compute_sdf_grid(compiled, geom.voxel * unit_scale)
@@ -809,22 +1178,30 @@ priv fn validate_sdf_geom(
 	}
 }
 
-/// Validates a `ModelDocument` for schema errors (unknown pair expectation kinds/node ids, invalid SDF specs)
-/// and deterministic warnings (SDF voxel grid cap clamping). Returns `(errors, warnings)`.
+/// Validates a `ModelDocument` for schema errors (unknown pair expectation kinds/node ids, invalid SDF specs,
+/// unknown material references, invalid material bands) and deterministic warnings (SDF voxel grid cap clamping).
+/// Returns `(errors, warnings)`.
 pub fn modeler.validate_document(doc: modeler.ModelDocument) -> (Vec<str>, Vec<str>) {
 	let errors: Vec<str> = []
 	let warnings: Vec<str> = []
 	let unit_scale = doc.unit_scale()
 
+	let mat_names = Set.new<str>()
+	for i in 0u64..doc.materials.len() {
+		if !doc.materials[i].name.is_empty() {
+			let _ = mat_names.insert(doc.materials[i].name.clone())
+		}
+	}
+
 	let node_ids = Set.new<str>()
 	for i in 0u64..doc.nodes.len() {
 		let nid = if !doc.nodes[i].id.is_empty() { doc.nodes[i].id.clone() } else { "node_${i}" }
 		let _ = node_ids.insert(nid.clone())
-		validate_sdf_geom(nid, doc.nodes[i].geometry, unit_scale, mut errors, mut warnings)
+		validate_sdf_geom(nid, doc.nodes[i].geometry, mat_names, unit_scale, mut errors, mut warnings)
 	}
 	for i in 0u64..doc.prototypes.len() {
 		let pid = if !doc.prototypes[i].id.is_empty() { doc.prototypes[i].id.clone() } else { "proto_${i}" }
-		validate_sdf_geom(pid, doc.prototypes[i].geometry, unit_scale, mut errors, mut warnings)
+		validate_sdf_geom(pid, doc.prototypes[i].geometry, mat_names, unit_scale, mut errors, mut warnings)
 	}
 
 	for i in 0u64..doc.audit.pair_expectations.len() {

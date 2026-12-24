@@ -114,6 +114,45 @@ test "modeler_native validates, exports verified GLB, and composites 3x2 contact
 	// Bottom-right tile (tile 5) starts at x = 2 + 2*(4+2) = 14, y = 2 + 1*(4+2) = 8
 	let off5 = (8u64 * 20u64 + 14u64) * 4u64
 	assert(sheet[off5] == 190u8 && sheet[off5 + 1u64] == 180u8 && sheet[off5 + 2u64] == 120u8)
+
+	// Multi-material 3-band tube GLB --verify round-trip
+	let banded_doc = modeler.ModelDocument {
+		name: "banded_tube_native",
+		units: "mm",
+		materials: [
+			modeler.ModelMaterial { name: "m0", base_hex: "#CC4422" },
+			modeler.ModelMaterial { name: "m1", base_hex: "#222222" },
+			modeler.ModelMaterial { name: "m2", base_hex: "#EEEEEE" },
+		],
+		nodes: [
+			modeler.NodeSpec {
+				id: "tail",
+				material: "m0",
+				geometry: modeler.GeometrySpec {
+					kind: "tube",
+					radius: 30.0f32,
+					segs: 12u32,
+					path_segs_per_span: 4u32,
+					cap_style: "round",
+					path: [
+						spatial.Vec3.new(0.0f32, 30.0f32, 0.0f32),
+						spatial.Vec3.new(0.0f32, 60.0f32, -120.0f32),
+						spatial.Vec3.new(0.0f32, 110.0f32, -240.0f32),
+					],
+					material_bands: [
+						modeler.MaterialBand { from_t: 0.33f32, material: "m1" },
+						modeler.MaterialBand { from_t: 0.67f32, material: "m2" },
+					],
+				},
+			},
+		],
+		audit: modeler.AuditExpectation { require_floor_contact: false },
+	}
+	let sc_band = modeler.evaluate_document(banded_doc)
+	let (glb_band, exp_band) = modeler_native.export_glb_verified(sc_band, true, "/tmp/banded.glb")
+	assert(exp_band.ok && exp_band.verified && exp_band.round_trip_ok)
+	let .Some(rt_band) = assets.decode_gltf_scene(glb_band.view_of()) else { assert(false); return () }
+	assert(rt_band.meshes.len() == 1u64 && rt_band.meshes[0u64].primitives.len() == 3u64)
 }
 
 test "modeler_native renders headless PBR ortho SSAA and serves live ModelerPlugin over TCP RPC" {

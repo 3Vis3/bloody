@@ -6,13 +6,22 @@ namespace modeler;
 // ---------------------------------------------------------------------------
 
 /// General polygon mesh supporting triangles, quads, and n-gons during authoring and modification.
+/// Slot `0` in `face_mats` uses the node material; slot `k >= 1` resolves to `mat_names[k - 1]`.
 @derive(ecs.CanonicalEq, std.Show)
 pub struct modeler.EditableMesh {
 	pub positions: Vec<spatial.Vec3> = []
 	pub faces: Vec<Vec<u32>> = []
 	pub face_smooth: Vec<bool> = []
-	pub face_groups: Vec<u32> = []
+	pub face_mats: Vec<u32> = []
+	pub mat_names: Vec<str> = []
 	pub uvs: Vec<spatial.Vec2> = []
+}
+
+/// One material-bucketed primitive emitted by `modeler.evaluate_to_mesh_parts`.
+@derive(std.Show)
+pub struct modeler.MeshPart {
+	pub material: str = ""
+	pub mesh: assets.MeshData
 }
 
 pub fn modeler.EditableMesh.new() -> modeler.EditableMesh {
@@ -20,9 +29,24 @@ pub fn modeler.EditableMesh.new() -> modeler.EditableMesh {
 		positions: [],
 		faces: [],
 		face_smooth: [],
-		face_groups: [],
+		face_mats: [],
+		mat_names: [],
 		uvs: [],
 	}
+}
+
+/// Returns slot `0` for `""`, or interns `name` in `mat_names` and returns slot `k >= 1`.
+pub fn modeler.EditableMesh.intern_material(mut em: modeler.EditableMesh, name: str) -> u32 {
+	if name.is_empty() {
+		return 0u32
+	}
+	for i in 0u64..em.mat_names.len() {
+		if em.mat_names[i] == name {
+			return (i + 1u64).to_u32()
+		}
+	}
+	em.mat_names.push(name.clone())
+	em.mat_names.len().to_u32()
 }
 
 pub fn modeler.EditableMesh.add_vertex(mut em: modeler.EditableMesh, p: spatial.Vec3) -> u32 {
@@ -31,45 +55,50 @@ pub fn modeler.EditableMesh.add_vertex(mut em: modeler.EditableMesh, p: spatial.
 	idx
 }
 
-pub fn modeler.EditableMesh.add_face(mut em: modeler.EditableMesh, move verts: Vec<u32>, smooth: bool, group: u32) {
+pub fn modeler.EditableMesh.add_face(mut em: modeler.EditableMesh, move verts: Vec<u32>, smooth: bool, mat_slot: u32) {
 	if verts.len() < 3u64 {
 		return ()
 	}
 	em.faces.push(move verts)
 	em.face_smooth.push(smooth)
-	em.face_groups.push(group)
+	em.face_mats.push(mat_slot)
 }
 
-pub fn modeler.EditableMesh.add_tri(mut em: modeler.EditableMesh, a: u32, b: u32, c: u32, smooth: bool, group: u32) {
+pub fn modeler.EditableMesh.add_tri(mut em: modeler.EditableMesh, a: u32, b: u32, c: u32, smooth: bool, mat_slot: u32) {
 	if a == b || b == c || c == a {
 		return ()
 	}
 	em.faces.push([a, b, c])
 	em.face_smooth.push(smooth)
-	em.face_groups.push(group)
+	em.face_mats.push(mat_slot)
 }
 
-pub fn modeler.EditableMesh.add_quad(mut em: modeler.EditableMesh, a: u32, b: u32, c: u32, d: u32, smooth: bool, group: u32) {
+pub fn modeler.EditableMesh.add_quad(mut em: modeler.EditableMesh, a: u32, b: u32, c: u32, d: u32, smooth: bool, mat_slot: u32) {
 	if a == b && c == d {
 		return ()
 	}
 	if a == b {
-		em.add_tri(b, c, d, smooth, group)
+		em.add_tri(b, c, d, smooth, mat_slot)
 	} else if b == c {
-		em.add_tri(a, c, d, smooth, group)
+		em.add_tri(a, c, d, smooth, mat_slot)
 	} else if c == d {
-		em.add_tri(a, b, d, smooth, group)
+		em.add_tri(a, b, d, smooth, mat_slot)
 	} else if d == a {
-		em.add_tri(a, b, c, smooth, group)
+		em.add_tri(a, b, c, smooth, mat_slot)
 	} else {
 		em.faces.push([a, b, c, d])
 		em.face_smooth.push(smooth)
-		em.face_groups.push(group)
+		em.face_mats.push(mat_slot)
 	}
 }
 
 pub fn modeler.EditableMesh.append(mut dst: modeler.EditableMesh, src: modeler.EditableMesh) {
 	let base = dst.positions.len().to_u32()
+	let slot_remap: Vec<u32> = Vec.with_capacity<u32>(src.mat_names.len() + 1u64)
+	slot_remap.push(0u32)
+	for i in 0u64..src.mat_names.len() {
+		slot_remap.push(dst.intern_material(src.mat_names[i]))
+	}
 	for i in 0u64..src.positions.len() {
 		dst.positions.push(src.positions[i])
 	}
@@ -83,8 +112,9 @@ pub fn modeler.EditableMesh.append(mut dst: modeler.EditableMesh, src: modeler.E
 			nf.push(f[k] + base)
 		}
 		let sm = if fi < src.face_smooth.len() { src.face_smooth[fi] } else { true }
-		let grp = if fi < src.face_groups.len() { src.face_groups[fi] } else { 0u32 }
-		dst.add_face(move nf, sm, grp)
+		let raw_slot = if fi < src.face_mats.len() { src.face_mats[fi] } else { 0u32 }
+		let mapped_slot = if raw_slot.to_u64() < slot_remap.len() { slot_remap[raw_slot.to_u64()] } else { 0u32 }
+		dst.add_face(move nf, sm, mapped_slot)
 	}
 }
 
@@ -519,11 +549,11 @@ pub fn modeler.gen_box(size: spatial.Vec3, bevel: f32, bevel_segs: u32) -> model
 		let v6 = em.add_vertex(spatial.Vec3.new(hx, hy, -hz))
 		let v7 = em.add_vertex(spatial.Vec3.new(-hx, hy, -hz))
 		em.add_quad(v0, v1, v2, v3, false, 0u32) // +Z
-		em.add_quad(v5, v4, v7, v6, false, 1u32) // -Z
-		em.add_quad(v1, v5, v6, v2, false, 2u32) // +X
-		em.add_quad(v4, v0, v3, v7, false, 3u32) // -X
-		em.add_quad(v3, v2, v6, v7, false, 4u32) // +Y
-		em.add_quad(v4, v5, v1, v0, false, 5u32) // -Y
+		em.add_quad(v5, v4, v7, v6, false, 0u32) // -Z
+		em.add_quad(v1, v5, v6, v2, false, 0u32) // +X
+		em.add_quad(v4, v0, v3, v7, false, 0u32) // -X
+		em.add_quad(v3, v2, v6, v7, false, 0u32) // +Y
+		em.add_quad(v4, v5, v1, v0, false, 0u32) // -Y
 		return em
 	}
 
@@ -542,7 +572,7 @@ pub fn modeler.gen_box(size: spatial.Vec3, bevel: f32, bevel_segs: u32) -> model
 			let c = box_grid_vertex(mut em, mut vmap, gx + 1u32, gy + 1u32, m, segs, ix, iy, iz, r)
 			let d = box_grid_vertex(mut em, mut vmap, gx, gy + 1u32, m, segs, ix, iy, iz, r)
 			let is_flat = gx == segs && gy == segs
-			em.add_quad(a, b, c, d, !is_flat, if is_flat { 0u32 } else { 10u32 })
+			em.add_quad(a, b, c, d, !is_flat, 0u32)
 		}
 	}
 	// -Z face (gz = 0)
@@ -553,7 +583,7 @@ pub fn modeler.gen_box(size: spatial.Vec3, bevel: f32, bevel_segs: u32) -> model
 			let c = box_grid_vertex(mut em, mut vmap, gx, gy + 1u32, 0u32, segs, ix, iy, iz, r)
 			let d = box_grid_vertex(mut em, mut vmap, gx + 1u32, gy + 1u32, 0u32, segs, ix, iy, iz, r)
 			let is_flat = gx == segs && gy == segs
-			em.add_quad(a, b, c, d, !is_flat, if is_flat { 1u32 } else { 10u32 })
+			em.add_quad(a, b, c, d, !is_flat, 0u32)
 		}
 	}
 	// +X face (gx = m)
@@ -564,7 +594,7 @@ pub fn modeler.gen_box(size: spatial.Vec3, bevel: f32, bevel_segs: u32) -> model
 			let c = box_grid_vertex(mut em, mut vmap, m, gy + 1u32, gz, segs, ix, iy, iz, r)
 			let d = box_grid_vertex(mut em, mut vmap, m, gy + 1u32, gz + 1u32, segs, ix, iy, iz, r)
 			let is_flat = gz == segs && gy == segs
-			em.add_quad(a, b, c, d, !is_flat, if is_flat { 2u32 } else { 10u32 })
+			em.add_quad(a, b, c, d, !is_flat, 0u32)
 		}
 	}
 	// -X face (gx = 0)
@@ -575,7 +605,7 @@ pub fn modeler.gen_box(size: spatial.Vec3, bevel: f32, bevel_segs: u32) -> model
 			let c = box_grid_vertex(mut em, mut vmap, 0u32, gy + 1u32, gz + 1u32, segs, ix, iy, iz, r)
 			let d = box_grid_vertex(mut em, mut vmap, 0u32, gy + 1u32, gz, segs, ix, iy, iz, r)
 			let is_flat = gz == segs && gy == segs
-			em.add_quad(a, b, c, d, !is_flat, if is_flat { 3u32 } else { 10u32 })
+			em.add_quad(a, b, c, d, !is_flat, 0u32)
 		}
 	}
 	// +Y face (gy = m)
@@ -586,7 +616,7 @@ pub fn modeler.gen_box(size: spatial.Vec3, bevel: f32, bevel_segs: u32) -> model
 			let c = box_grid_vertex(mut em, mut vmap, gx + 1u32, m, gz, segs, ix, iy, iz, r)
 			let d = box_grid_vertex(mut em, mut vmap, gx, m, gz, segs, ix, iy, iz, r)
 			let is_flat = gx == segs && gz == segs
-			em.add_quad(a, b, c, d, !is_flat, if is_flat { 4u32 } else { 10u32 })
+			em.add_quad(a, b, c, d, !is_flat, 0u32)
 		}
 	}
 	// -Y face (gy = 0)
@@ -597,7 +627,7 @@ pub fn modeler.gen_box(size: spatial.Vec3, bevel: f32, bevel_segs: u32) -> model
 			let c = box_grid_vertex(mut em, mut vmap, gx + 1u32, 0u32, gz + 1u32, segs, ix, iy, iz, r)
 			let d = box_grid_vertex(mut em, mut vmap, gx, 0u32, gz + 1u32, segs, ix, iy, iz, r)
 			let is_flat = gx == segs && gz == segs
-			em.add_quad(a, b, c, d, !is_flat, if is_flat { 5u32 } else { 10u32 })
+			em.add_quad(a, b, c, d, !is_flat, 0u32)
 		}
 	}
 	em
@@ -802,21 +832,21 @@ pub fn modeler.gen_lathe(
 			let r1 = ring_verts[i + 1u64]
 			for j in 0u64..seg_steps {
 				let nj = if full { (j + 1u64) % seg_steps } else { j + 1u64 }
-				em.add_tri(pole, r1[nj], r1[j], true, 1u32)
+				em.add_tri(pole, r1[nj], r1[j], true, 0u32)
 			}
 		} else if !p0 && p1 {
 			let r0 = ring_verts[i]
 			let pole = ring_verts[i + 1u64][0u64]
 			for j in 0u64..seg_steps {
 				let nj = if full { (j + 1u64) % seg_steps } else { j + 1u64 }
-				em.add_tri(r0[j], r0[nj], pole, true, 1u32)
+				em.add_tri(r0[j], r0[nj], pole, true, 0u32)
 			}
 		} else {
 			let r0 = ring_verts[i]
 			let r1 = ring_verts[i + 1u64]
 			for j in 0u64..seg_steps {
 				let nj = if full { (j + 1u64) % seg_steps } else { j + 1u64 }
-				em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
+				em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 0u32)
 			}
 		}
 	}
@@ -829,7 +859,7 @@ pub fn modeler.gen_lathe(
 			for j in 0u64..r0.len() {
 				cap_bot.push(r0[r0.len() - 1u64 - j])
 			}
-			em.add_face(move cap_bot, false, 2u32)
+			em.add_face(move cap_bot, false, 0u32)
 		}
 		// Top cap (if last point radius > 0)
 		let last_i = points.len() - 1u64
@@ -839,7 +869,7 @@ pub fn modeler.gen_lathe(
 			for j in 0u64..rl.len() {
 				cap_top.push(rl[j])
 			}
-			em.add_face(move cap_top, false, 3u32)
+			em.add_face(move cap_top, false, 0u32)
 		}
 	}
 	em
@@ -913,7 +943,7 @@ pub fn modeler.gen_slab(
 		let r1 = rings[si + 1u64]
 		for j in 0u64..pcount {
 			let nj = (j + 1u64) % pcount
-			em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
+			em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 0u32)
 		}
 	}
 	// Bottom cap (-W)
@@ -921,13 +951,13 @@ pub fn modeler.gen_slab(
 	for j in 0u64..pcount {
 		bot_cap.push(rings[0u64][pcount - 1u64 - j])
 	}
-	em.add_face(move bot_cap, false, 2u32)
+	em.add_face(move bot_cap, false, 0u32)
 	// Top cap (+W)
 	let top_cap: Vec<u32> = Vec.with_capacity<u32>(pcount)
 	for j in 0u64..pcount {
 		top_cap.push(rings[rcount - 1u64][j])
 	}
-	em.add_face(move top_cap, false, 3u32)
+	em.add_face(move top_cap, false, 0u32)
 	em
 }
 
@@ -1019,14 +1049,14 @@ pub fn modeler.gen_rim(
 	for si in 0u64..(rc - 1u64) {
 		for j in 0u64..pc {
 			let nj = (j + 1u64) % pc
-			em.add_quad(outer_rings[si][j], outer_rings[si][nj], outer_rings[si + 1u64][nj], outer_rings[si + 1u64][j], true, 1u32)
+			em.add_quad(outer_rings[si][j], outer_rings[si][nj], outer_rings[si + 1u64][nj], outer_rings[si + 1u64][j], true, 0u32)
 		}
 	}
 	// Inner wall (normals inward into hole -> reversed winding)
 	for si in 0u64..(rc - 1u64) {
 		for j in 0u64..pc {
 			let nj = (j + 1u64) % pc
-			em.add_quad(inner_rings[si][nj], inner_rings[si][j], inner_rings[si + 1u64][j], inner_rings[si + 1u64][nj], true, 2u32)
+			em.add_quad(inner_rings[si][nj], inner_rings[si][j], inner_rings[si + 1u64][j], inner_rings[si + 1u64][nj], true, 0u32)
 		}
 	}
 	// Top annular cap (+W): connect outer top -> inner top
@@ -1034,14 +1064,14 @@ pub fn modeler.gen_rim(
 	let it = inner_rings[rc - 1u64]
 	for j in 0u64..pc {
 		let nj = (j + 1u64) % pc
-		em.add_quad(ot[j], ot[nj], it[nj], it[j], false, 3u32)
+		em.add_quad(ot[j], ot[nj], it[nj], it[j], false, 0u32)
 	}
 	// Bottom annular cap (-W): connect inner bottom -> outer bottom
 	let ob = outer_rings[0u64]
 	let ib = inner_rings[0u64]
 	for j in 0u64..pc {
 		let nj = (j + 1u64) % pc
-		em.add_quad(ib[j], ib[nj], ob[nj], ob[j], false, 4u32)
+		em.add_quad(ib[j], ib[nj], ob[nj], ob[j], false, 0u32)
 	}
 	em
 }
@@ -1163,9 +1193,9 @@ pub fn modeler.gen_loft(
 		for j in 0u64..edge_count {
 			let nj = if profile_closed { (j + 1u64) % max_n } else { j + 1u64 }
 			if sign_dir >= 0.0f32 {
-				em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
+				em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 0u32)
 			} else {
-				em.add_quad(r0[nj], r0[j], r1[j], r1[nj], true, 1u32)
+				em.add_quad(r0[nj], r0[j], r1[j], r1[nj], true, 0u32)
 			}
 		}
 	}
@@ -1182,8 +1212,8 @@ pub fn modeler.gen_loft(
 				top.push(rings[rc - 1u64][max_n - 1u64 - j])
 			}
 		}
-		em.add_face(move bot, false, 2u32)
-		em.add_face(move top, false, 3u32)
+		em.add_face(move bot, false, 0u32)
+		em.add_face(move top, false, 0u32)
 	}
 	em
 }
@@ -1261,16 +1291,28 @@ pub fn modeler.resample_path_spline_scalar(
 }
 
 /// Options for `modeler.gen_tube_sweep`.
-@derive(std.Eq, std.Show, std.Json)
+@derive(ecs.CanonicalEq, std.Show, std.Json)
 pub struct modeler.SweepOptions {
 	pub use_circle_radius: bool = false
 	pub smooth_spline: bool = true
 	pub cap_ends: bool = true
 	pub cap_style: str = "flat"
+	pub material_bands: Vec<modeler.MaterialBand> = []
+}
+
+priv fn band_slot_at_t(bands: Vec<modeler.MaterialBand>, band_slots: Vec<u32>, t: f32) -> u32 {
+	let slot: u32 = 0u32
+	for bi in 0u64..bands.len() {
+		if t >= bands[bi].from_t {
+			slot = band_slots[bi]
+		}
+	}
+	slot
 }
 
 /// Generates a swept tube or profile along a 3D path using Catmull-Rom smoothing,
-/// per-point variable scaling, parallel-transport frames, and flat/round/point end caps.
+/// per-point variable scaling, parallel-transport frames, flat/round/point end caps,
+/// and optional arc-length `material_bands` with exact planar seam rings.
 pub fn modeler.gen_tube_sweep(
 	path: Vec<spatial.Vec3>,
 	path_scale: Vec<f32>,
@@ -1325,25 +1367,40 @@ pub fn modeler.gen_tube_sweep(
 		if pr_l > prof_max_r { prof_max_r = pr_l }
 	}
 
-	// Compute tangents along the polyline
-	let m = clean_path.len()
-	let tangents: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(m)
-	for i in 0u64..m {
+	// Compute cumulative arc length, tangents, and Bishop parallel-transport frames on clean_path
+	let orig_m = clean_path.len()
+	let cum_len: Vec<f32> = Vec.with_capacity<f32>(orig_m)
+	cum_len.push(0.0f32)
+	for i in 1u64..orig_m {
+		let seg_l = clean_path[i].sub(clean_path[i - 1u64]).len()
+		cum_len.push(cum_len[i - 1u64] + seg_l)
+	}
+	let total_len = cum_len[orig_m - 1u64]
+	let orig_t: Vec<f32> = Vec.with_capacity<f32>(orig_m)
+	for i in 0u64..orig_m {
+		if total_len > 0.0000001f32 {
+			orig_t.push(cum_len[i] / total_len)
+		} else {
+			orig_t.push(i.to_f32() / (orig_m - 1u64).to_f32())
+		}
+	}
+
+	let orig_tan: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(orig_m)
+	for i in 0u64..orig_m {
 		let t = if i == 0u64 {
 			clean_path[1u64].sub(clean_path[0u64]).normalize()
-		} else if i == m - 1u64 {
-			clean_path[m - 1u64].sub(clean_path[m - 2u64]).normalize()
+		} else if i == orig_m - 1u64 {
+			clean_path[orig_m - 1u64].sub(clean_path[orig_m - 2u64]).normalize()
 		} else {
 			let d0 = clean_path[i].sub(clean_path[i - 1u64]).normalize()
 			let d1 = clean_path[i + 1u64].sub(clean_path[i]).normalize()
 			let avg = d0.add(d1)
 			if avg.len_sq() > 0.000001f32 { avg.normalize() } else { d1 }
 		}
-		tangents.push(t)
+		orig_tan.push(t)
 	}
 
-	// Parallel-transport (Bishop) frames: N x B = T (right-handed)
-	let t0 = tangents[0u64]
+	let t0 = orig_tan[0u64]
 	let ref_up = if up_hint.len_sq() > 0.000001f32 { up_hint.normalize() } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
 	if std.f32.abs(ref_up.dot(t0)) > 0.95f32 {
 		ref_up = if std.f32.abs(t0.x) < 0.9f32 {
@@ -1352,10 +1409,106 @@ pub fn modeler.gen_tube_sweep(
 			spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
 		}
 	}
+	let orig_n: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(orig_m)
+	let orig_b: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(orig_m)
 	let cur_n = ref_up.sub(t0.scale(ref_up.dot(t0))).normalize()
 	let cur_b = t0.cross(cur_n).normalize()
-	let start_n = cur_n
-	let start_b = cur_b
+	orig_n.push(cur_n)
+	orig_b.push(cur_b)
+	for i in 1u64..orig_m {
+		let q = spatial.Quat.from_rotation_arc(orig_tan[i - 1u64], orig_tan[i])
+		let rn = q.rotate_vec3(cur_n)
+		let ti = orig_tan[i]
+		let proj = rn.sub(ti.scale(rn.dot(ti)))
+		if proj.len_sq() > 0.000001f32 {
+			cur_n = proj.normalize()
+		}
+		cur_b = ti.cross(cur_n).normalize()
+		orig_n.push(cur_n)
+		orig_b.push(cur_b)
+	}
+
+	// Intern band material slots and insert exact planar seam rings at every material_bands[bi].from_t * L
+	let band_slots: Vec<u32> = Vec.with_capacity<u32>(options.material_bands.len())
+	for bi in 0u64..options.material_bands.len() {
+		band_slots.push(em.intern_material(options.material_bands[bi].material))
+	}
+
+	let final_path: Vec<spatial.Vec3> = []
+	let final_scales: Vec<f32> = []
+	let final_tan: Vec<spatial.Vec3> = []
+	let final_n: Vec<spatial.Vec3> = []
+	let final_b: Vec<spatial.Vec3> = []
+	let final_t: Vec<f32> = []
+
+	if options.material_bands.is_empty() || total_len <= 0.0000001f32 {
+		final_path = clean_path
+		final_scales = clean_scales
+		final_tan = orig_tan
+		final_n = orig_n
+		final_b = orig_b
+		final_t = orig_t
+	} else {
+		// Collect strictly interior cut fractions in (0, 1)
+		let cuts: Vec<f32> = []
+		for bi in 0u64..options.material_bands.len() {
+			let ft = options.material_bands[bi].from_t
+			if ft > 0.00001f32 && ft < 0.99999f32 {
+				if cuts.is_empty() || std.f32.abs(ft - cuts[cuts.len() - 1u64]) > 0.00001f32 {
+					cuts.push(ft)
+				}
+			}
+		}
+
+		let ci: u64 = 0u64
+		for i in 0u64..orig_m {
+			// Insert any band cuts strictly between orig_t[i-1] and orig_t[i]
+			if i > 0u64 {
+				let ta = orig_t[i - 1u64]
+				let tb = orig_t[i]
+				let span_t = tb - ta
+				while ci < cuts.len() && cuts[ci] < tb - 0.00001f32 {
+					let ct = cuts[ci]
+					if ct > ta + 0.00001f32 && span_t > 0.0000001f32 {
+						let alpha = (ct - ta) / span_t
+						let cp = clean_path[i - 1u64].add(clean_path[i].sub(clean_path[i - 1u64]).scale(alpha))
+						let cs = clean_scales[i - 1u64] + (clean_scales[i] - clean_scales[i - 1u64]) * alpha
+						let ctan_raw = orig_tan[i - 1u64].scale(1.0f32 - alpha).add(orig_tan[i].scale(alpha))
+						let ctan = if ctan_raw.len_sq() > 0.000001f32 { ctan_raw.normalize() } else { orig_tan[i - 1u64] }
+						let cn_raw = orig_n[i - 1u64].scale(1.0f32 - alpha).add(orig_n[i].scale(alpha))
+						let cn_proj = cn_raw.sub(ctan.scale(cn_raw.dot(ctan)))
+						let cn = if cn_proj.len_sq() > 0.000001f32 { cn_proj.normalize() } else { orig_n[i - 1u64] }
+						let cb = ctan.cross(cn).normalize()
+						final_path.push(cp)
+						final_scales.push(cs)
+						final_tan.push(ctan)
+						final_n.push(cn)
+						final_b.push(cb)
+						final_t.push(ct)
+					}
+					ci += 1u64
+				}
+			}
+			// Snap sample t to matching cut if within 1e-5 so no tiny sliver ring is created
+			let sample_t = orig_t[i]
+			while ci < cuts.len() && std.f32.abs(cuts[ci] - sample_t) <= 0.00001f32 {
+				sample_t = cuts[ci]
+				ci += 1u64
+			}
+			final_path.push(clean_path[i])
+			final_scales.push(clean_scales[i])
+			final_tan.push(orig_tan[i])
+			final_n.push(orig_n[i])
+			final_b.push(orig_b[i])
+			final_t.push(sample_t)
+		}
+	}
+
+	let m = final_path.len()
+	let start_n = final_n[0u64]
+	let start_b = final_b[0u64]
+	let end_n = final_n[m - 1u64]
+	let end_b = final_b[m - 1u64]
 
 	let pcount = prof_pts.len()
 	let cap_is_point = options.cap_ends && options.cap_style == "point"
@@ -1363,67 +1516,59 @@ pub fn modeler.gen_tube_sweep(
 	let end_ring_count = if cap_is_point { m - 1u64 } else { m }
 	let rings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(end_ring_count)
 
-	for i in 0u64..m {
-		if i > 0u64 {
-			let q = spatial.Quat.from_rotation_arc(tangents[i - 1u64], tangents[i])
-			let rn = q.rotate_vec3(cur_n)
-			let ti = tangents[i]
-			let proj = rn.sub(ti.scale(rn.dot(ti)))
-			if proj.len_sq() > 0.000001f32 {
-				cur_n = proj.normalize()
-			}
-			cur_b = ti.cross(cur_n).normalize()
+	for i in 0u64..end_ring_count {
+		let center = final_path[i]
+		let sc_i = std.f32.max(final_scales[i], 0.0001f32)
+		let ni = final_n[i]
+		let bi = final_b[i]
+		let ring: Vec<u32> = Vec.with_capacity<u32>(pcount)
+		for k in 0u64..pcount {
+			let px = prof_pts[k].x * sc_i
+			let py = prof_pts[k].y * sc_i
+			let pos = center.add(ni.scale(px)).add(bi.scale(py))
+			ring.push(em.add_vertex(pos))
 		}
-		if i < end_ring_count {
-			let center = clean_path[i]
-			let sc_i = std.f32.max(clean_scales[i], 0.0001f32)
-			let ring: Vec<u32> = Vec.with_capacity<u32>(pcount)
-			for k in 0u64..pcount {
-				let px = prof_pts[k].x * sc_i
-				let py = prof_pts[k].y * sc_i
-				let pos = center.add(cur_n.scale(px)).add(cur_b.scale(py))
-				ring.push(em.add_vertex(pos))
-			}
-			rings.push(move ring)
-		}
+		rings.push(move ring)
 	}
-	let end_n = cur_n
-	let end_b = cur_b
 
 	for i in 0u64..(rings.len() - 1u64) {
 		let r0 = rings[i]
 		let r1 = rings[i + 1u64]
+		let t_mid = (final_t[i] + final_t[i + 1u64]) * 0.5f32
+		let mat_slot = band_slot_at_t(options.material_bands, band_slots, t_mid)
 		for j in 0u64..pcount {
 			let nj = (j + 1u64) % pcount
-			em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, 1u32)
+			em.add_quad(r0[j], r0[nj], r1[nj], r1[j], true, mat_slot)
 		}
 	}
 
 	if options.cap_ends {
+		let start_slot = band_slot_at_t(options.material_bands, band_slots, 0.0f32)
+		let end_slot = band_slot_at_t(options.material_bands, band_slots, 1.0f32)
 		if cap_is_point {
 			// Flat cap at start, apex triangle fan collapsing the last ring at end
 			let bot: Vec<u32> = Vec.with_capacity<u32>(pcount)
 			for j in 0u64..pcount {
 				bot.push(rings[0u64][pcount - 1u64 - j])
 			}
-			em.add_face(move bot, false, 2u32)
+			em.add_face(move bot, false, start_slot)
 
-			let apex = em.add_vertex(clean_path[m - 1u64])
+			let apex = em.add_vertex(final_path[m - 1u64])
 			let last_r = rings[rings.len() - 1u64]
 			for j in 0u64..pcount {
 				let nj = (j + 1u64) % pcount
-				em.add_tri(last_r[j], last_r[nj], apex, true, 1u32)
+				em.add_tri(last_r[j], last_r[nj], apex, true, end_slot)
 			}
 		} else if cap_is_round {
 			// 4 hemispherical rings + apex at both ends
-			let start_sc = std.f32.max(clean_scales[0u64], 0.0001f32)
+			let start_sc = std.f32.max(final_scales[0u64], 0.0001f32)
 			let r_start = start_sc * prof_max_r
 			let prev_s = rings[0u64].clone()
 			for step in 1u32..=4u32 {
 				let theta = (step.to_f32() / 5.0f32) * std.f32.HALF_PI
 				let off = r_start * std.f32.sin(theta)
 				let rsc = start_sc * std.f32.cos(theta)
-				let ctr = clean_path[0u64].sub(tangents[0u64].scale(off))
+				let ctr = final_path[0u64].sub(final_tan[0u64].scale(off))
 				let hr: Vec<u32> = Vec.with_capacity<u32>(pcount)
 				for k in 0u64..pcount {
 					let pos = ctr.add(start_n.scale(prof_pts[k].x * rsc)).add(start_b.scale(prof_pts[k].y * rsc))
@@ -1431,24 +1576,24 @@ pub fn modeler.gen_tube_sweep(
 				}
 				for j in 0u64..pcount {
 					let nj = (j + 1u64) % pcount
-					em.add_quad(hr[j], hr[nj], prev_s[nj], prev_s[j], true, 1u32)
+					em.add_quad(hr[j], hr[nj], prev_s[nj], prev_s[j], true, start_slot)
 				}
 				prev_s = move hr
 			}
-			let start_apex = em.add_vertex(clean_path[0u64].sub(tangents[0u64].scale(r_start)))
+			let start_apex = em.add_vertex(final_path[0u64].sub(final_tan[0u64].scale(r_start)))
 			for j in 0u64..pcount {
 				let nj = (j + 1u64) % pcount
-				em.add_tri(start_apex, prev_s[nj], prev_s[j], true, 1u32)
+				em.add_tri(start_apex, prev_s[nj], prev_s[j], true, start_slot)
 			}
 
-			let end_sc = std.f32.max(clean_scales[m - 1u64], 0.0001f32)
+			let end_sc = std.f32.max(final_scales[m - 1u64], 0.0001f32)
 			let r_end = end_sc * prof_max_r
 			let prev_e = rings[rings.len() - 1u64].clone()
 			for step in 1u32..=4u32 {
 				let theta = (step.to_f32() / 5.0f32) * std.f32.HALF_PI
 				let off = r_end * std.f32.sin(theta)
 				let rsc = end_sc * std.f32.cos(theta)
-				let ctr = clean_path[m - 1u64].add(tangents[m - 1u64].scale(off))
+				let ctr = final_path[m - 1u64].add(final_tan[m - 1u64].scale(off))
 				let hr: Vec<u32> = Vec.with_capacity<u32>(pcount)
 				for k in 0u64..pcount {
 					let pos = ctr.add(end_n.scale(prof_pts[k].x * rsc)).add(end_b.scale(prof_pts[k].y * rsc))
@@ -1456,14 +1601,14 @@ pub fn modeler.gen_tube_sweep(
 				}
 				for j in 0u64..pcount {
 					let nj = (j + 1u64) % pcount
-					em.add_quad(prev_e[j], prev_e[nj], hr[nj], hr[j], true, 1u32)
+					em.add_quad(prev_e[j], prev_e[nj], hr[nj], hr[j], true, end_slot)
 				}
 				prev_e = move hr
 			}
-			let end_apex = em.add_vertex(clean_path[m - 1u64].add(tangents[m - 1u64].scale(r_end)))
+			let end_apex = em.add_vertex(final_path[m - 1u64].add(final_tan[m - 1u64].scale(r_end)))
 			for j in 0u64..pcount {
 				let nj = (j + 1u64) % pcount
-				em.add_tri(prev_e[j], prev_e[nj], end_apex, true, 1u32)
+				em.add_tri(prev_e[j], prev_e[nj], end_apex, true, end_slot)
 			}
 		} else {
 			let bot: Vec<u32> = Vec.with_capacity<u32>(pcount)
@@ -1472,8 +1617,8 @@ pub fn modeler.gen_tube_sweep(
 				bot.push(rings[0u64][pcount - 1u64 - j])
 				top.push(rings[rings.len() - 1u64][j])
 			}
-			em.add_face(move bot, false, 2u32)
-			em.add_face(move top, false, 3u32)
+			em.add_face(move bot, false, start_slot)
+			em.add_face(move top, false, end_slot)
 		}
 	}
 	em
@@ -1544,7 +1689,7 @@ pub fn modeler.gen_extrude(
 	for si in 0u64..(rc - 1u64) {
 		for j in 0u64..pcount {
 			let nj = (j + 1u64) % pcount
-			em.add_quad(rings[si][j], rings[si][nj], rings[si + 1u64][nj], rings[si + 1u64][j], true, 1u32)
+			em.add_quad(rings[si][j], rings[si][nj], rings[si + 1u64][nj], rings[si + 1u64][j], true, 0u32)
 		}
 	}
 	let bot: Vec<u32> = Vec.with_capacity<u32>(pcount)
@@ -1553,8 +1698,8 @@ pub fn modeler.gen_extrude(
 		bot.push(rings[0u64][pcount - 1u64 - j])
 		top.push(rings[rc - 1u64][j])
 	}
-	em.add_face(move bot, false, 2u32)
-	em.add_face(move top, false, 3u32)
+	em.add_face(move bot, false, 0u32)
+	em.add_face(move top, false, 0u32)
 	em
 }
 
@@ -1601,6 +1746,7 @@ pub fn modeler.build_geometry(spec: modeler.GeometrySpec, unit_scale: f32) -> mo
 				smooth_spline: spec.smooth_spline,
 				cap_ends: spec.cap_ends,
 				cap_style: spec.cap_style.clone(),
+				material_bands: spec.material_bands.clone(),
 			},
 			spec.up_hint,
 			s,
@@ -1833,19 +1979,20 @@ priv fn box_project_uv(p: spatial.Vec3, n: spatial.Vec3) -> spatial.Vec2 {
 	}
 }
 
-/// Evaluates an `EditableMesh` into a GPU-ready `assets.MeshData` with outward winding check,
-/// ear-clipping triangulation, dihedral sharp-edge splitting, face-area weighted normals, and box UVs.
-pub fn modeler.evaluate_to_mesh_data(em_in: modeler.EditableMesh, auto_smooth_deg: f32) -> assets.MeshData {
+/// Evaluates an `EditableMesh` into material-bucketed `modeler.MeshPart` primitives.
+/// Winding, face-area weighted normals, and box UVs are computed across the whole mesh first
+/// so vertices duplicated along material seams carry identical position, normal, and UV.
+pub fn modeler.evaluate_to_mesh_parts(em_in: modeler.EditableMesh, auto_smooth_deg: f32) -> Vec<modeler.MeshPart> {
 	let em = em_in.clone()
 	em.ensure_outward_winding()
 
 	let vcount = em.positions.len()
 	let fcount = em.faces.len()
 	if vcount == 0u64 || fcount == 0u64 {
-		return assets.MeshData { vertices: [], indices: [] }
+		return []
 	}
 
-	// 1. Precompute face normals, face areas, and vertex->incident faces adjacency
+	// 1. Precompute face normals, face areas, and whole-mesh vertex->incident faces adjacency
 	let face_normals: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(fcount)
 	let face_areas: Vec<f32> = Vec.with_capacity<f32>(fcount)
 	let vert_faces: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(vcount)
@@ -1868,24 +2015,28 @@ pub fn modeler.evaluate_to_mesh_data(em_in: modeler.EditableMesh, auto_smooth_de
 	let cos_thresh = std.f32.cos(std.f32.clamp(auto_smooth_deg, 0.0f32, 180.0f32) * (std.f32.PI / 180.0f32))
 	let has_uvs = em.uvs.len() == vcount
 
-	let out_verts: Vec<assets.Vertex3D> = []
-	let out_indices: Vec<u32> = []
-	// Map original vertex index -> list of emitted output vertex indices (for sharp-edge/UV deduplication)
-	let emitted_for_vert: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(vcount)
-	for _ in 0u64..vcount {
-		emitted_for_vert.push([])
+	let slot_count = em.mat_names.len() + 1u64
+	let part_verts: Vec<Vec<assets.Vertex3D>> = Vec.with_capacity<Vec<assets.Vertex3D>>(slot_count)
+	let part_indices: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(slot_count)
+	let part_emitted: Vec<Map<u64, Vec<u32>>> = Vec.with_capacity<Map<u64, Vec<u32>>>(slot_count)
+	for _ in 0u64..slot_count {
+		part_verts.push([])
+		part_indices.push([])
+		part_emitted.push(Map.new<u64, Vec<u32>>())
 	}
 
 	for fi in 0u64..fcount {
 		let f = em.faces[fi]
 		let fn_i = face_normals[fi]
 		let is_smooth = if fi < em.face_smooth.len() { em.face_smooth[fi] } else { true }
+		let raw_slot = if fi < em.face_mats.len() { em.face_mats[fi].to_u64() } else { 0u64 }
+		let slot = if raw_slot < slot_count { raw_slot } else { 0u64 }
 		let tris = triangulate_face_corners(em.positions, f, fn_i)
 		if tris.is_empty() {
 			continue
 		}
 
-		// Compute output vertex index for each corner of face `fi`
+		// Compute output vertex index for each corner of face `fi` using whole-mesh normals
 		let corner_out: Vec<u32> = Vec.with_capacity<u32>(f.len())
 		for k in 0u64..f.len() {
 			let vi = f[k].to_u64()
@@ -1900,7 +2051,6 @@ pub fn modeler.evaluate_to_mesh_data(em_in: modeler.EditableMesh, auto_smooth_de
 					if g_smooth {
 						let gn = face_normals[gi]
 						if fn_i.dot(gn) >= cos_thresh {
-							// Face-area weighted normal accumulation
 							acc = acc.add(gn.scale(face_areas[gi]))
 						}
 					}
@@ -1910,31 +2060,43 @@ pub fn modeler.evaluate_to_mesh_data(em_in: modeler.EditableMesh, auto_smooth_de
 				}
 			}
 
-			let uv = if has_uvs { em.uvs[vi] } else { box_project_uv(p, fn_i) }
+			let uv = if has_uvs { em.uvs[vi] } else { box_project_uv(p, if is_smooth { cn } else { fn_i }) }
 
-			// Deduplicate output vertex if an emitted copy for `vi` matches normal and UV
+			// Deduplicate output vertex within this material bucket if normal and UV match
 			let found: Option<u32> = .None
-			let cands = emitted_for_vert[vi]
-			for ci in 0u64..cands.len() {
-				let ev_idx = cands[ci]
-				let ev = out_verts[ev_idx.to_u64()]
-				let ndot = ev.nx * cn.x + ev.ny * cn.y + ev.nz * cn.z
-				let duv = std.f32.abs(ev.u - uv.x) + std.f32.abs(ev.v - uv.y)
-				if ndot >= 0.9999f32 && duv <= 0.0005f32 {
-					found = .Some(ev_idx)
-					break
+			if part_emitted[slot].lookup(vi) is .Some(cands) {
+				for ci in 0u64..cands.len() {
+					let ev_idx = cands[ci]
+					let ev = part_verts[slot][ev_idx.to_u64()]
+					let ndot = ev.nx * cn.x + ev.ny * cn.y + ev.nz * cn.z
+					let duv = std.f32.abs(ev.u - uv.x) + std.f32.abs(ev.v - uv.y)
+					if ndot >= 0.9999f32 && duv <= 0.0005f32 {
+						found = .Some(ev_idx)
+						break
+					}
 				}
 			}
 			let out_idx = match found {
 				.Some(existing) => existing,
 				.None => {
-					let nid = out_verts.len().to_u32()
-					out_verts.push(assets.Vertex3D {
+					let nid = part_verts[slot].len().to_u32()
+					part_verts[slot].push(assets.Vertex3D {
 						px: p.x, py: p.y, pz: p.z,
 						nx: cn.x, ny: cn.y, nz: cn.z,
 						u: uv.x, v: uv.y,
 					})
-					emitted_for_vert[vi].push(nid)
+					let next_list: Vec<u32> = match part_emitted[slot].lookup(vi) {
+						.Some(prev_cands) => {
+							let cl = prev_cands.clone()
+							cl.push(nid)
+							cl
+						}
+						.None => {
+							let nl: Vec<u32> = [nid]
+							nl
+						}
+					}
+					let _ = part_emitted[slot].insert(vi, move next_list)
 					nid
 				}
 			}
@@ -1943,11 +2105,24 @@ pub fn modeler.evaluate_to_mesh_data(em_in: modeler.EditableMesh, auto_smooth_de
 
 		for ti in 0u64..tris.len() {
 			let (c0, c1, c2) = tris[ti]
-			out_indices.push(corner_out[c0])
-			out_indices.push(corner_out[c1])
-			out_indices.push(corner_out[c2])
+			part_indices[slot].push(corner_out[c0])
+			part_indices[slot].push(corner_out[c1])
+			part_indices[slot].push(corner_out[c2])
 		}
 	}
 
-	assets.MeshData { vertices: out_verts, indices: out_indices }
+	let parts: Vec<modeler.MeshPart> = []
+	for slot in 0u64..slot_count {
+		if !part_verts[slot].is_empty() && !part_indices[slot].is_empty() {
+			let mat_name = if slot == 0u64 { "" } else { em.mat_names[slot - 1u64].clone() }
+			parts.push(modeler.MeshPart {
+				material: mat_name,
+				mesh: assets.MeshData {
+					vertices: part_verts[slot].clone(),
+					indices: part_indices[slot].clone(),
+				},
+			})
+		}
+	}
+	parts
 }

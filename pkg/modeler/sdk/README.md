@@ -78,8 +78,8 @@ All geometry builders work on both `Model` and any `NodeHandle` and return a `No
 - `rim(id, at, w, h, r, wall, depth, material, axis="z", bevel=0, bevel_segs=3, corner_segs=10)`
 - `loft(id, at, sections, material, axis="y", closed_loop=False, cap_bevel=0, cap_bevel_segs=3)` (sections accept `(offset, profile)`, `(offset, w, h, r)`, `(offset, w, h, r, dx, dy)`, or a `LoftSection` dict). Pass open profiles (`polygon(pts, closed=False)`) followed by `.solidify(thickness)` and `.bend(...)` to author cloaks, capes, and leaves as open shells without end caps.
 - `lathe(id, at, points, material, axis="y", segs=32, angle_deg=360.0, cap_ends=True)`
-- `tube(id, path, radius, material, profile=None, segs_per_span=8, smooth_spline=True, cap_ends=True, up_hint=None, scales=None, cap="flat")`: Catmull-Rom swept tube or profile with optional per-point `scales` and `cap` styles (`"flat"`, `"round"`, or `"point"`).
-- `sdf(id, prims, material, voxel=0.0, at=(0,0,0), rot_deg=(0,0,0))`: smooth all-quad watertight Surface Nets mesh from SDF primitives (`sdf_sphere`, `sdf_ellipsoid`, `sdf_capsule`, `sdf_cone`, `sdf_box`, `sdf_torus`, `sdf_chain`). Setting `voxel=0.0` picks `max_extent / 160` (capped at 256 grid cells per axis). Use one SDF per material region (for example the fur body, with a separate muzzle SDF under `allow_intersection`), and place eyes and noses in `op="subtract"` sockets.
+- `tube(id, path, radius, material, profile=None, segs_per_span=8, smooth_spline=True, cap_ends=True, up_hint=None, scales=None, cap="flat", bands=None)`: Catmull-Rom swept tube or profile with optional per-point `scales`, `cap` styles (`"flat"`, `"round"`, or `"point"`), and arc-length `bands=[(from_t, mat), ...]` that insert exact planar seam rings inside a single closed node.
+- `sdf(id, prims, material, voxel=0.0, at=(0,0,0), rot_deg=(0,0,0))`: smooth all-quad watertight Surface Nets mesh from SDF primitives (`sdf_sphere`, `sdf_ellipsoid`, `sdf_capsule`, `sdf_cone`, `sdf_box`, `sdf_torus`, `sdf_chain`). Setting `voxel=0.0` picks `max_extent / 160` (capped at 256 grid cells per axis). Pass `material=...` on individual primitives or wrap a volume with `sdf_paint(prim, material)` to paint markings onto a single watertight SDF mesh without creating separate overlapping nodes. Place eyes and noses in `op="subtract"` sockets (which can also carry a `material` to color the socket interior).
 - `extrude(id, at, profile, depth, material, axis="z", bevel=0, bevel_segs=2)`
 - `mesh(id, positions, faces, material, at=(0,0,0), smooth=True, auto_smooth_deg=29.0)`
 
@@ -99,16 +99,55 @@ Every `NodeHandle` supports chaining:
 - `.socket(name, at=(0,0,0), rot_deg=(0,0,0), scale=(1,1,1))`
 - `.bind(bone_name)`
 
+### Multi-material single-node examples
+
+Author banded tails or cables as one watertight `tube` node with `bands=[(from_t, material), ...]` so there are no inter-band coplanar faces or self-pairs:
+
+```python
+fur_rust = m.material("fur_rust", color="#B84B28", roughness=0.82)
+fur_dark = m.material("fur_dark", color="#2B1E1A", roughness=0.85)
+tail_bands = [(i / 11.0, fur_dark if i % 2 == 1 else fur_rust) for i in range(1, 11)]
+m.tube(
+    "tail",
+    path=[(0, 120, -60), (0, 110, -160), (0, 130, -260), (0, 165, -340)],
+    radius=45,
+    scales=[0.7, 1.15, 1.0, 0.45],
+    cap="round",
+    material=fur_rust,
+    bands=tail_bands,
+)
+```
+
+Author facial markings or multi-material organic parts inside one watertight `sdf` node using per-primitive `material` and `sdf_paint`:
+
+```python
+fur_cream = m.material("fur_cream", color="#F2E6D5", roughness=0.82)
+m.sdf(
+    "head",
+    prims=[
+        sdf_ellipsoid((0, 0, 0), (80, 72, 75)),
+        sdf_ellipsoid((0, -12, 62), (38, 28, 34), blend=14, material=fur_cream),
+        sdf_paint(sdf_ellipsoid((34, 8, 56), (26, 20, 28), mirror_x=True), fur_dark),
+    ],
+    material=fur_rust,
+    voxel=3.0,
+)
+```
+
 ### Audit expectations
 
-Typed `pair_expectations` accept node IDs or `NodeHandle`s and resolve groups to all visible mesh nodes in their subtrees. Default `contact_tolerance` is 1 mm (`0.001` m).
+Typed `pair_expectations` accept node IDs or `NodeHandle`s and resolve groups to all visible mesh nodes in their subtrees. Default `contact_tolerance` is 1 mm (`0.001` m), default `max_penetration` is 5 mm (`0.005` m), and default `coplanar_min_area` is 4.0 mm². Reports include `units: "mm"` and `*_mm` distance and depth fields.
 
 - `m.expect_contact(a, b, max_gap=None)`: passes if the pair pierces or `min_distance <= max_gap` (defaults to `contact_tolerance`).
-- `m.expect_clearance(a, b, min_gap)`: passes if the pair does not pierce and `min_distance >= min_gap`.
+- `m.expect_clearance(a, b, min_gap)`: passes if the pair does not pierce and `min_distance >= min_gap`. Reports `measured_kind == "lower_bound"` when no triangle pair falls within the search cutoff, or `"exact"` when measured inside the cutoff.
 - `m.allow_intersection(a, b, max_depth=0.0)`: emits a `"seated"` expectation excluded from `penetration_limit`, passing when `max_depth == 0` or `depth <= max_depth`.
 - `m.allow_detached(a)`: excludes node `a` from floating-part failures.
 
-For emissive materials, set `emissive_strength >= 3.0` so bloom activates cleanly.
+### Camera projection, cyclorama, and bloom calibration
+
+- `Model.build()` defaults to `ortho=True`, so `front_3q` and `back_3q` are rendered orthographically alongside `front`, `side`, and `back`. Pass `ortho=False` when comparing against perspective renders such as Cycles.
+- When `ortho=True` and `cyclorama=True`, camera elevation is clamped to at least 1 degree so the bottom orthographic pixel row starts strictly above the cyclorama floor plane.
+- Emissive materials use linear display-referred scale: `emissive_strength = 1.0` reaches display white, and `bloom_threshold = 1.0` means values above `1.0` bloom. Keep small highlights (parts smaller than 2% of `target_height_m`, such as eye glints) at `emissive_strength <= 2.0` to avoid bloom halos; the SDK warns when small parts exceed `2.0`.
 
 ## Native CLI usage
 

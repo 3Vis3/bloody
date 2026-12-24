@@ -20,6 +20,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import warnings
 from typing import Any, Iterable, Sequence
 
 __all__ = [
@@ -40,6 +41,7 @@ __all__ = [
     "sdf_box",
     "sdf_torus",
     "sdf_chain",
+    "sdf_paint",
     "blender_to_bloody",
     "send_studio_command",
     "NodeHandle",
@@ -228,6 +230,7 @@ def sdf_sphere(
     blend: float = 0.0,
     op: str = "union",
     mirror_x: bool = False,
+    material: str | None = None,
 ) -> dict[str, Any]:
     """Signed-distance sphere primitive."""
     return {
@@ -237,6 +240,7 @@ def sdf_sphere(
         "pos": _vec3(pos),
         "radius": float(radius),
         "mirror_x": bool(mirror_x),
+        "material": "" if material is None else str(material),
     }
 
 
@@ -247,6 +251,7 @@ def sdf_ellipsoid(
     op: str = "union",
     mirror_x: bool = False,
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+    material: str | None = None,
 ) -> dict[str, Any]:
     """Signed-distance ellipsoid primitive."""
     if isinstance(radii, (int, float)):
@@ -261,6 +266,7 @@ def sdf_ellipsoid(
         "rot_deg": _vec3(rot_deg),
         "radii": _vec3(r3),
         "mirror_x": bool(mirror_x),
+        "material": "" if material is None else str(material),
     }
 
 
@@ -273,6 +279,7 @@ def sdf_capsule(
     mirror_x: bool = False,
     pos: Vec3Like = (0.0, 0.0, 0.0),
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+    material: str | None = None,
 ) -> dict[str, Any]:
     """Signed-distance capsule from point `a` to point `b` with constant radius."""
     return {
@@ -285,6 +292,7 @@ def sdf_capsule(
         "b": _vec3(b),
         "radius": float(radius),
         "mirror_x": bool(mirror_x),
+        "material": "" if material is None else str(material),
     }
 
 
@@ -298,6 +306,7 @@ def sdf_cone(
     mirror_x: bool = False,
     pos: Vec3Like = (0.0, 0.0, 0.0),
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+    material: str | None = None,
 ) -> dict[str, Any]:
     """Signed-distance round cone from `a` (radius `r1`) to `b` (radius `r2`)."""
     return {
@@ -311,6 +320,7 @@ def sdf_cone(
         "radius": float(r1),
         "radius_b": float(r2),
         "mirror_x": bool(mirror_x),
+        "material": "" if material is None else str(material),
     }
 
 
@@ -322,6 +332,7 @@ def sdf_box(
     op: str = "union",
     mirror_x: bool = False,
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+    material: str | None = None,
 ) -> dict[str, Any]:
     """Signed-distance rounded box with outer half-extents and corner rounding `radius`."""
     return {
@@ -333,6 +344,7 @@ def sdf_box(
         "radii": _vec3(half_extents),
         "radius": float(radius),
         "mirror_x": bool(mirror_x),
+        "material": "" if material is None else str(material),
     }
 
 
@@ -344,6 +356,7 @@ def sdf_torus(
     op: str = "union",
     mirror_x: bool = False,
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+    material: str | None = None,
 ) -> dict[str, Any]:
     """Signed-distance torus in the XZ plane around +Y."""
     return {
@@ -355,6 +368,7 @@ def sdf_torus(
         "radius": float(major_r),
         "radius_b": float(minor_r),
         "mirror_x": bool(mirror_x),
+        "material": "" if material is None else str(material),
     }
 
 
@@ -366,6 +380,7 @@ def sdf_chain(
     mirror_x: bool = False,
     pos: Vec3Like = (0.0, 0.0, 0.0),
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+    material: str | None = None,
 ) -> dict[str, Any]:
     """Signed-distance Catmull-Rom chain of smooth-joined round cones."""
     return {
@@ -377,7 +392,18 @@ def sdf_chain(
         "points": [_vec3(p) for p in points],
         "point_radii": [float(r) for r in radii],
         "mirror_x": bool(mirror_x),
+        "material": "" if material is None else str(material),
     }
+
+
+def sdf_paint(prim: dict[str, Any], material: str) -> dict[str, Any]:
+    """Marks an SDF primitive as `op='paint'` to recolor surface inside its volume without changing geometry."""
+    if not material:
+        raise ValueError("sdf_paint requires a non-empty material name")
+    out = dict(prim)
+    out["op"] = "paint"
+    out["material"] = str(material)
+    return out
 
 
 def _normalize_loft_section(sec: Any) -> dict[str, Any]:
@@ -657,6 +683,7 @@ class _BuilderMixin:
             node["role"] = str(role)
         if side:
             node["side"] = str(side)
+        self._model._check_small_emissive_warning(str(id), str(material), geometry, scale)
         return self._add_node(node, parent)
 
     def box(
@@ -1000,6 +1027,7 @@ class _BuilderMixin:
         up_hint: Vec3Like | None = None,
         scales: Sequence[float] | None = None,
         cap: str = "flat",
+        bands: Sequence[tuple[float, str] | dict[str, Any]] | None = None,
         *,
         segs: int = 24,
         at: Vec3Like = (0.0, 0.0, 0.0),
@@ -1010,11 +1038,19 @@ class _BuilderMixin:
         role: str = "",
     ) -> "NodeHandle":
         prof = dict(profile) if profile is not None else circle(radius, segs=segs)
+        mat_bands: list[dict[str, Any]] = []
+        if bands is not None:
+            for b in bands:
+                if isinstance(b, dict):
+                    mat_bands.append({"from_t": float(b["from_t"]), "material": str(b["material"])})
+                else:
+                    mat_bands.append({"from_t": float(b[0]), "material": str(b[1])})
         geom = {
             "kind": "tube" if profile is None else "sweep",
             "path": [_vec3(p) for p in path],
             "path_scale": [float(s) for s in scales] if scales is not None else [],
             "cap_style": str(cap),
+            "material_bands": mat_bands,
             "radius": float(radius),
             "segs": int(segs),
             "profile": prof,
@@ -1044,9 +1080,8 @@ class _BuilderMixin:
     ) -> "NodeHandle":
         """Creates a smooth watertight all-quad Surface Nets mesh from SDF primitives.
 
-        Use one SDF per material region (for example the fur body, with a white muzzle
-        as a separate SDF under a `seated` expectation). Place eyes and nose as separate
-        ellipsoids inside `subtract` sockets.
+        Supports per-primitive `material=...` overrides and `sdf_paint(prim, material)`
+        volumes inside a single closed node with crisp material seams.
         """
         geom = {
             "kind": "sdf",
@@ -1261,19 +1296,74 @@ class Model(_BuilderMixin):
         self._materials: list[dict[str, Any]] = []
         self._prototypes: list[dict[str, Any]] = []
         self._nodes: list[dict[str, Any]] = []
+        self._target_height_m: float = float(target_height_m)
+        self._sdk_warnings: list[str] = []
         unit_mult = 1000.0 if self.units == "mm" else 1.0
         self._audit: dict[str, Any] = {
             "expected_components": 1,
             "require_floor_contact": True,
             "floor_tol": 0.005 * unit_mult,
-            "max_penetration": 0.05 * unit_mult,
+            "max_penetration": 0.005 * unit_mult,
             "allow_coplanar": False,
+            "coplanar_min_area": 4.0,
             "target_height": float(target_height_m) * unit_mult if target_height_m > 0.0 else 0.0,
             "height_tol": 0.05 * unit_mult,
             "contact_tolerance": 0.001 * unit_mult,
             "pair_expectations": [],
             "floating_allowed": [],
         }
+
+    def _estimate_geom_max_extent_m(self, geom: dict[str, Any], scale: Vec3Like) -> float:
+        unit_scale = 0.001 if self.units == "mm" else 1.0
+        sx, sy, sz = abs(float(scale[0])), abs(float(scale[1])), abs(float(scale[2]))
+        smax = max(sx, sy, sz)
+        kind = geom.get("kind", "")
+        raw = 0.0
+        if kind == "box":
+            sz3 = geom.get("size", {})
+            raw = max(abs(float(sz3.get("x", 0.0))) * sx, abs(float(sz3.get("y", 0.0))) * sy, abs(float(sz3.get("z", 0.0))) * sz)
+        elif kind in ("ellipsoid", "sphere"):
+            if "radii" in geom:
+                r3 = geom["radii"]
+                raw = 2.0 * max(abs(float(r3.get("x", 0.0))) * sx, abs(float(r3.get("y", 0.0))) * sy, abs(float(r3.get("z", 0.0))) * sz)
+            else:
+                raw = 2.0 * abs(float(geom.get("radius", 0.0))) * smax
+        elif kind == "cylinder":
+            r = max(abs(float(geom.get("radius", 0.0))), abs(float(geom.get("radius_top", 0.0))))
+            raw = max(2.0 * r, abs(float(geom.get("length", 0.0)))) * smax
+        elif kind == "torus":
+            raw = 2.0 * (abs(float(geom.get("major_r", 0.0))) + abs(float(geom.get("minor_r", 0.0)))) * smax
+        elif kind in ("slab", "rim"):
+            raw = max(abs(float(geom.get("w", 0.0))), abs(float(geom.get("h", 0.0))), abs(float(geom.get("depth", 0.0)))) * smax
+        elif kind == "extrude":
+            raw = abs(float(geom.get("depth", 0.0))) * smax
+        return raw * unit_scale
+
+    def _check_small_emissive_warning(
+        self,
+        node_id: str,
+        material_name: str,
+        geom: dict[str, Any],
+        scale: Vec3Like,
+    ) -> None:
+        if self._target_height_m <= 0.0 or not material_name:
+            return
+        mat = next((m for m in self._materials if m.get("name") == material_name), None)
+        if mat is None:
+            return
+        strength = float(mat.get("emissive_strength", 0.0))
+        if strength <= 2.0:
+            return
+        ext_m = self._estimate_geom_max_extent_m(geom, scale)
+        if 0.0 < ext_m < 0.02 * self._target_height_m:
+            msg = (
+                f"Part '{node_id}' ({ext_m * 1000.0:.1f} mm, under 2% of target_height_m="
+                f"{self._target_height_m} m) uses material '{material_name}' with "
+                f"emissive_strength={strength} > 2.0; values above bloom_threshold=1.0 bloom "
+                "and may cause halos on small highlights."
+            )
+            self._sdk_warnings.append(msg)
+            warnings.warn(msg, UserWarning, stacklevel=4)
 
     def material(
         self,
