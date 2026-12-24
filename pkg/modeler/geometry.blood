@@ -1134,10 +1134,13 @@ pub fn modeler.gen_loft(
 		offsets.push(sections[i].offset * s)
 	}
 
-	// Optional analytic cap bevels on closed-profile open lofts
+	// Optional analytic cap bevels on closed-profile open lofts, kept strictly inside [o0, ol]
 	let final_loops: Vec<Vec<spatial.Vec2>> = []
 	let final_offsets: Vec<f32> = []
-	let cb = std.f32.max(cap_bevel * s, 0.0f32)
+	let first_span = std.f32.abs(offsets[1u64] - offsets[0u64])
+	let last_span = std.f32.abs(offsets[offsets.len() - 1u64] - offsets[offsets.len() - 2u64])
+	let max_cb = std.f32.min(first_span, last_span) * 0.45f32
+	let cb = std.f32.clamp(cap_bevel * s, 0.0f32, max_cb)
 	let cbs = if !closed_loop && profile_closed && cb > 0.000001f32 && cap_bevel_segs > 0u32 {
 		if cap_bevel_segs > 6u32 { 6u32 } else { cap_bevel_segs }
 	} else {
@@ -1147,29 +1150,57 @@ pub fn modeler.gen_loft(
 	let sign_dir = if offsets[offsets.len() - 1u64] >= offsets[0u64] { 1.0f32 } else { -1.0f32 }
 
 	if cbs > 0u32 {
-		let l0 = loops[0u64]
 		let o0 = offsets[0u64]
+		let ol = offsets[offsets.len() - 1u64]
+		let t0 = if first_span > 0.000001f32 { std.f32.clamp(cb / first_span, 0.0f32, 0.45f32) } else { 0.0f32 }
+		let t1 = if last_span > 0.000001f32 { std.f32.clamp(cb / last_span, 0.0f32, 0.45f32) } else { 0.0f32 }
+		let l0 = loops[0u64]
+		let l1 = loops[1u64]
+		let ll = loops[loops.len() - 1u64]
+		let lp = loops[loops.len() - 2u64]
+		let start_tan: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(max_n)
+		let end_tan: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(max_n)
+		for k in 0u64..max_n {
+			start_tan.push(spatial.Vec2.new(
+				l0[k].x + (l1[k].x - l0[k].x) * t0,
+				l0[k].y + (l1[k].y - l0[k].y) * t0,
+			))
+			end_tan.push(spatial.Vec2.new(
+				ll[k].x + (lp[k].x - ll[k].x) * t1,
+				ll[k].y + (lp[k].y - ll[k].y) * t1,
+			))
+		}
+
+		// Start bevel rings from exact authored o0 inward to o0 + sign_dir * cb
 		for k in 0u32..cbs {
 			let ang = (k.to_f32() / cbs.to_f32()) * std.f32.HALF_PI
 			let ins = cb * (1.0f32 - std.f32.sin(ang))
-			let dz = sign_dir * (cb - cb * std.f32.cos(ang))
-			final_loops.push(inset_polygon_2d(l0, ins))
-			final_offsets.push(o0 + dz - sign_dir * cb)
+			let off = o0 + sign_dir * cb * (1.0f32 - std.f32.cos(ang))
+			final_loops.push(inset_polygon_2d(start_tan, ins))
+			final_offsets.push(off)
 		}
-	}
-	for i in 0u64..loops.len() {
-		final_loops.push(loops[i].clone())
-		final_offsets.push(offsets[i])
-	}
-	if cbs > 0u32 {
-		let ll = loops[loops.len() - 1u64]
-		let ol = offsets[offsets.len() - 1u64]
+		final_loops.push(start_tan.clone())
+		final_offsets.push(o0 + sign_dir * cb)
+
+		for i in 1u64..(loops.len() - 1u64) {
+			final_loops.push(loops[i].clone())
+			final_offsets.push(offsets[i])
+		}
+
+		final_loops.push(end_tan.clone())
+		final_offsets.push(ol - sign_dir * cb)
+		// End bevel rings from ol - sign_dir * cb outward to exact authored ol
 		for k in 1u32..=cbs {
 			let ang = (k.to_f32() / cbs.to_f32()) * std.f32.HALF_PI
 			let ins = cb * (1.0f32 - std.f32.cos(ang))
-			let dz = sign_dir * (cb * std.f32.sin(ang))
-			final_loops.push(inset_polygon_2d(ll, ins))
-			final_offsets.push(ol + dz)
+			let off = ol - sign_dir * cb + sign_dir * cb * std.f32.sin(ang)
+			final_loops.push(inset_polygon_2d(end_tan, ins))
+			final_offsets.push(off)
+		}
+	} else {
+		for i in 0u64..loops.len() {
+			final_loops.push(loops[i].clone())
+			final_offsets.push(offsets[i])
 		}
 	}
 

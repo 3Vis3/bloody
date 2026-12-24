@@ -1888,14 +1888,14 @@ priv fn eval_studio_softbox_hdr(dir: spatial.Vec3, floor_radiance: render.Color)
 		base_b = hor_b + (floor_radiance.b - hor_b) * t
 	}
 
-	// Warm key softbox (front-right-upper)
-	let key_m = studio_softbox_panel(d, spatial.Vec3.new(0.62f32, 0.52f32, 0.58f32), 0.26f32, 0.20f32, 0.07f32)
+	// Warm key softbox (front-right-upper, feathered edge for smooth clearcoat reflections)
+	let key_m = studio_softbox_panel(d, spatial.Vec3.new(0.62f32, 0.52f32, 0.58f32), 0.26f32, 0.20f32, 0.14f32)
 	// Cool fill softbox (front-left-mid)
-	let fill_m = studio_softbox_panel(d, spatial.Vec3.new(-0.74f32, 0.34f32, 0.58f32), 0.32f32, 0.24f32, 0.12f32)
+	let fill_m = studio_softbox_panel(d, spatial.Vec3.new(-0.74f32, 0.34f32, 0.58f32), 0.32f32, 0.24f32, 0.18f32)
 	// Crisp rim strip (back-upper)
-	let rim_m = studio_softbox_panel(d, spatial.Vec3.new(-0.18f32, 0.44f32, -0.88f32), 0.42f32, 0.08f32, 0.04f32)
+	let rim_m = studio_softbox_panel(d, spatial.Vec3.new(-0.18f32, 0.44f32, -0.88f32), 0.42f32, 0.08f32, 0.08f32)
 	// Overhead soft bounce diffuser
-	let top_m = studio_softbox_panel(d, spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.38f32, 0.38f32, 0.18f32)
+	let top_m = studio_softbox_panel(d, spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.38f32, 0.38f32, 0.22f32)
 
 	let r = base_r + key_m * 0.92f32 + fill_m * 0.42f32 + rim_m * 0.84f32 + top_m * 0.48f32
 	let g = base_g + key_m * 0.85f32 + fill_m * 0.54f32 + rim_m * 0.88f32 + top_m * 0.50f32
@@ -1935,11 +1935,11 @@ priv fn build_studio_softbox_hdr_buffer(w: u32, h: u32, floor_radiance: render.C
 }
 
 /// Generates a 256x128 procedural studio softbox equirectangular environment texture
-/// (warm key softbox, cool fill softbox, crisp rim strip, overhead soft bounce, neutral studio floor).
-pub fn render.build_studio_softbox_env_texture() -> assets.TextureData {
+/// (warm key softbox, cool fill softbox, crisp rim strip, overhead soft bounce, and `floor_radiance` studio floor).
+pub fn render.build_studio_softbox_env_texture(floor_radiance: render.Color) -> assets.TextureData {
 	let w: u32 = 256u32
 	let h: u32 = 128u32
-	let hdr = build_studio_softbox_hdr_buffer(w, h, render.Color.rgb(0.07f32, 0.07f32, 0.07f32))
+	let hdr = build_studio_softbox_hdr_buffer(w, h, floor_radiance)
 	let inv_gamma = 1.0f32 / 2.2f32
 	let rgba: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
 	let px_count = w.to_u64() * h.to_u64()
@@ -2006,7 +2006,7 @@ priv fn pbr_resolve_texture(custom_textures: Vec<assets.TextureData>, tex_id: u3
 		4u32 => assets.gen_planet_bands_texture(64u32, 64u32),
 		5u32 => assets.gen_radial_glow_texture(64u32, 64u32),
 		6u32 => assets.gen_font_atlas_texture(),
-		7u32 => render.build_studio_softbox_env_texture(),
+		7u32 => render.build_studio_softbox_env_texture(render.Color.rgb(0.07f32, 0.07f32, 0.07f32)),
 		_ => assets.gen_white_texture(),
 	}
 }

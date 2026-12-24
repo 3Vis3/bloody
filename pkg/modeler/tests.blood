@@ -1874,3 +1874,134 @@ test "modeler multi-material SDF two spheres, paint op, 3-band tube, GLB primiti
 	assert(em_dst.mat_names.len() == 2u64 && em_dst.mat_names[1u64] == "gold")
 	assert(em_dst.face_mats[0u64] == 2u32)
 }
+
+test "modeler regression: floating box in hollow frame stays disconnected and loft cap_bevel preserves bounds" {
+	// 1. Floating 20 mm box centered inside an 80 mm hollow rim opening (30 mm gap all around)
+	// Must report 2 connected components, 0 contact pairs, 1 floating node, and failed audit.
+	let gap_doc = modeler.ModelDocument {
+		name: "gap_default_repro",
+		units: "mm",
+		materials: [modeler.ModelMaterial { name: "mat", base_hex: "#999999" }],
+		nodes: [
+			modeler.NodeSpec {
+				id: "frame",
+				material: "mat",
+				pos: spatial.Vec3.new(0.0f32, 60.0f32, 0.0f32),
+				geometry: modeler.GeometrySpec {
+					kind: "rim",
+					w: 120.0f32,
+					h: 120.0f32,
+					radius: 16.0f32,
+					wall: 20.0f32,
+					depth: 40.0f32,
+					axis: "z",
+				},
+			},
+			modeler.NodeSpec {
+				id: "core",
+				material: "mat",
+				pos: spatial.Vec3.new(0.0f32, 60.0f32, 0.0f32),
+				geometry: modeler.GeometrySpec {
+					kind: "box",
+					size: spatial.Vec3.new(20.0f32, 20.0f32, 20.0f32),
+				},
+			},
+		],
+		audit: modeler.AuditExpectation {
+			contact_tolerance: 1.0f32,
+			require_floor_contact: false,
+			expected_components: 1u32,
+		},
+	}
+	let gap_sc = modeler.evaluate_document(gap_doc)
+	let gap_rep = modeler.audit_scene(gap_sc)
+	assert(gap_rep.component_count == 2u32)
+	assert(gap_rep.pairs.is_empty())
+	assert(gap_rep.floating_nodes.len() == 1u64)
+	assert(!gap_rep.passed)
+
+	// Genuine contact within 1 mm tolerance still connects into 1 component
+	let touch_doc = modeler.ModelDocument {
+		name: "touch_boundary",
+		units: "mm",
+		materials: [modeler.ModelMaterial { name: "mat", base_hex: "#999999" }],
+		nodes: [
+			modeler.NodeSpec {
+				id: "a",
+				material: "mat",
+				pos: spatial.Vec3.new(0.0f32, 10.0f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(20.0f32, 20.0f32, 20.0f32) },
+			},
+			modeler.NodeSpec {
+				id: "b",
+				material: "mat",
+				pos: spatial.Vec3.new(20.5f32, 10.0f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(20.0f32, 20.0f32, 20.0f32) },
+			},
+		],
+		audit: modeler.AuditExpectation {
+			contact_tolerance: 1.0f32,
+			require_floor_contact: true,
+			expected_components: 1u32,
+		},
+	}
+	let touch_rep = modeler.audit_scene(modeler.evaluate_document(touch_doc))
+	assert(touch_rep.component_count == 1u32)
+	assert(touch_rep.pairs.len() == 1u64 && touch_rep.pairs[0u64].relation == "contact")
+	assert(touch_rep.passed)
+
+	// 2. Loft cap_bevel preserves authored bounds for both ascending and descending tapered sections
+	let asc_doc = modeler.ModelDocument {
+		name: "loft_bevel_bounds_asc",
+		units: "mm",
+		materials: [modeler.ModelMaterial { name: "mat", base_hex: "#CCCCCC" }],
+		nodes: [
+			modeler.NodeSpec {
+				id: "helmet_asc",
+				material: "mat",
+				geometry: modeler.GeometrySpec {
+					kind: "loft",
+					axis: "z",
+					cap_bevel: 4.0f32,
+					cap_bevel_segs: 3u32,
+					sections: [
+						modeler.LoftSection { offset: -171.0f32, profile: modeler.Profile2D { kind: "rrect", w: 460.0f32, h: 280.0f32, radius: 80.0f32, segs: 8u32 } },
+						modeler.LoftSection { offset: 0.0f32, profile: modeler.Profile2D { kind: "rrect", w: 540.0f32, h: 340.0f32, radius: 95.0f32, segs: 8u32 } },
+						modeler.LoftSection { offset: 153.0f32, profile: modeler.Profile2D { kind: "rrect", w: 500.0f32, h: 310.0f32, radius: 85.0f32, segs: 8u32 } },
+					],
+				},
+			},
+		],
+	}
+	let asc_sc = modeler.evaluate_document(asc_doc)
+	assert(std.f32.abs(asc_sc.scene_bounds.min_z.to_f32() - (-0.171f32)) < 0.0002f32)
+	assert(std.f32.abs(asc_sc.scene_bounds.max_z.to_f32() - 0.153f32) < 0.0002f32)
+	assert(count_open_edges_parts(asc_sc.meshes[0u64].parts) == 0u32)
+
+	let desc_doc = modeler.ModelDocument {
+		name: "loft_bevel_bounds_desc",
+		units: "mm",
+		materials: [modeler.ModelMaterial { name: "mat", base_hex: "#CCCCCC" }],
+		nodes: [
+			modeler.NodeSpec {
+				id: "helmet_desc",
+				material: "mat",
+				geometry: modeler.GeometrySpec {
+					kind: "loft",
+					axis: "z",
+					cap_bevel: 120.0f32, // intentionally huge to verify span clamping
+					cap_bevel_segs: 3u32,
+					sections: [
+						modeler.LoftSection { offset: 153.0f32, profile: modeler.Profile2D { kind: "rrect", w: 500.0f32, h: 310.0f32, radius: 85.0f32, segs: 8u32 } },
+						modeler.LoftSection { offset: 0.0f32, profile: modeler.Profile2D { kind: "rrect", w: 540.0f32, h: 340.0f32, radius: 95.0f32, segs: 8u32 } },
+						modeler.LoftSection { offset: -171.0f32, profile: modeler.Profile2D { kind: "rrect", w: 460.0f32, h: 280.0f32, radius: 80.0f32, segs: 8u32 } },
+					],
+				},
+			},
+		],
+	}
+	let desc_sc = modeler.evaluate_document(desc_doc)
+	assert(std.f32.abs(desc_sc.scene_bounds.min_z.to_f32() - (-0.171f32)) < 0.0002f32)
+	assert(std.f32.abs(desc_sc.scene_bounds.max_z.to_f32() - 0.153f32) < 0.0002f32)
+	assert(count_open_edges_parts(desc_sc.meshes[0u64].parts) == 0u32)
+}

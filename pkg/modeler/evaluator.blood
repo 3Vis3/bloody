@@ -961,7 +961,9 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		} else {
 			render.Color.rgb(0.07f32, 0.07f32, 0.07f32)
 		}
+		let env_tex_id = pbr.register_texture(render.build_studio_softbox_env_texture(floor_radiance))
 		let probe = render.build_studio_softbox_probe(floor_radiance)
+		probe.prefilter_tex_id = env_tex_id
 		probe.env_intensity = 0.85f32
 		pbr.reflection_probe = .Some(move probe)
 	}

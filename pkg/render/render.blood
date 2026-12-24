@@ -869,7 +869,7 @@ pub fn render.resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> asset
 		4u32 => assets.gen_planet_bands_texture(64u32, 64u32),
 		5u32 => assets.gen_radial_glow_texture(64u32, 64u32),
 		6u32 => assets.gen_font_atlas_texture(),
-		7u32 => render.build_studio_softbox_env_texture(),
+		7u32 => render.build_studio_softbox_env_texture(render.Color.rgb(0.07f32, 0.07f32, 0.07f32)),
 		_ => assets.gen_white_texture(),
 	}
 }

@@ -485,7 +485,7 @@ test "full-content mesh/texture hashing, orthographic Camera3D, fitted CSM shado
 	let irr_down_bounce = render.eval_sh_irradiance(probe_bounce.sh, spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
 	assert(irr_down_bounce.y > irr_down.y * 1.5f32)
 
-	let env_tex = render.build_studio_softbox_env_texture()
+	let env_tex = render.build_studio_softbox_env_texture(render.Color.rgb(0.07f32, 0.07f32, 0.07f32))
 	assert(env_tex.width == 256u32 && env_tex.height == 128u32)
 	assert(env_tex.rgba.len() == 256u64 * 128u64 * 4u64)
 	let max_luma: u8 = 0u8

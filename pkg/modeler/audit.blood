@@ -1496,7 +1496,7 @@ pub fn modeler.audit_scene(sc: modeler.EvaluatedScene) -> modeler.AuditReport {
 				"coplanar_overlap"
 			} else if res.pierce && (!res.depth_known || res.depth > contact_tol) {
 				"penetration"
-			} else if res.pierce || res.coplanar_count > 0u32 || res.min_distance <= contact_tol {
+			} else if res.pierce || res.coplanar_count > 0u32 || (res.kind == MEASURE_EXACT && res.min_distance <= contact_tol) {
 				"contact"
 			} else {
 				""
