@@ -652,11 +652,12 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 /// Generates a smooth curved photography studio cyclorama sweep floor-to-backdrop mesh.
 priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f32, back_dir: spatial.Vec3) -> assets.MeshData {
 	let em = modeler.EditableMesh.new()
-	let width = span * 5.0f32
-	let flat_len = span * 2.2f32
+	let width = span * 14.0f32
+	let front_len = span * 28.0f32
+	let flat_len = span * 2.4f32
 	let curve_r = span * 1.4f32
-	let wall_h = span * 2.4f32
-	let curve_segs: u32 = 12u32
+	let wall_h = span * 5.0f32
+	let curve_segs: u32 = 16u32
 
 	// Horizontal direction pointing from center toward backdrop wall (opposite camera view)
 	let horiz = spatial.Vec3.new(back_dir.x, 0.0f32, back_dir.z)
@@ -665,9 +666,9 @@ priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f
 	let origin = spatial.Vec3.new(center_x, floor_y, center_z)
 
 	// Build 2D profile stations (forward_along_bdir, height_above_floor)
-	let prof_d: Vec<f32> = [-flat_len, flat_len * 0.55f32]
+	let prof_d: Vec<f32> = [-front_len, flat_len * 0.65f32]
 	let prof_y: Vec<f32> = [0.0f32, 0.0f32]
-	let curve_start = flat_len * 0.55f32
+	let curve_start = flat_len * 0.65f32
 	for k in 1u32..=curve_segs {
 		let ang = (k.to_f32() / curve_segs.to_f32()) * std.f32.HALF_PI
 		prof_d.push(curve_start + curve_r * std.f32.sin(ang))
