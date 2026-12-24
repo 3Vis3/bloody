@@ -30,9 +30,312 @@ struct VsIn {
 }
 
 @vertex
-fn vs_shadow(v: VsIn, @builtin(instance_index) inst_id: u32) -> @builtin(position) vec4<f32> {
+fn vs_shadow(v: VsIn, @builtin(instance_index) inst_id: u32) -> @invariant @builtin(position) vec4<f32> {
 	let wp = draws[inst_id].model * vec4<f32>(v.pos, 1.0);
 	return u_shadow.light_vp * wp;
+}
+"#
+
+pub const render.SHADER_AO_WGSL: str = r#"
+struct AoUniforms {
+	inv_view_proj: mat4x4<f32>,
+	view_proj: mat4x4<f32>,
+	dims: vec4<f32>,     // x=w, y=h, z=proj_scale=0.5*h*P11, w=radius_world
+	params: vec4<f32>,   // x=intensity, y=cos_bias (0.1), z=blur_dx, w=blur_dy
+	cam_info: vec4<f32>, // xyz=eye (persp) or normalize(eye-target) (ortho), w=is_ortho
+}
+
+@group(0) @binding(0) var<uniform> u_ao: AoUniforms;
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(2) var ao_in: texture_2d<f32>;
+
+struct AoOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_ao(@builtin(vertex_index) vid: u32) -> AoOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: AoOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+fn ign_ao(p: vec2<f32>) -> f32 {
+	return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn world_at(px: vec2<i32>, dims_i: vec2<i32>) -> vec4<f32> {
+	if (px.x < 0 || px.y < 0 || px.x >= dims_i.x || px.y >= dims_i.y) {
+		return vec4<f32>(0.0);
+	}
+	let d = textureLoad(depth_tex, px, 0);
+	if (d >= 0.999999) {
+		return vec4<f32>(0.0);
+	}
+	let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / u_ao.dims.xy;
+	let h = u_ao.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+	return vec4<f32>(h.xyz / h.w, 1.0);
+}
+
+fn normal_at(c: vec2<i32>, p: vec3<f32>, dims_i: vec2<i32>) -> vec4<f32> {
+	let pr = world_at(c + vec2<i32>(1, 0), dims_i);
+	let pl = world_at(c + vec2<i32>(-1, 0), dims_i);
+	let pd = world_at(c + vec2<i32>(0, 1), dims_i);
+	let pu = world_at(c + vec2<i32>(0, -1), dims_i);
+
+	var dx = vec3<f32>(0.0);
+	var has_x = false;
+	if (pr.w > 0.5 && pl.w > 0.5) {
+		let dr = pr.xyz - p;
+		let dl = p - pl.xyz;
+		dx = select(dl, dr, dot(dr, dr) < dot(dl, dl));
+		has_x = true;
+	} else if (pr.w > 0.5) {
+		dx = pr.xyz - p;
+		has_x = true;
+	} else if (pl.w > 0.5) {
+		dx = p - pl.xyz;
+		has_x = true;
+	}
+
+	var dy = vec3<f32>(0.0);
+	var has_y = false;
+	if (pd.w > 0.5 && pu.w > 0.5) {
+		let dd = pd.xyz - p;
+		let du = p - pu.xyz;
+		dy = select(du, dd, dot(dd, dd) < dot(du, du));
+		has_y = true;
+	} else if (pd.w > 0.5) {
+		dy = pd.xyz - p;
+		has_y = true;
+	} else if (pu.w > 0.5) {
+		dy = p - pu.xyz;
+		has_y = true;
+	}
+
+	if (!has_x || !has_y) {
+		return vec4<f32>(0.0);
+	}
+	let cr = cross(dy, dx);
+	let len2 = dot(cr, cr);
+	if (len2 < 1e-12) {
+		return vec4<f32>(0.0);
+	}
+	var n = cr * inverseSqrt(len2);
+	let to_cam = select(u_ao.cam_info.xyz - p, u_ao.cam_info.xyz, u_ao.cam_info.w > 0.5);
+	if (dot(n, to_cam) < 0.0) {
+		n = -n;
+	}
+	return vec4<f32>(n, 1.0);
+}
+
+@fragment
+fn fs_ao(in: AoOut) -> @location(0) vec4<f32> {
+	let r_world = u_ao.dims.w;
+	if (r_world <= 0.0) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let dims_i = vec2<i32>(textureDimensions(depth_tex));
+	let c = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), dims_i - vec2<i32>(1));
+	let p4 = world_at(c, dims_i);
+	if (p4.w < 0.5) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let p = p4.xyz;
+	let n4 = normal_at(c, p, dims_i);
+	if (n4.w < 0.5) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let n = n4.xyz;
+
+	let w_clip = max((u_ao.view_proj * vec4<f32>(p, 1.0)).w, 1e-4);
+	let r_px = clamp(u_ao.dims.z * r_world / w_clip, 3.0, 0.15 * u_ao.dims.y);
+	let phi0 = ign_ao(vec2<f32>(c)) * 6.2831853;
+	let r2_inv = 1.0 / max(r_world * r_world, 1e-8);
+	var occ = 0.0;
+	for (var i: i32 = 0; i < 12; i = i + 1) {
+		let a = (f32(i) + 0.5) / 12.0;
+		let ang = phi0 + a * 7.0 * 6.2831853;
+		let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * a * r_px));
+		let q = world_at(c + off, dims_i);
+		if (q.w < 0.5) {
+			continue;
+		}
+		let v = q.xyz - p;
+		let vv = dot(v, v);
+		let cos_ang = dot(v, n) * inverseSqrt(max(vv, 1e-8));
+		occ = occ + max(cos_ang - u_ao.params.y, 0.0) * clamp(1.0 - vv * r2_inv, 0.0, 1.0);
+	}
+	let ao = clamp(1.0 - u_ao.params.x * (2.0 * occ / 12.0), 0.0, 1.0);
+	return vec4<f32>(ao, ao, ao, 1.0);
+}
+
+@fragment
+fn fs_ao_blur(in: AoOut) -> @location(0) vec4<f32> {
+	let r_world = u_ao.dims.w;
+	if (r_world <= 0.0) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let dims_i = vec2<i32>(textureDimensions(depth_tex));
+	let c = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), dims_i - vec2<i32>(1));
+	let p4 = world_at(c, dims_i);
+	if (p4.w < 0.5) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let p = p4.xyz;
+	let center_ao = textureLoad(ao_in, c, 0).r;
+	let n4 = normal_at(c, p, dims_i);
+	if (n4.w < 0.5) {
+		return vec4<f32>(center_ao, center_ao, center_ao, 1.0);
+	}
+	let n = n4.xyz;
+	let inv_plane_sigma = 1.0 / max(0.1 * r_world, 1e-4);
+	let dir = vec2<i32>(i32(round(u_ao.params.z)), i32(round(u_ao.params.w)));
+
+	var acc = 0.0;
+	var wsum = 0.0;
+	for (var k: i32 = -4; k <= 4; k = k + 1) {
+		let sc = c + dir * k;
+		let q4 = world_at(sc, dims_i);
+		if (q4.w < 0.5) {
+			continue;
+		}
+		let fk = f32(k);
+		let w_spatial = exp(-(fk * fk) / 8.0);
+		let w_plane = exp(-abs(dot(q4.xyz - p, n)) * inv_plane_sigma);
+		let w = w_spatial * w_plane;
+		acc = acc + textureLoad(ao_in, sc, 0).r * w;
+		wsum = wsum + w;
+	}
+	let ao = clamp(acc / max(wsum, 1e-5), 0.0, 1.0);
+	return vec4<f32>(ao, ao, ao, 1.0);
+}
+"#
+
+pub const render.SHADER_BLOOM_WGSL: str = r#"
+struct BloomUniforms {
+	params: vec4<f32>, // x=inv_src_w, y=inv_src_h, z=exposure, w=is_first_pass
+	grade: vec4<f32>,  // x=threshold, y=knee, z=filter_radius, w=0
+}
+
+@group(0) @binding(0) var<uniform> u_bloom: BloomUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+
+struct BloomOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_bloom(@builtin(vertex_index) vid: u32) -> BloomOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: BloomOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+fn bright_pass(c: vec3<f32>) -> vec3<f32> {
+	let t = u_bloom.grade.x;
+	let k = max(u_bloom.grade.y, 1e-4);
+	let br = max(c.r, max(c.g, c.b));
+	var rq = clamp(br - t + k, 0.0, 2.0 * k);
+	rq = rq * rq / (4.0 * k);
+	return max(c, vec3<f32>(0.0)) * (max(rq, br - t) / max(br, 1e-4));
+}
+
+fn bloom_luma(c: vec3<f32>) -> f32 {
+	return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn sample_down_tap(uv: vec2<f32>, first_pass: bool) -> vec3<f32> {
+	let c = max(textureSampleLevel(src_tex, src_samp, uv, 0.0).rgb, vec3<f32>(0.0));
+	if (first_pass) {
+		return bright_pass(c * u_bloom.params.z);
+	}
+	return c;
+}
+
+@fragment
+fn fs_bloom_down(in: BloomOut) -> @location(0) vec4<f32> {
+	let dx = u_bloom.params.x;
+	let dy = u_bloom.params.y;
+	let first_pass = u_bloom.params.w > 0.5;
+	let uv = in.uv;
+
+	let a = sample_down_tap(uv + vec2<f32>(-2.0 * dx,  2.0 * dy), first_pass);
+	let b = sample_down_tap(uv + vec2<f32>( 0.0,       2.0 * dy), first_pass);
+	let c = sample_down_tap(uv + vec2<f32>( 2.0 * dx,  2.0 * dy), first_pass);
+
+	let d = sample_down_tap(uv + vec2<f32>(-2.0 * dx,  0.0     ), first_pass);
+	let e = sample_down_tap(uv,                                   first_pass);
+	let f = sample_down_tap(uv + vec2<f32>( 2.0 * dx,  0.0     ), first_pass);
+
+	let g = sample_down_tap(uv + vec2<f32>(-2.0 * dx, -2.0 * dy), first_pass);
+	let h = sample_down_tap(uv + vec2<f32>( 0.0,      -2.0 * dy), first_pass);
+	let i = sample_down_tap(uv + vec2<f32>( 2.0 * dx, -2.0 * dy), first_pass);
+
+	let j = sample_down_tap(uv + vec2<f32>(-dx,  dy), first_pass);
+	let k = sample_down_tap(uv + vec2<f32>( dx,  dy), first_pass);
+	let l = sample_down_tap(uv + vec2<f32>(-dx, -dy), first_pass);
+	let m = sample_down_tap(uv + vec2<f32>( dx, -dy), first_pass);
+
+	if (first_pass) {
+		let g0 = (a + b + d + e) * 0.25;
+		let g1 = (b + c + e + f) * 0.25;
+		let g2 = (d + e + g + h) * 0.25;
+		let g3 = (e + f + h + i) * 0.25;
+		let g4 = (j + k + l + m) * 0.25;
+		let w0 = 0.125 / (1.0 + bloom_luma(g0));
+		let w1 = 0.125 / (1.0 + bloom_luma(g1));
+		let w2 = 0.125 / (1.0 + bloom_luma(g2));
+		let w3 = 0.125 / (1.0 + bloom_luma(g3));
+		let w4 = 0.5   / (1.0 + bloom_luma(g4));
+		let res = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+		return vec4<f32>(res, 1.0);
+	}
+
+	let res = e * 0.125
+		+ (a + c + g + i) * 0.03125
+		+ (b + d + f + h) * 0.0625
+		+ (j + k + l + m) * 0.125;
+	return vec4<f32>(res, 1.0);
+}
+
+@fragment
+fn fs_bloom_up(in: BloomOut) -> @location(0) vec4<f32> {
+	let dx = u_bloom.params.x * u_bloom.grade.z;
+	let dy = u_bloom.params.y * u_bloom.grade.z;
+	let uv = in.uv;
+
+	let a = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-dx,  dy), 0.0).rgb;
+	let b = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( 0.0, dy), 0.0).rgb;
+	let c = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( dx,  dy), 0.0).rgb;
+
+	let d = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-dx,  0.0), 0.0).rgb;
+	let e = textureSampleLevel(src_tex, src_samp, uv,                        0.0).rgb;
+	let f = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( dx,  0.0), 0.0).rgb;
+
+	let g = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-dx, -dy), 0.0).rgb;
+	let h = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( 0.0,-dy), 0.0).rgb;
+	let i = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( dx, -dy), 0.0).rgb;
+
+	let tent = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+	return vec4<f32>(max(tent, vec3<f32>(0.0)), 1.0);
 }
 "#
 
@@ -66,6 +369,8 @@ struct PbrFrameUniforms {
 	ibl_params: vec4<f32>, // x=env_intensity, y=has_sh, z=has_prefilter, w=0
 	cam_ortho_dir: vec4<f32>, // xyz=normalize(cam.eye - cam.target), w=is_ortho (1.0 if ortho_height > 0)
 	shadow_params: vec4<f32>, // x=near_normal_bias, y=is_fitted_shadow, z=far_normal_bias, w=0
+	shadow_pcss: vec4<f32>, // x=tan(sun_angular_radius), y=max_uv, z=0, w=0
+	shadow_extent: vec4<f32>, // x=near_w, y=near_depth_range, z=far_w, w=far_depth_range
 }
 
 struct PbrInstanceData {
@@ -88,6 +393,8 @@ struct PbrInstanceData {
 @group(0) @binding(9) var ao_tex: texture_2d<f32>;
 @group(0) @binding(10) var emissive_tex: texture_2d<f32>;
 @group(0) @binding(11) var env_prefilter_tex: texture_2d<f32>;
+@group(0) @binding(12) var ao_screen: texture_2d<f32>;
+@group(0) @binding(13) var shadow_cmp: sampler_comparison;
 
 struct VsIn {
 	@location(0) pos: vec3<f32>,
@@ -96,7 +403,7 @@ struct VsIn {
 }
 
 struct VsOut {
-	@builtin(position) clip: vec4<f32>,
+	@invariant @builtin(position) clip: vec4<f32>,
 	@location(0) world_pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
 	@location(2) uv: vec2<f32>,
@@ -199,13 +506,64 @@ fn eval_ggx_with_coat(
 	return base_lo * atten + coat_spec;
 }
 
-fn sample_cascade_pcf(
+const POISSON16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+	vec2<f32>(-0.94201624, -0.39906216),
+	vec2<f32>( 0.94558609, -0.76890725),
+	vec2<f32>(-0.09418410, -0.92938870),
+	vec2<f32>( 0.34495938,  0.29387760),
+	vec2<f32>(-0.91588581,  0.45771432),
+	vec2<f32>(-0.81544232, -0.87912464),
+	vec2<f32>(-0.38277543,  0.27676845),
+	vec2<f32>( 0.97484398,  0.75648379),
+	vec2<f32>( 0.44323325, -0.97511554),
+	vec2<f32>( 0.53742981, -0.47373420),
+	vec2<f32>(-0.26496911, -0.41893023),
+	vec2<f32>( 0.79197514,  0.19090188),
+	vec2<f32>(-0.24188840,  0.99706507),
+	vec2<f32>(-0.81409955,  0.91437590),
+	vec2<f32>( 0.19984126,  0.78641367),
+	vec2<f32>( 0.14383161, -0.14100790),
+);
+
+fn ign_pbr(p: vec2<f32>) -> f32 {
+	return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn rot2(v: vec2<f32>, cs: vec2<f32>) -> vec2<f32> {
+	return vec2<f32>(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x);
+}
+
+fn receiver_plane_dz_duv(light_vp: mat4x4<f32>, dp1: vec3<f32>, dp2: vec3<f32>) -> vec2<f32> {
+	let dlc_dx = (light_vp * vec4<f32>(dp1, 0.0)).xyz;
+	let dlc_dy = (light_vp * vec4<f32>(dp2, 0.0)).xyz;
+	let du_dx = dlc_dx.x * 0.5;
+	let dv_dx = -dlc_dx.y * 0.5;
+	let dz_dx = dlc_dx.z;
+	let du_dy = dlc_dy.x * 0.5;
+	let dv_dy = -dlc_dy.y * 0.5;
+	let dz_dy = dlc_dy.z;
+	let det = du_dx * dv_dy - dv_dx * du_dy;
+	if (abs(det) < 1e-10) {
+		return vec2<f32>(0.0);
+	}
+	return vec2<f32>(
+		(dv_dy * dz_dx - dv_dx * dz_dy) / det,
+		(-du_dy * dz_dx + du_dx * dz_dy) / det,
+	);
+}
+
+fn sample_cascade_pcss(
 	smap: texture_depth_2d,
 	light_vp: mat4x4<f32>,
 	world_pos: vec3<f32>,
 	n: vec3<f32>,
 	l: vec3<f32>,
+	dp1: vec3<f32>,
+	dp2: vec3<f32>,
+	frag_xy: vec2<f32>,
 	normal_bias: f32,
+	width_w: f32,
+	depth_w: f32,
 	fitted: bool,
 ) -> f32 {
 	let offset_pos = world_pos + n * normal_bias;
@@ -215,50 +573,91 @@ fn sample_cascade_pcf(
 	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
 		return 1.0;
 	}
+	let z = ndc.z;
 	let dims = vec2<i32>(textureDimensions(smap));
-	let fcoord = uv * vec2<f32>(dims) - vec2<f32>(0.5);
-	let base = vec2<i32>(floor(fcoord));
-	let frac = fract(fcoord);
+	let texel = 1.0 / f32(dims.x);
 	let ndl_inv = 1.0 - max(dot(n, l), 0.0);
 	let bias = select(
 		max(0.0022 * ndl_inv, 0.0007),
 		max(0.0008 * ndl_inv, 0.0002),
 		fitted,
 	);
-	var lit = 0.0;
-	var wsum = 0.0;
-	for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-		let wy = select(1.0, select(1.0 - frac.y, frac.y, dy == 1), dy != 0);
-		for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-			let wx = select(1.0, select(1.0 - frac.x, frac.x, dx == 1), dx != 0);
-			let w = wx * wy;
-			let c = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
-			let sd = textureLoad(smap, c, 0);
-			if (ndc.z - bias <= sd) {
-				lit = lit + w;
+	let dz_duv = receiver_plane_dz_duv(light_vp, dp1, dp2);
+	let rot = ign_pbr(frag_xy) * 6.2831853;
+	let cs = vec2<f32>(cos(rot), sin(rot));
+	let tan_a = frame.shadow_pcss.x;
+	let max_uv = frame.shadow_pcss.y;
+	let safe_w = max(width_w, 0.01);
+	let search_uv = clamp(tan_a * z * depth_w / safe_w, 2.0 * texel, max_uv);
+
+	var bsum = 0.0;
+	var bcnt = 0.0;
+	let fdims = vec2<f32>(dims);
+	let c_sc = clamp(vec2<i32>(uv * fdims), vec2<i32>(0), dims - vec2<i32>(1));
+	let c_sd = textureLoad(smap, c_sc, 0);
+	if (c_sd < z - bias) {
+		bsum = bsum + c_sd;
+		bcnt = bcnt + 1.0;
+	}
+	for (var i: i32 = 0; i < 16; i = i + 1) {
+		let o = rot2(POISSON16[i], cs) * search_uv;
+		let sc = clamp(vec2<i32>((uv + o) * fdims), vec2<i32>(0), dims - vec2<i32>(1));
+		let sd = textureLoad(smap, sc, 0);
+		let z_off = clamp(dot(dz_duv, o), -0.01, 0.01);
+		if (sd < z + z_off - bias) {
+			let cone_uv = tan_a * max(z - sd, 0.0) * depth_w / safe_w + 1.5 * texel;
+			if (length(o) <= cone_uv) {
+				bsum = bsum + sd;
+				bcnt = bcnt + 1.0;
 			}
-			wsum = wsum + w;
 		}
 	}
-	return lit / max(wsum, 0.0001);
+	if (bcnt == 0.0) {
+		return 1.0;
+	}
+	let avg_blocker = bsum / bcnt;
+	let pen_uv = clamp(tan_a * max(z - avg_blocker, 0.0) * depth_w / safe_w, texel, max_uv);
+	var lit = 0.0;
+	for (var i: i32 = 0; i < 16; i = i + 1) {
+		let o = rot2(POISSON16[i], cs) * pen_uv;
+		let z_off = clamp(dot(dz_duv, o), -0.01, 0.01);
+		let ref_z = clamp(z + z_off - bias, 0.0, 1.0);
+		lit = lit + textureSampleCompareLevel(smap, shadow_cmp, uv + o, ref_z);
+	}
+	return lit / 16.0;
 }
 
-fn sample_shadow_csm(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+fn sample_shadow_csm(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
 	let near_bias = select(0.035, frame.shadow_params.x, frame.shadow_params.x > 0.0);
 	let far_bias = select(0.08, frame.shadow_params.z, frame.shadow_params.z > 0.0);
 	if (frame.shadow_params.y > 0.5) {
-		return sample_cascade_pcf(shadow_map_near, frame.light_vp_near, world_pos, n, l, near_bias, true);
+		return sample_cascade_pcss(
+			shadow_map_near, frame.light_vp_near, world_pos, n, l, dp1, dp2, frag_xy,
+			near_bias, frame.shadow_extent.x, frame.shadow_extent.y, true,
+		);
 	}
 	let cam_dist = length(frame.cam_eye_exposure.xyz - world_pos);
 	let split = max(frame.ambient_csm_split.w, 2.0);
 	let blend_start = split * 0.85;
 	if (cam_dist <= blend_start) {
-		return sample_cascade_pcf(shadow_map_near, frame.light_vp_near, world_pos, n, l, near_bias, false);
+		return sample_cascade_pcss(
+			shadow_map_near, frame.light_vp_near, world_pos, n, l, dp1, dp2, frag_xy,
+			near_bias, frame.shadow_extent.x, frame.shadow_extent.y, false,
+		);
 	} else if (cam_dist >= split) {
-		return sample_cascade_pcf(shadow_map_far, frame.light_vp_far, world_pos, n, l, far_bias, false);
+		return sample_cascade_pcss(
+			shadow_map_far, frame.light_vp_far, world_pos, n, l, dp1, dp2, frag_xy,
+			far_bias, frame.shadow_extent.z, frame.shadow_extent.w, false,
+		);
 	}
-	let s_near = sample_cascade_pcf(shadow_map_near, frame.light_vp_near, world_pos, n, l, near_bias, false);
-	let s_far = sample_cascade_pcf(shadow_map_far, frame.light_vp_far, world_pos, n, l, far_bias, false);
+	let s_near = sample_cascade_pcss(
+		shadow_map_near, frame.light_vp_near, world_pos, n, l, dp1, dp2, frag_xy,
+		near_bias, frame.shadow_extent.x, frame.shadow_extent.y, false,
+	);
+	let s_far = sample_cascade_pcss(
+		shadow_map_far, frame.light_vp_far, world_pos, n, l, dp1, dp2, frag_xy,
+		far_bias, frame.shadow_extent.z, frame.shadow_extent.w, false,
+	);
 	let t = clamp((cam_dist - blend_start) / max(split - blend_start, 0.001), 0.0, 1.0);
 	return mix(s_near, s_far, t);
 }
@@ -395,13 +794,14 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 	let ndv = max(dot(n, v), 0.001);
 	let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-	// 1. Directional Sun Light + 2-Cascade PCF Shadow Map
+	// 1. Directional Sun Light + 2-Cascade PCSS Shadow Map
 	let l_sun = normalize(frame.sun_dir_intensity.xyz);
-	let shadow = sample_shadow_csm(in.world_pos, n, l_sun);
+	let shadow = sample_shadow_csm(in.world_pos, n, l_sun, dp1, dp2, in.clip.xy);
 	let sun_rad = frame.sun_color_count.rgb * frame.sun_dir_intensity.w;
-	var lo = eval_ggx_with_coat(n, v, l_sun, albedo, metallic, roughness, f0, coat, coat_rough, sun_rad) * shadow;
+	let lo_sun = eval_ggx_with_coat(n, v, l_sun, albedo, metallic, roughness, f0, coat, coat_rough, sun_rad);
 
 	// 2. Dynamic Storage-Buffer Multi-Light Loop (up to 32 Point & Spot Lights)
+	var lo_pts = vec3<f32>(0.0);
 	let light_count = min(u32(frame.sun_color_count.w + 0.5), 32u);
 	for (var i: u32 = 0u; i < light_count; i = i + 1u) {
 		let pl = lights[i];
@@ -424,12 +824,18 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 			}
 			if (atten > 0.0001) {
 				let pt_rad = pl.col_intensity.rgb * pl.col_intensity.w * atten;
-				lo = lo + eval_ggx_with_coat(n, v, l, albedo, metallic, roughness, f0, coat, coat_rough, pt_rad);
+				lo_pts = lo_pts + eval_ggx_with_coat(n, v, l, albedo, metallic, roughness, f0, coat, coat_rough, pt_rad);
 			}
 		}
 	}
 
-	// 3. SH L2 Diffuse IBL + Roughness-Aware Prefiltered Specular Environment + Clearcoat IBL
+	// 3. Screen-Space AO + SH L2 Diffuse IBL + Roughness-Aware Prefiltered Specular + Clearcoat IBL
+	let ao_dims = vec2<i32>(textureDimensions(ao_screen));
+	let ao_px = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), ao_dims - vec2<i32>(1));
+	let ao_ss = select(textureLoad(ao_screen, ao_px, 0).r, 1.0, out_alpha < 0.999);
+	let ao_all = ao * ao_ss;
+	let spec_occ = clamp(pow(ndv + ao_all, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao_all, 0.0, 1.0);
+
 	let refl = reflect(-v, n);
 	let env_col = sample_env_specular(refl, l_sun, roughness);
 
@@ -439,20 +845,22 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 	if (frame.ibl_params.y > 0.5) {
 		diff_ibl = eval_sh9_pbr(n) * frame.ibl_params.x;
 	}
-	let amb_diff = kd_env * albedo * diff_ibl * ao;
-	let amb_spec = f_env * env_col * (0.92 - roughness * 0.62) * ao;
+	let k_spec = 0.92 - roughness * 0.62;
+	let amb_diff = kd_env * albedo * diff_ibl * ao_all;
+	let amb_spec = f_env * env_col * k_spec * spec_occ;
 
 	let f_coat_env = f_schlick_roughness(ndv, vec3<f32>(0.04), coat_rough);
 	let coat_atten_env = 1.0 - coat * f_coat_env.x;
 	var coat_amb_spec = vec3<f32>(0.0);
 	if (coat > 0.0001) {
 		let coat_env_col = sample_env_specular(refl, l_sun, coat_rough);
-		coat_amb_spec = f_coat_env * coat_env_col * (0.92 - coat_rough * 0.62) * coat * ao;
+		let coat_spec_occ = clamp(pow(ndv + ao_all, exp2(-16.0 * coat_rough - 1.0)) - 1.0 + ao_all, 0.0, 1.0);
+		coat_amb_spec = f_coat_env * coat_env_col * (0.92 - coat_rough * 0.62) * coat * coat_spec_occ;
 	}
 	let ibl_total = (amb_diff + amb_spec) * coat_atten_env + coat_amb_spec;
 	let emissive_out = select(in.emissive.rgb, in.emissive.rgb * pow(max(em_sample, vec3<f32>(0.0)), vec3<f32>(2.2)), has_emissive);
 
-	let hdr = lo + ibl_total + emissive_out;
+	let hdr = lo_sun * shadow + lo_pts * ao_ss + ibl_total + emissive_out;
 	return vec4<f32>(hdr, out_alpha);
 }
 "#
@@ -555,10 +963,12 @@ pub const render.SHADER_POST_WGSL: str = r#"
 struct PostUniforms {
 	params: vec4<f32>,  // x = exposure, y = bloom_strength, z = inv_w, w = inv_h
 	options: vec4<f32>, // x = tonemap_mode (0=ACES,1=AgX,2=Reinhard,3=None), y = fxaa_enable, z = vignette, w = 0
+	grade: vec4<f32>,   // x = agx_power, y = agx_saturation, z = bloom_threshold, w = bloom_knee
 }
 @group(0) @binding(0) var<uniform> post: PostUniforms;
 @group(0) @binding(1) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(2) var hdr_samp: sampler;
+@group(0) @binding(3) var bloom_tex: texture_2d<f32>;
 
 struct PostOut {
 	@builtin(position) clip: vec4<f32>,
@@ -581,18 +991,6 @@ fn vs_post(@builtin(vertex_index) vid: u32) -> PostOut {
 	return out;
 }
 
-fn bright_pass(c: vec3<f32>) -> vec3<f32> {
-	let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-	let knee = max(luma - 1.0, 0.0);
-	let contrib = knee / max(luma, 0.0001);
-	return max(c * contrib, vec3<f32>(0.0));
-}
-
-fn sample_bright(uv: vec2<f32>) -> vec3<f32> {
-	let c_uv = clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998));
-	return bright_pass(textureSampleLevel(hdr_tex, hdr_samp, c_uv, 0.0).rgb);
-}
-
 fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
 	let a = 2.51;
 	let b = 0.03;
@@ -602,8 +1000,14 @@ fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
 	return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn agx_look(v: vec3<f32>, power: f32, sat: f32) -> vec3<f32> {
+	let p = pow(max(v, vec3<f32>(0.0)), vec3<f32>(power));
+	let y = dot(p, vec3<f32>(0.2126, 0.7152, 0.0722));
+	return vec3<f32>(y) + sat * (p - vec3<f32>(y));
+}
+
 fn tonemap_agx(col_in: vec3<f32>) -> vec3<f32> {
-	// Analytical AgX inset -> log2 sigmoid -> outset curve
+	// Analytical AgX inset -> log2 sigmoid -> AgX look -> outset -> EOTF
 	let c = max(col_in, vec3<f32>(0.00001));
 	let inset = vec3<f32>(
 		0.84247906 * c.r + 0.07843360 * c.g + 0.07922375 * c.b,
@@ -616,12 +1020,13 @@ fn tonemap_agx(col_in: vec3<f32>) -> vec3<f32> {
 	let x2 = x * x;
 	let x4 = x2 * x2;
 	let poly = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+	let looked = agx_look(poly, post.grade.x, post.grade.y);
 	let outset = vec3<f32>(
-		1.19687900 * poly.r - 0.09802088 * poly.g - 0.09902975 * poly.b,
-		-0.05289685 * poly.r + 1.15190313 * poly.g - 0.09896118 * poly.b,
-		-0.05297163 * poly.r - 0.09804345 * poly.g + 1.15107368 * poly.b,
+		1.19687900 * looked.r - 0.09802088 * looked.g - 0.09902975 * looked.b,
+		-0.05289685 * looked.r + 1.15190313 * looked.g - 0.09896118 * looked.b,
+		-0.05297163 * looked.r - 0.09804345 * looked.g + 1.15107368 * looked.b,
 	);
-	return clamp(outset, vec3<f32>(0.0), vec3<f32>(1.0));
+	return pow(clamp(outset, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
 }
 
 fn tonemap_reinhard(x: vec3<f32>) -> vec3<f32> {
@@ -686,22 +1091,9 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
 	let uv = clamp(in.uv, vec2<f32>(0.001), vec2<f32>(0.999));
 	let texel = vec2<f32>(post.params.z, post.params.w);
 	let base = sample_hdr_fxaa(uv, texel, post.options.y > 0.5);
+	let bloom = textureSampleLevel(bloom_tex, hdr_samp, uv, 0.0).rgb;
 
-	let step = texel * 2.25;
-	var bloom = vec3<f32>(0.0);
-	var wsum = 0.0;
-	for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
-		for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
-			let fx = f32(dx);
-			let fy = f32(dy);
-			let w = exp(-(fx * fx + fy * fy) * 0.28);
-			bloom = bloom + sample_bright(uv + vec2<f32>(fx, fy) * step) * w;
-			wsum = wsum + w;
-		}
-	}
-	bloom = bloom / max(wsum, 0.0001);
-
-	let hdr = (base + bloom * post.params.y) * post.params.x;
+	let hdr = base * post.params.x + bloom * post.params.y;
 	let tm_mode = u32(post.options.x + 0.5);
 	let mapped = apply_tonemap(hdr, tm_mode);
 	let vig_str = clamp(post.options.z, 0.0, 1.0);
@@ -821,6 +1213,22 @@ pub fn render.TransientPool.destroy(move pool: render.TransientPool) needs { gpu
 // 2. Persistent Linear GpuCache (pipelines, uniforms, TransientPool, meshes, textures)
 // ---------------------------------------------------------------------------
 
+@derive(Copy, std.Eq, std.Show)
+pub struct render.PbrTargetIds {
+	pub shadow_near: u32 = 0u32
+	pub shadow_far: u32 = 1u32
+	pub hdr: u32 = 2u32
+	pub depth: u32 = 3u32
+	pub ao_raw: u32 = 4u32
+	pub ao_tmp: u32 = 5u32
+	pub ao: u32 = 6u32
+	pub bloom_0: u32 = 7u32
+	pub bloom_1: u32 = 8u32
+	pub bloom_2: u32 = 9u32
+	pub bloom_3: u32 = 10u32
+	pub bloom_4: u32 = 11u32
+}
+
 pub linear struct render.GpuCache {
 	pub shader_2d: gpu_api.Shader
 	pub pipe_2d_alpha: gpu_api.Pipeline
@@ -830,6 +1238,12 @@ pub linear struct render.GpuCache {
 	pub pipe_3d_surface: gpu_api.Pipeline
 	pub shader_shadow: gpu_api.Shader
 	pub pipe_shadow: gpu_api.Pipeline
+	pub shader_ao: gpu_api.Shader
+	pub pipe_ao: gpu_api.Pipeline
+	pub pipe_ao_blur: gpu_api.Pipeline
+	pub shader_bloom: gpu_api.Shader
+	pub pipe_bloom_down: gpu_api.Pipeline
+	pub pipe_bloom_up: gpu_api.Pipeline
 	pub shader_pbr: gpu_api.Shader
 	pub pipe_pbr: gpu_api.Pipeline
 	pub pipe_pbr_double_sided: gpu_api.Pipeline
@@ -844,6 +1258,9 @@ pub linear struct render.GpuCache {
 	pub u_3d_buf: gpu_api.Buffer
 	pub u_shadow_near_buf: gpu_api.Buffer
 	pub u_shadow_far_buf: gpu_api.Buffer
+	pub u_prepass_buf: gpu_api.Buffer
+	pub u_ao_buf: gpu_api.Buffer
+	pub u_bloom_buf: gpu_api.Buffer
 	pub u_pbr_buf: gpu_api.Buffer
 	pub u_lights_buf: gpu_api.Buffer
 	pub u_post_buf: gpu_api.Buffer
@@ -854,10 +1271,7 @@ pub linear struct render.GpuCache {
 	pub pbr_pool: Vec<render.TransientPool>
 	pub pbr_target_w: u32
 	pub pbr_target_h: u32
-	pub pbr_shadow_near_res: u32
-	pub pbr_shadow_far_res: u32
-	pub pbr_hdr_res: u32
-	pub pbr_depth_res: u32
+	pub pbr_targets: render.PbrTargetIds
 	pub pbr_pool_rebuilds: u64
 	pub surface_depth_tex: Vec<gpu_api.Texture>
 	pub surface_depth_w: u32
@@ -967,18 +1381,82 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 	let shader_shadow = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SHADOW_WGSL)?
 	errdefer gpu_api.Gpu.destroy_shader(move shader_shadow)
 
-	let pipe_shadow = gpu_api.Gpu.create_render_pipeline(
+	let pipe_shadow = gpu_api.Gpu.create_render_pipeline_ex(
 		shader_shadow, "vs_shadow", "",
-		gpu_api.RenderPipelineDesc {
+		gpu_api.RenderPipelineDescEx {
 			color_format: .Rgba8Unorm,
 			depth_format: .Some(.Depth32Float),
-			cull_back: false,
+			blend_mode: .Opaque,
+			cull_mode: .None,
 			vertex_layout: .Some(vlayout_3d.clone()),
 			depth_write: true,
 			depth_only: true,
+			depth_compare: .LessEqual,
 		},
 	)?
 	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_shadow)
+
+	let shader_ao = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_AO_WGSL)?
+	errdefer gpu_api.Gpu.destroy_shader(move shader_ao)
+
+	let pipe_ao = gpu_api.Gpu.create_render_pipeline_ex(
+		shader_ao, "vs_ao", "fs_ao",
+		gpu_api.RenderPipelineDescEx {
+			color_format: .R8Unorm,
+			depth_format: .None,
+			blend_mode: .Opaque,
+			cull_mode: .None,
+			vertex_layout: .None,
+			depth_write: false,
+			depth_only: false,
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_ao)
+
+	let pipe_ao_blur = gpu_api.Gpu.create_render_pipeline_ex(
+		shader_ao, "vs_ao", "fs_ao_blur",
+		gpu_api.RenderPipelineDescEx {
+			color_format: .R8Unorm,
+			depth_format: .None,
+			blend_mode: .Opaque,
+			cull_mode: .None,
+			vertex_layout: .None,
+			depth_write: false,
+			depth_only: false,
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_ao_blur)
+
+	let shader_bloom = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_BLOOM_WGSL)?
+	errdefer gpu_api.Gpu.destroy_shader(move shader_bloom)
+
+	let pipe_bloom_down = gpu_api.Gpu.create_render_pipeline_ex(
+		shader_bloom, "vs_bloom", "fs_bloom_down",
+		gpu_api.RenderPipelineDescEx {
+			color_format: .Rgba16Float,
+			depth_format: .None,
+			blend_mode: .Opaque,
+			cull_mode: .None,
+			vertex_layout: .None,
+			depth_write: false,
+			depth_only: false,
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_bloom_down)
+
+	let pipe_bloom_up = gpu_api.Gpu.create_render_pipeline_ex(
+		shader_bloom, "vs_bloom", "fs_bloom_up",
+		gpu_api.RenderPipelineDescEx {
+			color_format: .Rgba16Float,
+			depth_format: .None,
+			blend_mode: .Additive,
+			cull_mode: .None,
+			vertex_layout: .None,
+			depth_write: false,
+			depth_only: false,
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_bloom_up)
 
 	let shader_pbr = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_PBR_WGSL)?
 	errdefer gpu_api.Gpu.destroy_shader(move shader_pbr)
@@ -993,6 +1471,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 			vertex_layout: .Some(vlayout_3d.clone()),
 			depth_write: true,
 			depth_only: false,
+			depth_compare: .LessEqual,
 		},
 	)?
 	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_pbr)
@@ -1007,6 +1486,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 			vertex_layout: .Some(vlayout_3d.clone()),
 			depth_write: true,
 			depth_only: false,
+			depth_compare: .LessEqual,
 		},
 	)?
 	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_pbr_double_sided)
@@ -1021,6 +1501,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 			vertex_layout: .Some(vlayout_3d),
 			depth_write: false,
 			depth_only: false,
+			depth_compare: .LessEqual,
 		},
 	)?
 	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_pbr_alpha)
@@ -1038,6 +1519,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 			vertex_layout: .Some(skinned_mesh_vertex_layout()),
 			depth_write: true,
 			depth_only: false,
+			depth_compare: .LessEqual,
 		},
 	)?
 	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_skinned)
@@ -1076,13 +1558,22 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 	let u_shadow_far_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_shadow_far_buf)
 
-	let u_pbr_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 448u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	let u_prepass_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	errdefer gpu_api.Gpu.destroy_buffer(move u_prepass_buf)
+
+	let u_ao_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 512u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	errdefer gpu_api.Gpu.destroy_buffer(move u_ao_buf)
+
+	let u_bloom_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 2304u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	errdefer gpu_api.Gpu.destroy_buffer(move u_bloom_buf)
+
+	let u_pbr_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 480u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_pbr_buf)
 
 	let u_lights_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: render.MAX_DYNAMIC_LIGHTS * 64u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_lights_buf)
 
-	let u_post_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	let u_post_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 48u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_post_buf)
 
 	let u_skinned_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 240u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
@@ -1115,6 +1606,12 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 		pipe_3d_surface: move pipe_3d_surface,
 		shader_shadow: move shader_shadow,
 		pipe_shadow: move pipe_shadow,
+		shader_ao: move shader_ao,
+		pipe_ao: move pipe_ao,
+		pipe_ao_blur: move pipe_ao_blur,
+		shader_bloom: move shader_bloom,
+		pipe_bloom_down: move pipe_bloom_down,
+		pipe_bloom_up: move pipe_bloom_up,
 		shader_pbr: move shader_pbr,
 		pipe_pbr: move pipe_pbr,
 		pipe_pbr_double_sided: move pipe_pbr_double_sided,
@@ -1129,6 +1626,9 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 		u_3d_buf: move u_3d_buf,
 		u_shadow_near_buf: move u_shadow_near_buf,
 		u_shadow_far_buf: move u_shadow_far_buf,
+		u_prepass_buf: move u_prepass_buf,
+		u_ao_buf: move u_ao_buf,
+		u_bloom_buf: move u_bloom_buf,
 		u_pbr_buf: move u_pbr_buf,
 		u_lights_buf: move u_lights_buf,
 		u_post_buf: move u_post_buf,
@@ -1139,10 +1639,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 		pbr_pool: Vec.new_linear<render.TransientPool>(),
 		pbr_target_w: 0u32,
 		pbr_target_h: 0u32,
-		pbr_shadow_near_res: 0u32,
-		pbr_shadow_far_res: 1u32,
-		pbr_hdr_res: 2u32,
-		pbr_depth_res: 3u32,
+		pbr_targets: render.PbrTargetIds {},
 		pbr_pool_rebuilds: 0u64,
 		surface_depth_tex: Vec.new_linear<gpu_api.Texture>(),
 		surface_depth_w: 0u32,
@@ -1178,6 +1675,12 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 		pipe_3d_surface,
 		shader_shadow,
 		pipe_shadow,
+		shader_ao,
+		pipe_ao,
+		pipe_ao_blur,
+		shader_bloom,
+		pipe_bloom_down,
+		pipe_bloom_up,
 		shader_pbr,
 		pipe_pbr,
 		pipe_pbr_double_sided,
@@ -1190,6 +1693,9 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 		u_3d_buf,
 		u_shadow_near_buf,
 		u_shadow_far_buf,
+		u_prepass_buf,
+		u_ao_buf,
+		u_bloom_buf,
 		u_pbr_buf,
 		u_lights_buf,
 		u_post_buf,
@@ -1216,6 +1722,9 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 	gpu_api.Gpu.destroy_buffer(move u_post_buf)
 	gpu_api.Gpu.destroy_buffer(move u_lights_buf)
 	gpu_api.Gpu.destroy_buffer(move u_pbr_buf)
+	gpu_api.Gpu.destroy_buffer(move u_bloom_buf)
+	gpu_api.Gpu.destroy_buffer(move u_ao_buf)
+	gpu_api.Gpu.destroy_buffer(move u_prepass_buf)
 	gpu_api.Gpu.destroy_buffer(move u_shadow_far_buf)
 	gpu_api.Gpu.destroy_buffer(move u_shadow_near_buf)
 	gpu_api.Gpu.destroy_buffer(move u_3d_buf)
@@ -1228,6 +1737,12 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 	gpu_api.Gpu.destroy_render_pipeline(move pipe_pbr_double_sided)
 	gpu_api.Gpu.destroy_render_pipeline(move pipe_pbr)
 	gpu_api.Gpu.destroy_shader(move shader_pbr)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_bloom_up)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_bloom_down)
+	gpu_api.Gpu.destroy_shader(move shader_bloom)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_ao_blur)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_ao)
+	gpu_api.Gpu.destroy_shader(move shader_ao)
 	gpu_api.Gpu.destroy_render_pipeline(move pipe_shadow)
 	gpu_api.Gpu.destroy_shader(move shader_shadow)
 	gpu_api.Gpu.destroy_render_pipeline(move pipe_3d_surface)
@@ -1591,17 +2106,49 @@ priv fn pbr_cache_ensure_texture(
 	slot
 }
 
-priv fn pbr_build_graph_and_pool(width: u32, height: u32) -> (render.TransientPool, u32, u32, u32, u32) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+priv fn pbr_half_dim(d: u32) -> u32 {
+	let h = d / 2u32
+	if h == 0u32 { 1u32 } else { h }
+}
+
+priv fn pbr_build_graph_and_pool(width: u32, height: u32) -> (render.TransientPool, render.PbrTargetIds) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let w = if width == 0u32 { 1u32 } else { width }
+	let h = if height == 0u32 { 1u32 } else { height }
 	let shadow_dim: u32 = 2048u32
+	let bw0 = pbr_half_dim(w); let bh0 = pbr_half_dim(h)
+	let bw1 = pbr_half_dim(bw0); let bh1 = pbr_half_dim(bh0)
+	let bw2 = pbr_half_dim(bw1); let bh2 = pbr_half_dim(bh1)
+	let bw3 = pbr_half_dim(bw2); let bh3 = pbr_half_dim(bh2)
+	let bw4 = pbr_half_dim(bw3); let bh4 = pbr_half_dim(bh3)
+
 	let rg = render.RenderGraph.new()
 	let t_sh_near = rg.add_texture("pbr_shadow_near", shadow_dim, shadow_dim, .Depth32Float)
 	let t_sh_far = rg.add_texture("pbr_shadow_far", shadow_dim, shadow_dim, .Depth32Float)
-	let t_hdr = rg.add_texture("pbr_hdr", width, height, .Rgba16Float)
-	let t_depth = rg.add_texture("pbr_depth", width, height, .Depth32Float)
+	let t_hdr = rg.add_texture("pbr_hdr", w, h, .Rgba16Float)
+	let t_depth = rg.add_texture("pbr_depth", w, h, .Depth32Float)
+	let t_ao_raw = rg.add_texture("pbr_ao_raw", w, h, .R8Unorm)
+	let t_ao_tmp = rg.add_texture("pbr_ao_tmp", w, h, .R8Unorm)
+	let t_ao = rg.add_texture("pbr_ao", w, h, .R8Unorm)
+	let t_b0 = rg.add_texture("bloom_0", bw0, bh0, .Rgba16Float)
+	let t_b1 = rg.add_texture("bloom_1", bw1, bh1, .Rgba16Float)
+	let t_b2 = rg.add_texture("bloom_2", bw2, bh2, .Rgba16Float)
+	let t_b3 = rg.add_texture("bloom_3", bw3, bh3, .Rgba16Float)
+	let t_b4 = rg.add_texture("bloom_4", bw4, bh4, .Rgba16Float)
+
 	let _ = rg.add_pass("shadow_near", [], [t_sh_near])
 	let _ = rg.add_pass("shadow_far", [], [t_sh_far])
-	let _ = rg.add_pass("pbr_main", [t_sh_near, t_sh_far], [t_hdr, t_depth])
-	let _ = rg.add_pass("post_tonemap", [t_hdr], [])
+	let _ = rg.add_pass("depth_prepass", [], [t_depth])
+	let _ = rg.add_pass("ao", [t_depth], [t_ao_raw])
+	let _ = rg.add_pass("ao_blur_h", [t_depth, t_ao_raw], [t_ao_tmp])
+	let _ = rg.add_pass("ao_blur_v", [t_depth, t_ao_tmp], [t_ao])
+	let _ = rg.add_pass("pbr_main", [t_sh_near, t_sh_far, t_ao, t_depth], [t_hdr])
+	let _ = rg.add_pass("bloom_down_0", [t_hdr], [t_b0])
+	let _ = rg.add_pass("bloom_down_1", [t_b0], [t_b1])
+	let _ = rg.add_pass("bloom_down_2", [t_b1], [t_b2])
+	let _ = rg.add_pass("bloom_down_3", [t_b2], [t_b3])
+	let _ = rg.add_pass("bloom_down_4", [t_b3], [t_b4])
+	let _ = rg.add_pass("post_tonemap", [t_hdr, t_b0, t_b1, t_b2, t_b3, t_b4], [])
+
 	let plan = try {
 		rg.plan()?
 	} catch {
@@ -1609,23 +2156,34 @@ priv fn pbr_build_graph_and_pool(width: u32, height: u32) -> (render.TransientPo
 		render.GraphError.UnknownResource(msg) => fail gpu_api.Error.DeviceError(msg)
 	}
 	let pool = render.TransientPool.init_from_plan(rg, plan)?
-	(move pool, t_sh_near, t_sh_far, t_hdr, t_depth)
+	let ids = render.PbrTargetIds {
+		shadow_near: t_sh_near,
+		shadow_far: t_sh_far,
+		hdr: t_hdr,
+		depth: t_depth,
+		ao_raw: t_ao_raw,
+		ao_tmp: t_ao_tmp,
+		ao: t_ao,
+		bloom_0: t_b0,
+		bloom_1: t_b1,
+		bloom_2: t_b2,
+		bloom_3: t_b3,
+		bloom_4: t_b4,
+	}
+	(move pool, ids)
 }
 
 priv fn pbr_ensure_targets(mut cache: render.GpuCache, width: u32, height: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	if cache.pbr_target_w == width && cache.pbr_target_h == height && !cache.pbr_pool.is_empty_linear() {
 		return ()
 	}
-	let (pool, r_sh_near, r_sh_far, r_hdr, r_depth) = pbr_build_graph_and_pool(width, height)?
+	let (pool, ids) = pbr_build_graph_and_pool(width, height)?
 	let old = std.mem.replace(mut cache.pbr_pool, Vec.new_linear<render.TransientPool>())
 	old.drain_with { move p => render.TransientPool.destroy(move p) }
 	cache.pbr_pool.push_linear(move pool)
 	cache.pbr_target_w = width
 	cache.pbr_target_h = height
-	cache.pbr_shadow_near_res = r_sh_near
-	cache.pbr_shadow_far_res = r_sh_far
-	cache.pbr_hdr_res = r_hdr
-	cache.pbr_depth_res = r_depth
+	cache.pbr_targets = ids
 	cache.pbr_pool_rebuilds += 1u64
 }
 
@@ -1674,6 +2232,7 @@ priv struct PbrBatchKey {
 	pub ao_tex_id: u32 = 0u32
 	pub emissive_tex_id: u32 = 0u32
 	pub pipe_kind: u32 = 0u32 // 0=opaque, 1=double_sided, 2=alpha_blend
+	pub masked: bool = false
 }
 
 /// Renders Bloody's 3D `RenderWorld` onto the swapchain using persistent cached depth/uniforms/meshes/textures.
@@ -2156,6 +2715,13 @@ pub struct render.PbrScene {
 	pub ambient: render.Color
 	pub exposure: f32 = 1.15f32
 	pub bloom_strength: f32 = 0.55f32
+	pub bloom_threshold: f32 = 1.0f32
+	pub bloom_knee: f32 = 0.5f32
+	pub agx_power: f32 = 1.0f32
+	pub agx_saturation: f32 = 1.0f32
+	pub ao_radius: f32 = 0.0f32
+	pub ao_intensity: f32 = 1.0f32
+	pub sun_angular_radius_deg: f32 = 0.27f32
 	pub tonemap: u32 = 0u32
 	pub fxaa: bool = false
 	pub vignette: f32 = 0.22f32
@@ -2282,7 +2848,7 @@ priv fn pbr_pack_frame_uniforms(scene: render.PbrScene, aspect: f32, csm: render
 	let sun = scene.sun_dir.normalize()
 	let lcount = if total_lights > render.MAX_DYNAMIC_LIGHTS { render.MAX_DYNAMIC_LIGHTS } else { total_lights }
 
-	let u = std.bytes.Bytes.with_capacity(448u64)
+	let u = std.bytes.Bytes.with_capacity(480u64)
 	vp.push_bytes_le(mut u)
 	csm.near_vp.push_bytes_le(mut u)
 	csm.far_vp.push_bytes_le(mut u)
@@ -2328,6 +2894,24 @@ priv fn pbr_pack_frame_uniforms(scene: render.PbrScene, aspect: f32, csm: render
 		0.035f32
 	}
 	pbr_push_f32_le(mut u, near_normal_bias); pbr_push_f32_le(mut u, is_fitted_shadow); pbr_push_f32_le(mut u, 0.08f32); pbr_push_f32_le(mut u, 0.0f32)
+
+	let ang_rad = std.f32.clamp(scene.sun_angular_radius_deg, 0.0f32, 20.0f32) * (3.14159265359f32 / 180.0f32)
+	let tan_a = std.f32.tan(ang_rad)
+	pbr_push_f32_le(mut u, tan_a); pbr_push_f32_le(mut u, 0.03f32); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32)
+
+	let near_w: f32 = 20.0f32
+	let near_depth_range: f32 = 47.0f32
+	let far_w: f32 = csm.split_dist * 5.6f32
+	let far_depth_range: f32 = 109.0f32
+	if scene.shadow_bounds_radius > 0.0f32 {
+		let r = scene.shadow_bounds_radius * 1.35f32
+		near_w = 2.0f32 * r
+		near_depth_range = std.f32.max(r * 6.0f32, 0.2f32) - 0.1f32
+		let far_r = r * 2.5f32
+		far_w = 2.0f32 * far_r
+		far_depth_range = std.f32.max(far_r * 6.0f32, 0.5f32) - 0.1f32
+	}
+	pbr_push_f32_le(mut u, near_w); pbr_push_f32_le(mut u, near_depth_range); pbr_push_f32_le(mut u, far_w); pbr_push_f32_le(mut u, far_depth_range)
 	std.bytes.Bytes.into_vec(move u)
 }
 
@@ -2366,7 +2950,7 @@ priv fn pbr_pack_lights_buffer(scene: render.PbrScene) -> (Vec<u8>, u64) {
 }
 
 priv fn pbr_pack_post_uniforms(scene: render.PbrScene, width: u32, height: u32) -> Vec<u8> {
-	let u = std.bytes.Bytes.with_capacity(32u64)
+	let u = std.bytes.Bytes.with_capacity(48u64)
 	pbr_push_f32_le(mut u, scene.exposure)
 	pbr_push_f32_le(mut u, scene.bloom_strength)
 	pbr_push_f32_le(mut u, 1.0f32 / (if width == 0u32 { 1.0f32 } else { width.to_f32() }))
@@ -2374,6 +2958,82 @@ priv fn pbr_pack_post_uniforms(scene: render.PbrScene, width: u32, height: u32) 
 	pbr_push_f32_le(mut u, scene.tonemap.to_f32())
 	pbr_push_f32_le(mut u, if scene.fxaa { 1.0f32 } else { 0.0f32 })
 	pbr_push_f32_le(mut u, scene.vignette)
+	pbr_push_f32_le(mut u, 0.0f32)
+	pbr_push_f32_le(mut u, scene.agx_power)
+	pbr_push_f32_le(mut u, scene.agx_saturation)
+	pbr_push_f32_le(mut u, scene.bloom_threshold)
+	pbr_push_f32_le(mut u, scene.bloom_knee)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+pub fn render.pack_ao_uniforms(
+	cam: render.Camera3D,
+	width: u32,
+	height: u32,
+	radius_world: f32,
+	intensity: f32,
+	blur_dx: f32,
+	blur_dy: f32,
+) -> Vec<u8> {
+	let wf = if width == 0u32 { 1.0f32 } else { width.to_f32() }
+	let hf = if height == 0u32 { 1.0f32 } else { height.to_f32() }
+	let aspect = wf / hf
+	let vp = cam.view_proj(aspect)
+	let inv_vp = vp.inverse() ?? spatial.Mat4.identity()
+	let is_ortho = cam.ortho_height > 0.0f32
+	let p11 = if is_ortho {
+		2.0f32 / cam.ortho_height
+	} else {
+		1.0f32 / std.f32.tan(cam.fov_y_rad * 0.5f32)
+	}
+	let proj_scale = 0.5f32 * hf * p11
+	let cam_diff = cam.eye.sub(cam.target)
+	let ortho_dir = if cam_diff.dot(cam_diff) > 0.000001f32 {
+		cam_diff.normalize()
+	} else {
+		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+	}
+	let u = std.bytes.Bytes.with_capacity(176u64)
+	inv_vp.push_bytes_le(mut u)
+	vp.push_bytes_le(mut u)
+	pbr_push_f32_le(mut u, wf)
+	pbr_push_f32_le(mut u, hf)
+	pbr_push_f32_le(mut u, proj_scale)
+	pbr_push_f32_le(mut u, radius_world)
+	pbr_push_f32_le(mut u, intensity)
+	pbr_push_f32_le(mut u, 0.1f32)
+	pbr_push_f32_le(mut u, blur_dx)
+	pbr_push_f32_le(mut u, blur_dy)
+	if is_ortho {
+		pbr_push_f32_le(mut u, ortho_dir.x)
+		pbr_push_f32_le(mut u, ortho_dir.y)
+		pbr_push_f32_le(mut u, ortho_dir.z)
+		pbr_push_f32_le(mut u, 1.0f32)
+	} else {
+		pbr_push_f32_le(mut u, cam.eye.x)
+		pbr_push_f32_le(mut u, cam.eye.y)
+		pbr_push_f32_le(mut u, cam.eye.z)
+		pbr_push_f32_le(mut u, 0.0f32)
+	}
+	std.bytes.Bytes.into_vec(move u)
+}
+
+priv fn pbr_pack_bloom_uniforms(
+	src_w: u32,
+	src_h: u32,
+	exposure: f32,
+	first_pass: bool,
+	threshold: f32,
+	knee: f32,
+) -> Vec<u8> {
+	let u = std.bytes.Bytes.with_capacity(32u64)
+	pbr_push_f32_le(mut u, 1.0f32 / (if src_w == 0u32 { 1.0f32 } else { src_w.to_f32() }))
+	pbr_push_f32_le(mut u, 1.0f32 / (if src_h == 0u32 { 1.0f32 } else { src_h.to_f32() }))
+	pbr_push_f32_le(mut u, exposure)
+	pbr_push_f32_le(mut u, if first_pass { 1.0f32 } else { 0.0f32 })
+	pbr_push_f32_le(mut u, threshold)
+	pbr_push_f32_le(mut u, knee)
+	pbr_push_f32_le(mut u, 1.0f32)
 	pbr_push_f32_le(mut u, 0.0f32)
 	std.bytes.Bytes.into_vec(move u)
 }
@@ -2435,7 +3095,8 @@ priv fn pbr_pack_skinned_uniforms(scene: render.PbrScene, aspect: f32, draw: ren
 	std.bytes.Bytes.into_vec(move u)
 }
 
-/// Zero-churn cached 3-pass PBR pipeline driven by `RenderGraph.plan` + `TransientPool` + cached meshes/textures/uniforms.
+/// Zero-churn cached PBR pipeline driven by `RenderGraph.plan` + `TransientPool` + cached meshes/textures/uniforms:
+/// shadow_near -> shadow_far -> depth_prepass -> ao + bilateral blur -> pbr_main -> 5-level bloom -> post.
 priv fn pbr_execute_3pass_cached(
 	mut cache: render.GpuCache,
 	scene: render.PbrScene,
@@ -2444,11 +3105,14 @@ priv fn pbr_execute_3pass_cached(
 	width: u32,
 	height: u32,
 ) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
-	pbr_ensure_targets(mut cache, width, height)?
+	let w = if width == 0u32 { 1u32 } else { width }
+	let h = if height == 0u32 { 1u32 } else { height }
+	let aspect = w.to_f32() / h.to_f32()
+	pbr_ensure_targets(mut cache, w, h)?
 
 	let csm = render.compute_csm_cascades(scene)
 	let (lights_bytes, light_count) = pbr_pack_lights_buffer(scene)
+	let cam_vp = scene.camera.view_proj(aspect)
 
 	let u_sh_near_bytes = std.bytes.Bytes.with_capacity(64u64)
 	csm.near_vp.push_bytes_le(mut u_sh_near_bytes)
@@ -2458,27 +3122,113 @@ priv fn pbr_execute_3pass_cached(
 	csm.far_vp.push_bytes_le(mut u_sh_far_bytes)
 	gpu_api.Gpu.write_buffer(mut cache.u_shadow_far_buf, 0u64, u_sh_far_bytes.view_of())
 
+	let u_prepass_bytes = std.bytes.Bytes.with_capacity(64u64)
+	cam_vp.push_bytes_le(mut u_prepass_bytes)
+	gpu_api.Gpu.write_buffer(mut cache.u_prepass_buf, 0u64, u_prepass_bytes.view_of())
+
 	let u_pbr_bytes = pbr_pack_frame_uniforms(scene, aspect, csm, light_count)
 	gpu_api.Gpu.write_buffer(mut cache.u_pbr_buf, 0u64, u_pbr_bytes.view_of())
 	gpu_api.Gpu.write_buffer(mut cache.u_lights_buf, 0u64, lights_bytes.view_of())
 
-	let u_post_bytes = pbr_pack_post_uniforms(scene, width, height)
+	let use_ao = scene.ao_radius > 0.0f32
+	if use_ao {
+		let u_ao_h = render.pack_ao_uniforms(scene.camera, w, h, scene.ao_radius, scene.ao_intensity, 1.0f32, 0.0f32)
+		let u_ao_v = render.pack_ao_uniforms(scene.camera, w, h, scene.ao_radius, scene.ao_intensity, 0.0f32, 1.0f32)
+		gpu_api.Gpu.write_buffer(mut cache.u_ao_buf, 0u64, u_ao_h.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_ao_buf, 256u64, u_ao_v.view_of())
+	}
+
+	let use_bloom = scene.bloom_strength > 0.0f32
+	let bw0 = pbr_half_dim(w); let bh0 = pbr_half_dim(h)
+	let bw1 = pbr_half_dim(bw0); let bh1 = pbr_half_dim(bh0)
+	let bw2 = pbr_half_dim(bw1); let bh2 = pbr_half_dim(bh1)
+	let bw3 = pbr_half_dim(bw2); let bh3 = pbr_half_dim(bh2)
+	let bw4 = pbr_half_dim(bw3); let bh4 = pbr_half_dim(bh3)
+	if use_bloom {
+		let bd0 = pbr_pack_bloom_uniforms(w, h, scene.exposure, true, scene.bloom_threshold, scene.bloom_knee)
+		let bd1 = pbr_pack_bloom_uniforms(bw0, bh0, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		let bd2 = pbr_pack_bloom_uniforms(bw1, bh1, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		let bd3 = pbr_pack_bloom_uniforms(bw2, bh2, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		let bd4 = pbr_pack_bloom_uniforms(bw3, bh3, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		let bu3 = pbr_pack_bloom_uniforms(bw4, bh4, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		let bu2 = pbr_pack_bloom_uniforms(bw3, bh3, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		let bu1 = pbr_pack_bloom_uniforms(bw2, bh2, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		let bu0 = pbr_pack_bloom_uniforms(bw1, bh1, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 0u64, bd0.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 256u64, bd1.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 512u64, bd2.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 768u64, bd3.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 1024u64, bd4.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 1280u64, bu3.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 1536u64, bu2.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 1792u64, bu1.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 2048u64, bu0.view_of())
+	}
+
+	let u_post_bytes = pbr_pack_post_uniforms(scene, w, h)
 	gpu_api.Gpu.write_buffer(mut cache.u_post_buf, 0u64, u_post_bytes.view_of())
 
-	let sh_near_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_shadow_near_res) ?? 0u64
-	let sh_far_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_shadow_far_res) ?? 1u64
-	let hdr_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_hdr_res) ?? 2u64
-	let depth_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_depth_res) ?? 3u64
+	let sh_near_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.shadow_near) ?? 0u64
+	let sh_far_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.shadow_far) ?? 1u64
+	let hdr_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.hdr) ?? 2u64
+	let depth_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.depth) ?? 3u64
+	let ao_raw_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.ao_raw) ?? 4u64
+	let ao_tmp_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.ao_tmp) ?? 5u64
+	let ao_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.ao) ?? 4u64
+	let b0_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.bloom_0) ?? 6u64
+	let b1_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.bloom_1) ?? 7u64
+	let b2_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.bloom_2) ?? 8u64
+	let b3_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.bloom_3) ?? 9u64
+	let b4_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.bloom_4) ?? 10u64
+
+	let bgb_ao = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_ao, 0u32, cache.u_ao_buf, 0u64, 176u64)
+	gpu_api.Gpu.bind_texture(mut bgb_ao, 1u32, cache.pbr_pool[0].textures[depth_slot])
+	let bg_ao = gpu_api.Gpu.build_bind_group(move bgb_ao)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_ao)
+
+	let bgb_ao_h = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_ao_h, 0u32, cache.u_ao_buf, 0u64, 176u64)
+	gpu_api.Gpu.bind_texture(mut bgb_ao_h, 1u32, cache.pbr_pool[0].textures[depth_slot])
+	gpu_api.Gpu.bind_texture(mut bgb_ao_h, 2u32, cache.pbr_pool[0].textures[ao_raw_slot])
+	let bg_ao_h = gpu_api.Gpu.build_bind_group(move bgb_ao_h)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_ao_h)
+
+	let bgb_ao_v = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_ao_v, 0u32, cache.u_ao_buf, 256u64, 176u64)
+	gpu_api.Gpu.bind_texture(mut bgb_ao_v, 1u32, cache.pbr_pool[0].textures[depth_slot])
+	gpu_api.Gpu.bind_texture(mut bgb_ao_v, 2u32, cache.pbr_pool[0].textures[ao_tmp_slot])
+	let bg_ao_v = gpu_api.Gpu.build_bind_group(move bgb_ao_v)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_ao_v)
+
+	let bloom_bgs = Vec.new_linear<gpu_api.BindGroup>()
+	defer bloom_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	if use_bloom {
+		let bloom_src_slots: Vec<u64> = [hdr_slot, b0_slot, b1_slot, b2_slot, b3_slot, b4_slot, b3_slot, b2_slot, b1_slot]
+		for bi in 0..9u64 {
+			let src_slot = bloom_src_slots[bi]
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, cache.u_bloom_buf, bi * 256u64, 32u64)
+			gpu_api.Gpu.bind_texture(mut bgb, 1u32, cache.pbr_pool[0].textures[src_slot])
+			gpu_api.Gpu.bind_sampler_mode(mut bgb, 2u32, .LinearClamp)
+			bloom_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
+		}
+	}
 
 	let bgb_post = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_buffer(mut bgb_post, 0u32, cache.u_post_buf, 0u64, 32u64)
+	gpu_api.Gpu.bind_buffer(mut bgb_post, 0u32, cache.u_post_buf, 0u64, 48u64)
 	gpu_api.Gpu.bind_texture(mut bgb_post, 1u32, cache.pbr_pool[0].textures[hdr_slot])
 	gpu_api.Gpu.bind_sampler_mode(mut bgb_post, 2u32, .LinearClamp)
+	if use_bloom {
+		gpu_api.Gpu.bind_texture(mut bgb_post, 3u32, cache.pbr_pool[0].textures[b0_slot])
+	} else {
+		gpu_api.Gpu.bind_texture(mut bgb_post, 3u32, cache.default_black_tex)
+	}
 	let bg_post = gpu_api.Gpu.build_bind_group(move bgb_post)
 	defer gpu_api.Gpu.destroy_bind_group(move bg_post)
 
 	// Group visible PBR draws (opaque first, alpha-blended last)
-	let frustum = render.extract_frustum_planes(scene.camera.view_proj(aspect))
+	let frustum = render.extract_frustum_planes(cam_vp)
 	let batch_keys: Vec<PbrBatchKey> = []
 	let batch_items: Vec<Vec<u64>> = []
 	for pass_alpha in 0u32..2u32 {
@@ -2496,6 +3246,7 @@ priv fn pbr_execute_3pass_cached(
 						ao_tex_id: d.material.ao_tex_id,
 						emissive_tex_id: d.material.emissive_tex_id,
 						pipe_kind: pk,
+						masked: mat_alpha_cutoff(d.material) > 0.0f32,
 					}
 					let found_idx: Option<u64> = .None
 					for bi in 0..batch_keys.len() {
@@ -2517,8 +3268,10 @@ priv fn pbr_execute_3pass_cached(
 	let pbr_sbufs = Vec.new_linear<gpu_api.Buffer>()
 	let sh_near_bgs = Vec.new_linear<gpu_api.BindGroup>()
 	let sh_far_bgs = Vec.new_linear<gpu_api.BindGroup>()
+	let prepass_bgs = Vec.new_linear<gpu_api.BindGroup>()
 	let pbr_bgs = Vec.new_linear<gpu_api.BindGroup>()
 	defer pbr_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	defer prepass_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 	defer sh_far_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 	defer sh_near_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 	defer pbr_sbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
@@ -2586,8 +3339,13 @@ priv fn pbr_execute_3pass_cached(
 		gpu_api.Gpu.bind_buffer(mut sh_far_bgb, 1u32, sh_sbufs[bi], 0u64, sh_bytes.len())
 		sh_far_bgs.push_linear(gpu_api.Gpu.build_bind_group(move sh_far_bgb))
 
+		let prepass_bgb = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut prepass_bgb, 0u32, cache.u_prepass_buf, 0u64, 64u64)
+		gpu_api.Gpu.bind_buffer(mut prepass_bgb, 1u32, sh_sbufs[bi], 0u64, sh_bytes.len())
+		prepass_bgs.push_linear(gpu_api.Gpu.build_bind_group(move prepass_bgb))
+
 		let pbr_bgb = gpu_api.Gpu.begin_bind_group()
-		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 0u32, cache.u_pbr_buf, 0u64, 448u64)
+		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 0u32, cache.u_pbr_buf, 0u64, 480u64)
 		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 1u32, pbr_sbufs[bi], 0u64, pbr_bytes.len())
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 2u32, cache.tex_handles[tslot])
 		gpu_api.Gpu.bind_sampler(mut pbr_bgb, 3u32, cache.sampler_linear)
@@ -2614,6 +3372,12 @@ priv fn pbr_execute_3pass_cached(
 			.Some(s) => gpu_api.Gpu.bind_texture(mut pbr_bgb, 11u32, cache.tex_handles[s]),
 			.None => gpu_api.Gpu.bind_texture(mut pbr_bgb, 11u32, cache.default_black_tex),
 		}
+		if use_ao {
+			gpu_api.Gpu.bind_texture(mut pbr_bgb, 12u32, cache.pbr_pool[0].textures[ao_slot])
+		} else {
+			gpu_api.Gpu.bind_texture(mut pbr_bgb, 12u32, cache.default_white_tex)
+		}
+		gpu_api.Gpu.bind_sampler_mode(mut pbr_bgb, 13u32, .ComparisonLessEqual)
 		pbr_bgs.push_linear(gpu_api.Gpu.build_bind_group(move pbr_bgb))
 	}
 
@@ -2671,6 +3435,14 @@ priv fn pbr_execute_3pass_cached(
 	let sh_far_target = cache.pbr_pool[0].textures[sh_far_slot].target()
 	let hdr_target = cache.pbr_pool[0].textures[hdr_slot].target()
 	let depth_target = cache.pbr_pool[0].textures[depth_slot].target()
+	let ao_raw_target = cache.pbr_pool[0].textures[ao_raw_slot].target()
+	let ao_tmp_target = cache.pbr_pool[0].textures[ao_tmp_slot].target()
+	let ao_target = cache.pbr_pool[0].textures[ao_slot].target()
+	let b0_target = cache.pbr_pool[0].textures[b0_slot].target()
+	let b1_target = cache.pbr_pool[0].textures[b1_slot].target()
+	let b2_target = cache.pbr_pool[0].textures[b2_slot].target()
+	let b3_target = cache.pbr_pool[0].textures[b3_slot].target()
+	let b4_target = cache.pbr_pool[0].textures[b4_slot].target()
 
 	// Pass 1a: Near Shadow Cascade
 	let enc = gpu_api.Gpu.begin_encoder()
@@ -2727,12 +3499,89 @@ priv fn pbr_execute_3pass_cached(
 	}
 	let enc2 = gpu_api.Gpu.end_render(move pass_sh_far)
 
-	// Pass 2: HDR GGX PBR + CSM Shadows + 32 Point/Spot Lights + Skinned Meshes -> Rgba16Float
-	let pass_pbr = gpu_api.Gpu.begin_render(
+	// Pass 1c: Forward Depth Prepass (opaque non-masked batches only)
+	let pass_prepass = gpu_api.Gpu.begin_render(
 		move enc2,
 		gpu_api.RenderPassDesc {
-			color: hdr_target,
+			color: depth_target,
 			depth: .Some(gpu_api.DepthAttachment { target: depth_target, load: .Clear, store: .Store, clear: 1.0f32 }),
+			load: .Clear,
+			store: .Store,
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			depth_only: true,
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass_prepass, cache.pipe_shadow)
+	for bi in 0..batch_keys.len() {
+		if batch_keys[bi].pipe_kind != 2u32 && !batch_keys[bi].masked {
+			let mslot = mesh_slots[bi]
+			let vb_sz = cache.mesh_vb_sizes[mslot]
+			let ib_sz = cache.mesh_ib_sizes[mslot]
+			let idx_cnt = cache.mesh_idx_counts[mslot]
+			gpu_api.Gpu.set_render_bind_group(mut pass_prepass, 0u32, prepass_bgs[bi])
+			gpu_api.Gpu.set_vertex_buffer(mut pass_prepass, 0u32, cache.mesh_vbufs[mslot], 0u64, vb_sz)
+			gpu_api.Gpu.set_index_buffer(mut pass_prepass, cache.mesh_ibufs[mslot], .Uint32, 0u64, ib_sz)
+			gpu_api.Gpu.draw_indexed(mut pass_prepass, idx_cnt, inst_counts[bi], 0u32, 0i32, 0u32)
+		}
+	}
+	let enc_pre = gpu_api.Gpu.end_render(move pass_prepass)
+
+	// Pass 1d: Depth-Only Screen-Space AO + Separable Bilateral Blur
+	let enc_ao = if use_ao {
+		let pass_ao = gpu_api.Gpu.begin_render(
+			move enc_pre,
+			gpu_api.RenderPassDesc {
+				color: ao_raw_target,
+				depth: .None,
+				load: .Clear,
+				store: .Store,
+				clear: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_ao, cache.pipe_ao)
+		gpu_api.Gpu.set_render_bind_group(mut pass_ao, 0u32, bg_ao)
+		gpu_api.Gpu.draw(mut pass_ao, 3u32, 1u32, 0u32, 0u32)
+		let enc_a1 = gpu_api.Gpu.end_render(move pass_ao)
+
+		let pass_ao_h = gpu_api.Gpu.begin_render(
+			move enc_a1,
+			gpu_api.RenderPassDesc {
+				color: ao_tmp_target,
+				depth: .None,
+				load: .Clear,
+				store: .Store,
+				clear: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_ao_h, cache.pipe_ao_blur)
+		gpu_api.Gpu.set_render_bind_group(mut pass_ao_h, 0u32, bg_ao_h)
+		gpu_api.Gpu.draw(mut pass_ao_h, 3u32, 1u32, 0u32, 0u32)
+		let enc_a2 = gpu_api.Gpu.end_render(move pass_ao_h)
+
+		let pass_ao_v = gpu_api.Gpu.begin_render(
+			move enc_a2,
+			gpu_api.RenderPassDesc {
+				color: ao_target,
+				depth: .None,
+				load: .Clear,
+				store: .Store,
+				clear: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_ao_v, cache.pipe_ao_blur)
+		gpu_api.Gpu.set_render_bind_group(mut pass_ao_v, 0u32, bg_ao_v)
+		gpu_api.Gpu.draw(mut pass_ao_v, 3u32, 1u32, 0u32, 0u32)
+		gpu_api.Gpu.end_render(move pass_ao_v)
+	} else {
+		move enc_pre
+	}
+
+	// Pass 2: HDR GGX PBR + PCSS Shadows + Screen-Space AO + 32 Point/Spot Lights + Skinned Meshes -> Rgba16Float
+	let pass_pbr = gpu_api.Gpu.begin_render(
+		move enc_ao,
+		gpu_api.RenderPassDesc {
+			color: hdr_target,
+			depth: .Some(gpu_api.DepthAttachment { target: depth_target, load: .Load, store: .Store, clear: 1.0f32 }),
 			load: .Clear,
 			store: .Store,
 			clear: gpu_api.ClearColor { r: 0.032f32, g: 0.045f32, b: 0.075f32, a: 1.0f32 },
@@ -2768,313 +3617,131 @@ priv fn pbr_execute_3pass_cached(
 	}
 	let enc3 = gpu_api.Gpu.end_render(move pass_pbr)
 
-	// Pass 3: HDR Bloom + Selectable Tonemapper + Optional FXAA -> LDR destination
-	let pass_post = gpu_api.Gpu.begin_render(
-		move enc3,
-		gpu_api.RenderPassDesc {
-			color: dst_target,
-			depth: .None,
-			load: .Clear,
-			store: .Store,
-			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
-		},
-	)
-	gpu_api.Gpu.set_render_pipeline(mut pass_post, post_pipe)
-	gpu_api.Gpu.set_render_bind_group(mut pass_post, 0u32, bg_post)
-	gpu_api.Gpu.draw(mut pass_post, 3u32, 1u32, 0u32, 0u32)
-	let enc4 = gpu_api.Gpu.end_render(move pass_post)
-
-	let cmd = gpu_api.Gpu.finish(move enc4)
-	let fence = gpu_api.Gpu.submit(move cmd)?
-	gpu_api.Gpu.release_fence(move fence)
-}
-
-/// Immutable-cache compatibility path that still drives transient targets through `RenderGraph.plan` + `TransientPool`.
-priv fn pbr_execute_3pass(
-	cache: render.GpuCache,
-	scene: render.PbrScene,
-	dst_target: gpu_api.TargetRef,
-	post_pipe: gpu_api.Pipeline,
-	width: u32,
-	height: u32,
-) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
-	let (pool, r_sh_near, r_sh_far, r_hdr, r_depth) = pbr_build_graph_and_pool(width, height)?
-	defer render.TransientPool.destroy(move pool)
-
-	let sh_near_slot = pool.slot_for_resource(r_sh_near) ?? 0u64
-	let sh_far_slot = pool.slot_for_resource(r_sh_far) ?? 1u64
-	let hdr_slot = pool.slot_for_resource(r_hdr) ?? 2u64
-	let depth_slot = pool.slot_for_resource(r_depth) ?? 3u64
-
-	let csm = render.compute_csm_cascades(scene)
-	let (lights_bytes, light_count) = pbr_pack_lights_buffer(scene)
-
-	let u_sh_near_bytes = std.bytes.Bytes.with_capacity(64u64)
-	csm.near_vp.push_bytes_le(mut u_sh_near_bytes)
-	let u_sh_near_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
-	defer gpu_api.Gpu.destroy_buffer(move u_sh_near_buf)
-	gpu_api.Gpu.write_buffer(mut u_sh_near_buf, 0u64, u_sh_near_bytes.view_of())
-
-	let u_sh_far_bytes = std.bytes.Bytes.with_capacity(64u64)
-	csm.far_vp.push_bytes_le(mut u_sh_far_bytes)
-	let u_sh_far_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
-	defer gpu_api.Gpu.destroy_buffer(move u_sh_far_buf)
-	gpu_api.Gpu.write_buffer(mut u_sh_far_buf, 0u64, u_sh_far_bytes.view_of())
-
-	let u_pbr_bytes = pbr_pack_frame_uniforms(scene, aspect, csm, light_count)
-	let u_pbr_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: u_pbr_bytes.len(), usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
-	defer gpu_api.Gpu.destroy_buffer(move u_pbr_buf)
-	gpu_api.Gpu.write_buffer(mut u_pbr_buf, 0u64, u_pbr_bytes.view_of())
-
-	let u_lights_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: lights_bytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
-	defer gpu_api.Gpu.destroy_buffer(move u_lights_buf)
-	gpu_api.Gpu.write_buffer(mut u_lights_buf, 0u64, lights_bytes.view_of())
-
-	let u_post_bytes = pbr_pack_post_uniforms(scene, width, height)
-	let u_post_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
-	defer gpu_api.Gpu.destroy_buffer(move u_post_buf)
-	gpu_api.Gpu.write_buffer(mut u_post_buf, 0u64, u_post_bytes.view_of())
-
-	let bgb_post = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_buffer(mut bgb_post, 0u32, u_post_buf, 0u64, 32u64)
-	gpu_api.Gpu.bind_texture(mut bgb_post, 1u32, pool.textures[hdr_slot])
-	gpu_api.Gpu.bind_sampler_mode(mut bgb_post, 2u32, .LinearClamp)
-	let bg_post = gpu_api.Gpu.build_bind_group(move bgb_post)
-	defer gpu_api.Gpu.destroy_bind_group(move bg_post)
-
-	let frustum = render.extract_frustum_planes(scene.camera.view_proj(aspect))
-	let batch_keys: Vec<PbrBatchKey> = []
-	let batch_items: Vec<Vec<u64>> = []
-	for i in 0..scene.draws.len() {
-		let d = scene.draws[i]
-		if pbr_draw_visible(d, scene, frustum) {
-			let k = PbrBatchKey {
-				mesh_id: d.mesh_id,
-				tex_id: d.material.tex_id,
-				normal_tex_id: d.material.normal_tex_id,
-				mr_tex_id: d.material.metallic_roughness_tex_id,
-				ao_tex_id: d.material.ao_tex_id,
-				emissive_tex_id: d.material.emissive_tex_id,
-				pipe_kind: mat_pipe_kind(d.material),
-			}
-			let found_idx: Option<u64> = .None
-			for bi in 0..batch_keys.len() {
-				if batch_keys[bi] == k { found_idx = .Some(bi) }
-			}
-			match found_idx {
-				.Some(bi) => batch_items[bi].push(i),
-				.None => {
-					batch_keys.push(k)
-					batch_items.push([i])
-				}
-			}
-		}
-	}
-
-	let vbufs = Vec.new_linear<gpu_api.Buffer>()
-	let ibufs = Vec.new_linear<gpu_api.Buffer>()
-	let sh_sbufs = Vec.new_linear<gpu_api.Buffer>()
-	let pbr_sbufs = Vec.new_linear<gpu_api.Buffer>()
-	let texs = Vec.new_linear<gpu_api.Texture>()
-	let sh_near_bgs = Vec.new_linear<gpu_api.BindGroup>()
-	let sh_far_bgs = Vec.new_linear<gpu_api.BindGroup>()
-	let pbr_bgs = Vec.new_linear<gpu_api.BindGroup>()
-	defer pbr_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
-	defer sh_far_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
-	defer sh_near_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
-	defer texs.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
-	defer pbr_sbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
-	defer sh_sbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
-	defer ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
-	defer vbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
-
-	let vb_sizes: Vec<u64> = []
-	let ib_sizes: Vec<u64> = []
-	let idx_counts: Vec<u32> = []
-	let inst_counts: Vec<u32> = []
-
-	for bi in 0..batch_keys.len() {
-		let key = batch_keys[bi]
-		let items = batch_items[bi]
-		let mesh = pbr_resolve_mesh(scene.custom_meshes, key.mesh_id)
-		let (vbytes, ibytes) = pbr_pack_mesh(mesh)
-
-		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
-		vbufs.push_linear(move vb)
-
-		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
-		ibufs.push_linear(move ib)
-
-		let sh_bytes = std.bytes.Bytes.with_capacity(items.len() * 64u64)
-		let pbr_bytes = std.bytes.Bytes.with_capacity(items.len() * 128u64)
-		for ii in 0..items.len() {
-			let d = scene.draws[items[ii]]
-			d.model.push_bytes_le(mut sh_bytes)
-			d.model.push_bytes_le(mut pbr_bytes)
-			pbr_push_f32_le(mut pbr_bytes, d.material.albedo.r)
-			pbr_push_f32_le(mut pbr_bytes, d.material.albedo.g)
-			pbr_push_f32_le(mut pbr_bytes, d.material.albedo.b)
-			pbr_push_f32_le(mut pbr_bytes, d.material.albedo.a)
-			pbr_push_f32_le(mut pbr_bytes, d.material.emissive.r)
-			pbr_push_f32_le(mut pbr_bytes, d.material.emissive.g)
-			pbr_push_f32_le(mut pbr_bytes, d.material.emissive.b)
-			pbr_push_f32_le(mut pbr_bytes, 0.0f32)
-			pbr_push_f32_le(mut pbr_bytes, d.material.metallic)
-			pbr_push_f32_le(mut pbr_bytes, d.material.roughness)
-			pbr_push_f32_le(mut pbr_bytes, mat_alpha_cutoff(d.material))
-			pbr_push_f32_le(mut pbr_bytes, mat_map_flags(d.material))
-			pbr_push_f32_le(mut pbr_bytes, d.material.clearcoat)
-			pbr_push_f32_le(mut pbr_bytes, d.material.clearcoat_roughness)
-			pbr_push_f32_le(mut pbr_bytes, 0.0f32)
-			pbr_push_f32_le(mut pbr_bytes, 0.0f32)
-		}
-
-		let sh_sb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: sh_bytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut sh_sb, 0u64, sh_bytes.view_of())
-		sh_sbufs.push_linear(move sh_sb)
-
-		let pbr_sb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: pbr_bytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut pbr_sb, 0u64, pbr_bytes.view_of())
-		pbr_sbufs.push_linear(move pbr_sb)
-
-		let td = pbr_resolve_texture(scene.custom_textures, key.tex_id)
-		let gt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-			width: td.width, height: td.height, format: .Rgba8Unorm,
-			usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
-		})?
-		gpu_api.Gpu.write_texture_rgba8(mut gt, td.width, td.height, td.rgba.view_of())
-		let alb_idx = texs.len_linear()
-		texs.push_linear(move gt)
-
-		let env_idx: Option<u64> = match scene.reflection_probe {
-			.Some(p) => if p.prefilter_tex_id > 0u32 {
-				let etd = pbr_resolve_texture(scene.custom_textures, p.prefilter_tex_id)
-				let egt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-					width: etd.width, height: etd.height, format: .Rgba8Unorm,
-					usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
-				})?
-				gpu_api.Gpu.write_texture_rgba8(mut egt, etd.width, etd.height, etd.rgba.view_of())
-				let idx = texs.len_linear()
-				texs.push_linear(move egt)
-				.Some(idx)
-			} else {
-				.None
+	// Pass 2b: 5-level Jimenez Bloom Downsample + 4-level Additive Tent Upsample
+	let enc_bloom = if use_bloom {
+		let p_d0 = gpu_api.Gpu.begin_render(
+			move enc3,
+			gpu_api.RenderPassDesc {
+				color: b0_target, depth: .None, load: .Clear, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
 			},
-			.None => .None,
-		}
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_d0, cache.pipe_bloom_down)
+		gpu_api.Gpu.set_render_bind_group(mut p_d0, 0u32, bloom_bgs[0])
+		gpu_api.Gpu.draw(mut p_d0, 3u32, 1u32, 0u32, 0u32)
+		let e_d0 = gpu_api.Gpu.end_render(move p_d0)
 
-		let sh_near_bgb = gpu_api.Gpu.begin_bind_group()
-		gpu_api.Gpu.bind_buffer(mut sh_near_bgb, 0u32, u_sh_near_buf, 0u64, 64u64)
-		gpu_api.Gpu.bind_buffer(mut sh_near_bgb, 1u32, sh_sbufs[bi], 0u64, sh_bytes.len())
-		sh_near_bgs.push_linear(gpu_api.Gpu.build_bind_group(move sh_near_bgb))
+		let p_d1 = gpu_api.Gpu.begin_render(
+			move e_d0,
+			gpu_api.RenderPassDesc {
+				color: b1_target, depth: .None, load: .Clear, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_d1, cache.pipe_bloom_down)
+		gpu_api.Gpu.set_render_bind_group(mut p_d1, 0u32, bloom_bgs[1])
+		gpu_api.Gpu.draw(mut p_d1, 3u32, 1u32, 0u32, 0u32)
+		let e_d1 = gpu_api.Gpu.end_render(move p_d1)
 
-		let sh_far_bgb = gpu_api.Gpu.begin_bind_group()
-		gpu_api.Gpu.bind_buffer(mut sh_far_bgb, 0u32, u_sh_far_buf, 0u64, 64u64)
-		gpu_api.Gpu.bind_buffer(mut sh_far_bgb, 1u32, sh_sbufs[bi], 0u64, sh_bytes.len())
-		sh_far_bgs.push_linear(gpu_api.Gpu.build_bind_group(move sh_far_bgb))
+		let p_d2 = gpu_api.Gpu.begin_render(
+			move e_d1,
+			gpu_api.RenderPassDesc {
+				color: b2_target, depth: .None, load: .Clear, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_d2, cache.pipe_bloom_down)
+		gpu_api.Gpu.set_render_bind_group(mut p_d2, 0u32, bloom_bgs[2])
+		gpu_api.Gpu.draw(mut p_d2, 3u32, 1u32, 0u32, 0u32)
+		let e_d2 = gpu_api.Gpu.end_render(move p_d2)
 
-		let pbr_bgb = gpu_api.Gpu.begin_bind_group()
-		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 0u32, u_pbr_buf, 0u64, 448u64)
-		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 1u32, pbr_sbufs[bi], 0u64, pbr_bytes.len())
-		gpu_api.Gpu.bind_texture(mut pbr_bgb, 2u32, texs[alb_idx])
-		gpu_api.Gpu.bind_sampler(mut pbr_bgb, 3u32, cache.sampler_linear)
-		gpu_api.Gpu.bind_texture(mut pbr_bgb, 4u32, pool.textures[sh_near_slot])
-		gpu_api.Gpu.bind_texture(mut pbr_bgb, 5u32, pool.textures[sh_far_slot])
-		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 6u32, u_lights_buf, 0u64, lights_bytes.len())
-		gpu_api.Gpu.bind_texture(mut pbr_bgb, 7u32, cache.default_normal_tex)
-		gpu_api.Gpu.bind_texture(mut pbr_bgb, 8u32, cache.default_white_tex)
-		gpu_api.Gpu.bind_texture(mut pbr_bgb, 9u32, cache.default_white_tex)
-		gpu_api.Gpu.bind_texture(mut pbr_bgb, 10u32, cache.default_black_tex)
-		match env_idx {
-			.Some(ei) => gpu_api.Gpu.bind_texture(mut pbr_bgb, 11u32, texs[ei]),
-			.None => gpu_api.Gpu.bind_texture(mut pbr_bgb, 11u32, cache.default_black_tex),
-		}
-		pbr_bgs.push_linear(gpu_api.Gpu.build_bind_group(move pbr_bgb))
+		let p_d3 = gpu_api.Gpu.begin_render(
+			move e_d2,
+			gpu_api.RenderPassDesc {
+				color: b3_target, depth: .None, load: .Clear, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_d3, cache.pipe_bloom_down)
+		gpu_api.Gpu.set_render_bind_group(mut p_d3, 0u32, bloom_bgs[3])
+		gpu_api.Gpu.draw(mut p_d3, 3u32, 1u32, 0u32, 0u32)
+		let e_d3 = gpu_api.Gpu.end_render(move p_d3)
 
-		vb_sizes.push(vbytes.len())
-		ib_sizes.push(ibytes.len())
-		idx_counts.push(mesh.indices.len().to_u32())
-		inst_counts.push(items.len().to_u32())
+		let p_d4 = gpu_api.Gpu.begin_render(
+			move e_d3,
+			gpu_api.RenderPassDesc {
+				color: b4_target, depth: .None, load: .Clear, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_d4, cache.pipe_bloom_down)
+		gpu_api.Gpu.set_render_bind_group(mut p_d4, 0u32, bloom_bgs[4])
+		gpu_api.Gpu.draw(mut p_d4, 3u32, 1u32, 0u32, 0u32)
+		let e_d4 = gpu_api.Gpu.end_render(move p_d4)
+
+		let p_u3 = gpu_api.Gpu.begin_render(
+			move e_d4,
+			gpu_api.RenderPassDesc {
+				color: b3_target, depth: .None, load: .Load, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_u3, cache.pipe_bloom_up)
+		gpu_api.Gpu.set_render_bind_group(mut p_u3, 0u32, bloom_bgs[5])
+		gpu_api.Gpu.draw(mut p_u3, 3u32, 1u32, 0u32, 0u32)
+		let e_u3 = gpu_api.Gpu.end_render(move p_u3)
+
+		let p_u2 = gpu_api.Gpu.begin_render(
+			move e_u3,
+			gpu_api.RenderPassDesc {
+				color: b2_target, depth: .None, load: .Load, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_u2, cache.pipe_bloom_up)
+		gpu_api.Gpu.set_render_bind_group(mut p_u2, 0u32, bloom_bgs[6])
+		gpu_api.Gpu.draw(mut p_u2, 3u32, 1u32, 0u32, 0u32)
+		let e_u2 = gpu_api.Gpu.end_render(move p_u2)
+
+		let p_u1 = gpu_api.Gpu.begin_render(
+			move e_u2,
+			gpu_api.RenderPassDesc {
+				color: b1_target, depth: .None, load: .Load, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_u1, cache.pipe_bloom_up)
+		gpu_api.Gpu.set_render_bind_group(mut p_u1, 0u32, bloom_bgs[7])
+		gpu_api.Gpu.draw(mut p_u1, 3u32, 1u32, 0u32, 0u32)
+		let e_u1 = gpu_api.Gpu.end_render(move p_u1)
+
+		let p_u0 = gpu_api.Gpu.begin_render(
+			move e_u1,
+			gpu_api.RenderPassDesc {
+				color: b0_target, depth: .None, load: .Load, store: .Store,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				color_format_hdr: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_u0, cache.pipe_bloom_up)
+		gpu_api.Gpu.set_render_bind_group(mut p_u0, 0u32, bloom_bgs[8])
+		gpu_api.Gpu.draw(mut p_u0, 3u32, 1u32, 0u32, 0u32)
+		gpu_api.Gpu.end_render(move p_u0)
+	} else {
+		move enc3
 	}
 
-	let sh_near_target = pool.textures[sh_near_slot].target()
-	let sh_far_target = pool.textures[sh_far_slot].target()
-	let hdr_target = pool.textures[hdr_slot].target()
-	let depth_target = pool.textures[depth_slot].target()
-
-	let enc = gpu_api.Gpu.begin_encoder()
-	let pass_sh_near = gpu_api.Gpu.begin_render(
-		move enc,
-		gpu_api.RenderPassDesc {
-			color: sh_near_target,
-			depth: .Some(gpu_api.DepthAttachment { target: sh_near_target, load: .Clear, store: .Store, clear: 1.0f32 }),
-			load: .Clear,
-			store: .Store,
-			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
-			depth_only: true,
-		},
-	)
-	gpu_api.Gpu.set_render_pipeline(mut pass_sh_near, cache.pipe_shadow)
-	for bi in 0..batch_keys.len() {
-		gpu_api.Gpu.set_render_bind_group(mut pass_sh_near, 0u32, sh_near_bgs[bi])
-		gpu_api.Gpu.set_vertex_buffer(mut pass_sh_near, 0u32, vbufs[bi], 0u64, vb_sizes[bi])
-		gpu_api.Gpu.set_index_buffer(mut pass_sh_near, ibufs[bi], .Uint32, 0u64, ib_sizes[bi])
-		gpu_api.Gpu.draw_indexed(mut pass_sh_near, idx_counts[bi], inst_counts[bi], 0u32, 0i32, 0u32)
-	}
-	let enc1 = gpu_api.Gpu.end_render(move pass_sh_near)
-
-	let pass_sh_far = gpu_api.Gpu.begin_render(
-		move enc1,
-		gpu_api.RenderPassDesc {
-			color: sh_far_target,
-			depth: .Some(gpu_api.DepthAttachment { target: sh_far_target, load: .Clear, store: .Store, clear: 1.0f32 }),
-			load: .Clear,
-			store: .Store,
-			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
-			depth_only: true,
-		},
-	)
-	gpu_api.Gpu.set_render_pipeline(mut pass_sh_far, cache.pipe_shadow)
-	for bi in 0..batch_keys.len() {
-		gpu_api.Gpu.set_render_bind_group(mut pass_sh_far, 0u32, sh_far_bgs[bi])
-		gpu_api.Gpu.set_vertex_buffer(mut pass_sh_far, 0u32, vbufs[bi], 0u64, vb_sizes[bi])
-		gpu_api.Gpu.set_index_buffer(mut pass_sh_far, ibufs[bi], .Uint32, 0u64, ib_sizes[bi])
-		gpu_api.Gpu.draw_indexed(mut pass_sh_far, idx_counts[bi], inst_counts[bi], 0u32, 0i32, 0u32)
-	}
-	let enc2 = gpu_api.Gpu.end_render(move pass_sh_far)
-
-	let pass_pbr = gpu_api.Gpu.begin_render(
-		move enc2,
-		gpu_api.RenderPassDesc {
-			color: hdr_target,
-			depth: .Some(gpu_api.DepthAttachment { target: depth_target, load: .Clear, store: .Store, clear: 1.0f32 }),
-			load: .Clear,
-			store: .Store,
-			clear: gpu_api.ClearColor { r: 0.032f32, g: 0.045f32, b: 0.075f32, a: 1.0f32 },
-			color_format_hdr: true,
-		},
-	)
-	for bi in 0..batch_keys.len() {
-		let pk = batch_keys[bi].pipe_kind
-		if pk == 2u32 {
-			gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.pipe_pbr_alpha)
-		} else if pk == 1u32 {
-			gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.pipe_pbr_double_sided)
-		} else {
-			gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.pipe_pbr)
-		}
-		gpu_api.Gpu.set_render_bind_group(mut pass_pbr, 0u32, pbr_bgs[bi])
-		gpu_api.Gpu.set_vertex_buffer(mut pass_pbr, 0u32, vbufs[bi], 0u64, vb_sizes[bi])
-		gpu_api.Gpu.set_index_buffer(mut pass_pbr, ibufs[bi], .Uint32, 0u64, ib_sizes[bi])
-		gpu_api.Gpu.draw_indexed(mut pass_pbr, idx_counts[bi], inst_counts[bi], 0u32, 0i32, 0u32)
-	}
-	let enc3 = gpu_api.Gpu.end_render(move pass_pbr)
-
+	// Pass 3: HDR Bloom Composite + Selectable Tonemapper (AgX / ACES / Reinhard) + Optional FXAA -> LDR destination
 	let pass_post = gpu_api.Gpu.begin_render(
-		move enc3,
+		move enc_bloom,
 		gpu_api.RenderPassDesc {
 			color: dst_target,
 			depth: .None,
@@ -3184,59 +3851,6 @@ pub fn render.render_pbr_to_surface_cached(
 	let sc = gpu_api.Gpu.acquire_swapchain_texture()?
 	defer gpu_api.Gpu.present_swapchain_texture(move sc)
 	pbr_execute_3pass_cached(mut cache, scene, sc.target(), cache.pipe_post_surface, width, height)?
-}
-
-/// Executes the 3-pass GGX PBR + Directional Shadow Map + ACES HDR pipeline offscreen and returns RGBA8 pixels.
-pub fn render.render_pbr_offscreen(
-	cache: render.GpuCache,
-	scene: render.PbrScene,
-	width: u32,
-	height: u32,
-) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let bpr = pbr_align_bpr(width)
-	let buf_size = bpr.to_u64() * height.to_u64()
-
-	let ldr_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-		width: width,
-		height: height,
-		format: .Rgba8Unorm,
-		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
-	})?
-	defer gpu_api.Gpu.destroy_texture(move ldr_tex)
-
-	let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
-		size: buf_size,
-		usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
-	})?
-	defer gpu_api.Gpu.destroy_buffer(move readback)
-
-	pbr_execute_3pass(cache, scene, ldr_tex.target(), cache.pipe_post, width, height)?
-
-	let enc = gpu_api.Gpu.begin_encoder()
-	gpu_api.Gpu.copy_tex_to_buf(mut enc, ldr_tex, readback, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
-	let cmd = gpu_api.Gpu.finish(move enc)
-	let fence = gpu_api.Gpu.submit(move cmd)?
-	gpu_api.Gpu.release_fence(move fence)
-
-	let ticket = gpu_api.Gpu.request_readback(readback, 0u64, buf_size)?
-	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
-	for _ in 0..buf_size { padded.push(0u8) }
-	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
-	let _ = gpu_api.readback_finish(move poll)
-	pbr_strip_row_padding(padded, width, height, bpr)
-}
-
-/// Executes the 3-pass GGX PBR + Directional Shadow Map + ACES HDR pipeline directly onto the live OS window swapchain.
-pub fn render.render_pbr_to_surface(
-	cache: render.GpuCache,
-	scene: render.PbrScene,
-) needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let caps = gpu_api.Gpu.capabilities()
-	let width = if caps.swapchain_width > 0u32 { caps.swapchain_width } else { 1280u32 }
-	let height = if caps.swapchain_height > 0u32 { caps.swapchain_height } else { 720u32 }
-	let sc = gpu_api.Gpu.acquire_swapchain_texture()?
-	defer gpu_api.Gpu.present_swapchain_texture(move sc)
-	pbr_execute_3pass(cache, scene, sc.target(), cache.pipe_post_surface, width, height)?
 }
 
 // ---------------------------------------------------------------------------

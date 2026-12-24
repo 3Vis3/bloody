@@ -1366,149 +1366,6 @@ fn fs_gbuffer(in: VsOut) -> GBufferOut {
 }
 "#
 
-pub const render.SHADER_SSAO_WGSL: str = r#"
-struct SsaoUniforms {
-	params: vec4<f32>, // x=width, y=height, z=tan_half_fov, w=aspect
-	cfg: vec4<f32>,    // x=radius, y=bias, z=power, w=z_far
-}
-
-@group(0) @binding(0) var<uniform> u_ssao: SsaoUniforms;
-@group(0) @binding(1) var g_normal: texture_2d<f32>;
-@group(0) @binding(2) var g_depth: texture_2d<f32>;
-
-struct PostOut {
-	@builtin(position) clip: vec4<f32>,
-	@location(0) uv: vec2<f32>,
-}
-
-@vertex
-fn vs_ssao(@builtin(vertex_index) vid: u32) -> PostOut {
-	var pos = array<vec2<f32>, 3>(
-		vec2<f32>(-1.0, -1.0),
-		vec2<f32>(3.0, -1.0),
-		vec2<f32>(-1.0, 3.0),
-	);
-	let p = pos[vid];
-	var out: PostOut;
-	out.clip = vec4<f32>(p, 0.0, 1.0);
-	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-	return out;
-}
-
-fn reconstruct_view_pos(uv: vec2<f32>, lin_depth: f32) -> vec3<f32> {
-	let ndc_x = uv.x * 2.0 - 1.0;
-	let ndc_y = 1.0 - uv.y * 2.0;
-	let thf = u_ssao.params.z;
-	let aspect = u_ssao.params.w;
-	return vec3<f32>(ndc_x * thf * aspect * lin_depth, ndc_y * thf * lin_depth, -lin_depth);
-}
-
-@fragment
-fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
-	let dims = vec2<i32>(textureDimensions(g_depth));
-	let coord = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
-	let depth = textureLoad(g_depth, coord, 0).r;
-	if (depth <= 0.001 || depth >= u_ssao.cfg.w * 0.99) {
-		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-	}
-	let n_raw = textureLoad(g_normal, coord, 0).xyz;
-	if (dot(n_raw, n_raw) < 0.0001) {
-		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-	}
-	let normal = normalize(n_raw);
-	let origin = reconstruct_view_pos(in.uv, depth);
-
-	// Deterministic screen-space rotation vector for hemisphere kernel
-	let h_ang = fract(sin(dot(vec2<f32>(coord), vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
-	let rvec = vec3<f32>(cos(h_ang), sin(h_ang), 0.0);
-	let tangent = normalize(rvec - normal * dot(rvec, normal) + vec3<f32>(0.0001, 0.0002, 0.0));
-	let bitangent = cross(normal, tangent);
-
-	var kernel = array<vec3<f32>, 16>(
-		vec3<f32>( 0.04,  0.04, 0.10), vec3<f32>(-0.08,  0.06, 0.14),
-		vec3<f32>( 0.12, -0.05, 0.18), vec3<f32>(-0.10, -0.14, 0.22),
-		vec3<f32>( 0.20,  0.12, 0.26), vec3<f32>(-0.22,  0.15, 0.30),
-		vec3<f32>( 0.18, -0.25, 0.34), vec3<f32>(-0.28, -0.18, 0.38),
-		vec3<f32>( 0.36,  0.08, 0.42), vec3<f32>(-0.14,  0.40, 0.46),
-		vec3<f32>( 0.32, -0.32, 0.50), vec3<f32>(-0.42, -0.24, 0.54),
-		vec3<f32>( 0.48,  0.26, 0.58), vec3<f32>(-0.46,  0.34, 0.62),
-		vec3<f32>( 0.24, -0.56, 0.66), vec3<f32>(-0.30, -0.52, 0.72),
-	);
-
-	let radius = u_ssao.cfg.x;
-	let bias = u_ssao.cfg.y;
-	let thf = u_ssao.params.z;
-	let aspect = u_ssao.params.w;
-	var occlusion = 0.0;
-	for (var i: i32 = 0; i < 16; i = i + 1) {
-		let k = kernel[i];
-		let sample_dir = tangent * k.x + bitangent * k.y + normal * k.z;
-		let sample_pos = origin + sample_dir * radius;
-		let sample_z = max(-sample_pos.z, 0.001);
-		let proj_x = sample_pos.x / max(thf * aspect * sample_z, 0.0001);
-		let proj_y = sample_pos.y / max(thf * sample_z, 0.0001);
-		let suv = vec2<f32>(proj_x * 0.5 + 0.5, 0.5 - proj_y * 0.5);
-		if (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0) {
-			let scoord = clamp(vec2<i32>(suv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
-			let scene_d = textureLoad(g_depth, scoord, 0).r;
-			if (scene_d > 0.001 && scene_d < sample_z - bias) {
-				let range_check = smoothstep(0.0, 1.0, radius / max(abs(depth - scene_d), 0.0001));
-				occlusion = occlusion + range_check;
-			}
-		}
-	}
-	let ao = pow(clamp(1.0 - occlusion / 16.0, 0.0, 1.0), u_ssao.cfg.z);
-	return vec4<f32>(ao, ao, ao, 1.0);
-}
-"#
-
-pub const render.SHADER_SSAO_BLUR_WGSL: str = r#"
-@group(0) @binding(0) var ssao_raw: texture_2d<f32>;
-@group(0) @binding(1) var g_depth: texture_2d<f32>;
-
-struct BlurOut {
-	@builtin(position) clip: vec4<f32>,
-	@location(0) uv: vec2<f32>,
-}
-
-@vertex
-fn vs_ssao_blur(@builtin(vertex_index) vid: u32) -> BlurOut {
-	var pos = array<vec2<f32>, 3>(
-		vec2<f32>(-1.0, -1.0),
-		vec2<f32>(3.0, -1.0),
-		vec2<f32>(-1.0, 3.0),
-	);
-	let p = pos[vid];
-	var out: BlurOut;
-	out.clip = vec4<f32>(p, 0.0, 1.0);
-	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-	return out;
-}
-
-@fragment
-fn fs_ssao_blur(in: BlurOut) -> @location(0) vec4<f32> {
-	let dims = vec2<i32>(textureDimensions(ssao_raw));
-	let center = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
-	let d0 = textureLoad(g_depth, center, 0).r;
-	var acc = 0.0;
-	var wsum = 0.0;
-	for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
-		for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
-			let c = clamp(center + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
-			let ao_s = textureLoad(ssao_raw, c, 0).r;
-			let d_s = textureLoad(g_depth, c, 0).r;
-			let spatial_w = exp(-f32(dx * dx + dy * dy) * 0.25);
-			let depth_w = exp(-abs(d0 - d_s) * 6.0);
-			let w = spatial_w * depth_w;
-			acc = acc + ao_s * w;
-			wsum = wsum + w;
-		}
-	}
-	let ao = clamp(acc / max(wsum, 0.0001), 0.0, 1.0);
-	return vec4<f32>(ao, ao, ao, 1.0);
-}
-"#
-
 pub const render.SHADER_SSR_WGSL: str = r#"
 struct SsrUniforms {
 	params: vec4<f32>, // x=width, y=height, z=tan_half_fov, w=aspect
@@ -1641,18 +1498,16 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	)?
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_gbuf)
 
-	let sh_ssao = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SSAO_WGSL)?
-	defer gpu_api.Gpu.destroy_shader(move sh_ssao)
+	let sh_ao = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_AO_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move sh_ao)
 	let pipe_ssao = gpu_api.Gpu.create_render_pipeline_ex(
-		sh_ssao, "vs_ssao", "fs_ssao",
+		sh_ao, "vs_ao", "fs_ao",
 		gpu_api.RenderPipelineDescEx { color_format: .Rgba8Unorm, blend_mode: .Opaque },
 	)?
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_ssao)
 
-	let sh_blur = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SSAO_BLUR_WGSL)?
-	defer gpu_api.Gpu.destroy_shader(move sh_blur)
 	let pipe_blur = gpu_api.Gpu.create_render_pipeline_ex(
-		sh_blur, "vs_ssao_blur", "fs_ssao_blur",
+		sh_ao, "vs_ao", "fs_ao_blur",
 		gpu_api.RenderPipelineDescEx { color_format: .Rgba8Unorm, blend_mode: .Opaque },
 	)?
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_blur)
@@ -1665,7 +1520,7 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	)?
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_ssr)
 
-	// Allocate 3 MRT targets + hardware depth + SSAO raw/blur + SSR output
+	// Allocate 3 MRT targets + hardware depth + AO raw/tmp/blur + SSR output
 	let rt_albedo = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 		width: w, height: h, format: .Rgba8Unorm,
 		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
@@ -1686,7 +1541,7 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 
 	let hw_depth = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 		width: w, height: h, format: .Depth32Float,
-		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
 	})?
 	defer gpu_api.Gpu.destroy_texture(move hw_depth)
 
@@ -1695,6 +1550,12 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
 	})?
 	defer gpu_api.Gpu.destroy_texture(move rt_ssao_raw)
+
+	let rt_ssao_tmp = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: w, height: h, format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move rt_ssao_tmp)
 
 	let rt_ssao_blur = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 		width: w, height: h, format: .Rgba8Unorm,
@@ -1716,12 +1577,12 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	defer gpu_api.Gpu.destroy_buffer(move u_gb)
 	gpu_api.Gpu.write_buffer(mut u_gb, 0u64, u_gb_bytes.view_of())
 
-	let u_ssao_bytes = std.bytes.Bytes.with_capacity(32u64)
-	adv_push_f32_le(mut u_ssao_bytes, w.to_f32()); adv_push_f32_le(mut u_ssao_bytes, h.to_f32()); adv_push_f32_le(mut u_ssao_bytes, tan_half_fov); adv_push_f32_le(mut u_ssao_bytes, aspect)
-	adv_push_f32_le(mut u_ssao_bytes, 0.65f32); adv_push_f32_le(mut u_ssao_bytes, 0.025f32); adv_push_f32_le(mut u_ssao_bytes, 1.5f32); adv_push_f32_le(mut u_ssao_bytes, scene.camera.z_far)
-	let u_ssao = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	let u_ao_h = render.pack_ao_uniforms(scene.camera, w, h, 0.65f32, 1.5f32, 1.0f32, 0.0f32)
+	let u_ao_v = render.pack_ao_uniforms(scene.camera, w, h, 0.65f32, 1.5f32, 0.0f32, 1.0f32)
+	let u_ssao = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 512u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	defer gpu_api.Gpu.destroy_buffer(move u_ssao)
-	gpu_api.Gpu.write_buffer(mut u_ssao, 0u64, u_ssao_bytes.view_of())
+	gpu_api.Gpu.write_buffer(mut u_ssao, 0u64, u_ao_h.view_of())
+	gpu_api.Gpu.write_buffer(mut u_ssao, 256u64, u_ao_v.view_of())
 
 	let u_ssr_bytes = std.bytes.Bytes.with_capacity(32u64)
 	adv_push_f32_le(mut u_ssr_bytes, w.to_f32()); adv_push_f32_le(mut u_ssr_bytes, h.to_f32()); adv_push_f32_le(mut u_ssr_bytes, tan_half_fov); adv_push_f32_le(mut u_ssr_bytes, aspect)
@@ -1773,17 +1634,24 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	}
 
 	let bgb_ssao = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_buffer(mut bgb_ssao, 0u32, u_ssao, 0u64, 32u64)
-	gpu_api.Gpu.bind_texture(mut bgb_ssao, 1u32, rt_normal)
-	gpu_api.Gpu.bind_texture(mut bgb_ssao, 2u32, rt_lindepth)
+	gpu_api.Gpu.bind_buffer(mut bgb_ssao, 0u32, u_ssao, 0u64, 176u64)
+	gpu_api.Gpu.bind_texture(mut bgb_ssao, 1u32, hw_depth)
 	let bg_ssao = gpu_api.Gpu.build_bind_group(move bgb_ssao)
 	defer gpu_api.Gpu.destroy_bind_group(move bg_ssao)
 
-	let bgb_blur = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_texture(mut bgb_blur, 0u32, rt_ssao_raw)
-	gpu_api.Gpu.bind_texture(mut bgb_blur, 1u32, rt_lindepth)
-	let bg_blur = gpu_api.Gpu.build_bind_group(move bgb_blur)
-	defer gpu_api.Gpu.destroy_bind_group(move bg_blur)
+	let bgb_blur_h = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_blur_h, 0u32, u_ssao, 0u64, 176u64)
+	gpu_api.Gpu.bind_texture(mut bgb_blur_h, 1u32, hw_depth)
+	gpu_api.Gpu.bind_texture(mut bgb_blur_h, 2u32, rt_ssao_raw)
+	let bg_blur_h = gpu_api.Gpu.build_bind_group(move bgb_blur_h)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_blur_h)
+
+	let bgb_blur_v = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_blur_v, 0u32, u_ssao, 256u64, 176u64)
+	gpu_api.Gpu.bind_texture(mut bgb_blur_v, 1u32, hw_depth)
+	gpu_api.Gpu.bind_texture(mut bgb_blur_v, 2u32, rt_ssao_tmp)
+	let bg_blur_v = gpu_api.Gpu.build_bind_group(move bgb_blur_v)
+	defer gpu_api.Gpu.destroy_bind_group(move bg_blur_v)
 
 	let bgb_ssr = gpu_api.Gpu.begin_bind_group()
 	gpu_api.Gpu.bind_buffer(mut bgb_ssr, 0u32, u_ssr, 0u64, 32u64)
@@ -1832,16 +1700,29 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	gpu_api.Gpu.draw(mut pass_ssao, 3u32, 1u32, 0u32, 0u32)
 	let enc2 = gpu_api.Gpu.end_render(move pass_ssao)
 
-	// Pass 3: Bilateral SSAO Blur
-	let pass_blur = gpu_api.Gpu.begin_render(
+	// Pass 3a: Bilateral AO Blur Horizontal
+	let pass_blur_h = gpu_api.Gpu.begin_render(
 		move enc2,
+		gpu_api.RenderPassDesc {
+			color: rt_ssao_tmp.target(),
+			clear: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass_blur_h, pipe_blur)
+	gpu_api.Gpu.set_render_bind_group(mut pass_blur_h, 0u32, bg_blur_h)
+	gpu_api.Gpu.draw(mut pass_blur_h, 3u32, 1u32, 0u32, 0u32)
+	let enc2b = gpu_api.Gpu.end_render(move pass_blur_h)
+
+	// Pass 3b: Bilateral AO Blur Vertical
+	let pass_blur = gpu_api.Gpu.begin_render(
+		move enc2b,
 		gpu_api.RenderPassDesc {
 			color: rt_ssao_blur.target(),
 			clear: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
 		},
 	)
 	gpu_api.Gpu.set_render_pipeline(mut pass_blur, pipe_blur)
-	gpu_api.Gpu.set_render_bind_group(mut pass_blur, 0u32, bg_blur)
+	gpu_api.Gpu.set_render_bind_group(mut pass_blur, 0u32, bg_blur_v)
 	gpu_api.Gpu.draw(mut pass_blur, 3u32, 1u32, 0u32, 0u32)
 	let enc3 = gpu_api.Gpu.end_render(move pass_blur)
 

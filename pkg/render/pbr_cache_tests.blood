@@ -52,10 +52,10 @@ test "GpuCache, TransientPool alias slots, render_3d_to_surface, and 3-pass PBR 
 		assert(scene.lights.len() == 3u64)
 		assert(scene.draws.len() >= 8u64)
 
-		let rgba = render.render_pbr_offscreen(cache, scene, 64u32, 36u32)?
+		let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 64u32, 36u32)?
 		assert(rgba.len() == 64u64 * 36u64 * 4u64)
 
-		render.render_pbr_to_surface(cache, scene)?
+		render.render_pbr_to_surface_cached(mut cache, scene)?
 		assert(gpu_api.Gpu.poll_error().is_none())
 	}
 

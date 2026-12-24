@@ -836,6 +836,19 @@ priv fn wasm_cull_code(c: gpu_api.CullMode) -> u32 {
 	}
 }
 
+priv fn wasm_compare_code(c: gpu_api.CompareFunction) -> u32 {
+	match c {
+		.Less => 0u32,
+		.LessEqual => 1u32,
+		.Equal => 2u32,
+		.Greater => 3u32,
+		.GreaterEqual => 4u32,
+		.NotEqual => 5u32,
+		.Never => 6u32,
+		.Always => 7u32,
+	}
+}
+
 priv fn wasm_sampler_mode_code(m: gpu_api.SamplerMode) -> u32 {
 	match m {
 		.NearestRepeat => 0u32,
@@ -1167,7 +1180,7 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 					stride = vl.stride
 					attr_count = vl.attrs.len().to_u32()
 				}
-				let payload_len = (64u64 + attr_count.to_u64() * 12u64 + vs_entry.len() + fs_entry.len()).to_u32()
+				let payload_len = (68u64 + attr_count.to_u64() * 12u64 + vs_entry.len() + fs_entry.len()).to_u32()
 				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_CREATE_RENDER_PIPELINE_EX)
 				st.cmd_buf.push_u32_le(payload_len)
 				st.cmd_buf.push_u32_le(i.to_u32())
@@ -1182,6 +1195,7 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 				st.cmd_buf.push_u32_le(desc.sample_count)
 				st.cmd_buf.push_u32_le(if desc.depth_write { 1u32 } else { 0u32 })
 				st.cmd_buf.push_u32_le(if desc.depth_only { 1u32 } else { 0u32 })
+				st.cmd_buf.push_u32_le(wasm_compare_code(desc.depth_compare))
 				st.cmd_buf.push_u32_le(stride)
 				st.cmd_buf.push_u32_le(attr_count)
 				if desc.vertex_layout is .Some(vl2) {

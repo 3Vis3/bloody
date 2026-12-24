@@ -56,6 +56,7 @@ pub extern service NativeShim {
 		sample_count: u32,
 		depth_write: u32,
 		depth_only: u32,
+		depth_compare: u32,
 		vertex_stride: u32,
 		attrs: [u8],
 	) -> u64 = "bgn_create_render_pipeline_ex"
@@ -247,6 +248,19 @@ priv fn cull_code(c: gpu_api.CullMode) -> u32 {
 		.None => 0u32,
 		.Back => 1u32,
 		.Front => 2u32,
+	}
+}
+
+priv fn compare_code(c: gpu_api.CompareFunction) -> u32 {
+	match c {
+		.Less => 0u32,
+		.LessEqual => 1u32,
+		.Equal => 2u32,
+		.Greater => 3u32,
+		.GreaterEqual => 4u32,
+		.NotEqual => 5u32,
+		.Never => 6u32,
+		.Always => 7u32,
 	}
 }
 
@@ -529,6 +543,7 @@ pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
 			desc.sample_count,
 			if desc.depth_write { 1u32 } else { 0u32 },
 			if desc.depth_only { 1u32 } else { 0u32 },
+			compare_code(desc.depth_compare),
 			stride,
 			attr_buf.view_of(),
 		)

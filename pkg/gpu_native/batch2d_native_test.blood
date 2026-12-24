@@ -600,3 +600,306 @@ test "gpu_native live Metal validates compressed formats, write_texture_mip, mul
 		assert(gpu_native.device_error_count(dev) == 0u32)
 	}
 }
+
+priv fn gate_project_px(cam: render.Camera3D, w: u32, h: u32, p: spatial.Vec3) -> (u32, u32) {
+	let aspect = w.to_f32() / h.to_f32()
+	let vp = cam.view_proj(aspect)
+	let c = vp.mul_vec4(spatial.Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0f32 })
+	let nx = c.x / c.w
+	let ny = c.y / c.w
+	let px = std.f32.clamp((nx * 0.5f32 + 0.5f32) * w.to_f32(), 0.0f32, (w - 1u32).to_f32()).to_u32()
+	let py = std.f32.clamp((0.5f32 - ny * 0.5f32) * h.to_f32(), 0.0f32, (h - 1u32).to_f32()).to_u32()
+	(px, py)
+}
+
+priv fn gate_model_ts(tx: f32, ty: f32, tz: f32, sx: f32, sy: f32, sz: f32) -> spatial.Mat4 {
+	spatial.Mat4.translation(spatial.Vec3.new(tx, ty, tz)).mul(spatial.Mat4.scale(spatial.Vec3.new(sx, sy, sz)))
+}
+
+priv fn gate_measure_edge_width(px: Vec<u8>, w: u32, h: u32, row_center: u32, x_start: u32, x_end: u32) -> u32 {
+	let r0 = if row_center >= 2u32 { row_center - 2u32 } else { 0u32 }
+	let r1 = if row_center + 2u32 < h { row_center + 2u32 } else { h - 1u32 }
+	let rows = (r1 - r0 + 1u32).to_f32()
+	let prof: Vec<f32> = []
+	let lo_v = 255.0f32
+	let hi_v = 0.0f32
+	for x in x_start..=x_end {
+		let sum = 0.0f32
+		for y in r0..=r1 {
+			let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+			sum = sum + px[off + 1u64].to_f32()
+		}
+		let v = sum / rows
+		if v < lo_v { lo_v = v }
+		if v > hi_v { hi_v = v }
+		prof.push(v)
+	}
+	let span = hi_v - lo_v
+	let t10 = lo_v + span * 0.10f32
+	let t90 = lo_v + span * 0.90f32
+	let first_above10: Option<u64> = .None
+	let last_below90: Option<u64> = .None
+	for i in 0..prof.len() {
+		if prof[i] >= t10 && first_above10.is_none() {
+			first_above10 = .Some(i)
+		}
+		if prof[i] <= t90 {
+			last_below90 = .Some(i)
+		}
+	}
+	match (first_above10, last_below90) {
+		(.Some(a), .Some(b)) => if b >= a { (b - a + 1u64).to_u32() } else { 0u32 },
+		_ => 0u32,
+	}
+}
+
+test "Iteration 2 Engine verification gates on real Metal Gpu.Native: AgX, AO persp/ortho, AO emissive, PCSS, and Bloom" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let cache = render.GpuCache.init()?
+			defer render.GpuCache.destroy(move cache)
+
+			// ---------------------------------------------------------------
+			// Gate 1: AgX 0.18 linear emissive quad -> center pixel 127 +/- 2
+			// ---------------------------------------------------------------
+			let s_agx = render.PbrScene.new()
+			s_agx.camera = render.Camera3D {
+				origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				eye: spatial.Vec3.new(0.0f32, 0.0f32, 2.0f32),
+				target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+				up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				fov_y_rad: 0.9f32,
+				z_near: 0.1f32,
+				z_far: 20.0f32,
+				ortho_height: 1.0f32,
+			}
+			s_agx.sun_intensity = 0.0f32
+			s_agx.ambient = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+			s_agx.exposure = 1.0f32
+			s_agx.tonemap = render.TONEMAP_AGX
+			s_agx.agx_power = 1.0f32
+			s_agx.agx_saturation = 1.0f32
+			s_agx.bloom_strength = 0.0f32
+			s_agx.vignette = 0.0f32
+			s_agx.ao_radius = 0.0f32
+			s_agx.fxaa = false
+			s_agx.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial {
+					albedo: render.Color.rgb(0.0f32, 0.0f32, 0.0f32),
+					emissive: render.Color.rgb(0.18f32, 0.18f32, 0.18f32),
+					roughness: 1.0f32,
+					metallic: 1.0f32,
+				},
+				model: gate_model_ts(0.0f32, 0.0f32, -0.5f32, 4.0f32, 4.0f32, 0.1f32),
+			})
+			let px_agx = render.render_pbr_offscreen_cached(mut cache, s_agx, 64u32, 64u32)?
+			let c_off = (32u64 * 64u64 + 32u64) * 4u64
+			let agx_r = px_agx[c_off]
+			let agx_g = px_agx[c_off + 1u64]
+			let agx_b = px_agx[c_off + 2u64]
+			assert(agx_r >= 125u8 && agx_r <= 129u8)
+			assert(agx_g >= 125u8 && agx_g <= 129u8)
+			assert(agx_b >= 125u8 && agx_b <= 129u8)
+
+			// ---------------------------------------------------------------
+			// Gate 2: AO cube on plane in BOTH perspective and orthographic
+			// Crease pixel at least 15% darker than a point 10 cm away
+			// ---------------------------------------------------------------
+			let ao_w = 256u32
+			let ao_h = 256u32
+			let s_ao = render.PbrScene.new()
+			s_ao.sun_intensity = 0.0f32
+			s_ao.ambient = render.Color.rgb(0.6f32, 0.6f32, 0.6f32)
+			s_ao.exposure = 1.0f32
+			s_ao.tonemap = render.TONEMAP_NONE
+			s_ao.bloom_strength = 0.0f32
+			s_ao.vignette = 0.0f32
+			s_ao.fxaa = false
+			s_ao.ao_radius = 0.20f32
+			s_ao.ao_intensity = 1.0f32
+			s_ao.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial { albedo: render.Color.rgb(0.6f32, 0.6f32, 0.6f32), roughness: 0.9f32, metallic: 0.0f32 },
+				model: gate_model_ts(0.0f32, -0.05f32, 0.0f32, 6.0f32, 0.1f32, 6.0f32),
+			})
+			s_ao.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial { albedo: render.Color.rgb(0.6f32, 0.6f32, 0.6f32), roughness: 0.9f32, metallic: 0.0f32 },
+				model: gate_model_ts(0.0f32, 0.25f32, 0.0f32, 0.5f32, 0.5f32, 0.5f32),
+			})
+
+			let cam_persp = render.Camera3D {
+				origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				eye: spatial.Vec3.new(0.0f32, 0.75f32, 1.35f32),
+				target: spatial.Vec3.new(0.0f32, 0.15f32, 0.25f32),
+				up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				fov_y_rad: 0.8f32,
+				z_near: 0.1f32,
+				z_far: 20.0f32,
+				ortho_height: 0.0f32,
+			}
+			s_ao.camera = cam_persp
+			let px_ao_p = render.render_pbr_offscreen_cached(mut cache, s_ao, ao_w, ao_h)?
+			let (p_cx, p_cy) = gate_project_px(cam_persp, ao_w, ao_h, spatial.Vec3.new(0.0f32, 0.0f32, 0.255f32))
+			let (p_fx, p_fy) = gate_project_px(cam_persp, ao_w, ao_h, spatial.Vec3.new(0.0f32, 0.0f32, 0.355f32))
+			let p_crease = px_ao_p[(p_cy.to_u64() * ao_w.to_u64() + p_cx.to_u64()) * 4u64].to_f32() / 255.0f32
+			let p_far = px_ao_p[(p_fy.to_u64() * ao_w.to_u64() + p_fx.to_u64()) * 4u64].to_f32() / 255.0f32
+			let p_crease_lin = std.f32.pow(p_crease, 2.2f32)
+			let p_far_lin = std.f32.pow(p_far, 2.2f32)
+			assert(p_far_lin > 0.1f32)
+			assert(p_crease_lin <= p_far_lin * 0.85f32)
+
+			let cam_ortho = render.Camera3D {
+				origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				eye: spatial.Vec3.new(0.0f32, 0.75f32, 1.35f32),
+				target: spatial.Vec3.new(0.0f32, 0.15f32, 0.25f32),
+				up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				fov_y_rad: 0.8f32,
+				z_near: 0.1f32,
+				z_far: 20.0f32,
+				ortho_height: 1.2f32,
+			}
+			s_ao.camera = cam_ortho
+			let px_ao_o = render.render_pbr_offscreen_cached(mut cache, s_ao, ao_w, ao_h)?
+			let (o_cx, o_cy) = gate_project_px(cam_ortho, ao_w, ao_h, spatial.Vec3.new(0.0f32, 0.0f32, 0.255f32))
+			let (o_fx, o_fy) = gate_project_px(cam_ortho, ao_w, ao_h, spatial.Vec3.new(0.0f32, 0.0f32, 0.355f32))
+			let o_crease = px_ao_o[(o_cy.to_u64() * ao_w.to_u64() + o_cx.to_u64()) * 4u64].to_f32() / 255.0f32
+			let o_far = px_ao_o[(o_fy.to_u64() * ao_w.to_u64() + o_fx.to_u64()) * 4u64].to_f32() / 255.0f32
+			let o_crease_lin = std.f32.pow(o_crease, 2.2f32)
+			let o_far_lin = std.f32.pow(o_far, 2.2f32)
+			assert(o_far_lin > 0.1f32)
+			assert(o_crease_lin <= o_far_lin * 0.85f32)
+
+			// ---------------------------------------------------------------
+			// Gate 3: AO emissive cube -> emissive pixel changes <= 1/255
+			// ---------------------------------------------------------------
+			let s_em = render.PbrScene.new()
+			s_em.camera = cam_persp
+			s_em.sun_intensity = 0.0f32
+			s_em.ambient = render.Color.rgb(0.6f32, 0.6f32, 0.6f32)
+			s_em.exposure = 1.0f32
+			s_em.tonemap = render.TONEMAP_AGX
+			s_em.bloom_strength = 0.0f32
+			s_em.vignette = 0.0f32
+			s_em.fxaa = false
+			s_em.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial { albedo: render.Color.rgb(0.6f32, 0.6f32, 0.6f32), roughness: 0.9f32, metallic: 0.0f32 },
+				model: gate_model_ts(0.0f32, -0.05f32, 0.0f32, 6.0f32, 0.1f32, 6.0f32),
+			})
+			s_em.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial {
+					albedo: render.Color.rgb(0.0f32, 0.0f32, 0.0f32),
+					emissive: render.Color.rgb(0.45f32, 0.25f32, 0.75f32),
+					roughness: 0.9f32,
+					metallic: 0.0f32,
+				},
+				model: gate_model_ts(0.0f32, 0.25f32, 0.0f32, 0.5f32, 0.5f32, 0.5f32),
+			})
+			s_em.ao_radius = 0.0f32
+			let px_em_off = render.render_pbr_offscreen_cached(mut cache, s_em, ao_w, ao_h)?
+			s_em.ao_radius = 0.20f32
+			s_em.ao_intensity = 1.5f32
+			let px_em_on = render.render_pbr_offscreen_cached(mut cache, s_em, ao_w, ao_h)?
+
+			let (ex, ey) = gate_project_px(cam_persp, ao_w, ao_h, spatial.Vec3.new(0.0f32, 0.03f32, 0.25f32))
+			let e_off = (ey.to_u64() * ao_w.to_u64() + ex.to_u64()) * 4u64
+			for c in 0u64..3u64 {
+				let a = px_em_off[e_off + c]
+				let b = px_em_on[e_off + c]
+				let diff = if a > b { a - b } else { b - a }
+				assert(diff <= 1u8)
+			}
+			// Confirm plane right beside the cube actually darkened with AO on
+			let pl_off = (p_cy.to_u64() * ao_w.to_u64() + p_cx.to_u64()) * 4u64
+			assert(px_em_on[pl_off] + 8u8 < px_em_off[pl_off])
+
+			// ---------------------------------------------------------------
+			// Gate 4: PCSS post on plane at 1200 px height
+			// Shadow edge < 3 px at base and > 15 px at top
+			// ---------------------------------------------------------------
+			let pcss_w = 800u32
+			let pcss_h = 1200u32
+			let s_pcss = render.PbrScene.new()
+			let cam_pcss = render.Camera3D {
+				origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				eye: spatial.Vec3.new(0.55f32, 4.0f32, 0.0f32),
+				target: spatial.Vec3.new(0.55f32, 0.0f32, 0.0f32),
+				up: spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+				fov_y_rad: 0.8f32,
+				z_near: 0.1f32,
+				z_far: 20.0f32,
+				ortho_height: 2.2f32,
+			}
+			s_pcss.camera = cam_pcss
+			s_pcss.sun_dir = spatial.Vec3.new(-0.5f32, 0.8660254f32, 0.0f32).normalize()
+			s_pcss.sun_color = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+			s_pcss.sun_intensity = 3.0f32
+			s_pcss.ambient = render.Color.rgb(0.04f32, 0.04f32, 0.04f32)
+			s_pcss.sun_angular_radius_deg = 3.5f32
+			s_pcss.shadow_bounds_radius = 1.4f32
+			s_pcss.shadow_center = spatial.Vec3.new(0.5f32, 0.4f32, 0.0f32)
+			s_pcss.exposure = 1.0f32
+			s_pcss.tonemap = render.TONEMAP_AGX
+			s_pcss.bloom_strength = 0.0f32
+			s_pcss.vignette = 0.0f32
+			s_pcss.ao_radius = 0.0f32
+			s_pcss.fxaa = false
+			// Ground plane top at y=0
+			s_pcss.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32), roughness: 0.9f32, metallic: 0.0f32 },
+				model: gate_model_ts(0.0f32, -0.05f32, 0.0f32, 8.0f32, 0.1f32, 8.0f32),
+			})
+			// Vertical post 0.02 x 1.8 x 0.24 at x=0, z=0, y in [0, 1.8]
+			s_pcss.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.2f32, 0.2f32), roughness: 0.9f32, metallic: 0.0f32 },
+				model: gate_model_ts(0.0f32, 0.9f32, 0.0f32, 0.02f32, 1.8f32, 0.24f32),
+			})
+			let px_pcss = render.render_pbr_offscreen_cached(mut cache, s_pcss, pcss_w, pcss_h)?
+			// Project near-base shadow row (x=0.015) and near-top shadow row (x=0.95)
+			let (_, base_row) = gate_project_px(cam_pcss, pcss_w, pcss_h, spatial.Vec3.new(0.015f32, 0.0f32, 0.0f32))
+			let (_, top_row) = gate_project_px(cam_pcss, pcss_w, pcss_h, spatial.Vec3.new(0.95f32, 0.0f32, 0.0f32))
+			let base_edge_px = gate_measure_edge_width(px_pcss, pcss_w, pcss_h, base_row, 400u32, 750u32)
+			let top_edge_px = gate_measure_edge_width(px_pcss, pcss_w, pcss_h, top_row, 400u32, 750u32)
+			assert(base_edge_px > 0u32 && base_edge_px < 3u32)
+			assert(top_edge_px > 15u32)
+
+			// ---------------------------------------------------------------
+			// Gate 5 (Bloom pyramid): Cyan emissive produces wide halo > 10 px
+			// ---------------------------------------------------------------
+			let s_bl = render.PbrScene.new()
+			s_bl.camera = s_agx.camera
+			s_bl.sun_intensity = 0.0f32
+			s_bl.ambient = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+			s_bl.exposure = 1.0f32
+			s_bl.tonemap = render.TONEMAP_AGX
+			s_bl.bloom_strength = 0.35f32
+			s_bl.bloom_threshold = 1.0f32
+			s_bl.bloom_knee = 0.5f32
+			s_bl.vignette = 0.0f32
+			s_bl.ao_radius = 0.0f32
+			s_bl.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial {
+					albedo: render.Color.rgb(0.0f32, 0.0f32, 0.0f32),
+					emissive: render.Color.rgb(0.0f32, 4.0f32, 4.0f32),
+					roughness: 1.0f32,
+					metallic: 0.0f32,
+				},
+				model: gate_model_ts(0.0f32, 0.0f32, -0.5f32, 0.1f32, 0.1f32, 0.1f32),
+			})
+			let px_bl = render.render_pbr_offscreen_cached(mut cache, s_bl, 128u32, 128u32)?
+			// 128 px wide, cube is 0.1 / 1.0 = ~13 px wide (cols 58..70). Check 14 px outside at col 84!
+			let halo_off = (64u64 * 128u64 + 84u64) * 4u64
+			assert(px_bl[halo_off + 1u64] > 20u8 && px_bl[halo_off + 2u64] > 20u8)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}

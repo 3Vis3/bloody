@@ -911,6 +911,19 @@ uint64_t bgn_create_render_pipeline(
     return (uint64_t)(uintptr_t)wgpuDeviceCreateRenderPipeline(d->device, &desc);
 }
 
+static WGPUCompareFunction map_compare_func(uint32_t code) {
+    switch (code) {
+        case 1u: return WGPUCompareFunction_LessEqual;
+        case 2u: return WGPUCompareFunction_Equal;
+        case 3u: return WGPUCompareFunction_Greater;
+        case 4u: return WGPUCompareFunction_GreaterEqual;
+        case 5u: return WGPUCompareFunction_NotEqual;
+        case 6u: return WGPUCompareFunction_Never;
+        case 7u: return WGPUCompareFunction_Always;
+        default: return WGPUCompareFunction_Less;
+    }
+}
+
 uint64_t bgn_create_render_pipeline_ex(
     uint64_t dev_h,
     uint64_t sh_h,
@@ -926,6 +939,7 @@ uint64_t bgn_create_render_pipeline_ex(
     uint32_t sample_count,
     uint32_t depth_write,
     uint32_t depth_only,
+    uint32_t depth_compare,
     uint32_t vertex_stride,
     const uint8_t *attr_bytes, size_t attr_len)
 {
@@ -1028,12 +1042,7 @@ uint64_t bgn_create_render_pipeline_ex(
     if (has_depth || depth_only) {
         ds.format = map_tex_format(depth_fmt);
         ds.depthWriteEnabled = (depth_write || depth_only) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-        ds.depthCompare = depth_only ? WGPUCompareFunction_LessEqual : WGPUCompareFunction_Less;
-        if (depth_only) {
-            ds.depthBias = 2;
-            ds.depthBiasSlopeScale = 2.0f;
-            ds.depthBiasClamp = 0.0f;
-        }
+        ds.depthCompare = map_compare_func(depth_compare);
         desc.depthStencil = &ds;
     }
 

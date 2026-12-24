@@ -114,6 +114,18 @@ pub enum gpu_api.CullMode {
 }
 
 @derive(Copy, std.Eq, std.Show)
+pub enum gpu_api.CompareFunction {
+	Never
+	Less
+	Equal
+	LessEqual
+	Greater
+	NotEqual
+	GreaterEqual
+	Always
+}
+
+@derive(Copy, std.Eq, std.Show)
 pub enum gpu_api.SamplerMode {
 	NearestRepeat
 	LinearRepeat
@@ -290,6 +302,7 @@ pub struct gpu_api.RenderPipelineDescEx {
 	pub vertex_layout: Option<gpu_api.VertexLayoutDesc> = .None
 	pub depth_write: bool = true
 	pub depth_only: bool = false
+	pub depth_compare: gpu_api.CompareFunction = .Less
 }
 
 @derive(std.Eq, std.Show)

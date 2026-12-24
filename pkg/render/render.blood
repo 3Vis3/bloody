@@ -157,8 +157,12 @@ pub fn render.RenderGraph.plan(g: render.RenderGraph) -> render.PlannedGraph fai
 
 	let lifetimes: Vec<render.ResourceLifetime> = []
 	let slot_ends: Vec<u64> = []
+	let slot_widths: Vec<u32> = []
+	let slot_heights: Vec<u32> = []
+	let slot_formats: Vec<gpu_api.TextureFormat> = []
 	for r_idx in 0..g.resources.len() {
-		let rid = g.resources[r_idx].id
+		let res = g.resources[r_idx]
+		let rid = res.id
 		let found = false
 		let first_step: u64 = 0u64
 		let last_step: u64 = 0u64
@@ -177,7 +181,12 @@ pub fn render.RenderGraph.plan(g: render.RenderGraph) -> render.PlannedGraph fai
 		if found {
 			let assigned: Option<u32> = .None
 			for s in 0..slot_ends.len() {
-				if slot_ends[s] < first_step && assigned.is_none() {
+				if slot_ends[s] < first_step
+					&& slot_widths[s] == res.width
+					&& slot_heights[s] == res.height
+					&& slot_formats[s] == res.format
+					&& assigned.is_none()
+				{
 					slot_ends[s] = last_step
 					assigned = .Some(s.to_u32())
 				}
@@ -187,6 +196,9 @@ pub fn render.RenderGraph.plan(g: render.RenderGraph) -> render.PlannedGraph fai
 				.None => {
 					let ns = slot_ends.len().to_u32()
 					slot_ends.push(last_step)
+					slot_widths.push(res.width)
+					slot_heights.push(res.height)
+					slot_formats.push(res.format)
 					ns
 				}
 			}
@@ -2010,19 +2022,35 @@ test "render graph plans topological order and aliases non-overlapping transient
 	let t_shadow = g.add_texture("shadow", 1024u32, 1024u32, .Depth32Float)
 	let t_hdr = g.add_texture("hdr", 800u32, 600u32, .Rgba8Unorm)
 	let t_bloom = g.add_texture("bloom", 800u32, 600u32, .Rgba8Unorm)
+	let t_post_tmp = g.add_texture("post_tmp", 800u32, 600u32, .Rgba8Unorm)
 
-	let p_tonemap = g.add_pass("tonemap", [t_hdr, t_bloom], [])
+	let p_present = g.add_pass("present", [t_post_tmp], [])
+	let p_tonemap = g.add_pass("tonemap", [t_hdr, t_bloom], [t_post_tmp])
 	let p_lighting = g.add_pass("lighting", [t_shadow], [t_hdr])
 	let p_shadow = g.add_pass("shadow", [], [t_shadow])
 	let p_bloom = g.add_pass("bloom", [t_hdr], [t_bloom])
 
 	let plan = g.plan()?
-	assert(plan.pass_order.len() == 4u64)
+	assert(plan.pass_order.len() == 5u64)
 	assert(plan.pass_order[0] == p_shadow)
 	assert(plan.pass_order[1] == p_lighting)
 	assert(plan.pass_order[2] == p_bloom)
 	assert(plan.pass_order[3] == p_tonemap)
-	assert(plan.alias_slot_count == 2u32)
+	assert(plan.pass_order[4] == p_present)
+	// t_shadow (Depth32Float) cannot alias with Rgba8Unorm; t_hdr and t_bloom overlap at tonemap;
+	// t_post_tmp overlaps with t_hdr/t_bloom at tonemap -> 4 distinct slots.
+	assert(plan.alias_slot_count == 4u32)
+
+	// Non-overlapping resources of matching size and format alias into 2 slots.
+	let g2 = render.RenderGraph.new()
+	let a = g2.add_texture("a", 256u32, 256u32, .Rgba16Float)
+	let b = g2.add_texture("b", 256u32, 256u32, .Rgba16Float)
+	let c = g2.add_texture("c", 256u32, 256u32, .Rgba16Float)
+	let _ = g2.add_pass("p0", [], [a])
+	let _ = g2.add_pass("p1", [a], [b])
+	let _ = g2.add_pass("p2", [b], [c])
+	let plan2 = g2.plan()?
+	assert(plan2.alias_slot_count == 2u32)
 }
 
 test "render 2d SDF/textured and GPU-instanced multi-shape 3d run cleanly on Gpu.Sim" {
