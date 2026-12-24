@@ -875,8 +875,7 @@ priv fn render_and_publish_live_preview(
 	if app.modeler.build_pbr_scene() is .Some(pbr_scene) {
 		let rgba = render.render_pbr_offscreen_ssaa(mut cache, pbr_scene, width, height, ssaa)?
 		let png = render.encode_png_rgba8(width, height, rgba.view_of())
-		srv.set_plugin_preview_png("modeler.viewport", width, height, png.view_of())
-		srv.set_viewport_png(png.view_of())
+		srv.publish_preview_png("modeler.viewport", width, height, png.view_of())
 	}
 	app.modeler.dirty = false
 	t.elapsed_ns() / 1000u64
@@ -958,13 +957,13 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 		std.sys.Stdio.write_out("bloody_modeler_serve: listening=127.0.0.1:${srv.port} workspace=plugin:bloody.modeler\n")?
 
 		while !app.modeler.quit_requested {
-			let handled = srv.poll_with_app(mut lp, mut app, mut session, last_frame_us)
+			let (handled, pending_out_bytes) = srv.poll_with_app(mut lp, mut app, mut session, last_frame_us)
 			if app.modeler.dirty {
 				last_frame_us = render_and_publish_live_preview(mut app, mut srv, mut cache, width, height, ssaa)?
 				let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
 				plugin.AppRunner.sync_studio_all(app, post_q, mut srv.extensions, mut srv.media_catalog)
 			}
-			if handled == 0u64 && !app.modeler.quit_requested {
+			if handled == 0u64 && pending_out_bytes == 0u64 && !app.modeler.quit_requested {
 				std.time.sleep(std.time.millis(5i64))
 			}
 		}

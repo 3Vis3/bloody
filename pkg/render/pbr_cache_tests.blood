@@ -472,13 +472,18 @@ test "full-content mesh/texture hashing, orthographic Camera3D, fitted CSM shado
 	assert(edge_proj.z > 0.0f32 && edge_proj.z < 1.0f32)
 
 	// 4. Procedural studio softbox reflection probe + 256x128 equirect environment texture
-	let probe = render.build_studio_softbox_probe()
+	let probe = render.build_studio_softbox_probe(render.Color.rgb(0.07f32, 0.07f32, 0.07f32))
 	assert(probe.prefilter_tex_id == render.TEX_STUDIO_SOFTBOX_ENV)
 	assert(probe.env_intensity > 0.5f32)
 	let irr_up = render.eval_sh_irradiance(probe.sh, spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32))
 	let irr_down = render.eval_sh_irradiance(probe.sh, spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
 	assert(irr_up.x > 0.1f32 && irr_up.y > 0.1f32 && irr_up.z > 0.1f32)
 	assert(irr_up.y > irr_down.y)
+
+	// Cyclorama floor bounce raises downward-facing SH9 irradiance substantially
+	let probe_bounce = render.build_studio_softbox_probe(render.Color.rgb(0.23f32, 0.25f32, 0.29f32))
+	let irr_down_bounce = render.eval_sh_irradiance(probe_bounce.sh, spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	assert(irr_down_bounce.y > irr_down.y * 1.5f32)
 
 	let env_tex = render.build_studio_softbox_env_texture()
 	assert(env_tex.width == 256u32 && env_tex.height == 128u32)
@@ -526,10 +531,14 @@ test "full-content mesh/texture hashing, orthographic Camera3D, fitted CSM shado
 		assert(px_ssaa4.len() == 48u64 * 32u64 * 4u64)
 		assert(cache.pbr_pool_rebuilds == rebuilds_before)
 
-		// ssaa = 1 renders directly at 48x32
+		// ssaa = 1 renders directly at 48x32 and readback_pbr_ao_cached returns w*h R8Unorm AO bytes
+		scene.ao_radius = 0.25f32
+		scene.ao_intensity = 1.0f32
 		let px_ssaa1 = render.render_pbr_offscreen_ssaa(mut cache, scene, 48u32, 32u32, 1u32)?
 		assert(px_ssaa1.len() == 48u64 * 32u64 * 4u64)
 		assert(cache.pbr_target_w == 48u32 && cache.pbr_target_h == 32u32)
+		let ao_sim = render.readback_pbr_ao_cached(cache)?
+		assert(ao_sim.len() == 48u64 * 32u64)
 		assert(gpu_api.Gpu.poll_error().is_none())
 	}
 }

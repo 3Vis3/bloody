@@ -937,13 +937,11 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 	pbr.sun_color = render.Color.rgb(1.0f32, 0.96f32, 0.91f32)
 	pbr.sun_intensity = if is_pbr { 3.2f32 } else { 2.8f32 }
 	pbr.sun_angular_radius_deg = 3.5f32
-	pbr.ambient = if is_pbr {
-		render.Color.rgb(0.14f32, 0.16f32, 0.19f32)
-	} else {
-		render.Color.rgb(0.24f32, 0.26f32, 0.29f32)
+	if !is_pbr {
+		pbr.ambient = render.Color.rgb(0.24f32, 0.26f32, 0.29f32)
 	}
 	pbr.exposure = 1.0f32
-	pbr.agx_power = if is_pbr { 1.15f32 } else { 1.05f32 }
+	pbr.agx_power = if is_pbr { 1.0f32 } else { 1.05f32 }
 	pbr.agx_saturation = if is_pbr { 1.10f32 } else { 1.0f32 }
 	pbr.bloom_threshold = 1.0f32
 	pbr.bloom_knee = 0.5f32
@@ -957,7 +955,13 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 	pbr.shadow_center = target
 	pbr.shadow_bounds_radius = std.f32.max(radius, 0.05f32)
 	if is_pbr {
-		let probe = render.build_studio_softbox_probe()
+		let floor_radiance = if view.cyclorama {
+			let bounce = pbr.sun_intensity * std.f32.max(key_dir.y, 0.0f32) / 3.14159265359f32
+			render.Color.rgb(0.26f32 * bounce, 0.29f32 * bounce, 0.33f32 * bounce)
+		} else {
+			render.Color.rgb(0.07f32, 0.07f32, 0.07f32)
+		}
+		let probe = render.build_studio_softbox_probe(floor_radiance)
 		probe.env_intensity = 0.85f32
 		pbr.reflection_probe = .Some(move probe)
 	}

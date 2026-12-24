@@ -164,12 +164,14 @@ pub struct agent.PluginEventEnvelope {
 @derive(std.Eq, std.Show, std.Json)
 pub struct agent.PluginPreviewParams {
 	pub image_key: str
+	pub since_seq: u64 = 0u64
 }
 
 /// JSON-RPC result for `studio.plugin_preview`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct agent.PluginPreviewResult {
 	pub has_image: bool = false
+	pub unchanged: bool = false
 	pub image_key: str = ""
 	pub format: str = "png"
 	pub width: u32 = 0u32
@@ -317,7 +319,22 @@ pub fn agent.ExtensionRegistry.handle_rpc(
 			}),
 		}
 		let res = match reg.previews.lookup(p.image_key) {
-			.Some(found) => found,
+			.Some(found) => {
+				if found.has_image && p.since_seq > 0u64 && found.seq == p.since_seq {
+					agent.PluginPreviewResult {
+						has_image: true,
+						unchanged: true,
+						image_key: found.image_key.clone(),
+						format: found.format.clone(),
+						width: found.width,
+						height: found.height,
+						seq: found.seq,
+						data_b64: "",
+					}
+				} else {
+					found
+				}
+			}
 			.None => agent.PluginPreviewResult { has_image: false, image_key: p.image_key },
 		}
 		return .Some(agent.RpcResponse {

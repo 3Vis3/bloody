@@ -581,7 +581,7 @@ pub fn inspect_cli.write_frame_png(
 pub fn inspect_cli.save_viewport_response(resp: agent.RpcResponse, out_path: str) -> Option<inspect_cli.ImageSaveSummary> needs { std.sys.Fs } {
 	if !resp.ok { return .None }
 	let vf = try { std.json.decode<agent.ViewportFrameResult>(resp.result_json)? } catch { std.json.Bad { .. } => return .None }
-	if !vf.has_frame { return .None }
+	if !vf.has_frame || vf.unchanged { return .None }
 	inspect_cli.write_frame_png(vf.format, vf.width, vf.height, vf.seq, vf.data_b64, out_path)
 }
 
@@ -589,7 +589,7 @@ pub fn inspect_cli.save_viewport_response(resp: agent.RpcResponse, out_path: str
 pub fn inspect_cli.save_plugin_preview_response(resp: agent.RpcResponse, out_path: str) -> Option<inspect_cli.ImageSaveSummary> needs { std.sys.Fs } {
 	if !resp.ok { return .None }
 	let pr = try { std.json.decode<agent.PluginPreviewResult>(resp.result_json)? } catch { std.json.Bad { .. } => return .None }
-	if !pr.has_image { return .None }
+	if !pr.has_image || pr.unchanged { return .None }
 	inspect_cli.write_frame_png(pr.format, pr.width, pr.height, pr.seq, pr.data_b64, out_path)
 }
 
@@ -1093,7 +1093,7 @@ test "inspect_cli requests round-trip live against agent_native.RpcServer with a
 
 			let rgba: Vec<u8> = [255u8, 64u8, 32u8, 255u8]
 			let png = render.encode_png_rgba8(1u32, 1u32, rgba.view_of())
-			srv.set_viewport_png(png.view_of())
+			srv.publish_preview_png("cli.viewport", 1u32, 1u32, png.view_of())
 
 			let w = CliTestWorld { entities: ecs.Entities.new(), positions: ecs.Dense.new<CliTestPos>() }
 			let session = agent.AgentSession.new()

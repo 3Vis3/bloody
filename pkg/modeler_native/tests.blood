@@ -203,8 +203,7 @@ test "modeler_native renders headless PBR ortho SSAA and serves live ModelerPlug
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "Bloody Modeler")?
 		defer agent_native.RpcServer.close(move srv)
 		let session = agent.AgentSession.new()
-		srv.set_plugin_preview_png("modeler.viewport", 160u32, 120u32, rendered_png.view_of())
-		srv.set_viewport_png(rendered_png.view_of())
+		srv.publish_preview_png("modeler.viewport", 160u32, 120u32, rendered_png.view_of())
 
 		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
 		defer agent_native.RpcClient.close(move cli)

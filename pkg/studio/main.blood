@@ -433,12 +433,12 @@ priv fn sync_plugin_previews(
 			match c.widgets[wi] {
 				agent.StudioWidget.PreviewImage { image_key, .. } => {
 					if image_key.is_empty() { continue }
-					let .Some(pr) = cli.fetch_plugin_preview(image_key) else { continue }
-					if !pr.has_image || pr.data_b64.is_empty() { continue }
 					let prev_seq = match st.plugin_preview_seqs.lookup(image_key) {
 						.Some(s) => s,
 						.None => 0u64,
 					}
+					let .Some(pr) = cli.fetch_plugin_preview(image_key, prev_seq) else { continue }
+					if !pr.has_image || pr.unchanged || pr.data_b64.is_empty() { continue }
 					if pr.seq == prev_seq && prev_seq > 0u64 { continue }
 					let raw = try {
 						std.enc.base64_decode_vec(pr.data_b64, std.enc.Base64.Standard)?
@@ -483,8 +483,8 @@ priv fn fetch_live_viewport_rgba(
 	mut cli: agent_native.RpcClient,
 	mut st: studio.State,
 ) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Net, platform_native.WindowShim } {
-	let .Some(vf) = cli.fetch_viewport_frame() else { return .None }
-	if !vf.has_frame || vf.data_b64.is_empty() || vf.seq == st.viewport_seq {
+	let .Some(vf) = cli.fetch_viewport_frame(st.viewport_seq) else { return .None }
+	if !vf.has_frame || vf.unchanged || vf.data_b64.is_empty() || vf.seq == st.viewport_seq {
 		return .None
 	}
 	let raw = try {
@@ -912,6 +912,19 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												}
 												studio.step_workspaces_tick(mut st, 0.016f32)
 												frame_i += 1u64
+												if cli.broken && (frame_i % 30u64) == 0u64 {
+													let reconnected = try {
+														let next_cli = agent_native.RpcClient.connect_loopback(port)?
+														let old_cli = std.mem.replace(mut cli, move next_cli)
+														agent_native.RpcClient.close(move old_cli)
+														true
+													} catch {
+														std.sys.IoError { .. } => false,
+													}
+													if reconnected {
+														st.console_lines.push("<- reconnected to 127.0.0.1:${port}")
+													}
+												}
 												if st.active_workspace == studio.WS_SCENE && (frame_i % 6u64) == 0u64 {
 													if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
 														st.viewport_image = win.replace_image(st.viewport_image, live_rgba.view_of(), lw, lh)

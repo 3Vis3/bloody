@@ -776,7 +776,7 @@ test "arena3d integrates skinned PBR, physics3d, nav, scissored ui_layout, and l
 	provide { std.sys.Net.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "Arena3D Live")?
 		defer agent_native.RpcServer.close(move srv)
-		srv.set_viewport_png(rendered_png.view_of())
+		srv.publish_preview_png("arena3d.viewport", 128u32, 96u32, rendered_png.view_of())
 		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
 		defer agent_native.RpcClient.close(move cli)
 		let tick: u64 = 1u64

@@ -899,6 +899,108 @@ test "Iteration 2 Engine verification gates on real Metal Gpu.Native: AgX, AO pe
 			// 128 px wide, cube is 0.1 / 1.0 = ~13 px wide (cols 58..70). Check 14 px outside at col 84!
 			let halo_off = (64u64 * 128u64 + 84u64) * 4u64
 			assert(px_bl[halo_off + 1u64] > 20u8 && px_bl[halo_off + 2u64] > 20u8)
+
+			// ---------------------------------------------------------------
+			// Gate 6 (Iteration 3 Section 2c): 512^2 unit sphere on plane AO grain RMS
+			// ---------------------------------------------------------------
+			let g_w = 512u32
+			let g_h = 512u32
+			let s_grain = render.PbrScene.new()
+			s_grain.camera = render.Camera3D {
+				origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				eye: spatial.Vec3.new(0.0f32, 1.35f32, 3.6f32),
+				target: spatial.Vec3.new(0.0f32, 0.45f32, 0.0f32),
+				up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				fov_y_rad: 0.78f32,
+				z_near: 0.1f32,
+				z_far: 30.0f32,
+				ortho_height: 0.0f32,
+			}
+			s_grain.sun_intensity = 0.0f32
+			s_grain.ambient = render.Color.rgb(0.6f32, 0.6f32, 0.6f32)
+			s_grain.exposure = 1.0f32
+			s_grain.tonemap = render.TONEMAP_NONE
+			s_grain.bloom_strength = 0.0f32
+			s_grain.vignette = 0.0f32
+			s_grain.fxaa = false
+			s_grain.ao_radius = 1.0f32
+			s_grain.ao_intensity = 1.0f32
+			// Plane top at y=0
+			s_grain.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				material: render.PbrMaterial { albedo: render.Color.rgb(0.7f32, 0.7f32, 0.7f32), roughness: 0.9f32, metallic: 0.0f32 },
+				model: gate_model_ts(0.0f32, -0.05f32, 0.0f32, 12.0f32, 0.1f32, 12.0f32),
+			})
+			// Smooth unit sphere (radius 1.0, center y=1.0) touching plane at y=0
+			let smooth_sphere_id = s_grain.register_mesh(assets.gen_uv_sphere_mesh(48u32, 64u32))
+			s_grain.add_draw(render.PbrMeshDraw {
+				mesh_id: smooth_sphere_id,
+				material: render.PbrMaterial { albedo: render.Color.rgb(0.7f32, 0.7f32, 0.7f32), roughness: 0.9f32, metallic: 0.0f32 },
+				model: gate_model_ts(0.0f32, 1.0f32, 0.0f32, 2.0f32, 2.0f32, 2.0f32),
+			})
+			let _ = render.render_pbr_offscreen_cached(mut cache, s_grain, g_w, g_h)?
+			let ao_buf = render.readback_pbr_ao_cached(cache)?
+			assert(ao_buf.len() == g_w.to_u64() * g_h.to_u64())
+
+			let sum_sq: f64 = 0.0
+			let sum_ao: f64 = 0.0
+			let mask_n: u64 = 0u64
+			let smooth_sq: f64 = 0.0
+			let smooth_n: u64 = 0u64
+			let phase_sum: Vec<f64> = Vec.with_capacity<f64>(16u64)
+			let phase_cnt: Vec<u64> = Vec.with_capacity<u64>(16u64)
+			for _ in 0u64..16u64 {
+				phase_sum.push(0.0)
+				phase_cnt.push(0u64)
+			}
+			let gw64 = g_w.to_u64()
+			for y in 2u64..(g_h.to_u64() - 2u64) {
+				for x in 2u64..(gw64 - 2u64) {
+					let v = ao_buf[y * gw64 + x].to_f32() / 255.0f32
+					if v > 0.2f32 && v < 0.95f32 {
+						let bsum: f32 = 0.0f32
+						let bmin: f32 = 1.0f32
+						let bmax: f32 = 0.0f32
+						for dy in 0u64..5u64 {
+							let ry = (y + dy - 2u64) * gw64
+							for dx in 0u64..5u64 {
+								let nb = ao_buf[ry + (x + dx - 2u64)].to_f32() / 255.0f32
+								bsum = bsum + nb
+								if nb < bmin { bmin = nb }
+								if nb > bmax { bmax = nb }
+							}
+						}
+						let diff = (v - bsum / 25.0f32).to_f64()
+						sum_sq = sum_sq + diff * diff
+						sum_ao = sum_ao + v.to_f64()
+						mask_n += 1u64
+						if bmax - bmin < 0.08f32 {
+							smooth_sq = smooth_sq + diff * diff
+							smooth_n += 1u64
+							let pi = (y & 3u64) * 4u64 + (x & 3u64)
+							phase_sum[pi] = phase_sum[pi] + diff
+							phase_cnt[pi] = phase_cnt[pi] + 1u64
+						}
+					}
+				}
+			}
+			assert(mask_n > 10000u64)
+			assert(smooth_n > 5000u64)
+			let ao_rms = std.f64.sqrt(sum_sq / mask_n.to_f64())
+			let smooth_rms = std.f64.sqrt(smooth_sq / smooth_n.to_f64())
+			let ao_mean = sum_ao / mask_n.to_f64()
+			// Low AO grain RMS overall (< 0.005) and sub-LSB on smooth regions (< 0.0035)
+			assert(ao_rms < 0.005)
+			assert(smooth_rms < 0.0035)
+			// Mask mean stays within +/-0.03 of pre-2c baseline (0.8659)
+			assert(std.f64.abs(ao_mean - 0.8659) < 0.03)
+			// 4x4 Bayer tiled pattern cancels cleanly under the 2-period trapezoid blur (< 0.0015 per phase)
+			for pi in 0u64..16u64 {
+				if phase_cnt[pi] > 0u64 {
+					let pmean = phase_sum[pi] / phase_cnt[pi].to_f64()
+					assert(std.f64.abs(pmean) < 0.0015)
+				}
+			}
 		}
 		assert(gpu_native.device_error_count(dev) == 0u32)
 	}

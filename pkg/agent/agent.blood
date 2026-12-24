@@ -312,9 +312,15 @@ pub struct agent.PickEntityResult {
 	pub distance: f32 = 0.0f32
 }
 
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct agent.ViewportFrameParams {
+	pub since_seq: u64 = 0u64
+}
+
 @derive(std.Eq, std.Show, std.Json)
 pub struct agent.ViewportFrameResult {
 	pub has_frame: bool = false
+	pub unchanged: bool = false
 	pub format: str = ""
 	pub width: u32 = 0u32
 	pub height: u32 = 0u32
