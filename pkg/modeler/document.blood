@@ -284,8 +284,9 @@ pub struct modeler.AuditExpectation {
 	pub expected_components: u32 = 1u32
 	pub require_floor_contact: bool = true
 	pub floor_tol: f32 = 0.005f32
-	pub max_penetration: f32 = 0.05f32
+	pub max_penetration: f32 = 0.005f32
 	pub allow_coplanar: bool = false
+	pub coplanar_min_area: f32 = 4.0f32
 	pub target_height: f32 = 0.0f32
 	pub height_tol: f32 = 0.05f32
 	pub contact_tolerance: f32 = 0.001f32

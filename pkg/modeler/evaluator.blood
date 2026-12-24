@@ -71,6 +71,7 @@ pub struct modeler.EvaluatedNode {
 @derive(std.Show)
 pub struct modeler.EvaluatedScene {
 	pub name: str
+	pub units: str = "m"
 	pub unit_scale: f32
 	pub materials: Vec<modeler.ModelMaterial> = []
 	pub meshes: Vec<assets.MeshData> = []
@@ -502,6 +503,7 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 
 	modeler.EvaluatedScene {
 		name: doc.name.clone(),
+		units: doc.units.clone(),
 		unit_scale: unit_scale,
 		materials: materials,
 		meshes: meshes,
@@ -650,10 +652,9 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 // ---------------------------------------------------------------------------
 
 /// Generates a smooth curved photography studio cyclorama sweep floor-to-backdrop mesh.
-priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f32, back_dir: spatial.Vec3) -> assets.MeshData {
+priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f32, front_len: f32, back_dir: spatial.Vec3) -> assets.MeshData {
 	let em = modeler.EditableMesh.new()
 	let width = span * 14.0f32
-	let front_len = span * 28.0f32
 	let flat_len = span * 2.4f32
 	let curve_r = span * 1.4f32
 	let wall_h = span * 5.0f32
@@ -793,17 +794,22 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 	let (az_deg, el_deg) = modeler.camera_preset_angles(view.preset, view.azimuth_deg, view.elevation_deg)
 	let az = deg_to_rad(az_deg)
 	let el = deg_to_rad(std.f32.clamp(el_deg, -89.0f32, 89.0f32))
+	let el_c = if view.ortho && view.cyclorama {
+		std.f32.max(el, deg_to_rad(1.0f32))
+	} else {
+		el
+	}
 	let fov_rad = deg_to_rad(std.f32.clamp(view.fov_deg, 15.0f32, 95.0f32))
 	let dscale = std.f32.clamp(view.distance_scale, 0.25f32, 6.0f32)
 
 	let target = spatial.Vec3.new(cx, cy, cz)
-	let ce = std.f32.cos(el)
+	let ce = std.f32.cos(el_c)
 	let cam_dir = spatial.Vec3.new(
 		std.f32.sin(az) * ce,
-		std.f32.sin(el),
+		std.f32.sin(el_c),
 		std.f32.cos(az) * ce,
 	).normalize()
-	let cam_up = if std.f32.abs(el_deg) > 84.0f32 {
+	let cam_up = if std.f32.abs(el_c) > deg_to_rad(84.0f32) {
 		spatial.Vec3.new(-std.f32.sin(az), 0.0f32, -std.f32.cos(az)).normalize()
 	} else {
 		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
@@ -824,10 +830,19 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		0.0f32
 	}
 
+	let floor_y = if has_any_bounds { sc.scene_bounds.min_y.to_f32() - 0.001f32 } else { -0.001f32 }
 	let tan_half_v = std.f32.max(std.f32.tan(fov_rad * 0.5f32), 0.1f32)
 	let persp_dist = (req_half_h / tan_half_v) * 1.16f32 * dscale + proj_half_d
 	let dist = if view.ortho {
-		std.f32.max(proj_half_d * 2.5f32 + radius * 2.0f32, 0.5f32)
+		let base_ortho_dist = std.f32.max(proj_half_d * 2.5f32 + radius * 2.0f32, 0.5f32)
+		if view.cyclorama {
+			let half_h = ortho_height * 0.5f32
+			let margin = ortho_height * 0.01f32
+			let dist_floor = (floor_y + margin - cy + half_h * std.f32.cos(el_c)) / std.f32.sin(el_c)
+			std.f32.max(base_ortho_dist, dist_floor)
+		} else {
+			base_ortho_dist
+		}
 	} else {
 		std.f32.max(persp_dist, proj_half_d * 1.6f32 + 0.1f32)
 	}
@@ -910,7 +925,6 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 
 	// 4. Optional curved studio cyclorama backdrop (linear neutral mid-grey)
 	if view.cyclorama {
-		let floor_y = if has_any_bounds { sc.scene_bounds.min_y.to_f32() - 0.001f32 } else { -0.001f32 }
 		let full_cx = if has_any_bounds { ((sc.scene_bounds.min_x + sc.scene_bounds.max_x) * 0.5).to_f32() } else { 0.0f32 }
 		let full_cz = if has_any_bounds { ((sc.scene_bounds.min_z + sc.scene_bounds.max_z) * 0.5).to_f32() } else { 0.0f32 }
 		let full_span = if has_any_bounds {
@@ -921,7 +935,8 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		} else {
 			1.0f32
 		}
-		let cyc_mesh = build_cyclorama_mesh(full_cx, floor_y, full_cz, full_span, cam_dir.scale(-1.0f32))
+		let front_len = dist * std.f32.cos(el_c) + full_span
+		let cyc_mesh = build_cyclorama_mesh(full_cx, floor_y, full_cz, full_span, front_len, cam_dir.scale(-1.0f32))
 		let cyc_id = pbr.register_mesh(move cyc_mesh)
 		pbr.add_draw(render.PbrMeshDraw {
 			mesh_id: cyc_id,
@@ -932,7 +947,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 				double_sided: true,
 			},
 			model: spatial.Mat4.identity(),
-			bounding_radius: full_span * 10.0f32,
+			bounding_radius: std.f32.max(full_span * 10.0f32, front_len * 1.5f32),
 		})
 	}
 

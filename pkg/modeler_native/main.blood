@@ -79,6 +79,7 @@ pub struct modeler_native.ValidateResult {
 @derive(std.Show, std.Json)
 pub struct modeler_native.AuditSummary {
 	pub passed: bool
+	pub units: str = "mm"
 	pub node_count: u32
 	pub visible_mesh_nodes: u32
 	pub total_vertices: u64
@@ -86,6 +87,7 @@ pub struct modeler_native.AuditSummary {
 	pub component_count: u32
 	pub floor_contact_ok: bool
 	pub floor_min_y: f32
+	pub floor_min_y_mm: f32 = 0.0f32
 	pub floating_nodes: Vec<str>
 	pub coplanar_warnings: u64
 	pub buried_nodes: Vec<str>
@@ -391,6 +393,7 @@ pub fn modeler_native.composite_contact_sheet_3x2(
 priv fn make_audit_summary(rep: modeler.AuditReport, out_path: str) -> modeler_native.AuditSummary {
 	modeler_native.AuditSummary {
 		passed: rep.passed,
+		units: rep.units.clone(),
 		node_count: rep.node_count,
 		visible_mesh_nodes: rep.visible_mesh_nodes,
 		total_vertices: rep.total_vertices,
@@ -398,6 +401,7 @@ priv fn make_audit_summary(rep: modeler.AuditReport, out_path: str) -> modeler_n
 		component_count: rep.component_count,
 		floor_contact_ok: rep.floor_contact_ok,
 		floor_min_y: rep.floor_min_y,
+		floor_min_y_mm: rep.floor_min_y_mm,
 		floating_nodes: rep.floating_nodes.clone(),
 		coplanar_warnings: rep.coplanar_warnings.len(),
 		buried_nodes: rep.buried_nodes.clone(),
