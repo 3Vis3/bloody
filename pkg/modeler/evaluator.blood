@@ -843,35 +843,42 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		ortho_height: ortho_height,
 	}
 
-	// 2. 4-point studio lighting + fitted 2048px shadows + softbox IBL (PBR) + AgX tonemapping
+	// 2. 4-point studio lighting + fitted 2048px PCSS shadows + depth AO + softbox IBL + AgX look
 	let is_pbr = view.shading != "clay" && view.shading != "normals" && view.shading != "part_id"
-	// Upper-left 3/4 key light creates cross-modeling and visible grounding shadows from front_3q
-	let key_dir = spatial.Vec3.new(-0.52f32, 0.78f32, 0.36f32).normalize()
+	// ~60 deg elevation upper-left 3/4 key keeps grounded PCSS shadows compact inside frame
+	let key_dir = spatial.Vec3.new(-0.42f32, 0.86f32, 0.29f32).normalize()
 	pbr.sun_dir = key_dir
 	pbr.sun_color = render.Color.rgb(1.0f32, 0.96f32, 0.91f32)
-	pbr.sun_intensity = if is_pbr { 2.7f32 } else { 2.4f32 }
+	pbr.sun_intensity = if is_pbr { 3.2f32 } else { 2.8f32 }
+	pbr.sun_angular_radius_deg = 3.5f32
 	pbr.ambient = if is_pbr {
-		render.Color.rgb(0.08f32, 0.09f32, 0.11f32)
+		render.Color.rgb(0.14f32, 0.16f32, 0.19f32)
 	} else {
-		render.Color.rgb(0.16f32, 0.18f32, 0.20f32)
+		render.Color.rgb(0.24f32, 0.26f32, 0.29f32)
 	}
-	pbr.exposure = 0.95f32
-	pbr.bloom_strength = if is_pbr { 0.14f32 } else { 0.03f32 }
+	pbr.exposure = 1.0f32
+	pbr.agx_power = if is_pbr { 1.15f32 } else { 1.05f32 }
+	pbr.agx_saturation = if is_pbr { 1.10f32 } else { 1.0f32 }
+	pbr.bloom_threshold = 1.0f32
+	pbr.bloom_knee = 0.5f32
+	pbr.bloom_strength = if is_pbr { 0.32f32 } else { 0.0f32 }
+	pbr.ao_radius = std.f32.clamp(radius * 0.08f32, 0.01f32, 0.5f32)
+	pbr.ao_intensity = 1.0f32
 	pbr.tonemap = render.TONEMAP_AGX
 	pbr.fxaa = true
-	pbr.vignette = 0.08f32
+	pbr.vignette = 0.06f32
 	pbr.csm_split_dist = std.f32.max(radius * 4.0f32, 4.0f32)
 	pbr.shadow_center = target
 	pbr.shadow_bounds_radius = std.f32.max(radius, 0.05f32)
 	if is_pbr {
 		let probe = render.build_studio_softbox_probe()
-		probe.env_intensity = 0.62f32
+		probe.env_intensity = 0.85f32
 		pbr.reflection_probe = .Some(move probe)
 	}
 
 	let light_r = std.f32.max(radius * 3.2f32, 2.0f32)
 	let light_reach = light_r * 3.5f32
-	let intensity_scale = light_r * light_r * (if is_pbr { 0.30f32 } else { 0.50f32 })
+	let intensity_scale = light_r * light_r * (if is_pbr { 0.36f32 } else { 0.52f32 })
 	// Fill light (cool soft fill opposite key)
 	pbr.add_light(render.PointLight {
 		pos: target.add(spatial.Vec3.new(light_r * 0.95f32, light_r * 0.45f32, light_r * 0.65f32)),
@@ -890,7 +897,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 	pbr.add_light(render.PointLight {
 		pos: target.add(spatial.Vec3.new(-light_r * 0.5f32, -light_r * 0.35f32, light_r * 0.85f32)),
 		color: render.Color.rgb(0.92f32, 0.90f32, 0.88f32),
-		intensity: intensity_scale * 0.25f32,
+		intensity: intensity_scale * 0.12f32,
 		radius: light_reach,
 	})
 
@@ -918,7 +925,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		pbr.add_draw(render.PbrMeshDraw {
 			mesh_id: cyc_id,
 			material: render.PbrMaterial {
-				albedo: render.Color.rgb(0.14f32, 0.15f32, 0.17f32),
+				albedo: render.Color.rgb(0.26f32, 0.29f32, 0.33f32),
 				metallic: 0.0f32,
 				roughness: 0.92f32,
 				double_sided: true,
@@ -961,7 +968,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 			}
 		} else if view.shading == "clay" {
 			render.PbrMaterial {
-				albedo: render.Color.rgb(0.58f32, 0.55f32, 0.51f32),
+				albedo: render.Color.rgb(0.50f32, 0.48f32, 0.45f32),
 				metallic: 0.0f32,
 				roughness: 0.78f32,
 				double_sided: src_mat.double_sided,
